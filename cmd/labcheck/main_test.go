@@ -28,6 +28,48 @@ func TestRunAcceptsEmptyArrays(t *testing.T) {
 	assertRunSummary(t, `{"bindings":[],"messages":[]}`, summary{})
 }
 
+func TestRunCLIHelpDoesNotReadInput(t *testing.T) {
+	for _, arg := range []string{"-h", "--help"} {
+		t.Run(arg, func(t *testing.T) {
+			var output, stderr bytes.Buffer
+			code := runCLI([]string{arg}, panicReader{}, &output, &stderr)
+			if code != 0 {
+				t.Fatalf("exit code = %d, want 0", code)
+			}
+			if !strings.Contains(output.String(), "stdin") || !strings.Contains(output.String(), "ok is true") {
+				t.Fatalf("help omits input or ok description: %q", output.String())
+			}
+			for _, field := range []string{"members", "codex", "claude", "controllers", "pending_members", "messages", "acked", "unacked", "unknown", "ok"} {
+				if !strings.Contains(output.String(), field) {
+					t.Errorf("help omits output field %q", field)
+				}
+			}
+			if stderr.Len() != 0 {
+				t.Fatalf("help wrote stderr: %q", stderr.String())
+			}
+		})
+	}
+}
+
+func TestRunCLIRejectsUnknownArgumentsWithoutReadingInput(t *testing.T) {
+	var output, stderr bytes.Buffer
+	if code := runCLI([]string{"--bad"}, panicReader{}, &output, &stderr); code == 0 {
+		t.Fatal("unknown argument returned success")
+	}
+	if output.Len() != 0 {
+		t.Fatalf("unknown argument wrote stdout: %q", output.String())
+	}
+	if stderr.Len() == 0 {
+		t.Fatal("unknown argument did not report an error")
+	}
+}
+
+type panicReader struct{}
+
+func (panicReader) Read([]byte) (int, error) {
+	panic("input should not be read")
+}
+
 func TestRunReportsControllerCountAndPendingMembers(t *testing.T) {
 	input := `{"bindings":[{"platform":"codex","state":"MAIN"},{"platform":"claude","state":"MAIN"},{"platform":"other","state":"PENDING"}],"messages":[]}`
 	want := summary{Members: 3, Codex: 1, Claude: 1, Controllers: 2, PendingMembers: 1}

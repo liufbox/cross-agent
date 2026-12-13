@@ -31,6 +31,14 @@ type summary struct {
 	OK             bool `json:"ok"`
 }
 
+const usage = `Usage: labcheck [-h|--help]
+
+Read one inspect JSON object from stdin with bindings and messages arrays.
+Output: members, codex, claude, controllers, pending_members, messages,
+acked, unacked, unknown, and ok. ok is true with exactly one controller,
+no pending members, and no unacked messages.
+`
+
 func run(r io.Reader, w io.Writer) error {
 	dec := json.NewDecoder(r)
 	var input map[string]json.RawMessage
@@ -105,8 +113,21 @@ func run(r io.Reader, w io.Writer) error {
 }
 
 func main() {
-	if err := run(os.Stdin, os.Stdout); err != nil {
-		_, _ = io.WriteString(os.Stderr, "invalid input\n")
-		os.Exit(1)
+	os.Exit(runCLI(os.Args[1:], os.Stdin, os.Stdout, os.Stderr))
+}
+
+func runCLI(args []string, in io.Reader, out, errOut io.Writer) int {
+	if len(args) > 0 {
+		if len(args) == 1 && (args[0] == "-h" || args[0] == "--help") {
+			_, _ = io.WriteString(out, usage)
+			return 0
+		}
+		_, _ = io.WriteString(errOut, "unknown argument\n")
+		return 1
 	}
+	if err := run(in, out); err != nil {
+		_, _ = io.WriteString(errOut, "invalid input\n")
+		return 1
+	}
+	return 0
 }
