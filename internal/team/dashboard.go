@@ -39,6 +39,44 @@ type DashboardMember struct {
 	LastActivity int64  `json:"last_activity"`
 }
 
+const dashboardProjectActiveSQL = `
+SELECT
+  COALESCE(SUM(CASE WHEN state='QUEUED' AND route='center' THEN 1 ELSE 0 END),0),
+  COALESCE(SUM(CASE WHEN state='UNKNOWN' THEN 1 ELSE 0 END),0),
+  COUNT(*),
+  COALESCE(SUM(CASE WHEN state='QUEUED' AND route='center' AND created_at<? THEN 1 ELSE 0 END),0),
+  COALESCE(SUM(CASE WHEN state IN ('CLAIMED','ATTEMPTED') AND claim_until>0 AND claim_until<=? THEN 1 ELSE 0 END),0)
+FROM mail_messages INDEXED BY mail_status_active
+WHERE project=? AND consumed_at=0 AND state<>'CLOSED_UNKNOWN'`
+
+const dashboardMemberActiveSQL = `
+SELECT target_id,
+       COUNT(*) pending,
+       SUM(CASE WHEN state='UNKNOWN' THEN 1 ELSE 0 END) unknown,
+       SUM(CASE WHEN state='QUEUED' AND route='center' THEN 1 ELSE 0 END) queued
+FROM mail_messages INDEXED BY mail_status_active
+WHERE project=? AND consumed_at=0 AND state<>'CLOSED_UNKNOWN'
+GROUP BY target_id`
+
+const dashboardActivitySQL = `
+SELECT project,member_id,MAX(activity_at) last_activity FROM (
+  SELECT project,sender_id member_id,created_at activity_at
+  FROM mail_messages INDEXED BY mail_status_active
+  WHERE consumed_at=0 AND state<>'CLOSED_UNKNOWN' AND created_at BETWEEN ? AND ?
+  UNION ALL
+  SELECT project,sender_id,created_at
+  FROM mail_messages INDEXED BY mail_expiry
+  WHERE expires_at>0 AND expires_at BETWEEN ? AND ? AND created_at BETWEEN ? AND ?
+  UNION ALL
+  SELECT project,target_id,updated_at
+  FROM mail_messages INDEXED BY mail_status_active
+  WHERE consumed_at=0 AND state='ACKED' AND state<>'CLOSED_UNKNOWN' AND updated_at BETWEEN ? AND ?
+  UNION ALL
+  SELECT project,target_id,updated_at
+  FROM mail_messages INDEXED BY mail_expiry
+  WHERE expires_at>0 AND expires_at BETWEEN ? AND ? AND consumed_at>0 AND updated_at BETWEEN ? AND ?
+) GROUP BY project,member_id`
+
 // ReadDashboard reads aggregate counters and member labels only. LastActivity
 // is limited to evidence retained within the last two hours; incoming delivery
 // alone does not count as member activity.
@@ -94,25 +132,21 @@ ORDER BY p.id`)
 	cutoff := now - int64((2 * time.Hour).Seconds())
 	receiptMin := cutoff + int64(mailRequestTTL.Seconds()) + 300
 	receiptMax := now + int64(mailRequestTTL.Seconds()) + 300
+	activity, err := dashboardActivity(ctx, db, cutoff, now, receiptMin, receiptMax)
+	if err != nil {
+		return nil, err
+	}
 	for i := range projects {
 		if err := ctx.Err(); err != nil {
 			return nil, err
 		}
 		p := &projects[i]
-		if err := db.QueryRowContext(ctx, `
-SELECT
-  COALESCE(SUM(CASE WHEN state='QUEUED' AND route='center' THEN 1 ELSE 0 END),0),
-  COALESCE(SUM(CASE WHEN state='UNKNOWN' THEN 1 ELSE 0 END),0),
-  COUNT(*),
-  COALESCE(SUM(CASE WHEN state='QUEUED' AND route='center' AND created_at<? THEN 1 ELSE 0 END),0),
-  COALESCE(SUM(CASE WHEN state IN ('CLAIMED','ATTEMPTED') AND claim_until>0 AND claim_until<=? THEN 1 ELSE 0 END),0)
-FROM mail_messages
-WHERE project=? AND consumed_at=0 AND state<>'CLOSED_UNKNOWN'`, now-120, now, p.Project).Scan(
+		if err := db.QueryRowContext(ctx, dashboardProjectActiveSQL, now-120, now, p.Project).Scan(
 			&p.Queued, &p.Unknown, &p.Pending, &p.Stalled, &p.Unconfirmed,
 		); err != nil {
 			return nil, err
 		}
-		members, err := dashboardMembers(ctx, db, p.Project, now, cutoff, receiptMin, receiptMax)
+		members, err := dashboardMembers(ctx, db, p.Project, activity)
 		if err != nil {
 			return nil, err
 		}
@@ -121,50 +155,49 @@ WHERE project=? AND consumed_at=0 AND state<>'CLOSED_UNKNOWN'`, now-120, now, p.
 	return projects, nil
 }
 
-func dashboardMembers(ctx context.Context, db *sql.DB, project string, now, cutoff, receiptMin, receiptMax int64) ([]DashboardMember, error) {
+type dashboardMemberKey struct {
+	project string
+	member  string
+}
+
+func dashboardActivity(ctx context.Context, db *sql.DB, cutoff, now, receiptMin, receiptMax int64) (map[dashboardMemberKey]int64, error) {
+	rows, err := db.QueryContext(ctx, dashboardActivitySQL,
+		cutoff, now,
+		receiptMin, receiptMax, cutoff, now,
+		cutoff, now,
+		receiptMin, receiptMax, cutoff, now,
+	)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	activity := make(map[dashboardMemberKey]int64)
+	for rows.Next() {
+		var key dashboardMemberKey
+		var at int64
+		if err := rows.Scan(&key.project, &key.member, &at); err != nil {
+			return nil, err
+		}
+		activity[key] = at
+	}
+	if err := rows.Err(); err != nil {
+		return nil, err
+	}
+	return activity, nil
+}
+
+func dashboardMembers(ctx context.Context, db *sql.DB, project string, activity map[dashboardMemberKey]int64) ([]DashboardMember, error) {
 	rows, err := db.QueryContext(ctx, `
-SELECT m.alias,m.platform,m.role,m.state,(m.id=p.main_id),
+SELECT m.id,m.alias,m.platform,m.role,m.state,(m.id=p.main_id),
        COALESCE(st.sent,0),COALESCE(st.consumed,0),COALESCE(st.center,0),COALESCE(st.native,0),
-       COALESCE(a.pending,0),COALESCE(a.unknown,0),COALESCE(a.queued,0),COALESCE(act.last_activity,0)
+       COALESCE(a.pending,0),COALESCE(a.unknown,0),COALESCE(a.queued,0)
 FROM members m
 JOIN projects p ON p.id=m.project
 LEFT JOIN member_mail_stats st ON st.project=m.project AND st.member_id=m.id
-LEFT JOIN (
-  SELECT target_id,
-         COUNT(*) pending,
-         SUM(CASE WHEN state='UNKNOWN' THEN 1 ELSE 0 END) unknown,
-         SUM(CASE WHEN state='QUEUED' AND route='center' THEN 1 ELSE 0 END) queued
-  FROM mail_messages
-  WHERE project=? AND consumed_at=0 AND state<>'CLOSED_UNKNOWN'
-  GROUP BY target_id
-) a ON a.target_id=m.id
-LEFT JOIN (
-  SELECT member_id,MAX(activity_at) last_activity FROM (
-    SELECT sender_id member_id,created_at activity_at FROM mail_messages
-      WHERE project=? AND consumed_at=0 AND state<>'CLOSED_UNKNOWN' AND created_at BETWEEN ? AND ?
-    UNION ALL
-    SELECT sender_id,created_at FROM mail_messages INDEXED BY mail_status_closed
-      WHERE project=? AND state='CLOSED_UNKNOWN' AND created_at BETWEEN ? AND ?
-    UNION ALL
-    SELECT sender_id,created_at FROM mail_messages INDEXED BY mail_expiry
-      WHERE project=? AND expires_at>0 AND expires_at BETWEEN ? AND ? AND consumed_at>0 AND created_at BETWEEN ? AND ?
-    UNION ALL
-    SELECT target_id,updated_at FROM mail_messages
-      WHERE project=? AND consumed_at=0 AND state='ACKED' AND updated_at BETWEEN ? AND ?
-    UNION ALL
-    SELECT target_id,updated_at FROM mail_messages INDEXED BY mail_expiry
-      WHERE project=? AND expires_at>0 AND expires_at BETWEEN ? AND ? AND consumed_at>0 AND updated_at BETWEEN ? AND ?
-  ) GROUP BY member_id
-) act ON act.member_id=m.id
+LEFT JOIN (`+dashboardMemberActiveSQL+`) a ON a.target_id=m.id
 WHERE m.project=?
 ORDER BY m.alias,m.id`,
-		project,
-		project, cutoff, now,
-		project, cutoff, now,
-		project, receiptMin, receiptMax, cutoff, now,
-		project, cutoff, now,
-		project, receiptMin, receiptMax, cutoff, now,
-		project,
+		project, project,
 	)
 	if err != nil {
 		return nil, err
@@ -173,12 +206,14 @@ ORDER BY m.alias,m.id`,
 	members := make([]DashboardMember, 0)
 	for rows.Next() {
 		var m DashboardMember
+		var memberID string
 		var main bool
-		if err := rows.Scan(&m.Alias, &m.Platform, &m.Role, &m.State, &main,
-			&m.Sent, &m.Consumed, &m.Center, &m.Native, &m.Pending, &m.Unknown, &m.Queued, &m.LastActivity); err != nil {
+		if err := rows.Scan(&memberID, &m.Alias, &m.Platform, &m.Role, &m.State, &main,
+			&m.Sent, &m.Consumed, &m.Center, &m.Native, &m.Pending, &m.Unknown, &m.Queued); err != nil {
 			return nil, err
 		}
 		m.Main = main
+		m.LastActivity = activity[dashboardMemberKey{project: project, member: memberID}]
 		members = append(members, m)
 	}
 	if err := rows.Err(); err != nil {

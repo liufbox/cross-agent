@@ -24,6 +24,17 @@ type HealthProject struct {
 	OldestQueuedSeconds int64  `json:"oldest_queued_seconds"`
 }
 
+const healthActiveCountsSQL = `
+SELECT
+	COALESCE(SUM(CASE WHEN route='center' AND state='QUEUED' THEN 1 ELSE 0 END),0),
+	COALESCE(SUM(CASE WHEN route='center' AND state='QUEUED' AND created_at<? THEN 1 ELSE 0 END),0),
+	COALESCE(SUM(CASE WHEN state IN ('CLAIMED','ATTEMPTED') AND claim_until>0 AND claim_until<=? THEN 1 ELSE 0 END),0),
+	COALESCE(SUM(CASE WHEN state='UNKNOWN' THEN 1 ELSE 0 END),0),
+	COALESCE(SUM(CASE WHEN state='ACKED' THEN 1 ELSE 0 END),0),
+	COALESCE(MIN(CASE WHEN route='center' AND state='QUEUED' THEN created_at END),0)
+FROM mail_messages INDEXED BY mail_status_active
+WHERE project=? AND consumed_at=0 AND state<>'CLOSED_UNKNOWN'`
+
 // ReadHealth reads only counts and timestamps from a project database. It does
 // not use Store.Open because the monitor must never initialize or mutate state.
 func ReadHealth(ctx context.Context, path string, now time.Time) ([]HealthProject, error) {
@@ -82,16 +93,7 @@ FROM members WHERE project=?`, project.Project).Scan(&project.Ready, &project.Jo
 			return nil, err
 		}
 		var oldestCreated int64
-		if err := db.QueryRowContext(ctx, `
-SELECT
-	COALESCE(SUM(CASE WHEN route='center' AND state='QUEUED' THEN 1 ELSE 0 END),0),
-	COALESCE(SUM(CASE WHEN route='center' AND state='QUEUED' AND created_at<? THEN 1 ELSE 0 END),0),
-	COALESCE(SUM(CASE WHEN state IN ('CLAIMED','ATTEMPTED') AND claim_until>0 AND claim_until<=? THEN 1 ELSE 0 END),0),
-	COALESCE(SUM(CASE WHEN state='UNKNOWN' THEN 1 ELSE 0 END),0),
-	COALESCE(SUM(CASE WHEN state='ACKED' THEN 1 ELSE 0 END),0),
-	COALESCE(MIN(CASE WHEN route='center' AND state='QUEUED' THEN created_at END),0)
-FROM mail_messages
-WHERE project=? AND consumed_at=0 AND state<>'CLOSED_UNKNOWN'`, nowUnix-120, nowUnix, project.Project).Scan(
+		if err := db.QueryRowContext(ctx, healthActiveCountsSQL, nowUnix-120, nowUnix, project.Project).Scan(
 			&project.Queued,
 			&project.Stalled,
 			&project.Unconfirmed,

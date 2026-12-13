@@ -92,3 +92,50 @@ func TestReadDashboardReadOnlyAndCanceled(t *testing.T) {
 		t.Fatal("canceled context was ignored")
 	}
 }
+
+func TestDashboardAggregateQueryPlansUseMailIndexes(t *testing.T) {
+	s := healthTestStore(t, filepath.Join(t.TempDir(), "dashboard-plans.db"))
+	now := time.Now().Unix()
+	cutoff := now - int64((2 * time.Hour).Seconds())
+	receiptMin := cutoff + int64(mailRequestTTL.Seconds()) + 300
+	receiptMax := now + int64(mailRequestTTL.Seconds()) + 300
+	checks := []struct {
+		name  string
+		sql   string
+		args  []any
+		index string
+	}{
+		{"project active aggregate", dashboardProjectActiveSQL, []any{now - 120, now, "p"}, "mail_status_active"},
+		{"member active aggregate", dashboardMemberActiveSQL, []any{"p"}, "mail_status_active"},
+		{"health active aggregate", healthActiveCountsSQL, []any{now - 120, now, "p"}, "mail_status_active"},
+		{"bounded activity aggregate", dashboardActivitySQL, []any{cutoff, now, receiptMin, receiptMax, cutoff, now, cutoff, now, receiptMin, receiptMax, cutoff, now}, "mail_status_active"},
+	}
+	for _, check := range checks {
+		t.Run(check.name, func(t *testing.T) {
+			rows, err := s.db.Query(`EXPLAIN QUERY PLAN `+check.sql, check.args...)
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer rows.Close()
+			var details strings.Builder
+			for rows.Next() {
+				var id, parent, unused int
+				var detail string
+				if err := rows.Scan(&id, &parent, &unused, &detail); err != nil {
+					t.Fatal(err)
+				}
+				details.WriteString(detail)
+				details.WriteByte('\n')
+			}
+			if err := rows.Err(); err != nil {
+				t.Fatal(err)
+			}
+			if !strings.Contains(details.String(), check.index) {
+				t.Fatalf("query plan did not use %s:\n%s", check.index, details.String())
+			}
+			if check.name == "bounded activity aggregate" && !strings.Contains(details.String(), "mail_expiry") {
+				t.Fatalf("activity query did not use receipt expiry index:\n%s", details.String())
+			}
+		})
+	}
+}

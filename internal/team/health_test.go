@@ -186,8 +186,7 @@ func TestReadHealthCancellationAndActiveIndexPlan(t *testing.T) {
 		t.Fatal("canceled context was ignored")
 	}
 
-	rows, err := s.db.Query(`EXPLAIN QUERY PLAN SELECT
-		COUNT(*) FROM mail_messages WHERE project='p' AND consumed_at=0 AND state<>'CLOSED_UNKNOWN'`)
+	rows, err := s.db.Query(`EXPLAIN QUERY PLAN `+healthActiveCountsSQL, int64(0), int64(0), "p")
 	if err != nil {
 		t.Fatal(err)
 	}
