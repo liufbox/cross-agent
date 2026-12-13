@@ -1,0 +1,413 @@
+package main
+
+import (
+	"context"
+	"crypto/sha256"
+	"encoding/hex"
+	"encoding/json"
+	"errors"
+	"flag"
+	"fmt"
+	"io"
+	"os"
+	"os/exec"
+	"path/filepath"
+	"regexp"
+	"strings"
+	"time"
+
+	"agentlink/internal/team"
+)
+
+const teamUsage = "usage: agentlink team <create|join|verify|whoami|members|find|profile|inbox|status|ack|consume|send|result|serve|channel>"
+
+var teamCallCLI = teamCall
+var teamHomeCLI = teamHome
+var teamDesktopCodexCLI = desktopCodex
+var teamRunCodex = runTeamCodex
+
+var teamMessageIDPattern = regexp.MustCompile(`^[0-9]+-[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$`)
+var teamRefPattern = regexp.MustCompile(`(?i)^[0-9a-f]{8}-[0-9a-f]{4}-[1-8][0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$`)
+var teamClaudePeerPattern = regexp.MustCompile(`^al-[0-9a-fA-F]{12}$`)
+
+type teamCredential struct {
+	Secret string `json:"secret"`
+}
+
+func (c *command) team(ctx context.Context, args []string) error {
+	if len(args) == 0 || args[0] == "help" {
+		_, err := fmt.Fprintln(c.stdout, teamUsage)
+		return err
+	}
+	op := args[0]
+	if op == "serve" || op == "channel" {
+		return c.teamService(ctx, op, args[1:])
+	}
+	return c.teamOperation(ctx, op, args[1:])
+}
+
+// teamIdentity looks up the private credential for the current native session.
+func teamIdentity(home, platform, native string) (team.Request, error) {
+	path, err := teamCredentialPath(home, platform, native)
+	if err != nil {
+		return team.Request{}, err
+	}
+	var credential teamCredential
+	if err := readLimitedJSONFile(path, &credential, true); err != nil {
+		return team.Request{}, fmt.Errorf("read team credential: %w", err)
+	}
+	if credential.Secret == "" {
+		return team.Request{}, errors.New("invalid team credential")
+	}
+	return team.Request{Platform: platform, Native: native, Secret: credential.Secret}, nil
+}
+
+func teamCredentialPath(home, platform, native string) (string, error) {
+	if platform != "codex" && platform != "claude" {
+		return "", errors.New("team supports Codex and Claude identities")
+	}
+	if !uuidPattern.MatchString(native) {
+		return "", errors.New("runtime identity must be a UUID")
+	}
+	if home == "" {
+		return "", errors.New("team home is empty")
+	}
+	return filepath.Join(home, "team", platform, strings.ToLower(native)+".json"), nil
+}
+
+func (c *command) teamOperation(ctx context.Context, op string, args []string) error {
+	if c.getenv == nil {
+		c.getenv = os.Getenv
+	}
+	fs := flag.NewFlagSet("team "+op, flag.ContinueOnError)
+	fs.SetOutput(c.stderr)
+	platformFlag := fs.String("platform", "", "native platform when multiple identities are available")
+	project := fs.String("project", "", "project display name for create, UUID for join")
+	alias := fs.String("alias", "", "member address without @")
+	role := fs.String("role", "", "short role description")
+	peer := fs.String("peer", "", "native session name")
+	query := fs.String("query", "", "member search query")
+	target := fs.String("target", "", "member address")
+	textValue := fs.String("text", "", "message text")
+	id := fs.String("id", "", "message ID")
+	ref := fs.String("ref", "", "upstream message ID")
+	state := fs.String("state", "", "delivery state")
+	challenge := fs.String("challenge", "", "verification challenge")
+	cursor := fs.String("cursor", "", "page cursor")
+	limit := fs.Int("limit", 0, "page size")
+	if err := fs.Parse(args); err != nil {
+		return err
+	}
+	if fs.NArg() != 0 {
+		return errors.New(teamUsage)
+	}
+	if op == "create" || op == "join" {
+		return c.teamJoin(ctx, op, *platformFlag, *project, *alias, *role, *peer)
+	}
+	if op == "result" {
+		if !teamRefPattern.MatchString(*id) || (*state != "ATTEMPTED" && *state != "UNKNOWN") {
+			return errors.New("team result requires --id and --state ATTEMPTED|UNKNOWN")
+		}
+		req, err := c.teamCurrentIdentity()
+		if err != nil {
+			return err
+		}
+		req.Op, req.ID, req.State = op, *id, *state
+		return c.teamCallPrint(ctx, req)
+	}
+
+	req, err := c.teamCurrentIdentity()
+	if err != nil {
+		return err
+	}
+	req.Op = op
+	switch op {
+	case "verify":
+		if *challenge == "" {
+			return errors.New("team verify requires --challenge")
+		}
+		req.Challenge = *challenge
+	case "whoami", "members":
+	case "find":
+		if *query == "" {
+			return errors.New("team find requires --query")
+		}
+		req.Query = *query
+	case "profile":
+		if *role == "" {
+			return errors.New("team profile requires --role")
+		}
+		req.Role = *role
+	case "inbox", "status":
+		req.Cursor, req.Limit = *cursor, *limit
+	case "ack", "consume":
+		if !teamRefPattern.MatchString(*id) {
+			return fmt.Errorf("team %s requires a message UUID --id", op)
+		}
+		req.ID = *id
+	case "send":
+		return c.teamSend(ctx, req, *target, *textValue, *id, *ref)
+	default:
+		return fmt.Errorf("unknown team operation %q", op)
+	}
+	return c.teamCallPrint(ctx, req)
+}
+
+func (c *command) teamJoin(ctx context.Context, op, platformFlag, project, alias, role, peer string) error {
+	platform, nativeID, err := c.teamRuntimeIdentity(platformFlag)
+	if err != nil {
+		return err
+	}
+	if project == "" {
+		return fmt.Errorf("team %s requires --project", op)
+	}
+	if op == "join" && !teamRefPattern.MatchString(project) {
+		return errors.New("team join --project must be a project UUID")
+	}
+	if peer == "" {
+		peer = strings.TrimSpace(c.getenv("AGENTLINK_CLAUDE_PEER"))
+	}
+	if peer != "" && (platform != "claude" || !teamClaudePeerPattern.MatchString(peer)) {
+		return errors.New("AGENTLINK_CLAUDE_PEER must be an al- plus 12-hex Claude peer name")
+	}
+	home, err := teamHomeCLI()
+	if err != nil {
+		return err
+	}
+	path, err := teamCredentialPath(home, platform, nativeID)
+	if err != nil {
+		return err
+	}
+	credential, err := teamCredentialAt(path)
+	if err != nil {
+		return err
+	}
+	req := team.Request{Op: op, Project: project, Platform: platform, Native: nativeID, Secret: credential.Secret, Alias: alias, Role: role, Peer: peer}
+	response, err := teamCallCLI(ctx, home, req)
+	if err != nil {
+		return err
+	}
+	// Challenges are sent to the session by the receiver; never expose them in CLI output.
+	response.Challenge = ""
+	return printTeamResponse(c.stdout, response)
+}
+
+func teamCredentialAt(path string) (teamCredential, error) {
+	var credential teamCredential
+	if err := readLimitedJSONFile(path, &credential, true); err == nil {
+		if credential.Secret == "" {
+			return teamCredential{}, errors.New("invalid team credential")
+		}
+		return credential, nil
+	} else if !os.IsNotExist(err) {
+		return teamCredential{}, fmt.Errorf("read team credential: %w", err)
+	}
+	secret, err := randomToken()
+	if err != nil {
+		return teamCredential{}, err
+	}
+	data, err := json.Marshal(teamCredential{Secret: secret})
+	if err != nil {
+		return teamCredential{}, err
+	}
+	if err := writePrivateFile(path, append(data, '\n')); err != nil {
+		if !os.IsExist(err) {
+			return teamCredential{}, fmt.Errorf("save team credential: %w", err)
+		}
+		if err := readLimitedJSONFile(path, &credential, true); err != nil {
+			return teamCredential{}, fmt.Errorf("read existing team credential: %w", err)
+		}
+		if credential.Secret == "" {
+			return teamCredential{}, errors.New("invalid team credential")
+		}
+		return credential, nil
+	}
+	return teamCredential{Secret: secret}, nil
+}
+
+func (c *command) teamCurrentIdentity() (team.Request, error) {
+	platform, nativeID, err := c.teamRuntimeIdentity("")
+	if err != nil {
+		return team.Request{}, err
+	}
+	home, err := teamHomeCLI()
+	if err != nil {
+		return team.Request{}, err
+	}
+	return teamIdentity(home, platform, nativeID)
+}
+
+func (c *command) teamRuntimeIdentity(platformFlag string) (string, string, error) {
+	claudeID := strings.TrimSpace(c.getenv("CLAUDE_CODE_SESSION_ID"))
+	codexID := strings.TrimSpace(c.getenv("CODEX_THREAD_ID"))
+	platform := platformFlag
+	if platform == "codex" && claudeID != "" {
+		return "", "", errors.New("Claude runtime identity is present; refusing an explicit Codex identity")
+	}
+	if platform == "" {
+		if claudeID != "" {
+			platform = "claude"
+		} else if codexID != "" {
+			platform = "codex"
+		}
+	}
+	switch platform {
+	case "claude":
+		if claudeID == "" {
+			return "", "", errors.New("runtime identity CLAUDE_CODE_SESSION_ID is unavailable")
+		}
+		return platform, claudeID, nil
+	case "codex":
+		if codexID == "" {
+			return "", "", errors.New("runtime identity CODEX_THREAD_ID is unavailable")
+		}
+		return platform, codexID, nil
+	default:
+		return "", "", errors.New("no supported native runtime identity is available")
+	}
+}
+
+func (c *command) teamSend(ctx context.Context, req team.Request, target, body, requestID, ref string) error {
+	if target == "" || !strings.HasPrefix(target, "@") || body == "" {
+		return errors.New("team send requires --target @alias and --text")
+	}
+	if len([]byte(body)) > 8<<10 {
+		return errors.New("team message exceeds the 8 KiB limit")
+	}
+	if requestID == "" {
+		var err error
+		requestID, err = newTeamMessageID()
+		if err != nil {
+			return err
+		}
+	}
+	if !teamMessageIDPattern.MatchString(requestID) {
+		return errors.New("team send --id must be UnixSeconds-UUID")
+	}
+	if ref != "" && !teamRefPattern.MatchString(ref) {
+		return errors.New("team send --ref must be a UUID")
+	}
+	home, err := teamHomeCLI()
+	if err != nil {
+		return err
+	}
+	resolve := req
+	resolve.Op, resolve.Target, resolve.ID = "resolve", target, requestID
+	resolve.Ref, resolve.Text, resolve.Digest, resolve.Route = "", "", "", ""
+	route, err := teamCallCLI(ctx, home, resolve)
+	if err != nil {
+		return fmt.Errorf("request_id %s: %w", requestID, err)
+	}
+	if strings.EqualFold(route.State, "REPLAY") {
+		return printTeamResponse(c.stdout, route)
+	}
+	if route.Target == "" || (route.Route != "center" && route.Route != "native") {
+		return errors.New("team resolve returned an invalid target or route")
+	}
+	send := req
+	send.Op, send.Target, send.Query, send.Route, send.ID, send.Ref = "send", target, route.Target, route.Route, requestID, ref
+	if route.Route == "center" {
+		send.Text = body
+		response, err := teamCallCLI(ctx, home, send)
+		if err != nil {
+			return fmt.Errorf("request_id %s: %w", requestID, err)
+		}
+		return printTeamResponse(c.stdout, response)
+	}
+	if route.Peer == "" {
+		return errors.New("team native resolve did not return a peer")
+	}
+	digest := sha256.Sum256([]byte(body))
+	send.Digest, send.Text = hex.EncodeToString(digest[:]), ""
+	response, err := teamCallCLI(ctx, home, send)
+	if err != nil {
+		return fmt.Errorf("request_id %s: %w", requestID, err)
+	}
+	if response.State == "REPLAY" {
+		return printTeamResponse(c.stdout, response)
+	}
+	if response.State != "CLAIMED" || response.Peer == "" || response.Peer != route.Peer {
+		return errors.New("team native send was not claimed by the service")
+	}
+	if req.Platform == "claude" {
+		payload := map[string]string{
+			"native_tool": "SendMessage", "peer": response.Peer, "id": response.ID, "request_id": requestID,
+			"instructions": "Use ListAgents to locate the exact peer, then SendMessage to that peer; after delivery report with team result --id " + response.ID + " --state ATTEMPTED, or UNKNOWN if uncertain.",
+			"content":      nativeTeamContent(response.ID, route.Self.Alias, body),
+		}
+		return printTeamValue(c.stdout, payload)
+	}
+	if req.Platform != "codex" {
+		return errors.New("native direct send is unavailable for this platform")
+	}
+	exe, err := teamDesktopCodexCLI(ctx)
+	if err != nil {
+		return err
+	}
+	message := nativeTeamContent(response.ID, route.Self.Alias, body)
+	if err := teamRunCodex(ctx, exe, route.Peer, message); err != nil {
+		_, reportErr := teamCallCLI(ctx, home, team.Request{Op: "result", Platform: req.Platform, Native: req.Native, Secret: req.Secret, ID: response.ID, State: "UNKNOWN"})
+		if reportErr != nil {
+			return fmt.Errorf("native delivery outcome unknown: %v (record result: %w)", err, reportErr)
+		}
+		return fmt.Errorf("request_id %s; native delivery outcome unknown: %w", requestID, err)
+	}
+	result, err := teamCallCLI(ctx, home, team.Request{Op: "result", Platform: req.Platform, Native: req.Native, Secret: req.Secret, ID: response.ID, State: "ATTEMPTED"})
+	if err != nil {
+		return fmt.Errorf("request_id %s: %w", requestID, err)
+	}
+	return printTeamResponse(c.stdout, result)
+}
+
+// Native SendMessage content marks the sender and durable message ID for dedupe.
+func nativeTeamContent(messageID, from, body string) string {
+	return fmt.Sprintf("[AgentLink peer from %s; message %s; reply with team consume --id %s]\n%s", from, messageID, messageID, body)
+}
+
+func newTeamMessageID() (string, error) {
+	secret, err := randomToken()
+	if err != nil {
+		return "", err
+	}
+	// randomToken is URL-safe base64; derive a UUID-shaped suffix without a counter.
+	var suffix [16]byte
+	for i := range suffix {
+		if i < len(secret) {
+			suffix[i] = secret[i]
+		}
+	}
+	suffix[6] = suffix[6]&0x0f | 0x40
+	suffix[8] = suffix[8]&0x3f | 0x80
+	return fmt.Sprintf("%d-%08x-%04x-%04x-%04x-%012x", time.Now().Unix(), suffix[0:4], suffix[4:6], suffix[6:8], suffix[8:10], suffix[10:16]), nil
+}
+
+func runTeamCodex(ctx context.Context, exe, peer, body string) error {
+	callCtx, cancel := context.WithTimeout(ctx, 120*time.Second)
+	defer cancel()
+	return exec.CommandContext(callCtx, exe, "queue", "--thread", peer, "--message", body).Run()
+}
+
+func (c *command) teamCallPrint(ctx context.Context, req team.Request) error {
+	home, err := teamHomeCLI()
+	if err != nil {
+		return err
+	}
+	response, err := teamCallCLI(ctx, home, req)
+	if err != nil {
+		return err
+	}
+	return printTeamResponse(c.stdout, response)
+}
+
+func printTeamResponse(out io.Writer, response team.Response) error {
+	response.Challenge = ""
+	return printTeamValue(out, response)
+}
+
+func printTeamValue(out io.Writer, value any) error {
+	data, err := json.Marshal(value)
+	if err != nil {
+		return err
+	}
+	return printJSON(out, data)
+}

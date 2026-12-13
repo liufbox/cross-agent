@@ -1,0 +1,94 @@
+param(
+    [string]$Session = '',
+    [string]$Exe = '',
+    [string[]]$AllowedTools = @()
+)
+
+$ErrorActionPreference = 'Stop'
+$uuidPattern = '^[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12}$'
+
+function Set-PrivateDirectoryAcl([string]$Path) {
+    $currentSid = [System.Security.Principal.WindowsIdentity]::GetCurrent().User
+    if ($null -eq $currentSid) { throw 'Could not determine the current Windows user SID.' }
+    $security = New-Object System.Security.AccessControl.DirectorySecurity
+    $security.SetAccessRuleProtection($true, $false)
+    $inheritance = [System.Security.AccessControl.InheritanceFlags]::ContainerInherit -bor [System.Security.AccessControl.InheritanceFlags]::ObjectInherit
+    $identities = @(
+        $currentSid,
+        (New-Object System.Security.Principal.SecurityIdentifier('S-1-5-18')),
+        (New-Object System.Security.Principal.SecurityIdentifier('S-1-5-32-544'))
+    )
+    foreach ($identity in $identities) {
+        $rule = New-Object System.Security.AccessControl.FileSystemAccessRule(
+            $identity,
+            [System.Security.AccessControl.FileSystemRights]::FullControl,
+            $inheritance,
+            [System.Security.AccessControl.PropagationFlags]::None,
+            [System.Security.AccessControl.AccessControlType]::Allow
+        )
+        [void]$security.AddAccessRule($rule)
+    }
+    Set-Acl -LiteralPath $Path -AclObject $security
+}
+
+if ($Session -eq '') { $Session = [Guid]::NewGuid().ToString() }
+if ($Session -notmatch $uuidPattern) { throw 'Session must be a UUID.' }
+$Session = $Session.ToLowerInvariant()
+
+$repoRoot = Split-Path -Parent $PSScriptRoot
+if ($Exe -eq '') { $Exe = Join-Path $repoRoot 'bin\agentlink.exe' }
+$agentLinkExe = [System.IO.Path]::GetFullPath($Exe)
+if (-not (Test-Path -LiteralPath $agentLinkExe -PathType Leaf)) { throw "AgentLink executable not found: $agentLinkExe" }
+
+$oldHome = [Environment]::GetEnvironmentVariable('AGENTLINK_HOME', 'Process')
+$oldPeer = [Environment]::GetEnvironmentVariable('AGENTLINK_CLAUDE_PEER', 'Process')
+$claude = Get-Command claude.exe -ErrorAction Stop
+if ($oldHome) {
+    if (-not [System.IO.Path]::IsPathRooted($oldHome)) { throw 'AGENTLINK_HOME must be an absolute path.' }
+    $teamHome = [System.IO.Path]::GetFullPath($oldHome)
+} else {
+    if (-not $env:APPDATA) { throw 'APPDATA is unavailable; set AGENTLINK_HOME to a private absolute directory.' }
+    $teamHome = [System.IO.Path]::GetFullPath((Join-Path $env:APPDATA 'AgentLink\team'))
+}
+$peerName = 'al-' + $Session.Replace('-', '').Substring(0, 12)
+$sessionDir = Join-Path (Join-Path $teamHome 'claude-sessions') $Session
+if (-not (Test-Path -LiteralPath $sessionDir -PathType Container)) {
+    [void][System.IO.Directory]::CreateDirectory($sessionDir)
+}
+Set-PrivateDirectoryAcl $sessionDir
+$mcpPath = Join-Path $sessionDir 'mcp.json'
+$mcp = [ordered]@{
+    mcpServers = [ordered]@{
+        agentlink = [ordered]@{
+            type = 'stdio'
+            command = $agentLinkExe
+            args = @('team', 'channel', '--session', $Session)
+            env = [ordered]@{ AGENTLINK_HOME = $teamHome }
+        }
+    }
+}
+$json = ConvertTo-Json -InputObject $mcp -Depth 8
+$encoding = New-Object System.Text.UTF8Encoding($false)
+[System.IO.File]::WriteAllText($mcpPath, $json + [Environment]::NewLine, $encoding)
+
+try {
+    [Environment]::SetEnvironmentVariable('AGENTLINK_HOME', $teamHome, 'Process')
+    [Environment]::SetEnvironmentVariable('AGENTLINK_CLAUDE_PEER', $peerName, 'Process')
+    $claudeArgs = @()
+    if ($PSBoundParameters.ContainsKey('Session') -and $PSBoundParameters['Session'] -ne '') {
+        $claudeArgs += @('--resume', $Session)
+    } else {
+        $claudeArgs += @('--session-id', $Session)
+    }
+    $claudeArgs += @('--name', $peerName, '--mcp-config', $mcpPath, '--dangerously-load-development-channels', 'server:agentlink')
+    if ($AllowedTools.Count -gt 0) {
+        $claudeArgs += '--allowedTools'
+        $claudeArgs += $AllowedTools
+    }
+    & $claude.Source @claudeArgs
+    $result = $LASTEXITCODE
+} finally {
+    [Environment]::SetEnvironmentVariable('AGENTLINK_HOME', $oldHome, 'Process')
+    [Environment]::SetEnvironmentVariable('AGENTLINK_CLAUDE_PEER', $oldPeer, 'Process')
+}
+exit $result

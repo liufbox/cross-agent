@@ -1,0 +1,431 @@
+package main
+
+import (
+	"context"
+	"crypto/hmac"
+	"crypto/sha256"
+	"encoding/hex"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"io"
+	"net"
+	"net/http"
+	"os"
+	"path/filepath"
+	"strings"
+	"time"
+
+	"agentlink/internal/team"
+)
+
+const (
+	teamPath            = "/v1/team"
+	teamMaxRequestBytes = 64 << 10
+	teamDiscoveryName   = "team-service.json"
+)
+
+type teamDiscovery struct {
+	Address string `json:"address"`
+	Secret  string `json:"secret"`
+}
+
+func teamHome() (string, error) {
+	root := strings.TrimSpace(os.Getenv("AGENTLINK_HOME"))
+	if root != "" {
+		if !filepath.IsAbs(root) {
+			return "", errors.New("AGENTLINK_HOME must be absolute")
+		}
+	} else {
+		base, err := os.UserConfigDir()
+		if err != nil {
+			return "", fmt.Errorf("locate user config directory: %w", err)
+		}
+		root = filepath.Join(base, "AgentLink", "team")
+	}
+	root, err := filepath.Abs(filepath.Clean(root))
+	if err != nil {
+		return "", err
+	}
+	if err := os.MkdirAll(root, 0700); err != nil {
+		return "", err
+	}
+	if err := os.Chmod(root, 0700); err != nil {
+		return "", err
+	}
+	return root, nil
+}
+
+func teamCall(ctx context.Context, home string, r team.Request) (team.Response, error) {
+	home, err := filepath.Abs(home)
+	if err != nil {
+		return team.Response{}, err
+	}
+	if !filepath.IsAbs(home) {
+		return team.Response{}, errors.New("team home must be absolute")
+	}
+	file := filepath.Join(home, teamDiscoveryName)
+	discovery, err := readTeamDiscovery(file)
+	if err != nil {
+		if !os.IsNotExist(err) {
+			return team.Response{}, err
+		}
+		if err := startTeamService(home); err != nil {
+			return team.Response{}, err
+		}
+		discovery, err = awaitTeamDiscovery(ctx, file)
+		if err != nil {
+			return team.Response{}, err
+		}
+	}
+	client := teamHTTPClient()
+	if err := verifyTeamService(ctx, client, discovery); err != nil {
+		if !isConnectionFailure(err) {
+			return team.Response{}, err
+		}
+		old := discovery
+		if err := startTeamService(home); err != nil {
+			return team.Response{}, err
+		}
+		discovery, err = awaitChangedTeamDiscovery(ctx, file, old)
+		if err != nil {
+			return team.Response{}, err
+		}
+		if err := verifyTeamService(ctx, client, discovery); err != nil {
+			return team.Response{}, err
+		}
+	}
+	var response team.Response
+	if err := teamHTTPCall(ctx, client, discovery, r, &response); err != nil {
+		return team.Response{}, err
+	}
+	return response, nil
+}
+
+func readTeamDiscovery(path string) (teamDiscovery, error) {
+	var d teamDiscovery
+	if err := readLimitedJSONFile(path, &d, true); err != nil {
+		return d, err
+	}
+	if d.Secret == "" {
+		return d, errors.New("invalid team service discovery record")
+	}
+	u, err := urlParseLoopback(d.Address)
+	if err != nil {
+		return d, err
+	}
+	d.Address = u
+	return d, nil
+}
+
+func urlParseLoopback(address string) (string, error) {
+	host, port, err := net.SplitHostPort(address)
+	if err != nil || host != "127.0.0.1" || port == "" {
+		return "", errors.New("invalid team service address")
+	}
+	return "http://" + address, nil
+}
+
+func teamHTTPClient() *http.Client {
+	return &http.Client{Timeout: 30 * time.Second, CheckRedirect: func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse }}
+}
+
+func teamHandshakeMAC(secret, nonce string) string {
+	m := hmac.New(sha256.New, []byte(secret))
+	_, _ = m.Write([]byte(nonce))
+	return hex.EncodeToString(m.Sum(nil))
+}
+
+func verifyTeamService(ctx context.Context, client *http.Client, d teamDiscovery) error {
+	nonce, err := randomToken()
+	if err != nil {
+		return err
+	}
+	req := team.Request{Op: "handshake", Challenge: nonce, Secret: teamHandshakeClientMAC(d.Secret, nonce)}
+	var response team.Response
+	if err := teamHTTPCall(ctx, client, d, req, &response); err != nil {
+		return err
+	}
+	want := teamHandshakeServerMAC(d.Secret, nonce)
+	if !hmac.Equal([]byte(response.Challenge), []byte(want)) {
+		return errors.New("team service identity verification failed")
+	}
+	return nil
+}
+
+func teamHandshakeServerMAC(secret, nonce string) string {
+	return teamHandshakeMAC(secret, "server:"+nonce)
+}
+
+func teamHandshakeClientMAC(secret, nonce string) string {
+	return teamHandshakeMAC(secret, "client:"+nonce)
+}
+
+func teamHTTPCall(ctx context.Context, client *http.Client, d teamDiscovery, value team.Request, result *team.Response) error {
+	body, err := json.Marshal(value)
+	if err != nil {
+		return err
+	}
+	req, err := http.NewRequestWithContext(ctx, http.MethodPost, d.Address+teamPath, strings.NewReader(string(body)))
+	if err != nil {
+		return err
+	}
+	req.Header.Set("Content-Type", "application/json")
+	if value.Op != "handshake" {
+		req.Header.Set("Authorization", "Bearer "+d.Secret)
+	}
+	resp, err := client.Do(req)
+	if err != nil {
+		return err
+	}
+	defer resp.Body.Close()
+	data, err := io.ReadAll(io.LimitReader(resp.Body, maxResponseBytes+1))
+	if err != nil {
+		return err
+	}
+	if resp.StatusCode < 200 || resp.StatusCode >= 300 {
+		return fmt.Errorf("team service returned HTTP %d", resp.StatusCode)
+	}
+	if len(data) > maxResponseBytes {
+		return errors.New("team service response too large")
+	}
+	if err := json.Unmarshal(data, result); err != nil {
+		return errors.New("team service returned invalid response")
+	}
+	return nil
+}
+
+func isConnectionFailure(err error) bool {
+	var op *net.OpError
+	return errors.As(err, &op)
+}
+
+func awaitChangedTeamDiscovery(ctx context.Context, path string, old teamDiscovery) (teamDiscovery, error) {
+	deadline := time.NewTimer(5 * time.Second)
+	defer deadline.Stop()
+	tick := time.NewTicker(50 * time.Millisecond)
+	defer tick.Stop()
+	for {
+		if d, err := readTeamDiscovery(path); err == nil && (d.Address != old.Address || d.Secret != old.Secret) {
+			return d, nil
+		}
+		select {
+		case <-ctx.Done():
+			return teamDiscovery{}, ctx.Err()
+		case <-deadline.C:
+			return teamDiscovery{}, errors.New("team service restart did not become ready")
+		case <-tick.C:
+		}
+	}
+}
+
+func startTeamService(home string) error {
+	exe, err := os.Executable()
+	if err != nil {
+		return err
+	}
+	cmd, err := startTeamCommand(exe, home)
+	if err != nil {
+		return err
+	}
+	if err := cmd.Start(); err != nil {
+		return fmt.Errorf("start team service: %w", err)
+	}
+	go func() { _ = cmd.Wait() }()
+	return nil
+}
+
+func awaitTeamDiscovery(ctx context.Context, path string) (teamDiscovery, error) {
+	deadline := time.NewTimer(5 * time.Second)
+	defer deadline.Stop()
+	tick := time.NewTicker(50 * time.Millisecond)
+	defer tick.Stop()
+	for {
+		if d, err := readTeamDiscovery(path); err == nil {
+			return d, nil
+		}
+		select {
+		case <-ctx.Done():
+			return teamDiscovery{}, ctx.Err()
+		case <-deadline.C:
+			return teamDiscovery{}, errors.New("team service did not become ready")
+		case <-tick.C:
+		}
+	}
+}
+
+func (c *command) teamService(ctx context.Context, op string, args []string) error {
+	switch op {
+	case "channel":
+		home, err := teamHome()
+		if err != nil {
+			return err
+		}
+		return c.teamChannel(ctx, home, args)
+	case "serve":
+		if len(args) != 0 {
+			return errors.New("team serve accepts no arguments")
+		}
+		home, err := teamHome()
+		if err != nil {
+			return err
+		}
+		return serveTeam(ctx, home)
+	default:
+		return errors.New("unknown team service operation")
+	}
+}
+
+func serveTeam(ctx context.Context, home string) error {
+	dbPath := filepath.Join(home, "team.db")
+	unlock, err := lockStateFile(dbPath)
+	if err != nil {
+		return err
+	}
+	defer unlock()
+	s, err := team.Open(dbPath)
+	if err != nil {
+		return err
+	}
+	defer s.Close()
+	listener, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		return err
+	}
+	defer listener.Close()
+	secret, err := randomToken()
+	if err != nil {
+		return err
+	}
+	d := newTeamDispatch(home, s)
+	discovery := teamDiscovery{Address: listener.Addr().String(), Secret: secret}
+	path := filepath.Join(home, teamDiscoveryName)
+	if err := writeTeamDiscovery(path, discovery); err != nil {
+		return err
+	}
+	defer os.Remove(path)
+	dispatchCtx, cancel := context.WithCancel(ctx)
+	defer cancel()
+	go d.run(dispatchCtx)
+	server := &http.Server{Handler: teamHTTPHandler(secret, d.handle), ReadHeaderTimeout: 5 * time.Second, ReadTimeout: 30 * time.Second, WriteTimeout: 30 * time.Second, IdleTimeout: 60 * time.Second}
+	errCh := make(chan error, 1)
+	go func() { errCh <- server.Serve(listener) }()
+	select {
+	case <-ctx.Done():
+		shutdown, stop := context.WithTimeout(context.Background(), 5*time.Second)
+		defer stop()
+		if err := server.Shutdown(shutdown); err != nil {
+			return err
+		}
+		return nil
+	case err := <-errCh:
+		if errors.Is(err, http.ErrServerClosed) {
+			return nil
+		}
+		return err
+	}
+}
+
+func writeTeamDiscovery(path string, d teamDiscovery) error {
+	data, err := json.Marshal(d)
+	if err != nil {
+		return err
+	}
+	tmp, err := os.CreateTemp(filepath.Dir(path), ".team-service-*")
+	if err != nil {
+		return err
+	}
+	name := tmp.Name()
+	defer os.Remove(name)
+	if err := tmp.Chmod(0600); err != nil {
+		tmp.Close()
+		return err
+	}
+	if _, err := tmp.Write(append(data, '\n')); err != nil {
+		tmp.Close()
+		return err
+	}
+	if err := tmp.Sync(); err != nil {
+		tmp.Close()
+		return err
+	}
+	if err := tmp.Close(); err != nil {
+		return err
+	}
+	return os.Rename(name, path)
+}
+
+func teamHTTPHandler(installSecret string, handle func(context.Context, team.Request) (team.Response, error)) http.Handler {
+	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.Method != http.MethodPost || r.URL.Path != teamPath {
+			teamHTTPError(w, http.StatusNotFound, "not_found")
+			return
+		}
+		host, _, err := net.SplitHostPort(r.Host)
+		if err != nil || host != "127.0.0.1" || r.Header.Get("Origin") != "" {
+			teamHTTPError(w, http.StatusForbidden, "forbidden")
+			return
+		}
+		if r.Header.Get("Content-Type") != "application/json" {
+			teamHTTPError(w, http.StatusUnsupportedMediaType, "content_type")
+			return
+		}
+		r.Body = http.MaxBytesReader(w, r.Body, teamMaxRequestBytes)
+		defer r.Body.Close()
+		body, readErr := io.ReadAll(r.Body)
+		if readErr != nil {
+			var maxErr *http.MaxBytesError
+			if errors.As(readErr, &maxErr) {
+				teamHTTPError(w, http.StatusRequestEntityTooLarge, "too_large")
+			} else {
+				teamHTTPError(w, http.StatusBadRequest, "invalid_json")
+			}
+			return
+		}
+		var request team.Request
+		decoder := json.NewDecoder(strings.NewReader(string(body)))
+		if err := decoder.Decode(&request); err != nil {
+			teamHTTPError(w, http.StatusBadRequest, "invalid_json")
+			return
+		}
+		if err := decoder.Decode(new(any)); err != io.EOF {
+			teamHTTPError(w, http.StatusBadRequest, "invalid_json")
+			return
+		}
+		if request.Op == "handshake" {
+			if request.Challenge == "" || !hmac.Equal([]byte(request.Secret), []byte(teamHandshakeClientMAC(installSecret, request.Challenge))) {
+				teamHTTPError(w, http.StatusForbidden, "unauthorized")
+				return
+			}
+			teamJSON(w, http.StatusOK, team.Response{State: "VERIFIED", Challenge: teamHandshakeServerMAC(installSecret, request.Challenge)})
+			return
+		}
+		if !validTeamAuthorization(r.Header.Get("Authorization"), installSecret) {
+			teamHTTPError(w, http.StatusForbidden, "unauthorized")
+			return
+		}
+		response, err := handle(r.Context(), request)
+		if err != nil {
+			teamHTTPError(w, http.StatusBadRequest, "request_rejected")
+			return
+		}
+		teamJSON(w, http.StatusOK, response)
+	})
+}
+
+func validTeamAuthorization(header, secret string) bool {
+	const prefix = "Bearer "
+	if !strings.HasPrefix(header, prefix) {
+		return false
+	}
+	return hmac.Equal([]byte(strings.TrimPrefix(header, prefix)), []byte(secret))
+}
+
+func teamHTTPError(w http.ResponseWriter, status int, code string) {
+	teamJSON(w, status, map[string]string{"error": code})
+}
+func teamJSON(w http.ResponseWriter, status int, value any) {
+	w.Header().Set("Content-Type", "application/json")
+	w.WriteHeader(status)
+	_ = json.NewEncoder(w).Encode(value)
+}

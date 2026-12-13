@@ -144,6 +144,8 @@ func (c *command) run(ctx context.Context, args []string) error {
 		return c.bridge(ctx, args[1:])
 	case "agy-hook":
 		return c.agyHook(ctx, args[1:])
+	case "team":
+		return c.team(ctx, args[1:])
 	case "ack", "status", "send", "ask", "report", "reply", "accept":
 		return c.sessionOperation(ctx, args[0], args[1:])
 	default:

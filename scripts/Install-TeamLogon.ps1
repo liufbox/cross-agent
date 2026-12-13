@@ -1,0 +1,50 @@
+param(
+    [string]$Exe = '',
+    [switch]$Disable
+)
+
+$ErrorActionPreference = 'Stop'
+
+if (-not $env:APPDATA) { throw 'APPDATA is unavailable; cannot locate the current-user startup folder.' }
+$defaultHome = [System.IO.Path]::GetFullPath((Join-Path $env:APPDATA 'AgentLink\team'))
+if ($env:AGENTLINK_HOME) {
+    if (-not [System.IO.Path]::IsPathRooted($env:AGENTLINK_HOME)) { throw 'AGENTLINK_HOME must be absolute.' }
+    $configuredHome = [System.IO.Path]::GetFullPath($env:AGENTLINK_HOME)
+    if (-not [string]::Equals($configuredHome.TrimEnd('\'), $defaultHome.TrimEnd('\'), [StringComparison]::OrdinalIgnoreCase)) {
+        throw 'A custom AGENTLINK_HOME needs a dedicated launcher; refusing to create a shortcut that would start the wrong service home.'
+    }
+}
+
+$repoRoot = Split-Path -Parent $PSScriptRoot
+if ($Exe -eq '') { $Exe = Join-Path $repoRoot 'bin\agentlink.exe' }
+$agentLinkExe = [System.IO.Path]::GetFullPath($Exe)
+if (-not $Disable -and -not (Test-Path -LiteralPath $agentLinkExe -PathType Leaf)) { throw "AgentLink executable not found: $agentLinkExe" }
+$startup = [Environment]::GetFolderPath([Environment+SpecialFolder]::Startup)
+if (-not $startup) { throw 'Could not locate the current-user Startup folder.' }
+$shortcutPath = Join-Path $startup 'AgentLink Team Service.lnk'
+
+$shell = New-Object -ComObject WScript.Shell
+try {
+    if ($Disable) {
+        if (-not (Test-Path -LiteralPath $shortcutPath -PathType Leaf)) { return }
+        $shortcut = $shell.CreateShortcut($shortcutPath)
+        $target = [string]$shortcut.TargetPath
+        $arguments = ([string]$shortcut.Arguments).Trim()
+        if (-not [string]::Equals([System.IO.Path]::GetFullPath($target), $agentLinkExe, [StringComparison]::OrdinalIgnoreCase) -or $arguments -ne 'team serve') {
+            throw 'The startup shortcut name is occupied by a different target; refusing to remove it.'
+        }
+        Remove-Item -LiteralPath $shortcutPath
+        return
+    }
+
+    if (Test-Path -LiteralPath $shortcutPath) { throw 'The AgentLink startup shortcut already exists; refusing to overwrite it.' }
+    $shortcut = $shell.CreateShortcut($shortcutPath)
+    $shortcut.TargetPath = $agentLinkExe
+    $shortcut.Arguments = 'team serve'
+    $shortcut.WorkingDirectory = Split-Path -Parent $agentLinkExe
+    $shortcut.WindowStyle = 7
+    $shortcut.Description = 'Start the current-user AgentLink team service'
+    $shortcut.Save()
+} finally {
+    if ($null -ne $shell) { [void][System.Runtime.InteropServices.Marshal]::FinalReleaseComObject($shell) }
+}
