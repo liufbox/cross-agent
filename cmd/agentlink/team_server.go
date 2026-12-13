@@ -487,8 +487,8 @@ func rejectPartialTeamState(home string) error {
 	if dbExists != keyExists {
 		return errors.New("team database and main admin credential must both exist")
 	}
-	if dbExists && (!dbInfo.Mode().IsRegular() || !keyInfo.Mode().IsRegular()) {
-		return errors.New("team database and main admin credential must be regular files")
+	if dbExists && (!dbInfo.Mode().IsRegular() || !keyInfo.Mode().IsRegular() || dbInfo.Size() == 0 || keyInfo.Size() == 0) {
+		return errors.New("team database and main admin credential must be non-empty regular files")
 	}
 	return nil
 }
