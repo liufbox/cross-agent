@@ -95,7 +95,11 @@ func teamCall(ctx context.Context, home string, r team.Request) (team.Response, 
 		if !os.IsNotExist(err) {
 			return team.Response{}, err
 		}
-		if err := startTeamService(home); err != nil {
+		existing, err := teamStartupMode(home, r.Op == "create")
+		if err != nil {
+			return team.Response{}, err
+		}
+		if err := startTeamService(home, existing); err != nil {
 			return team.Response{}, err
 		}
 		discovery, err = awaitTeamDiscovery(ctx, file)
@@ -109,7 +113,11 @@ func teamCall(ctx context.Context, home string, r team.Request) (team.Response, 
 			return team.Response{}, err
 		}
 		old := discovery
-		if err := startTeamService(home); err != nil {
+		existing, err := teamStartupMode(home, false)
+		if err != nil {
+			return team.Response{}, err
+		}
+		if err := startTeamService(home, existing); err != nil {
 			return team.Response{}, err
 		}
 		discovery, err = awaitChangedTeamDiscovery(ctx, file, old)
@@ -279,12 +287,51 @@ func awaitChangedTeamDiscovery(ctx context.Context, path string, old teamDiscove
 	}
 }
 
-func startTeamService(home string) error {
+func teamStartupMode(home string, allowInitialize bool) (bool, error) {
+	homeInfo, err := os.Stat(home)
+	if errors.Is(err, os.ErrNotExist) {
+		if allowInitialize {
+			return false, nil
+		}
+		return false, errors.New("existing team state is required")
+	}
+	if err != nil {
+		return false, fmt.Errorf("inspect team home: %w", err)
+	}
+	if !homeInfo.IsDir() {
+		return false, errors.New("team home is not a directory")
+	}
+	_, dbErr := os.Lstat(filepath.Join(home, "team.db"))
+	_, keyErr := os.Lstat(filepath.Join(home, teamMainAdminName))
+	dbExists := dbErr == nil
+	keyExists := keyErr == nil
+	if dbErr != nil && !errors.Is(dbErr, os.ErrNotExist) {
+		return false, fmt.Errorf("inspect existing team database: %w", dbErr)
+	}
+	if keyErr != nil && !errors.Is(keyErr, os.ErrNotExist) {
+		return false, fmt.Errorf("inspect existing team credential: %w", keyErr)
+	}
+	if dbExists != keyExists {
+		return false, errors.New("team database and main admin credential must both exist")
+	}
+	if !dbExists {
+		if allowInitialize {
+			return false, nil
+		}
+		return false, errors.New("existing team database and main admin credential are required")
+	}
+	if _, err := validateExistingTeam(home); err != nil {
+		return false, err
+	}
+	return true, nil
+}
+
+func startTeamService(home string, existing bool) error {
 	exe, err := os.Executable()
 	if err != nil {
 		return err
 	}
-	cmd, err := startTeamCommand(exe, home)
+	cmd, err := startTeamCommand(exe, home, existing)
 	if err != nil {
 		return err
 	}
@@ -323,27 +370,62 @@ func (c *command) teamService(ctx context.Context, op string, args []string) err
 		}
 		return c.teamChannel(ctx, home, args)
 	case "serve":
-		if len(args) != 0 {
-			return errors.New("team serve accepts no arguments")
+		switch len(args) {
+		case 0:
+			home, err := teamHome()
+			if err != nil {
+				return err
+			}
+			return serveTeam(ctx, home)
+		case 1:
+			if args[0] != "--existing" {
+				return errors.New("team serve accepts only --existing")
+			}
+			home, err := teamHomePath()
+			if err != nil {
+				return err
+			}
+			return serveExistingTeam(ctx, home)
+		default:
+			return errors.New("team serve accepts no arguments or --existing")
 		}
-		home, err := teamHome()
-		if err != nil {
-			return err
-		}
-		return serveTeam(ctx, home)
 	default:
 		return errors.New("unknown team service operation")
 	}
 }
 
 func serveTeam(ctx context.Context, home string) error {
+	return serveTeamMode(ctx, home, false)
+}
+
+func serveExistingTeam(ctx context.Context, home string) error {
+	return serveTeamMode(ctx, home, true)
+}
+
+func serveTeamMode(ctx context.Context, home string, existing bool) error {
 	dbPath := filepath.Join(home, "team.db")
+	var mainAdminKey string
+	var err error
+	if existing {
+		mainAdminKey, err = validateExistingTeam(home)
+		if err != nil {
+			return err
+		}
+	} else if err := rejectPartialTeamState(home); err != nil {
+		return err
+	}
 	unlock, err := lockStateFile(dbPath)
 	if err != nil {
 		return err
 	}
 	defer unlock()
-	mainAdminKey, err := teamMainAdminKey(home)
+	if existing {
+		mainAdminKey, err = validateExistingTeam(home)
+	} else {
+		if err = rejectPartialTeamState(home); err == nil {
+			mainAdminKey, err = teamMainAdminKey(home)
+		}
+	}
 	if err != nil {
 		return err
 	}
@@ -390,6 +472,68 @@ func serveTeam(ctx context.Context, home string) error {
 		}
 		return err
 	}
+}
+
+func rejectPartialTeamState(home string) error {
+	dbInfo, dbErr := os.Lstat(filepath.Join(home, "team.db"))
+	keyInfo, keyErr := os.Lstat(filepath.Join(home, teamMainAdminName))
+	dbExists, keyExists := dbErr == nil, keyErr == nil
+	if dbErr != nil && !errors.Is(dbErr, os.ErrNotExist) {
+		return dbErr
+	}
+	if keyErr != nil && !errors.Is(keyErr, os.ErrNotExist) {
+		return keyErr
+	}
+	if dbExists != keyExists {
+		return errors.New("team database and main admin credential must both exist")
+	}
+	if dbExists && (!dbInfo.Mode().IsRegular() || !keyInfo.Mode().IsRegular()) {
+		return errors.New("team database and main admin credential must be regular files")
+	}
+	return nil
+}
+
+func validateExistingTeam(home string) (string, error) {
+	homeInfo, err := os.Stat(home)
+	if err != nil {
+		return "", fmt.Errorf("existing team home is unavailable: %w", err)
+	}
+	if !homeInfo.IsDir() {
+		return "", errors.New("existing team home is not a directory")
+	}
+	dbPath := filepath.Join(home, "team.db")
+	dbInfo, err := os.Lstat(dbPath)
+	if err != nil {
+		return "", fmt.Errorf("existing team database is unavailable: %w", err)
+	}
+	if !dbInfo.Mode().IsRegular() || dbInfo.Size() == 0 {
+		return "", errors.New("existing team database is not a non-empty regular file")
+	}
+	keyPath := filepath.Join(home, teamMainAdminName)
+	keyInfo, err := os.Lstat(keyPath)
+	if err != nil {
+		return "", fmt.Errorf("existing main admin credential is unavailable: %w", err)
+	}
+	if !keyInfo.Mode().IsRegular() || keyInfo.Size() == 0 {
+		return "", errors.New("existing main admin credential is not a non-empty regular file")
+	}
+	key, err := readToken(keyPath)
+	if err != nil {
+		return "", err
+	}
+	if len(key) < 32 {
+		return "", errors.New("invalid main admin credential")
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
+	defer cancel()
+	projects, err := team.ReadHealth(ctx, dbPath, time.Now())
+	if err != nil {
+		return "", fmt.Errorf("existing team database is invalid: %w", err)
+	}
+	if len(projects) == 0 {
+		return "", errors.New("existing team database contains no projects")
+	}
+	return key, nil
 }
 
 func teamMainAdminKey(home string) (string, error) {

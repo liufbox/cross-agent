@@ -1,0 +1,861 @@
+package main
+
+import (
+	"bufio"
+	"context"
+	"crypto/sha256"
+	"encoding/hex"
+	"encoding/json"
+	"errors"
+	"flag"
+	"fmt"
+	"io"
+	"net/http"
+	"os"
+	"path/filepath"
+	"runtime"
+	"sort"
+	"strings"
+	"time"
+
+	"agentlink/internal/team"
+)
+
+const (
+	teamMonitorInterval     = 30 * time.Second
+	teamMonitorProbeTimeout = 2 * time.Second
+	teamMonitorDBTimeout    = 3 * time.Second
+	teamMonitorMaxLogBytes  = 1 << 20
+	teamMonitorQueueAge     = 120
+	teamMonitorHeartbeatAge = 150 * time.Second
+)
+
+var (
+	teamMonitorDiskAvailable = diskAvailableBytes
+	teamMonitorProbeService  = probeTeamMonitorService
+	teamMonitorReadHealth    = team.ReadHealth
+	teamMonitorNotify        = notifyTeamMonitor
+	teamMonitorNow           = time.Now
+	teamMonitorLock          = lockStateFile
+	teamMonitorUserConfigDir = os.UserConfigDir
+)
+
+type teamMonitorIssue struct {
+	Code                string `json:"code"`
+	Project             string `json:"project,omitempty"`
+	Count               int64  `json:"count,omitempty"`
+	OldestQueuedSeconds int64  `json:"oldest_queued_seconds,omitempty"`
+}
+
+type teamMonitorWatchdog struct {
+	State          string `json:"state"`
+	LastSuccessUTC string `json:"last_success_utc,omitempty"`
+	AgeSeconds     *int64 `json:"age_seconds,omitempty"`
+}
+
+type teamMonitorReport struct {
+	Healthy       bool                 `json:"healthy"`
+	CheckedAtUTC  string               `json:"checked_at_utc"`
+	DiskKnown     bool                 `json:"disk_known"`
+	DiskFreeBytes uint64               `json:"disk_free_bytes,omitempty"`
+	Watchdog      teamMonitorWatchdog  `json:"watchdog"`
+	Projects      []team.HealthProject `json:"projects"`
+	Issues        []teamMonitorIssue   `json:"issues"`
+}
+
+type teamMonitorLogEvent struct {
+	AtUTC   string `json:"at_utc"`
+	Event   string `json:"event"`
+	Code    string `json:"code"`
+	Project string `json:"project,omitempty"`
+	Count   int64  `json:"count,omitempty"`
+}
+
+type teamMonitorTransition struct {
+	Event string
+	Issue teamMonitorIssue
+}
+
+type teamMonitorAlertState struct {
+	active       map[string]teamMonitorIssue
+	failureRuns  map[string]int
+	recoveryRuns map[string]int
+}
+
+type teamMonitorChannelState struct {
+	LogPending    []teamMonitorTransition `json:"log_pending,omitempty"`
+	NotifyPending []teamMonitorTransition `json:"notify_pending,omitempty"`
+	path          string
+	persistFailed bool
+	dirty         bool
+}
+
+func (c *command) teamHealth(ctx context.Context) error {
+	home, err := teamHomePath()
+	if err != nil {
+		return printTeamMonitorConfigError(c.stdout, err, teamMonitorNow())
+	}
+	report := collectTeamMonitorReport(ctx, home, teamMonitorNow())
+	if err := writeTeamMonitorReport(c.stdout, report); err != nil {
+		return err
+	}
+	if !report.Healthy {
+		return errors.New("team health reported issues")
+	}
+	return nil
+}
+
+func (c *command) teamWatch(ctx context.Context, args []string) error {
+	fs := flag.NewFlagSet("team watch", flag.ContinueOnError)
+	fs.SetOutput(c.stderr)
+	once := fs.Bool("once", false, "run one check and exit")
+	if err := fs.Parse(args); err != nil {
+		return err
+	}
+	if fs.NArg() != 0 {
+		return errors.New("usage: agentlink team watch [--once]")
+	}
+	home, err := teamHomePath()
+	if err != nil {
+		return errors.New("team watch cannot resolve its configured home")
+	}
+	if *once {
+		report := collectTeamMonitorReport(ctx, home, teamMonitorNow())
+		if err := writeTeamMonitorReport(c.stdout, report); err != nil {
+			return err
+		}
+		if !report.Healthy {
+			return errors.New("team watch reported issues")
+		}
+		return nil
+	}
+	lockBase, err := teamMonitorLockPath(home)
+	if err != nil {
+		return errors.New("team watch cannot resolve its per-user lock")
+	}
+	unlock, err := teamMonitorLock(lockBase)
+	if err != nil {
+		return errors.New("team watch is already running or cannot acquire its lock")
+	}
+	defer unlock()
+
+	logPath := filepath.Join(home, "monitor.jsonl")
+	state := newTeamMonitorAlertState()
+	if err := loadTeamMonitorState(logPath, state); err != nil {
+		writeTeamMonitorDiagnostic(c.stderr, "MONITOR_LOG_READ_FAILED")
+	}
+	channelState, channelErr := loadTeamMonitorChannelState(home)
+	if channelErr != nil {
+		channelState.persistFailed = true
+		writeTeamMonitorDiagnostic(c.stderr, "ALERT_STATE_FAILED")
+	}
+	channelState.applyLogPending(state)
+	lastHeartbeat := time.Time{}
+	heartbeatFailed := false
+	check := func() (teamMonitorReport, error) {
+		now := teamMonitorNow()
+		report := collectTeamMonitorReport(ctx, home, now)
+		transitions := state.Update(report.Issues)
+		channelState.enqueue(transitions)
+		channelState.flush(logPath, now, teamMonitorNotify)
+		if channelState.persistFailed {
+			writeTeamMonitorDiagnostic(c.stderr, "ALERT_STATE_FAILED")
+		}
+		if len(channelState.LogPending) != 0 {
+			writeTeamMonitorDiagnostic(c.stderr, "MONITOR_LOG_WRITE_FAILED")
+		}
+		if len(channelState.NotifyPending) != 0 {
+			writeTeamMonitorDiagnostic(c.stderr, "MONITOR_NOTIFICATION_FAILED")
+		}
+		setTeamMonitorChannelIssues(&report, channelState.issueCodes())
+		if !channelState.persistFailed && (lastHeartbeat.IsZero() || now.Sub(lastHeartbeat) >= time.Minute) {
+			if err := touchTeamMonitorHeartbeat(home, now); err != nil {
+				if !heartbeatFailed {
+					writeTeamMonitorDiagnostic(c.stderr, "MONITOR_HEARTBEAT_WRITE_FAILED")
+				}
+				heartbeatFailed = true
+			} else {
+				if heartbeatFailed {
+					writeTeamMonitorDiagnostic(c.stderr, "MONITOR_HEARTBEAT_RECOVERED")
+				}
+				heartbeatFailed = false
+				lastHeartbeat = now
+			}
+		}
+		report.Watchdog = inspectTeamMonitorHeartbeat(home, now)
+		setTeamMonitorWatchdogIssue(&report)
+		report.Healthy = len(report.Issues) == 0
+		return report, nil
+	}
+
+	_, err = check()
+	if err != nil {
+		return err
+	}
+	ticker := time.NewTicker(teamMonitorInterval)
+	defer ticker.Stop()
+	for {
+		select {
+		case <-ctx.Done():
+			return nil
+		case <-ticker.C:
+			_, _ = check()
+		}
+	}
+}
+
+func collectTeamMonitorReport(ctx context.Context, home string, now time.Time) teamMonitorReport {
+	report := teamMonitorReport{
+		CheckedAtUTC: now.UTC().Format(time.RFC3339Nano),
+		Projects:     []team.HealthProject{},
+		Issues:       []teamMonitorIssue{},
+	}
+	free, err := teamMonitorDiskAvailable(home)
+	if err != nil {
+		report.Issues = append(report.Issues, teamMonitorIssue{Code: "STORAGE_CHECK_FAILED", Count: 1})
+	} else {
+		report.DiskKnown, report.DiskFreeBytes = true, free
+		if free < teamRecommendedFree {
+			report.Issues = append(report.Issues, teamMonitorIssue{Code: "DISK_LOW", Count: 1})
+		}
+	}
+	probeCtx, cancelProbe := context.WithTimeout(ctx, teamMonitorProbeTimeout)
+	if err := teamMonitorProbeService(probeCtx, home); err != nil {
+		report.Issues = append(report.Issues, teamMonitorIssue{Code: "SERVICE_UNAVAILABLE", Count: 1})
+	}
+	cancelProbe()
+
+	dbCtx, cancelDB := context.WithTimeout(ctx, teamMonitorDBTimeout)
+	projects, err := teamMonitorReadHealth(dbCtx, filepath.Join(home, "team.db"), now)
+	cancelDB()
+	if err != nil {
+		report.Issues = append(report.Issues, teamMonitorIssue{Code: "DATABASE_UNAVAILABLE", Count: 1})
+	} else {
+		report.Projects = projects
+		for _, project := range projects {
+			if project.Unknown > 0 {
+				report.Issues = append(report.Issues, teamMonitorIssue{Code: "UNKNOWN", Project: project.Project, Count: project.Unknown})
+			}
+			if project.Unconfirmed > 0 {
+				report.Issues = append(report.Issues, teamMonitorIssue{Code: "UNCONFIRMED", Project: project.Project, Count: project.Unconfirmed})
+			}
+			if project.Stalled > 0 || project.OldestQueuedSeconds > teamMonitorQueueAge {
+				count := project.Stalled
+				if count == 0 {
+					count = project.Queued
+				}
+				report.Issues = append(report.Issues, teamMonitorIssue{Code: "QUEUED_OVER_120S", Project: project.Project, Count: count, OldestQueuedSeconds: project.OldestQueuedSeconds})
+			}
+		}
+	}
+	report.Watchdog = inspectTeamMonitorHeartbeat(home, now)
+	setTeamMonitorWatchdogIssue(&report)
+	setTeamMonitorChannelIssues(&report, teamMonitorChannelIssueCodes(home))
+	sortTeamMonitorReport(&report)
+	report.Healthy = len(report.Issues) == 0
+	return report
+}
+
+func probeTeamMonitorService(ctx context.Context, home string) error {
+	discovery, err := readTeamDiscovery(filepath.Join(home, teamDiscoveryName))
+	if err != nil {
+		return err
+	}
+	client := &http.Client{Timeout: teamMonitorProbeTimeout, CheckRedirect: func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse }}
+	if err := verifyTeamService(ctx, client, discovery); err != nil {
+		return err
+	}
+	var response team.Response
+	if err := teamHTTPCall(ctx, client, discovery, team.Request{Op: "health-probe"}, &response); err != nil {
+		return err
+	}
+	if response.State != "READY" {
+		return errors.New("team health probe is not ready")
+	}
+	return nil
+}
+
+func teamMonitorLockPath(home string) (string, error) {
+	config, err := teamMonitorUserConfigDir()
+	if err != nil {
+		return "", err
+	}
+	base := filepath.Join(config, "AgentLink")
+	normalized := resolveTeamMonitorHomeAlias(home)
+	if runtime.GOOS == "windows" {
+		normalized = strings.ToLower(normalized)
+	}
+	digest := sha256.Sum256([]byte(normalized))
+	return filepath.Join(base, "team-monitor-"+hex.EncodeToString(digest[:12])), nil
+}
+
+func resolveTeamMonitorHomeAlias(home string) string {
+	normalized := filepath.Clean(home)
+	probe := normalized
+	var missing []string
+	for {
+		resolved, err := filepath.EvalSymlinks(probe)
+		if err == nil {
+			for i := len(missing) - 1; i >= 0; i-- {
+				resolved = filepath.Join(resolved, missing[i])
+			}
+			return filepath.Clean(resolved)
+		}
+		parent := filepath.Dir(probe)
+		if parent == probe {
+			return normalized
+		}
+		missing = append(missing, filepath.Base(probe))
+		probe = parent
+	}
+}
+
+func teamMonitorHeartbeatPath(home string) (string, error) {
+	lockPath, err := teamMonitorLockPath(home)
+	if err != nil {
+		return "", err
+	}
+	return lockPath + ".heartbeat", nil
+}
+
+func touchTeamMonitorHeartbeat(home string, now time.Time) error {
+	path, err := teamMonitorHeartbeatPath(home)
+	if err != nil {
+		return err
+	}
+	file, err := os.OpenFile(path, os.O_CREATE|os.O_WRONLY, 0600)
+	if err != nil {
+		return err
+	}
+	if err := file.Close(); err != nil {
+		return err
+	}
+	return os.Chtimes(path, now, now)
+}
+
+func inspectTeamMonitorHeartbeat(home string, now time.Time) teamMonitorWatchdog {
+	path, err := teamMonitorHeartbeatPath(home)
+	if err != nil {
+		return teamMonitorWatchdog{State: "missing"}
+	}
+	info, err := os.Stat(path)
+	if err != nil {
+		if errors.Is(err, os.ErrNotExist) {
+			return teamMonitorWatchdog{State: "missing"}
+		}
+		return teamMonitorWatchdog{State: "stale"}
+	}
+	modified := info.ModTime()
+	if modified.After(now) {
+		return teamMonitorWatchdog{State: "stale"}
+	}
+	age := int64(now.Sub(modified).Seconds())
+	watchdog := teamMonitorWatchdog{State: "fresh", LastSuccessUTC: modified.UTC().Format(time.RFC3339), AgeSeconds: &age}
+	if now.Sub(modified) > teamMonitorHeartbeatAge {
+		watchdog.State = "stale"
+	}
+	return watchdog
+}
+
+func setTeamMonitorWatchdogIssue(report *teamMonitorReport) {
+	filtered := report.Issues[:0]
+	for _, issue := range report.Issues {
+		if issue.Code != "WATCHDOG_MISSING" && issue.Code != "WATCHDOG_STALE" {
+			filtered = append(filtered, issue)
+		}
+	}
+	report.Issues = filtered
+	if report.Watchdog.State == "missing" {
+		report.Issues = append(report.Issues, teamMonitorIssue{Code: "WATCHDOG_MISSING", Count: 1})
+	} else if report.Watchdog.State == "stale" {
+		report.Issues = append(report.Issues, teamMonitorIssue{Code: "WATCHDOG_STALE", Count: 1})
+	}
+	sortTeamMonitorReport(report)
+}
+
+func setTeamMonitorChannelIssues(report *teamMonitorReport, codes []string) {
+	filtered := report.Issues[:0]
+	for _, issue := range report.Issues {
+		if issue.Code != "ALERT_LOG_FAILED" && issue.Code != "ALERT_NOTIFY_FAILED" && issue.Code != "ALERT_STATE_FAILED" {
+			filtered = append(filtered, issue)
+		}
+	}
+	report.Issues = filtered
+	for _, code := range codes {
+		report.Issues = append(report.Issues, teamMonitorIssue{Code: code, Count: 1})
+	}
+	sortTeamMonitorReport(report)
+	report.Healthy = len(report.Issues) == 0
+}
+
+func isTeamMonitorChannelIssue(code string) bool {
+	switch code {
+	case "ALERT_LOG_FAILED", "ALERT_NOTIFY_FAILED", "ALERT_STATE_FAILED":
+		return true
+	default:
+		return false
+	}
+}
+
+func teamMonitorChannelIssueCodes(home string) []string {
+	state, err := loadTeamMonitorChannelState(home)
+	if err != nil || state.persistFailed {
+		return []string{"ALERT_STATE_FAILED"}
+	}
+	return state.issueCodes()
+}
+
+func teamMonitorAlertStatePath(home string) (string, error) {
+	lockPath, err := teamMonitorLockPath(home)
+	if err != nil {
+		return "", err
+	}
+	return lockPath + ".alerts.json", nil
+}
+
+func loadTeamMonitorChannelState(home string) (*teamMonitorChannelState, error) {
+	path, err := teamMonitorAlertStatePath(home)
+	state := &teamMonitorChannelState{path: path}
+	if err != nil {
+		state.persistFailed = true
+		return state, err
+	}
+	f, err := os.Open(path)
+	if errors.Is(err, os.ErrNotExist) {
+		return state, nil
+	}
+	if err != nil {
+		state.persistFailed = true
+		return state, err
+	}
+	info, err := f.Stat()
+	if err != nil {
+		_ = f.Close()
+		state.persistFailed = true
+		return state, err
+	}
+	if info.Size() > 256<<10 {
+		_ = f.Close()
+		state.persistFailed = true
+		return state, errors.New("monitor alert state is too large")
+	}
+	data, err := io.ReadAll(io.LimitReader(f, (256<<10)+1))
+	closeErr := f.Close()
+	if err != nil {
+		state.persistFailed = true
+		return state, err
+	}
+	if closeErr != nil {
+		state.persistFailed = true
+		return state, closeErr
+	}
+	if len(data) > 256<<10 {
+		state.persistFailed = true
+		return state, errors.New("monitor alert state is too large")
+	}
+	if err := json.Unmarshal(data, state); err != nil {
+		state.persistFailed = true
+		state.path = path
+		return state, err
+	}
+	state.path = path
+	for _, pending := range append(append([]teamMonitorTransition{}, state.LogPending...), state.NotifyPending...) {
+		if !validTeamMonitorTransition(pending) {
+			state.persistFailed = true
+			return state, errors.New("monitor alert state is invalid")
+		}
+	}
+	return state, nil
+}
+
+func validTeamMonitorTransition(transition teamMonitorTransition) bool {
+	if transition.Event != "ALERT" && transition.Event != "RECOVERY" {
+		return false
+	}
+	switch transition.Issue.Code {
+	case "STORAGE_CHECK_FAILED", "SERVICE_UNAVAILABLE", "DATABASE_UNAVAILABLE", "DISK_LOW":
+		return transition.Issue.Project == ""
+	case "UNKNOWN", "UNCONFIRMED", "QUEUED_OVER_120S":
+		return uuidPattern.MatchString(transition.Issue.Project)
+	default:
+		return false
+	}
+}
+
+func (s *teamMonitorChannelState) applyLogPending(alerts *teamMonitorAlertState) {
+	for _, transition := range s.LogPending {
+		key := teamMonitorIssueKey(transition.Issue)
+		if transition.Event == "ALERT" {
+			alerts.active[key] = transition.Issue
+		} else {
+			delete(alerts.active, key)
+		}
+	}
+}
+
+func (s *teamMonitorChannelState) enqueue(transitions []teamMonitorTransition) {
+	for _, transition := range transitions {
+		if !validTeamMonitorTransition(transition) {
+			continue
+		}
+		s.LogPending = upsertTeamMonitorTransition(s.LogPending, transition)
+		s.NotifyPending = upsertTeamMonitorTransition(s.NotifyPending, transition)
+		s.dirty = true
+	}
+}
+
+func upsertTeamMonitorTransition(pending []teamMonitorTransition, next teamMonitorTransition) []teamMonitorTransition {
+	key := teamMonitorIssueKey(next.Issue)
+	for i := range pending {
+		if teamMonitorIssueKey(pending[i].Issue) == key {
+			pending[i] = next
+			return pending
+		}
+	}
+	return append(pending, next)
+}
+
+func (s *teamMonitorChannelState) flush(logPath string, now time.Time, notify func(string, string) error) {
+	before := s.pendingJSON()
+	for len(s.LogPending) > 0 {
+		if err := appendTeamMonitorEvent(logPath, now, s.LogPending[0]); err != nil {
+			break
+		}
+		s.LogPending = s.LogPending[1:]
+	}
+	if len(s.NotifyPending) > 0 {
+		batch := append([]teamMonitorTransition(nil), s.NotifyPending...)
+		if notify(teamMonitorNoticeTitle(batch), teamMonitorNoticeText(batch)) == nil {
+			s.NotifyPending = nil
+		}
+	}
+	if s.dirty || before != s.pendingJSON() || s.persistFailed {
+		if err := s.persist(); err != nil {
+			s.persistFailed = true
+		} else {
+			s.persistFailed = false
+			s.dirty = false
+		}
+	}
+}
+
+func (s *teamMonitorChannelState) pendingJSON() string {
+	data, _ := json.Marshal(struct {
+		LogPending    []teamMonitorTransition `json:"log_pending,omitempty"`
+		NotifyPending []teamMonitorTransition `json:"notify_pending,omitempty"`
+	}{s.LogPending, s.NotifyPending})
+	return string(data)
+}
+
+func (s *teamMonitorChannelState) persist() error {
+	if s.path == "" {
+		return errors.New("monitor alert state path is unavailable")
+	}
+	if len(s.LogPending) == 0 && len(s.NotifyPending) == 0 {
+		if err := os.Remove(s.path); err != nil && !errors.Is(err, os.ErrNotExist) {
+			return err
+		}
+		return nil
+	}
+	data, err := json.Marshal(struct {
+		LogPending    []teamMonitorTransition `json:"log_pending,omitempty"`
+		NotifyPending []teamMonitorTransition `json:"notify_pending,omitempty"`
+	}{s.LogPending, s.NotifyPending})
+	if err != nil {
+		return err
+	}
+	temp, err := os.CreateTemp(filepath.Dir(s.path), ".team-monitor-alert-*.tmp")
+	if err != nil {
+		return err
+	}
+	tempPath := temp.Name()
+	defer os.Remove(tempPath)
+	if err := temp.Chmod(0600); err != nil {
+		_ = temp.Close()
+		return err
+	}
+	if _, err := temp.Write(append(data, '\n')); err != nil {
+		_ = temp.Close()
+		return err
+	}
+	if err := temp.Sync(); err != nil {
+		_ = temp.Close()
+		return err
+	}
+	if err := temp.Close(); err != nil {
+		return err
+	}
+	return os.Rename(tempPath, s.path)
+}
+
+func (s *teamMonitorChannelState) issueCodes() []string {
+	var codes []string
+	if len(s.LogPending) != 0 {
+		codes = append(codes, "ALERT_LOG_FAILED")
+	}
+	if len(s.NotifyPending) != 0 {
+		codes = append(codes, "ALERT_NOTIFY_FAILED")
+	}
+	if s.persistFailed {
+		codes = append(codes, "ALERT_STATE_FAILED")
+	}
+	return codes
+}
+
+func sortTeamMonitorReport(report *teamMonitorReport) {
+	sort.Slice(report.Projects, func(i, j int) bool { return report.Projects[i].Project < report.Projects[j].Project })
+	sort.Slice(report.Issues, func(i, j int) bool {
+		if report.Issues[i].Project != report.Issues[j].Project {
+			return report.Issues[i].Project < report.Issues[j].Project
+		}
+		return report.Issues[i].Code < report.Issues[j].Code
+	})
+}
+
+func printTeamMonitorConfigError(out io.Writer, _ error, now time.Time) error {
+	report := teamMonitorReport{CheckedAtUTC: now.UTC().Format(time.RFC3339Nano), Watchdog: teamMonitorWatchdog{State: "missing"}, Projects: []team.HealthProject{}, Issues: []teamMonitorIssue{{Code: "CONFIG_UNAVAILABLE", Count: 1}, {Code: "WATCHDOG_MISSING", Count: 1}}}
+	report.Healthy = false
+	if err := writeTeamMonitorReport(out, report); err != nil {
+		return err
+	}
+	return errors.New("team health reported issues")
+}
+
+func writeTeamMonitorReport(out io.Writer, report teamMonitorReport) error {
+	data, err := json.Marshal(report)
+	if err != nil {
+		return err
+	}
+	_, err = out.Write(append(data, '\n'))
+	return err
+}
+
+func (s *teamMonitorAlertState) Update(issues []teamMonitorIssue) []teamMonitorTransition {
+	if s.active == nil {
+		s.active = make(map[string]teamMonitorIssue)
+		s.failureRuns = make(map[string]int)
+		s.recoveryRuns = make(map[string]int)
+	}
+	raw := make(map[string]teamMonitorIssue)
+	for _, issue := range issues {
+		if issue.Code == "WATCHDOG_MISSING" || issue.Code == "WATCHDOG_STALE" || isTeamMonitorChannelIssue(issue.Code) {
+			continue
+		}
+		raw[teamMonitorIssueKey(issue)] = issue
+	}
+	candidate := make(map[string]teamMonitorIssue, len(raw)+len(s.active))
+	for key, issue := range raw {
+		if isTeamMonitorTransientFailure(issue.Code) {
+			s.failureRuns[key]++
+			s.recoveryRuns[key] = 0
+			if s.failureRuns[key] >= 2 {
+				candidate[key] = issue
+			}
+		} else {
+			s.failureRuns[key] = 0
+			s.recoveryRuns[key] = 0
+			candidate[key] = issue
+		}
+	}
+	for key := range s.failureRuns {
+		if _, present := raw[key]; !present {
+			s.failureRuns[key] = 0
+		}
+	}
+	for key, old := range s.active {
+		if _, present := candidate[key]; present {
+			continue
+		}
+		if isTeamMonitorObservationBlocked(old, raw) {
+			candidate[key] = old
+			continue
+		}
+		if isTeamMonitorTransientFailure(old.Code) {
+			if _, stillFailing := raw[key]; stillFailing {
+				candidate[key] = old
+				continue
+			}
+			s.recoveryRuns[key]++
+			if s.recoveryRuns[key] < 2 {
+				candidate[key] = old
+				continue
+			}
+		} else {
+			s.recoveryRuns[key] = 0
+		}
+	}
+	var transitions []teamMonitorTransition
+	for key, issue := range candidate {
+		if _, wasActive := s.active[key]; !wasActive {
+			transitions = append(transitions, teamMonitorTransition{Event: "ALERT", Issue: issue})
+		}
+	}
+	for key, issue := range s.active {
+		if _, remains := candidate[key]; !remains {
+			transitions = append(transitions, teamMonitorTransition{Event: "RECOVERY", Issue: issue})
+		}
+	}
+	s.active = candidate
+	sort.Slice(transitions, func(i, j int) bool {
+		if transitions[i].Issue.Project != transitions[j].Issue.Project {
+			return transitions[i].Issue.Project < transitions[j].Issue.Project
+		}
+		return transitions[i].Issue.Code < transitions[j].Issue.Code
+	})
+	return transitions
+}
+
+func isTeamMonitorObservationBlocked(issue teamMonitorIssue, raw map[string]teamMonitorIssue) bool {
+	switch issue.Code {
+	case "UNKNOWN", "UNCONFIRMED", "QUEUED_OVER_120S":
+		_, unavailable := raw[teamMonitorIssueKey(teamMonitorIssue{Code: "DATABASE_UNAVAILABLE"})]
+		return unavailable
+	case "DISK_LOW":
+		_, unavailable := raw[teamMonitorIssueKey(teamMonitorIssue{Code: "STORAGE_CHECK_FAILED"})]
+		return unavailable
+	default:
+		return false
+	}
+}
+
+func isTeamMonitorTransientFailure(code string) bool {
+	switch code {
+	case "SERVICE_UNAVAILABLE", "DATABASE_UNAVAILABLE", "STORAGE_CHECK_FAILED":
+		return true
+	default:
+		return false
+	}
+}
+
+func teamMonitorIssueKey(issue teamMonitorIssue) string {
+	return issue.Project + "\x00" + issue.Code
+}
+
+func newTeamMonitorAlertState() *teamMonitorAlertState {
+	return &teamMonitorAlertState{active: make(map[string]teamMonitorIssue), failureRuns: make(map[string]int), recoveryRuns: make(map[string]int)}
+}
+
+func loadTeamMonitorState(path string, state *teamMonitorAlertState) error {
+	state.active = make(map[string]teamMonitorIssue)
+	for _, file := range []string{path + ".1", path} {
+		f, err := os.Open(file)
+		if err != nil {
+			if errors.Is(err, os.ErrNotExist) {
+				continue
+			}
+			return err
+		}
+		scanner := bufio.NewScanner(io.LimitReader(f, teamMonitorMaxLogBytes+1))
+		scanner.Buffer(make([]byte, 1024), 64<<10)
+		for scanner.Scan() {
+			var event teamMonitorLogEvent
+			if json.Unmarshal(scanner.Bytes(), &event) != nil || event.Code == "" {
+				continue
+			}
+			issue := teamMonitorIssue{Code: event.Code, Project: event.Project, Count: event.Count}
+			key := teamMonitorIssueKey(issue)
+			if event.Event == "ALERT" {
+				state.active[key] = issue
+			} else if event.Event == "RECOVERY" {
+				delete(state.active, key)
+			}
+		}
+		scanErr := scanner.Err()
+		closeErr := f.Close()
+		if scanErr != nil {
+			return scanErr
+		}
+		if closeErr != nil {
+			return closeErr
+		}
+	}
+	state.failureRuns = make(map[string]int)
+	state.recoveryRuns = make(map[string]int)
+	return nil
+}
+
+func appendTeamMonitorEvent(path string, now time.Time, transition teamMonitorTransition) error {
+	event := teamMonitorLogEvent{AtUTC: now.UTC().Format(time.RFC3339Nano), Event: transition.Event, Code: transition.Issue.Code, Project: transition.Issue.Project, Count: transition.Issue.Count}
+	data, err := json.Marshal(event)
+	if err != nil {
+		return err
+	}
+	data = append(data, '\n')
+	info, err := os.Stat(path)
+	if err == nil && info.Size()+int64(len(data)) > teamMonitorMaxLogBytes {
+		if err := os.Remove(path + ".1"); err != nil && !errors.Is(err, os.ErrNotExist) {
+			return err
+		}
+		if err := os.Rename(path, path+".1"); err != nil {
+			return err
+		}
+	} else if err != nil && !errors.Is(err, os.ErrNotExist) {
+		return err
+	}
+	f, err := os.OpenFile(path, os.O_CREATE|os.O_APPEND|os.O_WRONLY, 0600)
+	if err != nil {
+		return err
+	}
+	_, writeErr := f.Write(data)
+	closeErr := f.Close()
+	if writeErr != nil {
+		return writeErr
+	}
+	return closeErr
+}
+
+func teamMonitorNoticeTitle(transitions []teamMonitorTransition) string {
+	for _, transition := range transitions {
+		if transition.Event == "ALERT" {
+			return "AgentLink 健康告警"
+		}
+	}
+	return "AgentLink 告警恢复"
+}
+
+func teamMonitorNoticeText(transitions []teamMonitorTransition) string {
+	ordered := append([]teamMonitorTransition(nil), transitions...)
+	sort.SliceStable(ordered, func(i, j int) bool {
+		if ordered[i].Event != ordered[j].Event {
+			return ordered[i].Event == "ALERT"
+		}
+		if ordered[i].Issue.Project != ordered[j].Issue.Project {
+			return ordered[i].Issue.Project < ordered[j].Issue.Project
+		}
+		return ordered[i].Issue.Code < ordered[j].Issue.Code
+	})
+	var parts []string
+	for i, transition := range ordered {
+		if i == 3 {
+			break
+		}
+		prefix := "恢复"
+		if transition.Event == "ALERT" {
+			prefix = "告警"
+		}
+		item := prefix + " " + transition.Issue.Code
+		if transition.Issue.Project != "" {
+			item += " 项目 " + teamMonitorShortProjectID(transition.Issue.Project)
+		}
+		parts = append(parts, item)
+	}
+	if len(ordered) > len(parts) {
+		parts = append(parts, fmt.Sprintf("另有 %d 项", len(ordered)-len(parts)))
+	}
+	return strings.Join(parts, "；") + "。运行 agentlink team health 排查。"
+}
+
+func teamMonitorShortProjectID(project string) string {
+	project = strings.ReplaceAll(project, "-", "")
+	if len(project) > 8 {
+		return project[:8]
+	}
+	return project
+}
+
+func writeTeamMonitorDiagnostic(out io.Writer, code string) {
+	if out == nil {
+		return
+	}
+	_, _ = fmt.Fprintf(out, "agentlink team watch: %s\n", code)
+}

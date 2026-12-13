@@ -12,6 +12,7 @@ import (
 	"net/http/httptest"
 	"os"
 	"path/filepath"
+	"reflect"
 	"runtime"
 	"strings"
 	"testing"
@@ -179,6 +180,251 @@ func TestTeamServeCommandRequiresNoArguments(t *testing.T) {
 	err := c.teamService(context.Background(), "serve", []string{"unexpected"})
 	if err == nil {
 		t.Fatal("expected invalid serve arguments")
+	}
+}
+
+func TestTeamServeExistingRejectsMissingStateWithoutCreatingIt(t *testing.T) {
+	c := &command{}
+	home := filepath.Join(t.TempDir(), "missing-home")
+	t.Setenv("AGENTLINK_HOME", home)
+	if err := c.teamService(context.Background(), "serve", []string{"--existing"}); err == nil {
+		t.Fatal("--existing accepted a missing team home")
+	}
+	if _, err := os.Lstat(home); !os.IsNotExist(err) {
+		t.Fatalf("--existing created the home directory: %v", err)
+	}
+
+	if err := os.Mkdir(home, 0700); err != nil {
+		t.Fatal(err)
+	}
+	dbPath := filepath.Join(home, "team.db")
+	s, err := team.Open(dbPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := s.Close(); err != nil {
+		t.Fatal(err)
+	}
+	if err := c.teamService(context.Background(), "serve", []string{"--existing"}); err == nil {
+		t.Fatal("--existing accepted a missing admin credential")
+	}
+	if _, err := os.Lstat(filepath.Join(home, teamMainAdminName)); !os.IsNotExist(err) {
+		t.Fatalf("--existing created an admin credential: %v", err)
+	}
+	if err := os.WriteFile(filepath.Join(home, teamMainAdminName), []byte("short"), 0600); err != nil {
+		t.Fatal(err)
+	}
+	if err := c.teamService(context.Background(), "serve", []string{"--existing"}); err == nil {
+		t.Fatal("--existing accepted an invalid admin credential")
+	}
+	if data, err := os.ReadFile(filepath.Join(home, teamMainAdminName)); err != nil || string(data) != "short" {
+		t.Fatalf("--existing modified invalid credential: data=%q err=%v", data, err)
+	}
+}
+
+func TestTeamServeExistingRejectsInvalidFilesWithoutRepair(t *testing.T) {
+	c := &command{}
+	home := t.TempDir()
+	t.Setenv("AGENTLINK_HOME", home)
+	key := strings.Repeat("k", 48)
+	if err := os.WriteFile(filepath.Join(home, teamMainAdminName), []byte(key), 0600); err != nil {
+		t.Fatal(err)
+	}
+	dbPath := filepath.Join(home, "team.db")
+	badDB := []byte("not a sqlite database")
+	if err := os.WriteFile(dbPath, badDB, 0600); err != nil {
+		t.Fatal(err)
+	}
+	if err := c.teamService(context.Background(), "serve", []string{"--existing"}); err == nil {
+		t.Fatal("--existing accepted a corrupt database")
+	}
+	after, err := os.ReadFile(dbPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if string(after) != string(badDB) {
+		t.Fatalf("--existing modified the corrupt database: %q", after)
+	}
+	if _, err := os.Lstat(filepath.Join(home, teamDiscoveryName)); !os.IsNotExist(err) {
+		t.Fatalf("--existing started service despite invalid database: %v", err)
+	}
+
+	if err := os.Remove(dbPath); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Mkdir(dbPath, 0700); err != nil {
+		t.Fatal(err)
+	}
+	if err := c.teamService(context.Background(), "serve", []string{"--existing"}); err == nil {
+		t.Fatal("--existing accepted a directory as the database")
+	}
+}
+
+func TestValidateExistingTeamAcceptsExistingProject(t *testing.T) {
+	home := t.TempDir()
+	dbPath := filepath.Join(home, "team.db")
+	s, err := team.Open(dbPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := s.Do(team.Request{Op: "create", Project: "Existing", Platform: "codex", Native: "native", Secret: "member-secret", Alias: "master"}); err != nil {
+		s.Close()
+		t.Fatal(err)
+	}
+	if err := s.Close(); err != nil {
+		t.Fatal(err)
+	}
+	key := strings.Repeat("admin-key-", 5)
+	if err := os.WriteFile(filepath.Join(home, teamMainAdminName), []byte(key+"\n"), 0600); err != nil {
+		t.Fatal(err)
+	}
+	got, err := validateExistingTeam(home)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got != key {
+		t.Fatalf("validated admin key = %q, want existing credential", got)
+	}
+}
+
+func TestValidateExistingTeamFollowsHomeJunctionOrSymlink(t *testing.T) {
+	target := t.TempDir()
+	s, err := team.Open(filepath.Join(target, "team.db"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := s.Do(team.Request{Op: "create", Project: "Existing", Platform: "codex", Native: "native", Secret: "member-secret", Alias: "master"}); err != nil {
+		s.Close()
+		t.Fatal(err)
+	}
+	if err := s.Close(); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(target, teamMainAdminName), []byte(strings.Repeat("admin-key-", 5)), 0600); err != nil {
+		t.Fatal(err)
+	}
+	link := filepath.Join(t.TempDir(), "linked-home")
+	if err := os.Symlink(target, link); err != nil {
+		t.Skipf("directory symlink unavailable: %v", err)
+	}
+	if _, err := validateExistingTeam(link); err != nil {
+		t.Fatalf("existing team home link was rejected: %v", err)
+	}
+}
+
+func TestTeamStartupModeOnlyInitializesExplicitCreateInEmptyHome(t *testing.T) {
+	home := filepath.Join(t.TempDir(), "not-created")
+	if existing, err := teamStartupMode(home, false); err == nil || existing {
+		t.Fatalf("non-create startup accepted missing state: existing=%v err=%v", existing, err)
+	}
+	if _, err := os.Lstat(home); !os.IsNotExist(err) {
+		t.Fatalf("startup mode created missing home: %v", err)
+	}
+	if existing, err := teamStartupMode(home, true); err != nil || existing {
+		t.Fatalf("explicit create did not allow fresh startup: existing=%v err=%v", existing, err)
+	}
+	if _, err := os.Lstat(home); !os.IsNotExist(err) {
+		t.Fatalf("startup mode created home while checking fresh setup: %v", err)
+	}
+}
+
+func TestTeamStartupModeRejectsOneSidedStateForCreate(t *testing.T) {
+	for _, missing := range []string{"database", "credential"} {
+		t.Run(missing, func(t *testing.T) {
+			home := t.TempDir()
+			if missing == "database" {
+				if err := os.WriteFile(filepath.Join(home, teamMainAdminName), []byte(strings.Repeat("k", 48)), 0600); err != nil {
+					t.Fatal(err)
+				}
+			} else {
+				s, err := team.Open(filepath.Join(home, "team.db"))
+				if err != nil {
+					t.Fatal(err)
+				}
+				if err := s.Close(); err != nil {
+					t.Fatal(err)
+				}
+			}
+			if existing, err := teamStartupMode(home, true); err == nil || existing {
+				t.Fatalf("create startup accepted one-sided state: existing=%v err=%v", existing, err)
+			}
+		})
+	}
+}
+
+func TestManualServeRejectsOneSidedStateWithoutRecreatingFiles(t *testing.T) {
+	for _, missing := range []string{"database", "credential"} {
+		t.Run(missing, func(t *testing.T) {
+			home := t.TempDir()
+			t.Setenv("AGENTLINK_HOME", home)
+			if missing == "database" {
+				if err := os.WriteFile(filepath.Join(home, teamMainAdminName), []byte(strings.Repeat("k", 48)), 0600); err != nil {
+					t.Fatal(err)
+				}
+			} else {
+				s, err := team.Open(filepath.Join(home, "team.db"))
+				if err != nil {
+					t.Fatal(err)
+				}
+				if err := s.Close(); err != nil {
+					t.Fatal(err)
+				}
+			}
+			if err := (&command{}).teamService(context.Background(), "serve", nil); err == nil {
+				t.Fatal("manual serve accepted one-sided state")
+			}
+			if missing == "database" {
+				if _, err := os.Lstat(filepath.Join(home, "team.db")); !os.IsNotExist(err) {
+					t.Fatalf("manual serve recreated missing database: %v", err)
+				}
+			} else if _, err := os.Lstat(filepath.Join(home, teamMainAdminName)); !os.IsNotExist(err) {
+				t.Fatalf("manual serve recreated missing credential: %v", err)
+			}
+		})
+	}
+}
+
+func TestTeamStartupModeExistingRequiresProjectAndUsesExistingService(t *testing.T) {
+	home := t.TempDir()
+	s, err := team.Open(filepath.Join(home, "team.db"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(home, teamMainAdminName), []byte(strings.Repeat("admin-key-", 5)), 0600); err != nil {
+		s.Close()
+		t.Fatal(err)
+	}
+	if existing, err := teamStartupMode(home, true); err == nil || existing {
+		t.Fatalf("empty project database passed restore validation: existing=%v err=%v", existing, err)
+	}
+	if _, err := s.Do(team.Request{Op: "create", Project: "Existing", Platform: "codex", Native: "native", Secret: "member-secret", Alias: "master"}); err != nil {
+		s.Close()
+		t.Fatal(err)
+	}
+	if err := s.Close(); err != nil {
+		t.Fatal(err)
+	}
+	for _, allowInitialize := range []bool{false, true} {
+		existing, err := teamStartupMode(home, allowInitialize)
+		if err != nil || !existing {
+			t.Fatalf("existing state startup (allowInitialize=%v) = %v, %v", allowInitialize, existing, err)
+		}
+	}
+}
+
+func TestTeamServeCommandIncludesExistingFlagWhenRequested(t *testing.T) {
+	for _, existing := range []bool{false, true} {
+		cmd, err := startTeamCommand("agentlink", t.TempDir(), existing)
+		if err != nil {
+			t.Fatal(err)
+		}
+		want := []string{"agentlink", "team", "serve"}
+		if existing {
+			want = append(want, "--existing")
+		}
+		if !reflect.DeepEqual(cmd.Args, want) {
+			t.Fatalf("service args existing=%v: got %v want %v", existing, cmd.Args, want)
+		}
 	}
 }
 
