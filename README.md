@@ -10,6 +10,10 @@ AgentLink Team 让同一台 Windows 电脑上的多个 Codex 桌面线程和 Cla
 
 同平台的中心记录只含地址、消息标识、哈希和状态。原生发送异常时不把正文改投中心。接收方 `consume` 后中心清除正文，保留短期回执。原生客户端自行管理其聊天历史。
 
+## 查看项目和故障
+
+运行 `bin\team\agentlink.exe team dashboard` 打开本机项目看板，选择项目和成员查看职责、近期活动、跨平台与原生通讯量。运行 `bin\team\agentlink.exe team health` 检查服务、数据库、派发循环、监控心跳和队列。独立监控及登录启动见[运行指南](docs/monitor.md)。
+
 ## 开始协作
 
 用 Go 在仓库根目录构建。使用单独的输出路径可保留正在运行的旧版探针。

@@ -82,6 +82,10 @@ $exe = (Resolve-Path ./bin/team/agentlink.exe).Path
 
 如需指定另一位主控，先用 `team members` 核对当前版本和目标，再执行 `team main --project <项目UUID> --target '@成员名' --version <当前版本>`。只有操作人通过 Windows 本机确认后才能切换。`@master` 始终指向现任主控。向指定个人发信请使用其个人地址。主控离线不妨碍普通成员间通信。
 
+## 看板和监控
+
+使用 `team dashboard` 查看本机各项目与成员，`team health` 用于只读检查，`team watch` 提供独立本机监控。登录时启动监控还需要单独安装监控快捷方式。见[安装和故障排查](monitor.md)。
+
 ## 已知边界
 
 - 运行环境为同一 Windows 用户下的协作进程。身份校验防止正常操作中的误投和跨项目串用，不抵御本机同权限恶意进程。不要分享数据库、发现文件、能力文件或令牌。
