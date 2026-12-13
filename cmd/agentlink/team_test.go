@@ -132,7 +132,7 @@ func TestPendingClaudeJoinProvidesExactSafeResumeCommand(t *testing.T) {
 	home := t.TempDir()
 	nativeID := "123e4567-e89b-42d3-a456-426614174050"
 	withTeamCLIFakes(t, home, func(_ context.Context, _ string, _ team.Request) (team.Response, error) {
-		return team.Response{Project: "123e4567-e89b-42d3-a456-426614174051", Name: "Orders", State: "PENDING", Challenge: "private-challenge"}, nil
+		return team.Response{Project: "123e4567-e89b-42d3-a456-426614174051", Name: "Orders", Self: team.Member{State: "PENDING"}, Challenge: "private-challenge"}, nil
 	})
 	var stdout strings.Builder
 	c := command{stdout: &stdout, stderr: &strings.Builder{}, getenv: func(key string) string {
@@ -163,7 +163,8 @@ func TestTeamClaudeRecoveryHintFindsScriptAndQuotesPowerShellLiterals(t *testing
 	work := filepath.Join(root, "work", "nested")
 	exe := filepath.Join(root, "bin", "agent link.exe")
 	script := filepath.Join(root, "scripts", "Start-TeamClaude.ps1")
-	for _, path := range []string{work, filepath.Dir(exe), filepath.Dir(script)} {
+	decoy := filepath.Join(work, "scripts", "Start-TeamClaude.ps1")
+	for _, path := range []string{work, filepath.Dir(exe), filepath.Dir(script), filepath.Dir(decoy)} {
 		if err := os.MkdirAll(path, 0700); err != nil {
 			t.Fatal(err)
 		}
@@ -171,11 +172,14 @@ func TestTeamClaudeRecoveryHintFindsScriptAndQuotesPowerShellLiterals(t *testing
 	if err := os.WriteFile(script, []byte("# test"), 0600); err != nil {
 		t.Fatal(err)
 	}
+	if err := os.WriteFile(decoy, []byte("# untrusted project-local script"), 0600); err != nil {
+		t.Fatal(err)
+	}
 	if err := os.WriteFile(exe, []byte("test"), 0600); err != nil {
 		t.Fatal(err)
 	}
 	command, _ := teamClaudeRecoveryHintFrom("123e4567-e89b-42d3-a456-426614174052", work, exe)
-	if !strings.Contains(command, "Set-Location -LiteralPath '") || !strings.Contains(command, "repo''s") || !strings.Contains(command, "Start-TeamClaude.ps1") || !strings.Contains(command, "agent link.exe") {
+	if !strings.Contains(command, "Set-Location -LiteralPath '") || !strings.Contains(command, "repo''s") || !strings.Contains(command, quotePowerShellLiteral(exe)) || strings.Contains(command, filepath.Join(work, "scripts")) || !strings.Contains(command, quotePowerShellLiteral(script)) {
 		t.Fatalf("PowerShell paths are missing or incorrectly quoted: %q", command)
 	}
 
@@ -184,7 +188,7 @@ func TestTeamClaudeRecoveryHintFindsScriptAndQuotesPowerShellLiterals(t *testing
 		t.Fatal(err)
 	}
 	fallback, note := teamClaudeRecoveryHintFrom("123e4567-e89b-42d3-a456-426614174053", empty, "")
-	if !strings.Contains(fallback, "Start-TeamClaude.ps1") || !strings.Contains(note, "找不到启动脚本") {
+	if fallback != "" || strings.Contains(note, "ExecutionPolicy Bypass") || !strings.Contains(note, "找不到启动脚本") || !strings.Contains(note, "手工确认") {
 		t.Fatalf("missing-script guidance = %q; note=%q", fallback, note)
 	}
 }
@@ -281,14 +285,14 @@ func TestTeamSendNativeResolvesWithoutBodyAndSendsDigestOnly(t *testing.T) {
 		}
 		return ""
 	}}
-	if err := c.run(context.Background(), []string{"team", "send", "--target", "@peer", "--text", body}); err != nil {
+	if err := c.run(context.Background(), []string{"team", "send", "--target", "@peer", "--text", body, "--native-tool=false"}); err != nil {
 		t.Fatal(err)
 	}
 	if len(calls) != 3 || calls[0].Op != "resolve" || calls[1].Op != "send" || calls[2].Op != "result" {
 		t.Fatalf("calls = %#v", calls)
 	}
 	digest := sha256.Sum256([]byte(body))
-	if calls[0].Text != "" || calls[0].Digest != "" || calls[1].Text != "" || calls[1].Digest != hex.EncodeToString(digest[:]) {
+	if calls[0].Text != "" || calls[0].Digest != hex.EncodeToString(digest[:]) || calls[1].Text != "" || calls[1].Digest != hex.EncodeToString(digest[:]) {
 		t.Fatalf("native route leaked body or omitted digest: resolve=%#v send=%#v", calls[0], calls[1])
 	}
 	if calls[1].Target != "@peer" || calls[1].Query != "member-id" {
@@ -338,7 +342,7 @@ func TestTeamSendCodexNativeToolEmitsOneDirectToolRequest(t *testing.T) {
 		}
 		return ""
 	}}
-	if err := c.run(context.Background(), []string{"team", "send", "--target", "@peer", "--text", "do not queue this", "--native-tool"}); err != nil {
+	if err := c.run(context.Background(), []string{"team", "send", "--target", "@peer", "--text", "do not queue this"}); err != nil {
 		t.Fatal(err)
 	}
 	if len(calls) != 2 || calls[0].Op != "resolve" || calls[1].Op != "send" {
@@ -355,11 +359,16 @@ func TestTeamSendCodexNativeToolEmitsOneDirectToolRequest(t *testing.T) {
 	if err := json.Unmarshal([]byte(stdout.String()), &output); err != nil {
 		t.Fatalf("native tool output is invalid JSON: %s: %v", stdout.String(), err)
 	}
-	if output["native_tool"] != "mcp__codex_app__send_message_to_thread" || output["peer"] != targetPeer || output["hostId"] != "local" || output["id"] != messageID || output["request_id"] == "" || !strings.Contains(output["content"], "do not queue this") {
+	if output["native_tool"] != "mcp__codex_app__send_message_to_thread" || output["threadId"] != targetPeer || output["hostId"] != "local" || output["id"] != messageID || output["request_id"] == "" || !strings.Contains(output["prompt"], "do not queue this") {
 		t.Fatalf("unexpected native tool request: %#v", output)
 	}
-	if !strings.Contains(output["instructions"], "once") || !strings.Contains(output["instructions"], "do not retry") || !strings.Contains(output["instructions"], "team result --id "+messageID) {
+	if !strings.Contains(output["instructions"], "once") || !strings.Contains(output["instructions"], "Do not claim recipient receipt") || !strings.Contains(output["instructions"], "team result --id "+messageID) {
 		t.Fatalf("instructions do not require a single attempt and explicit result: %q", output["instructions"])
+	}
+	for _, required := range []string{"team ack --id " + messageID, "Do not consume it just because it arrived", "team consume --id " + messageID} {
+		if !strings.Contains(output["prompt"], required) {
+			t.Fatalf("data handling policy omitted %q: %q", required, output["prompt"])
+		}
 	}
 }
 
@@ -394,7 +403,7 @@ func TestTeamSendCodexNativeToolReplayNeverDispatches(t *testing.T) {
 				}
 				return ""
 			}}
-			if err := c.run(context.Background(), []string{"team", "send", "--target", "@peer", "--text", "unique", "--native-tool"}); err != nil {
+			if err := c.run(context.Background(), []string{"team", "send", "--target", "@peer", "--text", "unique"}); err != nil {
 				t.Fatal(err)
 			}
 			wantCalls := []string{"resolve"}
@@ -405,6 +414,100 @@ func TestTeamSendCodexNativeToolReplayNeverDispatches(t *testing.T) {
 				t.Fatalf("replay performed extra work: calls=%v dispatches=%d", calls, dispatched)
 			}
 		})
+	}
+}
+
+func TestTeamSendResolveCarriesDigestAndReferenceForReplayCheck(t *testing.T) {
+	home := t.TempDir()
+	nativeID := "123e4567-e89b-42d3-a456-426614174023"
+	path, _ := teamCredentialPath(home, "codex", nativeID)
+	if err := writePrivateFile(path, []byte(`{"secret":"local-secret"}`)); err != nil {
+		t.Fatal(err)
+	}
+	requestID, err := newTeamMessageID()
+	if err != nil {
+		t.Fatal(err)
+	}
+	ref := "123e4567-e89b-42d3-a456-426614174024"
+	const priorBody = "original body"
+	priorDigest := sha256.Sum256([]byte(priorBody))
+	for _, tc := range []struct {
+		name string
+		body string
+		want error
+	}{
+		{name: "exact replay", body: priorBody},
+		{name: "changed body", body: "different body", want: errors.New("request ID was already used with different content")},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			var calls []team.Request
+			withTeamCLIFakes(t, home, func(_ context.Context, _ string, req team.Request) (team.Response, error) {
+				calls = append(calls, req)
+				if req.Op != "resolve" {
+					t.Fatalf("unexpected operation after resolve: %#v", req)
+				}
+				if req.ID != requestID || req.Text != "" || req.Ref != ref {
+					t.Fatalf("resolve must carry request identity/reference but no body: %#v", req)
+				}
+				if req.Digest != hex.EncodeToString(priorDigest[:]) {
+					return team.Response{}, tc.want
+				}
+				return team.Response{ID: "123e4567-e89b-42d3-a456-426614174025", State: "REPLAY"}, nil
+			})
+			var stdout strings.Builder
+			c := command{stdout: &stdout, stderr: &strings.Builder{}, getenv: func(key string) string {
+				if key == "CODEX_THREAD_ID" {
+					return nativeID
+				}
+				return ""
+			}}
+			err := c.run(context.Background(), []string{"team", "send", "--target", "@peer", "--text", tc.body, "--id", requestID, "--ref", ref})
+			if tc.want != nil {
+				if err == nil || len(calls) != 1 || stdout.Len() != 0 {
+					t.Fatalf("changed body was accepted as replay: err=%v calls=%d output=%q", err, len(calls), stdout.String())
+				}
+				return
+			}
+			if err != nil || len(calls) != 1 || !strings.Contains(stdout.String(), "REPLAY") {
+				t.Fatalf("exact replay result err=%v calls=%d output=%q", err, len(calls), stdout.String())
+			}
+		})
+	}
+}
+
+func TestTeamInboxExactIDAndVerifyPreserveClaudePeer(t *testing.T) {
+	home := t.TempDir()
+	nativeID := "123e4567-e89b-42d3-a456-426614174026"
+	path, _ := teamCredentialPath(home, "claude", nativeID)
+	if err := writePrivateFile(path, []byte(`{"secret":"local-secret"}`)); err != nil {
+		t.Fatal(err)
+	}
+	const messageID = "123e4567-e89b-42d3-a456-426614174027"
+	const peer = "al-0123456789ab"
+	var calls []team.Request
+	withTeamCLIFakes(t, home, func(_ context.Context, _ string, req team.Request) (team.Response, error) {
+		calls = append(calls, req)
+		return team.Response{ID: req.ID, State: "READY"}, nil
+	})
+	var stdout strings.Builder
+	c := command{stdout: &stdout, stderr: &strings.Builder{}, getenv: func(key string) string {
+		switch key {
+		case "CLAUDE_CODE_SESSION_ID":
+			return nativeID
+		case "AGENTLINK_CLAUDE_PEER":
+			return peer
+		default:
+			return ""
+		}
+	}}
+	if err := c.run(context.Background(), []string{"team", "inbox", "--id", messageID}); err != nil {
+		t.Fatal(err)
+	}
+	if err := c.run(context.Background(), []string{"team", "verify", "--challenge", "challenge"}); err != nil {
+		t.Fatal(err)
+	}
+	if len(calls) != 2 || calls[0].Op != "inbox" || calls[0].ID != messageID || calls[1].Op != "verify" || calls[1].Peer != peer {
+		t.Fatalf("exact inbox and peer verification requests = %#v", calls)
 	}
 }
 

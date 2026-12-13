@@ -72,6 +72,12 @@ func Open(path string) (*Store, error) {
 	if err = initMail(db); err != nil {
 		return closeOnError(err)
 	}
+	if err = migrateLegacyMasterAliases(db); err != nil {
+		return closeOnError(err)
+	}
+	if err = migrateLegacyMasterAliases(db); err != nil {
+		return closeOnError(err)
+	}
 	return &Store{db: db}, nil
 }
 
@@ -161,6 +167,9 @@ func (s *Store) create(r Request) (Response, error) {
 		}
 		if name != r.Project || !secretMatches(digest, r.Secret) {
 			return Response{}, errors.New("native identity is already registered")
+		}
+		if err := updateReconnectPeer(tx, existing, r); err != nil {
+			return Response{}, err
 		}
 		if err := tx.Commit(); err != nil {
 			return Response{}, err
@@ -266,8 +275,8 @@ func (s *Store) SetMain(project, target string, expected int64) (Response, error
 	if !strings.HasPrefix(target, "@") || strings.EqualFold(strings.TrimSpace(target), "@master") {
 		return Response{}, errors.New("target not found or not READY")
 	}
-	alias := normalizeAlias(strings.TrimSpace(target[1:]))
-	if alias == "" || alias == "master" || len([]rune(alias)) > maxAliasRunes {
+	alias := target[1:]
+	if !safeAlias.MatchString(alias) || alias == "master" || len([]rune(alias)) > maxAliasRunes {
 		return Response{}, errors.New("target not found or not READY")
 	}
 	tx, err := s.db.Begin()
@@ -315,6 +324,7 @@ const (
 
 var safeClaudePeer = regexp.MustCompile(`^[A-Za-z0-9][A-Za-z0-9_-]{0,63}$`)
 var hexNative = regexp.MustCompile(`^[a-f0-9]+$`)
+var safeAlias = regexp.MustCompile(`^[a-z0-9]+(?:-[a-z0-9]+)*$`)
 
 func normalizeRegistration(r Request, creating bool) (Request, error) {
 	r.Platform = strings.ToLower(strings.TrimSpace(r.Platform))
@@ -443,28 +453,81 @@ func ensurePeerAvailable(tx *sql.Tx, platform, peer string) error {
 }
 
 func updateReconnectPeer(tx *sql.Tx, existing Member, r Request) error {
+	peer, changed, err := reconnectPeer(tx, existing, r)
+	if err != nil || !changed {
+		return err
+	}
+	if err := ensurePeerAvailable(tx, existing.Platform, peer); err != nil {
+		return err
+	}
+	if _, err := tx.Exec(`UPDATE members SET peer=? WHERE id=?`, peer, existing.ID); err != nil {
+		return err
+	}
+	_, err = tx.Exec(`UPDATE projects SET version=version+1 WHERE id=?`, existing.Project)
+	return err
+}
+
+func reconnectPeer(tx *sql.Tx, existing Member, r Request) (string, bool, error) {
 	if existing.Platform != "claude" || r.Peer == "" || r.Peer == existing.Peer {
-		return nil
+		return "", false, nil
 	}
 	if existing.Peer != "" {
-		return errors.New("member peer cannot be changed")
+		return "", false, errors.New("member peer cannot be changed")
+	}
+	if _, err := peerFor(Request{Platform: existing.Platform, Native: r.Native, Peer: r.Peer}); err != nil {
+		return "", false, err
 	}
 	var native string
 	if err := tx.QueryRow(`SELECT native FROM members WHERE id=?`, existing.ID).Scan(&native); err != nil {
-		return err
+		return "", false, err
 	}
 	want := claudePeerForNative(native)
 	if want == "" || r.Peer != want {
-		return errors.New("peer does not match native identity")
+		return "", false, errors.New("peer does not match native identity")
 	}
-	if err := ensurePeerAvailable(tx, existing.Platform, r.Peer); err != nil {
+	return r.Peer, true, nil
+}
+
+func migrateLegacyMasterAliases(db *sql.DB) error {
+	tx, err := db.Begin()
+	if err != nil {
 		return err
 	}
-	if _, err := tx.Exec(`UPDATE members SET peer=? WHERE id=?`, r.Peer, existing.ID); err != nil {
+	defer tx.Rollback()
+	rows, err := tx.Query(`SELECT id,project FROM members WHERE alias='master' ORDER BY project,id`)
+	if err != nil {
 		return err
 	}
-	_, err := tx.Exec(`UPDATE projects SET version=version+1 WHERE id=?`, existing.Project)
-	return err
+	type legacyAlias struct{ member, project string }
+	var legacy []legacyAlias
+	for rows.Next() {
+		var item legacyAlias
+		if err := rows.Scan(&item.member, &item.project); err != nil {
+			rows.Close()
+			return err
+		}
+		legacy = append(legacy, item)
+	}
+	if err := rows.Err(); err != nil {
+		rows.Close()
+		return err
+	}
+	if err := rows.Close(); err != nil {
+		return err
+	}
+	for _, item := range legacy {
+		alias, err := allocateAlias(tx, item.project, "creator", true)
+		if err != nil {
+			return err
+		}
+		if _, err := tx.Exec(`UPDATE members SET alias=? WHERE id=?`, alias, item.member); err != nil {
+			return err
+		}
+		if _, err := tx.Exec(`UPDATE projects SET version=version+1 WHERE id=?`, item.project); err != nil {
+			return err
+		}
+	}
+	return tx.Commit()
 }
 
 func claudePeerForNative(native string) string {
@@ -488,6 +551,19 @@ func (s *Store) verify(r Request, me Member) (Response, error) {
 	var issued int64
 	if err := tx.QueryRow(`SELECT challenge,issued_at FROM join_challenges WHERE member_id=?`, me.ID).Scan(&challenge, &issued); err != nil || r.Challenge == "" || challenge != r.Challenge || issued < time.Now().Unix()-300 {
 		return Response{}, errors.New("invalid or expired challenge")
+	}
+	r.Peer = strings.TrimSpace(r.Peer)
+	peer, peerChanged, err := reconnectPeer(tx, me, r)
+	if err != nil {
+		return Response{}, err
+	}
+	if peerChanged {
+		if err := ensurePeerAvailable(tx, me.Platform, peer); err != nil {
+			return Response{}, err
+		}
+		if _, err := tx.Exec(`UPDATE members SET peer=? WHERE id=?`, peer, me.ID); err != nil {
+			return Response{}, err
+		}
 	}
 	if _, err := tx.Exec(`UPDATE members SET state='READY' WHERE id=? AND state='PENDING'`, me.ID); err != nil {
 		return Response{}, err
@@ -619,19 +695,6 @@ func (s *Store) pendingResponse(m Member, name string) (Response, error) {
 	return Response{Project: m.Project, Name: name, Self: publicMember(m), Challenge: challenge, Version: version}, nil
 }
 
-func (s *Store) memberByNative(platform, native string) (Member, error) {
-	var m Member
-	err := s.db.QueryRow(`SELECT id,project,platform,alias,role,peer,state FROM members WHERE platform=? AND native=?`, platform, native).Scan(&m.ID, &m.Project, &m.Platform, &m.Alias, &m.Role, &m.Peer, &m.State)
-	if err == nil {
-		main, err := mainID(s.db, m.Project)
-		if err != nil {
-			return Member{}, err
-		}
-		m.Main = main == m.ID
-	}
-	return m, err
-}
-
 func (s *Store) target(project, alias string) (Member, error) {
 	var m Member
 	var err error
@@ -657,11 +720,13 @@ func (s *Store) target(project, alias string) (Member, error) {
 
 func allocateAlias(tx *sql.Tx, project, requested string, creating bool) (string, error) {
 	base := normalizeAlias(requested)
-	if base == "master" && !creating || !creating && requested == "" {
+	if base == "master" && creating {
+		base = "creator"
+	} else if base == "master" || !creating && requested == "" {
 		base = "member"
 	}
 	if creating && strings.TrimSpace(requested) == "" {
-		base = "master"
+		base = "creator"
 	}
 	for n := 1; ; n++ {
 		candidate := base

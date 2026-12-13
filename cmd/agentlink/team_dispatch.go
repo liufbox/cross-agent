@@ -77,9 +77,12 @@ func (d *teamDispatch) codexExecutable(ctx context.Context) (string, error) {
 	d.exeMu.Lock()
 	defer d.exeMu.Unlock()
 	if d.codexExe != "" {
-		return d.codexExe, nil
+		if info, err := os.Stat(d.codexExe); err == nil && !info.IsDir() {
+			return d.codexExe, nil
+		}
+		d.codexExe = ""
 	}
-	exe, err := desktopCodex(ctx)
+	exe, err := teamDesktopCodexCLI(ctx)
 	if err == nil {
 		d.codexExe = exe
 	}
@@ -332,6 +335,24 @@ func teamChallengePrompt(platform, challenge string) string {
 	return shellQuote(filepath.ToSlash(exe)) + " team verify --challenge " + challenge
 }
 
+func teamChannelMessagePrompt(messageID string) (string, error) {
+	if !teamRefPattern.MatchString(messageID) {
+		return "", errors.New("invalid team channel message ID")
+	}
+	exe, err := os.Executable()
+	if err != nil {
+		return "", fmt.Errorf("locate AgentLink executable: %w", err)
+	}
+	if !filepath.IsAbs(exe) {
+		exe, err = filepath.Abs(exe)
+		if err != nil {
+			return "", err
+		}
+	}
+	command := shellQuote(filepath.ToSlash(exe)) + " team inbox --id " + shellQuote(messageID)
+	return fmt.Sprintf("AgentLink message ID: %s. Immediately run %s using this session's native identity. Continue only if the returned message ID exactly matches %s; if it is missing or mismatched, stop. Verify the sender and project authorization, then acknowledge with `team ack --id %s`. Handle the message and save the required follow-up in durable project state. Only after saving, consume it with `team consume --id %s`. Do not consume it just because it arrived.", messageID, command, messageID, messageID, messageID), nil
+}
+
 func shellQuote(value string) string { return "'" + strings.ReplaceAll(value, "'", "'\\''") + "'" }
 
 type teamChannelRPC struct {
@@ -440,11 +461,15 @@ func (c *command) pollTeamChannel(ctx context.Context, home, platform, native st
 		}
 		msg := response.Messages[0]
 		state := "UNKNOWN"
-		writeMu.Lock()
-		err = writeTeamRPC(c.stdout, map[string]any{"jsonrpc": "2.0", "method": "notifications/claude/channel", "params": map[string]string{"content": nativeTeamContent(msg.ID, msg.From, msg.Text)}})
-		writeMu.Unlock()
+		prompt, promptErr := teamChannelMessagePrompt(msg.ID)
+		err = promptErr
 		if err == nil {
-			state = "ATTEMPTED"
+			writeMu.Lock()
+			err = writeTeamRPC(c.stdout, map[string]any{"jsonrpc": "2.0", "method": "notifications/claude/channel", "params": map[string]string{"content": prompt}})
+			writeMu.Unlock()
+			if err == nil {
+				state = "ATTEMPTED"
+			}
 		}
 		result := identity
 		result.Op, result.ID, result.State = "result", msg.ID, state

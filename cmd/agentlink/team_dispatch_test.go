@@ -49,6 +49,54 @@ func TestTeamDispatchChallengePromptUsesShellSpecificAbsoluteExecutable(t *testi
 	}
 }
 
+func TestTeamChannelMessagePromptCarriesOnlyMessageIDAndSafeLookupSteps(t *testing.T) {
+	const messageID = "123e4567-e89b-42d3-a456-426614174060"
+	got, err := teamChannelMessagePrompt(messageID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	exe, err := os.Executable()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !filepath.IsAbs(exe) || !strings.Contains(got, shellQuote(filepath.ToSlash(exe))+" team inbox --id "+shellQuote(messageID)) {
+		t.Fatalf("channel prompt does not use the absolute CLI path and exact message ID: %q", got)
+	}
+	for _, phrase := range []string{"this session's native identity", "returned message ID exactly matches", "if it is missing or mismatched, stop", "team ack --id " + messageID, "save the required follow-up", "team consume --id " + messageID, "Do not consume it just because it arrived"} {
+		if !strings.Contains(got, phrase) {
+			t.Fatalf("channel prompt omitted %q: %q", phrase, got)
+		}
+	}
+	for _, private := range []string{"private body", "@private-sender", "PRIVATE_TOKEN"} {
+		if strings.Contains(got, private) {
+			t.Fatalf("channel prompt exposed message data: %q", got)
+		}
+	}
+	if _, err := teamChannelMessagePrompt("not-a-uuid"); err == nil {
+		t.Fatal("invalid message ID was accepted")
+	}
+}
+
+func TestTeamDispatchRediscoversMissingCodexExecutable(t *testing.T) {
+	dir := t.TempDir()
+	newExe := filepath.Join(dir, "codex.exe")
+	if err := os.WriteFile(newExe, []byte("test"), 0600); err != nil {
+		t.Fatal(err)
+	}
+	oldDesktop := teamDesktopCodexCLI
+	calls := 0
+	teamDesktopCodexCLI = func(context.Context) (string, error) {
+		calls++
+		return newExe, nil
+	}
+	t.Cleanup(func() { teamDesktopCodexCLI = oldDesktop })
+	d := &teamDispatch{codexExe: filepath.Join(dir, "removed-package", "codex.exe")}
+	got, err := d.codexExecutable(context.Background())
+	if err != nil || got != newExe || calls != 1 || d.codexExe != newExe {
+		t.Fatalf("stale Codex path not refreshed: got=%q cached=%q calls=%d err=%v", got, d.codexExe, calls, err)
+	}
+}
+
 func TestTeamDispatchWaitIsClaudeOnly(t *testing.T) {
 	s, err := team.Open(filepath.Join(t.TempDir(), "team.db"))
 	if err != nil {

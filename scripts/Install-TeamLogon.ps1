@@ -16,7 +16,7 @@ if ($env:AGENTLINK_HOME) {
 }
 
 $repoRoot = Split-Path -Parent $PSScriptRoot
-if ($Exe -eq '') { $Exe = Join-Path $repoRoot 'bin\agentlink.exe' }
+if ($Exe -eq '') { $Exe = Join-Path $repoRoot 'bin\team\agentlink.exe' }
 $agentLinkExe = [System.IO.Path]::GetFullPath($Exe)
 if (-not $Disable -and -not (Test-Path -LiteralPath $agentLinkExe -PathType Leaf)) { throw "AgentLink executable not found: $agentLinkExe" }
 $startup = [Environment]::GetFolderPath([Environment+SpecialFolder]::Startup)

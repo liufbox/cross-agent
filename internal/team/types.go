@@ -44,6 +44,7 @@ type Response struct {
 	Challenge string           `json:"challenge,omitempty"`
 	Cursor    string           `json:"cursor,omitempty"`
 	Version   int64            `json:"version,omitempty"`
+	Warning   string           `json:"warning,omitempty"`
 	Self      Member           `json:"self,omitempty"`
 	Members   []Member         `json:"members,omitempty"`
 	Messages  []Message        `json:"messages,omitempty"`

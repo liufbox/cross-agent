@@ -68,6 +68,42 @@ func TestMailNativeOnlyAndReplay(t *testing.T) {
 	}
 }
 
+func TestMailResolveRetryKeepsOriginalRouteAcrossMasterChange(t *testing.T) {
+	s, alice, _ := mailTestStore(t)
+	digest := sha256.Sum256([]byte("direct body"))
+	r := Request{
+		Op: "resolve", Project: "p", Target: "@master", ID: fmt.Sprintf("%d-resolve-retry", time.Now().Unix()),
+		Digest: hex.EncodeToString(digest[:]), Query: "m",
+	}
+	resolved, err := s.mail(r, alice)
+	if err != nil || resolved.Route != "native" || resolved.Target != "m" || resolved.Peer != "peer-m" {
+		t.Fatalf("initial resolve failed: response=%+v err=%v", resolved, err)
+	}
+	send := r
+	send.Op, send.Route = "send", resolved.Route
+	sent, err := s.mail(send, alice)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := s.db.Exec(`UPDATE projects SET main_id='c' WHERE id='p'`); err != nil {
+		t.Fatal(err)
+	}
+	replay, err := s.mail(r, alice)
+	if err != nil || replay.State != "REPLAY" || replay.ID != sent.ID || replay.Target != "m" || replay.Route != "native" || replay.Peer != "" {
+		t.Fatalf("resolve replay changed route or exposed peer: response=%+v err=%v", replay, err)
+	}
+	changed := r
+	changed.Digest = strings.Repeat("0", 64)
+	if _, err := s.mail(changed, alice); err == nil {
+		t.Fatal("resolve replay accepted a different digest")
+	}
+	changed = r
+	changed.Target = "@carol"
+	if _, err := s.mail(changed, alice); err == nil {
+		t.Fatal("resolve replay accepted a changed target address")
+	}
+}
+
 func TestMailCenterConsumeAndPaging(t *testing.T) {
 	s, alice, carol := mailTestStore(t)
 	for i := 0; i < 53; i++ {
@@ -213,6 +249,10 @@ func TestMailResultTransitionsAndCloseUnknown(t *testing.T) {
 	if err != nil || len(closedInbox.Messages) != 0 {
 		t.Fatalf("CLOSED_UNKNOWN remained in recipient inbox: response=%+v err=%v", closedInbox, err)
 	}
+	closedByID, err := s.mail(Request{Op: "inbox", ID: sent.ID}, carol)
+	if err != nil || len(closedByID.Messages) != 0 {
+		t.Fatalf("CLOSED_UNKNOWN remained in ID-addressed inbox: response=%+v err=%v", closedByID, err)
+	}
 	late, err := s.mail(Request{Op: "ack", ID: sent.ID}, carol)
 	if err != nil || late.State != "CLOSED_UNKNOWN" {
 		t.Fatalf("late ACK did not preserve closed state: response=%+v err=%v", late, err)
@@ -250,6 +290,63 @@ func TestMailResultTransitionsAndCloseUnknown(t *testing.T) {
 	}
 	if err := s.db.QueryRow(`SELECT COUNT(*) FROM mail_late_acks WHERE message_id=?`, sent.ID).Scan(&ackRows); err != nil || ackRows != 0 {
 		t.Fatalf("Cleanup did not expire late ACK evidence: count=%d err=%v", ackRows, err)
+	}
+}
+
+func TestMailInboxByIDOnlyReturnsActualRecipient(t *testing.T) {
+	s, alice, carol := mailTestStore(t)
+	r := mailRequest("send", fmt.Sprintf("%d-specific-inbox", time.Now().Unix()))
+	r.Target, r.Route, r.Text = "@carol", "center", "private body"
+	sent, err := s.mail(r, alice)
+	if err != nil {
+		t.Fatal(err)
+	}
+	byRecipient, err := s.mail(Request{Op: "inbox", Project: "p", ID: sent.ID}, carol)
+	if err != nil || len(byRecipient.Messages) != 1 || byRecipient.Messages[0].Text != "private body" {
+		t.Fatalf("recipient could not fetch its message by ID: response=%+v err=%v", byRecipient, err)
+	}
+	bySender, err := s.mail(Request{Op: "inbox", Project: "p", ID: sent.ID}, alice)
+	if err != nil || len(bySender.Messages) != 0 {
+		t.Fatalf("sender fetched recipient-only message: response=%+v err=%v", bySender, err)
+	}
+	byWrongProject, err := s.mail(Request{Op: "inbox", Project: "other", ID: sent.ID}, carol)
+	if err == nil || len(byWrongProject.Messages) != 0 {
+		t.Fatalf("cross-project ID query was accepted: response=%+v err=%v", byWrongProject, err)
+	}
+}
+
+func TestMailStatusCountsUsePartialIndexes(t *testing.T) {
+	s, _, _ := mailTestStore(t)
+	queries := []struct {
+		name, query, index string
+	}{
+		{"pending", `SELECT COUNT(*) FROM mail_messages WHERE project='p' AND consumed_at=0 AND state<>'CLOSED_UNKNOWN'`, "mail_status_active"},
+		{"unknown", `SELECT COUNT(*) FROM mail_messages WHERE project='p' AND state='UNKNOWN' AND consumed_at=0 AND state<>'CLOSED_UNKNOWN'`, "mail_status_active"},
+		{"closed", `SELECT COUNT(*) FROM mail_messages WHERE project='p' AND state='CLOSED_UNKNOWN'`, "mail_status_closed"},
+	}
+	for _, tc := range queries {
+		rows, err := s.db.Query(`EXPLAIN QUERY PLAN ` + tc.query)
+		if err != nil {
+			t.Fatalf("%s query plan: %v", tc.name, err)
+		}
+		used := false
+		for rows.Next() {
+			var id, parent, notused int
+			var detail string
+			if err := rows.Scan(&id, &parent, &notused, &detail); err != nil {
+				rows.Close()
+				t.Fatalf("%s query plan scan: %v", tc.name, err)
+			}
+			used = used || strings.Contains(detail, tc.index)
+		}
+		if err := rows.Err(); err != nil {
+			rows.Close()
+			t.Fatalf("%s query plan rows: %v", tc.name, err)
+		}
+		rows.Close()
+		if !used {
+			t.Fatalf("%s count did not use %s", tc.name, tc.index)
+		}
 	}
 }
 

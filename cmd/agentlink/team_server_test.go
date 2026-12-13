@@ -294,6 +294,128 @@ func TestTeamServerErrorResponsesAreWhitelisted(t *testing.T) {
 	}
 }
 
+func TestTeamHTTPCallMapsKnownErrorsWithoutEchoingUnknownBodies(t *testing.T) {
+	for _, tc := range []struct {
+		code string
+		want string
+	}{
+		{"project_name_ambiguous", "project name is ambiguous"},
+		{"project_not_found", "project was not found"},
+		{"target_not_ready", "target is not READY"},
+		{"native_peer_unavailable", "no verified native peer"},
+		{"storage_space_unavailable", "storage space could not be checked"},
+		{"insufficient_storage", "message was not accepted"},
+	} {
+		server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+			w.WriteHeader(http.StatusBadRequest)
+			_, _ = fmt.Fprintf(w, `{"error":%q}`, tc.code)
+		}))
+		var response team.Response
+		err := teamHTTPCall(context.Background(), server.Client(), teamDiscovery{Address: server.URL, Secret: "install"}, team.Request{Op: "join"}, &response)
+		server.Close()
+		if err == nil || !strings.Contains(err.Error(), tc.want) {
+			t.Fatalf("error code %q mapped to %v, want message containing %q", tc.code, err, tc.want)
+		}
+	}
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		w.WriteHeader(http.StatusBadRequest)
+		_, _ = w.Write([]byte(`{"error":"secret=private challenge=one-time"}`))
+	}))
+	defer server.Close()
+	var response team.Response
+	err := teamHTTPCall(context.Background(), server.Client(), teamDiscovery{Address: server.URL, Secret: "install"}, team.Request{Op: "join"}, &response)
+	if err == nil || strings.Contains(err.Error(), "private") || strings.Contains(err.Error(), "one-time") {
+		t.Fatalf("unknown service error leaked response body: %v", err)
+	}
+}
+
+func TestTeamStorageGuardOnlyChecksWritesAndWarnsOrRejectsAtThresholds(t *testing.T) {
+	const gib = uint64(1 << 30)
+	path := filepath.Join(t.TempDir(), "team.db")
+	var probes, dispatches int
+	handle := teamStorageHandler(path, func(got string) (uint64, error) {
+		probes++
+		if got != path {
+			t.Fatalf("space probe path = %q, want %q", got, path)
+		}
+		return 4 * gib, nil
+	}, func(context.Context, team.Request) (team.Response, error) {
+		dispatches++
+		return team.Response{State: "OK"}, nil
+	})
+	create, err := handle(context.Background(), team.Request{Op: "create"})
+	if err != nil || create.Warning == "" || probes != 1 || dispatches != 1 {
+		t.Fatalf("low-space create response=%#v err=%v probes=%d dispatches=%d", create, err, probes, dispatches)
+	}
+	join, err := handle(context.Background(), team.Request{Op: "join"})
+	if err != nil || join.Warning == "" || probes != 2 || dispatches != 2 {
+		t.Fatalf("low-space join response=%#v err=%v probes=%d dispatches=%d", join, err, probes, dispatches)
+	}
+	if _, err := handle(context.Background(), team.Request{Op: "status"}); err != nil || probes != 2 || dispatches != 3 {
+		t.Fatalf("status should bypass storage probe: probes=%d dispatches=%d err=%v", probes, dispatches, err)
+	}
+	if _, err := handle(context.Background(), team.Request{Op: "ack"}); err != nil || probes != 2 || dispatches != 4 {
+		t.Fatalf("ack should bypass storage probe: probes=%d dispatches=%d err=%v", probes, dispatches, err)
+	}
+	encoded, err := json.Marshal(create)
+	if err != nil || !strings.Contains(string(encoded), `"warning"`) {
+		t.Fatalf("space warning missing from JSON response: %s err=%v", encoded, err)
+	}
+	handle = teamStorageHandler(path, func(string) (uint64, error) { return 8 * gib, nil }, func(context.Context, team.Request) (team.Response, error) {
+		return team.Response{State: "OK"}, nil
+	})
+	adequate, err := handle(context.Background(), team.Request{Op: "create"})
+	if err != nil || adequate.Warning != "" {
+		t.Fatalf("8 GiB should not warn: %#v %v", adequate, err)
+	}
+
+	probes, dispatches = 0, 0
+	handle = teamStorageHandler(path, func(string) (uint64, error) { probes++; return gib - 1, nil }, func(context.Context, team.Request) (team.Response, error) {
+		dispatches++
+		return team.Response{}, nil
+	})
+	if _, err := handle(context.Background(), team.Request{Op: "send"}); err == nil || dispatches != 0 || probes != 1 {
+		t.Fatalf("low-space send was not refused before dispatch: err=%v probes=%d dispatches=%d", err, probes, dispatches)
+	}
+	if err := errorIsFixed(t, func() error { _, err := handle(context.Background(), team.Request{Op: "send"}); return err }, errTeamLowStorage); err != nil {
+		t.Fatal(err)
+	}
+
+	probes = 0
+	handle = teamStorageHandler(path, func(string) (uint64, error) { probes++; return 0, errors.New("volume detail contains private path") }, func(context.Context, team.Request) (team.Response, error) {
+		dispatches++
+		return team.Response{}, nil
+	})
+	if err := errorIsFixed(t, func() error { _, err := handle(context.Background(), team.Request{Op: "send"}); return err }, errTeamStorageProbe); err != nil {
+		t.Fatal(err)
+	}
+	if dispatches != 0 || probes != 1 {
+		t.Fatalf("space probe failure was hidden or dispatched: probes=%d dispatches=%d", probes, dispatches)
+	}
+}
+
+func errorIsFixed(t *testing.T, call func() error, target error) error {
+	t.Helper()
+	err := call()
+	if err == nil || !errors.Is(err, target) || err.Error() != target.Error() {
+		return fmt.Errorf("got %v; want fixed %q error", err, target)
+	}
+	return nil
+}
+
+func TestWindowsDiskSpaceProbeOnTemporaryDirectory(t *testing.T) {
+	if runtime.GOOS != "windows" {
+		t.Skip("uses Windows GetDiskFreeSpaceEx")
+	}
+	free, err := diskAvailableBytes(t.TempDir())
+	if err != nil {
+		t.Fatalf("GetDiskFreeSpaceEx: %v", err)
+	}
+	if free == 0 {
+		t.Fatal("GetDiskFreeSpaceEx returned zero free bytes for temporary directory")
+	}
+}
+
 func serverRegistry(t *testing.T) (*team.Store, team.Member) {
 	t.Helper()
 	s, err := team.Open(filepath.Join(t.TempDir(), "registry.sqlite"))

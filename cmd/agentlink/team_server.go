@@ -26,6 +26,22 @@ const (
 	teamMainAdminName   = "main-admin.key"
 )
 
+const (
+	teamMinSendFreeBytes = uint64(1 << 30)
+	teamRecommendedFree  = uint64(8 << 30)
+)
+
+var (
+	errTeamStorageProbe = errors.New("storage space could not be checked")
+	errTeamLowStorage   = errors.New("message was not accepted because disk space is low")
+)
+
+type teamStorageProbeError struct{ cause error }
+
+func (e teamStorageProbeError) Error() string        { return errTeamStorageProbe.Error() }
+func (e teamStorageProbeError) Unwrap() error        { return e.cause }
+func (e teamStorageProbeError) Is(target error) bool { return target == errTeamStorageProbe }
+
 type teamDiscovery struct {
 	Address string `json:"address"`
 	Secret  string `json:"secret"`
@@ -184,16 +200,43 @@ func teamHTTPCall(ctx context.Context, client *http.Client, d teamDiscovery, val
 	if err != nil {
 		return err
 	}
-	if resp.StatusCode < 200 || resp.StatusCode >= 300 {
-		return fmt.Errorf("team service returned HTTP %d", resp.StatusCode)
-	}
 	if len(data) > maxResponseBytes {
 		return errors.New("team service response too large")
+	}
+	if resp.StatusCode < 200 || resp.StatusCode >= 300 {
+		return teamHTTPStatusError(resp.StatusCode, data)
 	}
 	if err := json.Unmarshal(data, result); err != nil {
 		return errors.New("team service returned invalid response")
 	}
 	return nil
+}
+
+func teamHTTPStatusError(status int, body []byte) error {
+	var envelope struct {
+		Error string `json:"error"`
+	}
+	if json.Unmarshal(body, &envelope) == nil {
+		switch envelope.Error {
+		case "project_not_found":
+			return errors.New("team project was not found; check its name or UUID")
+		case "project_name_ambiguous":
+			return errors.New("team project name is ambiguous; use its UUID")
+		case "target_not_ready":
+			return errors.New("team target is not READY")
+		case "native_peer_unavailable":
+			return errors.New("team target has no verified native peer")
+		case "stale_version":
+			return errors.New("team directory changed; refresh and retry")
+		case "storage_space_unavailable":
+			return errors.New("team storage space could not be checked")
+		case "insufficient_storage":
+			return errors.New("message was not accepted because disk space is low")
+		case "unauthorized":
+			return errors.New("team request was rejected")
+		}
+	}
+	return fmt.Errorf("team service returned HTTP %d", status)
 }
 
 func isConnectionFailure(err error) bool {
@@ -312,7 +355,8 @@ func serveTeam(ctx context.Context, home string) error {
 	dispatchCtx, cancel := context.WithCancel(ctx)
 	defer cancel()
 	go d.run(dispatchCtx)
-	handle := teamAdminHandler(s, mainAdminKey, d.handle)
+	adminHandle := teamAdminHandler(s, mainAdminKey, d.handle)
+	handle := teamStorageHandler(home, diskAvailableBytes, adminHandle)
 	server := &http.Server{Handler: teamHTTPHandler(secret, handle), ReadHeaderTimeout: 5 * time.Second, ReadTimeout: 30 * time.Second, WriteTimeout: 30 * time.Second, IdleTimeout: 60 * time.Second}
 	errCh := make(chan error, 1)
 	go func() { errCh <- server.Serve(listener) }()
@@ -369,6 +413,29 @@ func teamAdminHandler(s *team.Store, adminKey string, handle func(context.Contex
 			return s.SetMain(r.Project, r.Target, int64(r.Limit))
 		}
 		return handle(ctx, r)
+	}
+}
+
+func teamStorageHandler(path string, available func(string) (uint64, error), handle func(context.Context, team.Request) (team.Response, error)) func(context.Context, team.Request) (team.Response, error) {
+	return func(ctx context.Context, r team.Request) (team.Response, error) {
+		if r.Op != "create" && r.Op != "join" && r.Op != "send" {
+			return handle(ctx, r)
+		}
+		free, err := available(path)
+		if err != nil {
+			return team.Response{}, teamStorageProbeError{cause: err}
+		}
+		if r.Op == "send" && free < teamMinSendFreeBytes {
+			return team.Response{}, errTeamLowStorage
+		}
+		response, err := handle(ctx, r)
+		if err != nil {
+			return team.Response{}, err
+		}
+		if (r.Op == "create" || r.Op == "join") && free < teamRecommendedFree {
+			response.Warning = "Less than 8 GiB is free on the AgentLink storage volume; reserve at least 8 GiB for reliable operation."
+		}
+		return response, nil
 	}
 }
 
@@ -460,6 +527,12 @@ func teamHTTPHandler(installSecret string, handle func(context.Context, team.Req
 }
 
 func publicTeamErrorCode(err error) string {
+	if errors.Is(err, errTeamStorageProbe) {
+		return "storage_space_unavailable"
+	}
+	if errors.Is(err, errTeamLowStorage) {
+		return "insufficient_storage"
+	}
 	switch err.Error() {
 	case "project not found":
 		return "project_not_found"

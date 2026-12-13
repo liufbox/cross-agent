@@ -42,6 +42,8 @@ CREATE INDEX IF NOT EXISTS mail_recipient_page ON mail_messages(project,target_i
 CREATE INDEX IF NOT EXISTS mail_sender_page ON mail_messages(project,sender_id,seq);
 CREATE INDEX IF NOT EXISTS mail_expiry ON mail_messages(expires_at) WHERE expires_at > 0;
 CREATE INDEX IF NOT EXISTS mail_claim_expiry ON mail_messages(claim_until) WHERE claim_until > 0 AND state IN ('CLAIMED','ATTEMPTED');
+CREATE INDEX IF NOT EXISTS mail_status_active ON mail_messages(project,state,sender_id,target_id,seq) WHERE consumed_at=0 AND state<>'CLOSED_UNKNOWN';
+CREATE INDEX IF NOT EXISTS mail_status_closed ON mail_messages(project,sender_id,target_id,seq) WHERE state='CLOSED_UNKNOWN';
 CREATE TABLE IF NOT EXISTS mail_stats (
 	project TEXT PRIMARY KEY,
 	sent INTEGER NOT NULL DEFAULT 0,
@@ -89,23 +91,7 @@ func (s *Store) mail(r Request, me Member) (Response, error) {
 		return Response{}, errors.New("project mismatch")
 	}
 	if r.Op == "resolve" {
-		target, err := s.target(me.Project, r.Target)
-		if err != nil {
-			return Response{}, err
-		}
-		if !knownMailPlatform(target.Platform) {
-			return Response{}, errors.New("unrecognized target platform")
-		}
-		route, peer := "center", ""
-		if target.Platform == me.Platform {
-			route, peer = "native", target.Peer
-			if peer == "" {
-				return Response{}, errors.New("native target has no verified peer address")
-			}
-		}
-		self := me
-		self.Peer = ""
-		return Response{Project: me.Project, Target: target.ID, Route: route, Peer: peer, Self: self}, nil
+		return s.mailResolve(r, me)
 	}
 	now := time.Now().Unix()
 	tx, err := s.db.Begin()
@@ -181,6 +167,48 @@ func (s *Store) Cleanup() error {
 	return tx.Commit()
 }
 
+func (s *Store) mailResolve(r Request, me Member) (Response, error) {
+	self := me
+	self.Peer = ""
+	if r.Text != "" {
+		return Response{}, errors.New("resolve does not accept message text")
+	}
+	if r.ID != "" {
+		if len(r.ID) > 200 || len(r.Target) > 255 || len(r.Ref) > 2048 || !validDigest(r.Digest) {
+			return Response{}, errors.New("resolve retry requires request ID, target, SHA-256 digest, and bounded reference")
+		}
+		if err := validRequestID(r.ID, time.Now().Unix()); err != nil {
+			return Response{}, err
+		}
+		var messageID, targetID, targetAddress, route, digest, ref string
+		err := s.db.QueryRow(`SELECT id,target_id,target_address,route,digest,ref FROM mail_messages WHERE project=? AND sender_id=? AND request_id=?`, me.Project, me.ID, r.ID).Scan(&messageID, &targetID, &targetAddress, &route, &digest, &ref)
+		if err == nil {
+			if targetAddress != r.Target || (r.Query != "" && r.Query != targetID) || digest != r.Digest || ref != r.Ref {
+				return Response{}, errors.New("request ID was already used with different content")
+			}
+			return Response{Project: me.Project, ID: messageID, Target: targetID, Route: route, State: "REPLAY", Self: self}, nil
+		}
+		if !errors.Is(err, sql.ErrNoRows) {
+			return Response{}, err
+		}
+	}
+	target, err := s.target(me.Project, r.Target)
+	if err != nil {
+		return Response{}, err
+	}
+	if !knownMailPlatform(target.Platform) {
+		return Response{}, errors.New("unrecognized target platform")
+	}
+	route, peer := "center", ""
+	if strings.EqualFold(target.Platform, me.Platform) {
+		route, peer = "native", target.Peer
+		if peer == "" {
+			return Response{}, errors.New("native target has no verified peer address")
+		}
+	}
+	return Response{Project: me.Project, Target: target.ID, Route: route, Peer: peer, Self: self}, nil
+}
+
 func knownMailPlatform(platform string) bool {
 	switch strings.ToLower(platform) {
 	case "codex", "claude", "antigravity":
@@ -242,7 +270,7 @@ func mailSend(tx *sql.Tx, r Request, me Member, now int64) (Response, error) {
 		return Response{}, errors.New("resolved target changed; resolve the address again")
 	}
 	route := "center"
-	if target.Platform == me.Platform {
+	if strings.EqualFold(target.Platform, me.Platform) {
 		route = "native"
 	}
 	if r.Route != route {
@@ -381,7 +409,12 @@ func mailNext(tx *sql.Tx, me Member, now int64) (Response, error) {
 
 func mailInbox(tx *sql.Tx, r Request, me Member) (Response, error) {
 	limit := r.Limit
-	if limit <= 0 || limit > 16 {
+	if r.ID != "" {
+		if len(r.ID) > 200 {
+			return Response{}, errors.New("message ID is too long")
+		}
+		limit = 1
+	} else if limit <= 0 || limit > 16 {
 		limit = 16
 	}
 	cursor := int64(0)
@@ -392,7 +425,18 @@ func mailInbox(tx *sql.Tx, r Request, me Member) (Response, error) {
 		}
 		cursor = v
 	}
-	rows, err := tx.Query(`SELECT x.id,x.seq,a.alias,b.alias,x.route,COALESCE(x.text,''),x.state,x.ref FROM mail_messages x JOIN members a ON a.id=x.sender_id AND a.project=x.project JOIN members b ON b.id=x.target_id AND b.project=x.project WHERE x.project=? AND x.target_id=? AND x.consumed_at=0 AND x.state<>'CLOSED_UNKNOWN' AND x.seq>? ORDER BY x.seq LIMIT ?`, me.Project, me.ID, cursor, limit)
+	query := `SELECT x.id,x.seq,a.alias,b.alias,x.route,COALESCE(x.text,''),x.state,x.ref FROM mail_messages x JOIN members a ON a.id=x.sender_id AND a.project=x.project JOIN members b ON b.id=x.target_id AND b.project=x.project WHERE x.project=? AND x.target_id=? AND x.consumed_at=0 AND x.state<>'CLOSED_UNKNOWN'`
+	args := []any{me.Project, me.ID}
+	if r.ID != "" {
+		query += ` AND x.id=?`
+		args = append(args, r.ID)
+	} else {
+		query += ` AND x.seq>? ORDER BY x.seq`
+		args = append(args, cursor)
+	}
+	query += ` LIMIT ?`
+	args = append(args, limit)
+	rows, err := tx.Query(query, args...)
 	if err != nil {
 		return Response{}, err
 	}
@@ -573,7 +617,7 @@ func mailStatus(tx *sql.Tx, r Request, me Member) (Response, error) {
 	out := Response{Project: me.Project, Counts: map[string]int64{"sent": sent, "consumed": consumed, "center": center, "native": native}}
 	for _, pair := range []struct{ key, where string }{
 		{"pending", `consumed_at=0 AND state<>'CLOSED_UNKNOWN'`},
-		{"unknown", `state='UNKNOWN' AND consumed_at=0`},
+		{"unknown", `state='UNKNOWN' AND consumed_at=0 AND state<>'CLOSED_UNKNOWN'`},
 		{"closed_unknown", `state='CLOSED_UNKNOWN'`},
 	} {
 		q := `SELECT COUNT(*) FROM mail_messages WHERE project=? AND ` + pair.where

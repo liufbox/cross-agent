@@ -23,8 +23,8 @@ func TestRegistryCreateJoinVerifyAndDirectory(t *testing.T) {
 	if created.Project == "" || created.Project == "Orders" || created.Self.State != "PENDING" || created.Challenge == "" || !created.Self.Main {
 		t.Fatalf("unexpected create response: %#v", created)
 	}
-	if created.Self.Alias != "master" {
-		t.Fatalf("create alias = %q, want master", created.Self.Alias)
+	if created.Self.Alias != "creator" {
+		t.Fatalf("create alias = %q, want creator", created.Self.Alias)
 	}
 	if _, err := s.Do(Request{Op: "verify", Project: created.Project, Platform: "codex", Native: "native-master", Secret: "master-secret", Challenge: created.Challenge}); err != nil {
 		t.Fatalf("verify master: %v", err)
@@ -346,6 +346,140 @@ func TestRegistrySetMainUsesExpectedVersionAndReadyMember(t *testing.T) {
 	}
 	if pending.Self.Main {
 		t.Fatal("new PENDING member became main")
+	}
+}
+
+func TestRegistryMasterAddressStaysDynamicWhileCreatorKeepsPersonalAlias(t *testing.T) {
+	s, err := Open(filepath.Join(t.TempDir(), "agentlink.db"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer s.Close()
+	creator := registryCreate(t, s, "Dynamic master", "codex", "creator-native", "creator-secret")
+	if creator.Self.Alias != "creator" {
+		t.Fatalf("creator's personal alias = %q, want creator", creator.Self.Alias)
+	}
+	worker := registryReadyJoin(t, s, creator.Project, "claude", "worker-dynamic", "worker-secret", "worker")
+	version, err := s.version(creator.Project)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := s.SetMain(creator.Project, "@worker", version); err != nil {
+		t.Fatal(err)
+	}
+	main, err := s.target(creator.Project, "@master")
+	if err != nil || main.ID != worker.Self.ID {
+		t.Fatalf("@master did not resolve to new master: %#v %v", main, err)
+	}
+	personal, err := s.target(creator.Project, "@creator")
+	if err != nil || personal.ID != creator.Self.ID {
+		t.Fatalf("@creator no longer resolves to original creator: %#v %v", personal, err)
+	}
+	owner, err := s.Do(Request{Op: "resolve", Project: creator.Project, Platform: "codex", Native: "creator-native", Secret: "creator-secret", Target: "@creator"})
+	if err != nil || owner.Target != creator.Self.ID {
+		t.Fatalf("personal route did not reach creator: %#v %v", owner, err)
+	}
+	dynamic, err := s.Do(Request{Op: "resolve", Project: creator.Project, Platform: "codex", Native: "creator-native", Secret: "creator-secret", Target: "@master"})
+	if err != nil || dynamic.Target != worker.Self.ID {
+		t.Fatalf("dynamic route did not reach new master: %#v %v", dynamic, err)
+	}
+}
+
+func TestRegistryMigratesLegacyMasterAliasOnOpen(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "agentlink.db")
+	s, err := Open(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	creator := registryCreate(t, s, "Legacy master", "codex", "legacy-native", "legacy-secret")
+	if _, err := s.db.Exec(`UPDATE members SET alias='master' WHERE id=?`, creator.Self.ID); err != nil {
+		t.Fatal(err)
+	}
+	if err := s.Close(); err != nil {
+		t.Fatal(err)
+	}
+	s, err = Open(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer s.Close()
+	var alias string
+	if err := s.db.QueryRow(`SELECT alias FROM members WHERE id=?`, creator.Self.ID).Scan(&alias); err != nil {
+		t.Fatal(err)
+	}
+	if alias != "creator" {
+		t.Fatalf("legacy creator alias = %q, want migrated personal alias creator", alias)
+	}
+	main, err := s.target(creator.Project, "@master")
+	if err != nil || main.ID != creator.Self.ID {
+		t.Fatalf("legacy project's dynamic master changed: %#v %v", main, err)
+	}
+}
+
+func TestRegistryCreateReconnectCanFillClaudePeer(t *testing.T) {
+	s, err := Open(filepath.Join(t.TempDir(), "agentlink.db"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer s.Close()
+	native := "aaaaaaaa-bbbb-4ccc-8ddd-eeeeeeeeeeee"
+	created, err := s.Do(Request{Op: "create", Project: "Claude master", Platform: "claude", Native: native, Secret: "secret"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := s.Do(Request{Op: "verify", Project: created.Project, Platform: "claude", Native: native, Secret: "secret", Challenge: created.Challenge}); err != nil {
+		t.Fatal(err)
+	}
+	peer := "al-aaaaaaaabbbb"
+	if _, err := s.Do(Request{Op: "create", Project: "Claude master", Platform: "claude", Native: native, Secret: "secret", Peer: peer}); err != nil {
+		t.Fatalf("repeated create could not fill peer: %v", err)
+	}
+	if got := registryPeer(t, s, created.Self.ID); got != peer {
+		t.Fatalf("repeated create peer = %q, want %q", got, peer)
+	}
+}
+
+func TestRegistryVerifyCanFillClaudePeer(t *testing.T) {
+	s, err := Open(filepath.Join(t.TempDir(), "agentlink.db"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer s.Close()
+	native := "bbbbbbbb-cccc-4ddd-8eee-ffffffffffff"
+	joined, err := s.Do(Request{Op: "join", Project: registryCreate(t, s, "Verify peer", "codex", "verify-master", "master-secret").Project, Platform: "claude", Native: native, Secret: "claude-secret", Alias: "worker"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	peer := "al-bbbbbbbbcccc"
+	ready, err := s.Do(Request{Op: "verify", Project: joined.Project, Platform: "claude", Native: native, Secret: "claude-secret", Challenge: joined.Challenge, Peer: peer})
+	if err != nil || ready.Self.State != "READY" {
+		t.Fatalf("verify with local peer: %#v, %v", ready, err)
+	}
+	if got := registryPeer(t, s, joined.Self.ID); got != peer {
+		t.Fatalf("verify did not persist local peer: got %q want %q", got, peer)
+	}
+}
+
+func TestRegistrySetMainRejectsSanitizedAliases(t *testing.T) {
+	s, err := Open(filepath.Join(t.TempDir(), "agentlink.db"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer s.Close()
+	created := registryCreate(t, s, "Strict alias", "codex", "strict-master", "master-secret")
+	worker := registryReadyJoin(t, s, created.Project, "claude", "strict-worker", "worker-secret", "member")
+	version, err := s.version(created.Project)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, target := range []string{"@张三", "@!!!", "@ member", "@MASTER"} {
+		if _, err := s.SetMain(created.Project, target, version); err == nil {
+			t.Errorf("SetMain sanitized %q to another address", target)
+		}
+	}
+	main, err := s.target(created.Project, "@master")
+	if err != nil || main.ID != created.Self.ID || worker.Self.Main {
+		t.Fatalf("invalid target changed master: %#v %v", main, err)
 	}
 }
 
