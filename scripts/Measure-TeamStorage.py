@@ -24,6 +24,9 @@ RECEIPT_TTL_SECONDS = 48 * 60 * 60 + 300
 CONSUME_DELAY_SECONDS = 60 * 60
 BODY = "x" * 2048
 BATCH_SIZE = 2000
+BACKLOG_MESSAGES = 156_000
+BACKLOG_BURST = 12_000
+RECOVERY_RATE_PER_SECOND = 30
 MIN_FREE_BYTES = 8 * 1024**3
 PROJECT_ID = "7a6b29a4-48d4-4c86-b60d-427b5e04a866"
 BASE_TIME = 1_800_000_000
@@ -42,12 +45,19 @@ def parse_args() -> argparse.Namespace:
     parser.add_argument(
         "--per-day", type=int, default=156_000, help="messages per day (1..156000)"
     )
+    parser.add_argument("--backlog", action="store_true", help="run the 24-hour offline backlog scenario")
+    parser.add_argument(
+        "--body-bytes", type=int, choices=(2048, 8192), default=2048,
+        help="backlog body size (2 KiB or 8192 bytes); only used with --backlog",
+    )
     parser.add_argument("--root", required=True, help="existing directory for the private temporary run")
     args = parser.parse_args()
     if not 1 <= args.days <= 30:
         parser.error("--days must be in 1..30")
     if not 1 <= args.per_day <= 156_000:
         parser.error("--per-day must be in 1..156000")
+    if not args.backlog and args.body_bytes != 2048:
+        parser.error("--body-bytes is only available with --backlog")
     return args
 
 
@@ -75,8 +85,11 @@ def read_mail_schema() -> str:
         "CREATE INDEX IF NOT EXISTS mail_sender_page",
         "CREATE INDEX IF NOT EXISTS mail_expiry",
         "CREATE INDEX IF NOT EXISTS mail_claim_expiry",
+        "CREATE INDEX IF NOT EXISTS mail_status_active",
+        "CREATE INDEX IF NOT EXISTS mail_status_closed",
         "CREATE TABLE IF NOT EXISTS mail_stats",
         "CREATE TABLE IF NOT EXISTS member_mail_stats",
+        "CREATE TABLE IF NOT EXISTS mail_late_acks",
     )
     if not all(fragment in sql for fragment in required):
         raise RuntimeError(f"initMail SQL in {source_path} is incomplete or changed shape")
@@ -126,12 +139,12 @@ def consume_due(
     return due_seq
 
 
-def expire_due(db: sqlite3.Connection, now: int) -> int:
+def expire_due(db: sqlite3.Connection, now: int, limit: int = BATCH_SIZE) -> int:
     cursor = db.execute(
         "DELETE FROM mail_messages WHERE id IN (SELECT id FROM mail_messages "
         "WHERE consumed_at>0 AND expires_at>0 AND expires_at<=? "
         "ORDER BY expires_at LIMIT ?)",
-        (now, BATCH_SIZE),
+        (now, limit),
     )
     return cursor.rowcount
 
@@ -147,6 +160,234 @@ def database_metrics(db: sqlite3.Connection, db_path: Path) -> tuple[int, int, i
     wal_path = Path(str(db_path) + "-wal")
     wal_bytes = wal_path.stat().st_size if wal_path.exists() else 0
     return rows or 0, pending or 0, consumed_with_body or 0, pages, wal_bytes
+
+
+def run_backlog(args: argparse.Namespace, db: sqlite3.Connection, db_path: Path) -> int:
+    body = "x" * args.body_bytes
+    digest = hashlib.sha256(body.encode("ascii")).hexdigest()
+    member_ids = [uuid_text(0x200000000000 + idx) for idx in range(20)]
+    aliases = [f"member-{idx:02d}" for idx in range(20)]
+    platforms = ["codex" if idx % 2 == 0 else "claude" for idx in range(20)]
+    sent = 0
+    verified = 0
+    deleted = 0
+    page_high = 0
+    wal_high = 0
+    started = time.perf_counter()
+
+    def observe() -> None:
+        nonlocal page_high, wal_high
+        _, _, _, pages, wal_bytes = database_metrics(db, db_path)
+        page_high = max(page_high, pages)
+        wal_high = max(wal_high, wal_bytes)
+
+    def insert_range(first_seq: int, count: int, when_for_index: object) -> float:
+        nonlocal sent
+        phase_started = time.perf_counter()
+        for start in range(first_seq, first_seq + count, BATCH_SIZE):
+            batch_count = min(BATCH_SIZE, first_seq + count - start)
+            rows: list[tuple[object, ...]] = []
+            sender_counts = [0] * 20
+            for offset in range(batch_count):
+                seq = start + offset
+                when = when_for_index(seq - first_seq)  # type: ignore[operator]
+                sender_index = (seq - 1) % 20
+                target_index = (sender_index + 1) % 20
+                if platforms[sender_index] == platforms[target_index]:
+                    raise RuntimeError("alternating platform ring produced a same-platform target")
+                rows.append(
+                    (
+                        uuid_text(seq + 0x100000000000),
+                        PROJECT_ID,
+                        seq,
+                        member_ids[sender_index],
+                        member_ids[target_index],
+                        f"{when}-{uuid_text(seq)}",
+                        f"@{aliases[target_index]}",
+                        "center",
+                        digest,
+                        body,
+                        "",
+                        "QUEUED",
+                        when,
+                        when,
+                        0,
+                        0,
+                        0,
+                    )
+                )
+                sender_counts[sender_index] += 1
+            db.execute("BEGIN IMMEDIATE")
+            try:
+                db.executemany(INSERT_SQL, rows)
+                db.execute(
+                    "UPDATE mail_stats SET sent=sent+?,center=center+? WHERE project=?",
+                    (batch_count, batch_count, PROJECT_ID),
+                )
+                db.executemany(
+                    "INSERT INTO member_mail_stats(project,member_id,sent,center) VALUES(?,?,?,?) "
+                    "ON CONFLICT(project,member_id) DO UPDATE SET "
+                    "sent=sent+excluded.sent,center=center+excluded.center",
+                    (
+                        (PROJECT_ID, member_ids[idx], n, n)
+                        for idx, n in enumerate(sender_counts)
+                        if n
+                    ),
+                )
+                db.execute("COMMIT")
+            except BaseException:
+                db.execute("ROLLBACK")
+                raise
+            sent += batch_count
+            observe()
+        return time.perf_counter() - phase_started
+
+    print("phase,sent,verified,pending,receipts,page_high,wal_high_mib,wall_sec")
+    base_send_sec = insert_range(
+        1,
+        BACKLOG_MESSAGES,
+        lambda index: BASE_TIME + index * DAY_SECONDS // BACKLOG_MESSAGES,
+    )
+    retained, pending, body_errors, _, _ = database_metrics(db, db_path)
+    if retained != BACKLOG_MESSAGES or pending != BACKLOG_MESSAGES or body_errors:
+        raise RuntimeError("offline 24-hour queue did not retain all base messages")
+    print(
+        f"offline-24h,{sent},{verified},{pending},0,{page_high},"
+        f"{wal_high / (1024 * 1024):.2f},{base_send_sec:.2f}",
+        flush=True,
+    )
+
+    burst_start = BASE_TIME + DAY_SECONDS
+    burst_send_sec = insert_range(
+        sent + 1,
+        BACKLOG_BURST,
+        lambda index: burst_start + index // 20,
+    )
+    retained, pending, body_errors, _, _ = database_metrics(db, db_path)
+    expected_sent = BACKLOG_MESSAGES + BACKLOG_BURST
+    if retained != expected_sent or pending != expected_sent or body_errors:
+        raise RuntimeError("12,000-message burst was not fully queued")
+    print(
+        f"burst-10m,{sent},{verified},{pending},0,{page_high},"
+        f"{wal_high / (1024 * 1024):.2f},{burst_send_sec:.2f}",
+        flush=True,
+    )
+
+    recovery_start = burst_start + 600
+    recovery_started = time.perf_counter()
+    cursor_seq = 0
+    while cursor_seq < expected_sent:
+        records = db.execute(
+            "SELECT id,seq,target_id,digest,text,state FROM mail_messages "
+            "WHERE project=? AND seq>? ORDER BY seq LIMIT ?",
+            (PROJECT_ID, cursor_seq, BATCH_SIZE),
+        ).fetchall()
+        if not records:
+            raise RuntimeError(f"recovery stopped at sequence {cursor_seq}")
+        member_receipts: dict[str, int] = {}
+        db.execute("BEGIN IMMEDIATE")
+        try:
+            for message_id, seq, target_id, stored_digest, text, state in records:
+                if seq != cursor_seq + 1 or state != "QUEUED":
+                    raise RuntimeError(f"unexpected recovery row at sequence {seq}")
+                payload = text.encode("ascii")
+                if len(payload) != args.body_bytes or hashlib.sha256(payload).hexdigest() != stored_digest:
+                    raise RuntimeError(f"body verification failed at sequence {seq}")
+                receipt_time = recovery_start + verified // RECOVERY_RATE_PER_SECOND
+                claimed = db.execute(
+                    "UPDATE mail_messages SET state='CLAIMED',claim_until=?,updated_at=? "
+                    "WHERE id=? AND state='QUEUED'",
+                    (receipt_time + 300, receipt_time, message_id),
+                ).rowcount
+                if claimed != 1:
+                    raise RuntimeError(f"message {seq} was not claimable exactly once")
+                consumed = db.execute(
+                    "UPDATE mail_messages SET state='ACKED',text='',consumed_at=?,expires_at=?, "
+                    "claim_until=0,updated_at=? WHERE id=? AND state='CLAIMED' AND consumed_at=0",
+                    (receipt_time, receipt_time + RECEIPT_TTL_SECONDS, receipt_time, message_id),
+                ).rowcount
+                if consumed != 1:
+                    raise RuntimeError(f"message {seq} was not consumed exactly once")
+                member_receipts[target_id] = member_receipts.get(target_id, 0) + 1
+                verified += 1
+                cursor_seq = seq
+            db.execute(
+                "UPDATE mail_stats SET consumed=consumed+? WHERE project=?",
+                (len(records), PROJECT_ID),
+            )
+            db.executemany(
+                "INSERT INTO member_mail_stats(project,member_id,consumed) VALUES(?,?,?) "
+                "ON CONFLICT(project,member_id) DO UPDATE SET consumed=consumed+excluded.consumed",
+                ((PROJECT_ID, member, count) for member, count in member_receipts.items()),
+            )
+            db.execute("COMMIT")
+        except BaseException:
+            db.execute("ROLLBACK")
+            raise
+        observe()
+    recovery_sec = time.perf_counter() - recovery_started
+    retained, pending, body_errors, _, _ = database_metrics(db, db_path)
+    if verified != expected_sent or retained != expected_sent or pending != 0 or body_errors:
+        raise RuntimeError(
+            f"recovery verification failed: verified={verified}, retained={retained}, "
+            f"pending={pending}, consumed-body-rows={body_errors}"
+        )
+    stats = db.execute(
+        "SELECT sent,consumed,center,native FROM mail_stats WHERE project=?", (PROJECT_ID,)
+    ).fetchone()
+    if stats != (expected_sent, expected_sent, expected_sent, 0):
+        raise RuntimeError(f"backlog totals mismatch: got {stats}")
+    print(
+        f"recovered,{sent},{verified},{pending},{retained},{page_high},"
+        f"{wal_high / (1024 * 1024):.2f},{recovery_sec:.2f}",
+        flush=True,
+    )
+
+    max_expiry = db.execute(
+        "SELECT MAX(expires_at) FROM mail_messages WHERE project=?", (PROJECT_ID,)
+    ).fetchone()[0]
+    cleanup_started = time.perf_counter()
+    cleanup_batches = 0
+    while True:
+        db.execute("BEGIN IMMEDIATE")
+        try:
+            db.execute(
+                "DELETE FROM mail_late_acks WHERE message_id IN (SELECT id FROM mail_messages "
+                "WHERE expires_at>0 AND expires_at<=? AND (consumed_at>0 OR state='CLOSED_UNKNOWN') "
+                "ORDER BY expires_at LIMIT ?)",
+                (max_expiry, BATCH_SIZE),
+            )
+            deleted_batch = expire_due(db, max_expiry, limit=BATCH_SIZE)
+            db.execute("COMMIT")
+        except BaseException:
+            db.execute("ROLLBACK")
+            raise
+        if not deleted_batch:
+            break
+        deleted += deleted_batch
+        cleanup_batches += 1
+        observe()
+    cleanup_sec = time.perf_counter() - cleanup_started
+    retained, pending, body_errors, _, _ = database_metrics(db, db_path)
+    if deleted != expected_sent or retained != 0 or pending != 0 or body_errors:
+        raise RuntimeError(
+            f"receipt cleanup mismatch: deleted={deleted}, retained={retained}, "
+            f"pending={pending}, consumed-body-rows={body_errors}"
+        )
+    print(
+        f"expired,{sent},{verified},{pending},{retained},{page_high},"
+        f"{wal_high / (1024 * 1024):.2f},{cleanup_sec:.2f}",
+        flush=True,
+    )
+    print(
+        f"TOTAL queued={sent} verified={verified} consumed={expected_sent} "
+        f"deleted={deleted} cleanup_batches={cleanup_batches} page_high={page_high} "
+        f"wal_high_mib={wal_high / (1024 * 1024):.2f} wall_sec={time.perf_counter() - started:.2f} "
+        f"simulated_recovery_sec={(expected_sent + RECOVERY_RATE_PER_SECOND - 1) // RECOVERY_RATE_PER_SECOND} "
+        f"simulated_receipt_ttl_sec={RECEIPT_TTL_SECONDS}"
+    )
+    print("PASS: capacity-only SQLite simulation; this is not Go online throughput or native-client delivery evidence.")
+    return 0
 
 
 def run(args: argparse.Namespace) -> int:
@@ -172,6 +413,9 @@ def run(args: argparse.Namespace) -> int:
             "INSERT INTO mail_stats(project,sent,consumed,center,native) VALUES(?,0,0,0,0)",
             (PROJECT_ID,),
         )
+
+        if args.backlog:
+            return run_backlog(args, db, db_path)
 
         digest = hashlib.sha256(BODY.encode("ascii")).hexdigest()
         member_ids = [uuid_text(0x200000000000 + idx) for idx in range(20)]
