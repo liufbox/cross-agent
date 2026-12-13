@@ -1,0 +1,94 @@
+package team
+
+import (
+	"context"
+	"encoding/json"
+	"path/filepath"
+	"strings"
+	"testing"
+	"time"
+)
+
+func TestReadDashboardAggregatesWithoutPrivateFields(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "dashboard.db")
+	s := healthTestStore(t, path)
+	defer s.Close()
+	healthAddProject(t, s, "p1", "Project One", "a")
+	healthAddProject(t, s, "p2", "Empty Project", "")
+	healthAddMember(t, s, "a", "p1", "READY")
+	healthAddMember(t, s, "b", "p1", "PENDING")
+	// This member belongs to another project and must not appear in p1.
+	healthAddMember(t, s, "c", "p2", "PENDING")
+	now := time.Now().Unix()
+	if _, err := s.db.Exec(`INSERT INTO mail_stats(project,sent,consumed,center,native) VALUES('p1',7,3,4,3)`); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := s.db.Exec(`INSERT INTO member_mail_stats(project,member_id,sent,consumed,center,native) VALUES('p1','a',5,1,2,3),('p1','b',2,2,2,0)`); err != nil {
+		t.Fatal(err)
+	}
+	healthAddMessage(t, s, "p1", "queued", "a", "b", "center", "QUEUED", now-150, 0, 0)
+	healthAddMessage(t, s, "p1", "unknown", "a", "b", "center", "UNKNOWN", now-90, 0, 0)
+	healthAddMessage(t, s, "p1", "closed", "a", "b", "center", "CLOSED_UNKNOWN", now-40, 0, 0)
+	healthAddMessage(t, s, "p1", "delivered", "a", "b", "center", "CLAIMED", now-30, now+100, 0)
+	healthAddMessage(t, s, "p1", "unconfirmed", "a", "b", "center", "ATTEMPTED", now-125, now-1, 0)
+	healthAddMessage(t, s, "p1", "acked", "a", "b", "center", "ACKED", now-15, 0, 0)
+	healthAddMessage(t, s, "p1", "consumed", "b", "a", "center", "ACKED", now-200, 0, now-10)
+	if _, err := s.db.Exec(`UPDATE mail_messages SET expires_at=? WHERE id='consumed'`, now+int64(mailRequestTTL.Seconds())+300-10); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := s.db.Exec(`UPDATE mail_messages SET updated_at=? WHERE id='consumed'`, now-10); err != nil {
+		t.Fatal(err)
+	}
+
+	projects, err := ReadDashboard(context.Background(), path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(projects) != 2 || projects[0].Project != "p1" || projects[1].Project != "p2" {
+		t.Fatalf("unexpected projects: %+v", projects)
+	}
+	p := projects[0]
+	if p.Sent != 7 || p.Consumed != 3 || p.Center != 4 || p.Native != 3 || p.Pending != 5 || p.Queued != 1 || p.Unknown != 1 || p.Stalled != 1 || p.Unconfirmed != 1 {
+		t.Fatalf("unexpected project counters: %+v", p)
+	}
+	if len(p.Members) != 2 || p.Members[0].Alias != "a" || !p.Members[0].Main || p.Members[1].Alias != "b" || p.Members[1].State != "PENDING" {
+		t.Fatalf("unexpected member rows: %+v", p.Members)
+	}
+	a, b := p.Members[0], p.Members[1]
+	if a.Sent != 5 || a.Consumed != 1 || a.Center != 2 || a.Native != 3 || a.Pending != 0 || a.LastActivity != now-10 {
+		t.Fatalf("unexpected sender member counters/activity: %+v", a)
+	}
+	if b.Sent != 2 || b.Consumed != 2 || b.Pending != 5 || b.Unknown != 1 || b.Queued != 1 || b.LastActivity != now-15 {
+		t.Fatalf("unexpected receiver member counters/activity: %+v", b)
+	}
+	if projects[1].Members == nil || len(projects[1].Members) != 1 || projects[1].Pending != 0 {
+		t.Fatalf("empty project members should be a non-null array: %+v", projects[1])
+	}
+	encoded, err := json.Marshal(projects)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, private := range []string{"native-a", "peer-a", "secret-a", "business body", "digest", "sender_id", "target_id"} {
+		if strings.Contains(string(encoded), private) {
+			t.Fatalf("dashboard leaked private field %q: %s", private, encoded)
+		}
+	}
+}
+
+func TestReadDashboardReadOnlyAndCanceled(t *testing.T) {
+	missing := filepath.Join(t.TempDir(), "missing.db")
+	if _, err := ReadDashboard(context.Background(), missing); err == nil {
+		t.Fatal("expected missing database error")
+	}
+	if _, err := ReadDashboard(context.Background(), missing); err == nil {
+		t.Fatal("missing database was created")
+	}
+	path := filepath.Join(t.TempDir(), "dashboard-cancel.db")
+	s := healthTestStore(t, path)
+	healthAddProject(t, s, "p", "Project", "")
+	ctx, cancel := context.WithCancel(context.Background())
+	cancel()
+	if _, err := ReadDashboard(ctx, path); err == nil {
+		t.Fatal("canceled context was ignored")
+	}
+}

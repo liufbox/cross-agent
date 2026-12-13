@@ -73,6 +73,10 @@ func TestReadHealthEmptyProjectAndSpecialWindowsSafePath(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
+	statBefore, err := os.Stat(path)
+	if err != nil {
+		t.Fatal(err)
+	}
 	projects, err := ReadHealth(context.Background(), path, time.Unix(1_800_000_000, 0))
 	if err != nil {
 		t.Fatal(err)
@@ -87,8 +91,15 @@ func TestReadHealthEmptyProjectAndSpecialWindowsSafePath(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
+	statAfter, err := os.Stat(path)
+	if err != nil {
+		t.Fatal(err)
+	}
 	if !bytes.Equal(mainBefore, mainAfter) {
 		t.Fatal("ReadHealth changed the database file")
+	}
+	if !statBefore.ModTime().Equal(statAfter.ModTime()) || statBefore.Size() != statAfter.Size() {
+		t.Fatalf("ReadHealth changed database metadata: before=%v after=%v", statBefore, statAfter)
 	}
 }
 
