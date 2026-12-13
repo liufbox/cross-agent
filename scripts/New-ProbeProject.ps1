@@ -2,6 +2,7 @@
     [string]$RepoRoot = (Split-Path -Parent $PSScriptRoot),
     [string]$Addr = '127.0.0.1:17861',
     [string]$ExistingProject = '',
+    [string]$ProjectName = 'CrossAgent-Lab',
     [string]$Platform = '',
     [int]$Count = 1
 )
@@ -42,6 +43,19 @@ function ConvertTo-NativeArgumentString([string[]]$Arguments) {
         $builder.ToString()
     }
     return ($quoted -join ' ')
+}
+
+function ConvertTo-BashArgumentString([string[]]$Arguments) {
+    $quoted = foreach ($argument in $Arguments) {
+        $bashPath = $argument.Replace('\', '/')
+        "'" + $bashPath.Replace("'", "'\''") + "'"
+    }
+    return ($quoted -join ' ')
+}
+
+function ConvertTo-PowerShellCommand([string[]]$Arguments) {
+    $quoted = foreach ($argument in $Arguments) { "'" + $argument.Replace("'", "''") + "'" }
+    return '& ' + ($quoted -join ' ')
 }
 
 function Write-Utf8NoBomJson([string]$Path, $Value) {
@@ -110,15 +124,23 @@ function Invoke-Agentlink([string]$Exe, [string[]]$Arguments) {
 }
 
 try {
+    if ($ProjectName -notmatch '^[\p{L}\p{N}][\p{L}\p{N} ._-]{0,47}$' -or $ProjectName -ne $ProjectName.Trim()) {
+        throw 'ProjectName must be 1-48 safe letters, numbers, spaces, dots, underscores, or hyphens.'
+    }
     $isAppend = -not [string]::IsNullOrWhiteSpace($ExistingProject)
     if ($isAppend) {
         $publicPath = [System.IO.Path]::GetFullPath($ExistingProject)
         if (-not (Test-Path -LiteralPath $publicPath -PathType Leaf)) {
             throw "Existing public.json not found: $publicPath"
         }
-        $public = Get-Content -LiteralPath $publicPath -Raw | ConvertFrom-Json
+        $public = Get-Content -LiteralPath $publicPath -Raw -Encoding UTF8 | ConvertFrom-Json
         $runDir = [System.IO.Path]::GetFullPath($public.directory)
         $projectId = [string]$public.project_id
+        $manifestProjectName = [string]$public.display_name
+        if ([string]::IsNullOrWhiteSpace($manifestProjectName)) { $manifestProjectName = 'CrossAgent-Lab' }
+        if ($manifestProjectName -notmatch '^[\p{L}\p{N}][\p{L}\p{N} ._-]{0,47}$') { throw 'Existing manifest project name is invalid.' }
+        if ($PSBoundParameters.ContainsKey('ProjectName') -and $ProjectName -ne $manifestProjectName) { throw 'ProjectName does not match the selected manifest; the existing manifest name is authoritative.' }
+        $ProjectName = $manifestProjectName
         $Addr = [string]$public.addr
         $exe = [System.IO.Path]::GetFullPath([string]$public.executable)
         if ([string]::IsNullOrWhiteSpace($projectId) -or [string]::IsNullOrWhiteSpace($Addr) -or -not (Test-Path -LiteralPath $exe -PathType Leaf)) {
@@ -127,10 +149,11 @@ try {
         if ($Platform -notin @('codex', 'claude', 'antigravity') -or $Count -lt 1) {
             throw 'Appending invitations requires -Platform and -Count greater than zero.'
         }
-        $brokerProcess = Get-Process -Id ([int]$public.broker_pid) -ErrorAction Stop
+        try { $brokerProcess = Get-Process -Id ([int]$public.broker_pid) -ErrorAction Stop }
+        catch { throw 'The existing project broker is not running. First run Resume-ProbeProject.ps1 -Manifest <existing public.json>, then retry with -ExistingProject.' }
         $brokerProcess.Refresh()
         if ($brokerProcess.HasExited -or -not (Test-LoopbackPort $Addr)) {
-            throw 'The existing broker process or listening address is not available.'
+            throw 'The existing project broker is not available. First run Resume-ProbeProject.ps1 -Manifest <existing public.json>, then retry with -ExistingProject.'
         }
         if ($brokerProcess.Path -and [System.IO.Path]::GetFullPath($brokerProcess.Path) -ne $exe) {
             throw 'The existing broker PID belongs to a different executable.'
@@ -252,6 +275,7 @@ try {
     }
 
     $prompts = @()
+    $manifestPath = Join-Path $runDir 'public.json'
     foreach ($slot in $slots) {
         $platformName = switch ($slot.platform) {
             'codex' { 'Codex' }
@@ -259,40 +283,57 @@ try {
             'antigravity' { 'Antigravity' }
         }
         $ackCommand = ConvertTo-NativeArgumentString @($exe, 'ack', '--addr', $Addr, '--binding-file', $slot.binding_path, '--challenge', '挑战值')
-        $prompts += @{ Name = $slot.name; Platform = $platformName; Join = $slot.join_command; Ack = $ackCommand }
+        $connectCommand = $null
+        if ($slot.platform -eq 'codex') {
+            $connectCommand = ConvertTo-PowerShellCommand @($exe, 'connect', '--manifest', $manifestPath, '--slot', $slot.name)
+        } elseif ($slot.platform -eq 'claude') {
+            $connectCommand = ConvertTo-BashArgumentString @($exe, 'connect', '--manifest', $manifestPath, '--slot', $slot.name)
+        }
+        if ($null -ne $connectCommand) {
+            if ($slot -is [System.Collections.IDictionary]) { $slot['connect_command'] = $connectCommand }
+            else { $slot | Add-Member -NotePropertyName connect_command -NotePropertyValue $connectCommand -Force }
+        }
+        $prompts += @{ Name = $slot.name; Platform = $platformName; Join = $slot.join_command; Connect = $connectCommand; Ack = $ackCommand; BindingPath = $slot.binding_path }
     }
     $promptLines = New-Object 'System.Collections.Generic.List[string]'
-    [void]$promptLines.Add('# CrossAgent-Lab 邀请提示词')
+    [void]$promptLines.Add('# ' + $ProjectName + ' 邀请提示词')
     [void]$promptLines.Add('')
     [void]$promptLines.Add('每份提示词只发给对应号位的原生会话。邀请文件和绑定文件均为本机私有文件；不要查看或复制其中的令牌。')
     [void]$promptLines.Add('')
     foreach ($prompt in $prompts) {
         [void]$promptLines.Add(('## ' + $prompt.Name + '（' + $prompt.Platform + '）'))
         [void]$promptLines.Add('')
-        [void]$promptLines.Add(('你正在加入隔离探针项目 CrossAgent-Lab，号位是 ' + $prompt.Name + '。'))
+        [void]$promptLines.Add(('当前项目：' + $ProjectName + '（项目 UUID：' + $projectId + '），号位：' + $prompt.Name + '。'))
         if ($prompt.Platform -eq 'Antigravity') {
             [void]$promptLines.Add(('仅在专用测试工作区继续，并确认该工作区级 Antigravity Hook 已配置（片段：' + $hookFragmentPath + '）。如果 Hook 尚未配置，停止并报告；不得自行安装或修改配置。如果已配置则不重复设置，也不得覆盖或替换已有 Hook 配置；不要在其他工作区或用户全局启用。'))
         }
-        [void]$promptLines.Add('只运行下面这一条 join 命令，不要运行其他命令：')
+        if ($prompt.Platform -eq 'Antigravity') {
+            [void]$promptLines.Add('只运行下面这一条 join 命令，不要运行其他命令：')
+        } else {
+            [void]$promptLines.Add('在当前运行中的原生会话，或按原生会话 ID 恢复后的同一会话中，运行下面的 connect 命令。重复运行会回到本项目原绑定，不会创建新绑定：')
+        }
         [void]$promptLines.Add('')
-        [void]$promptLines.Add('```powershell')
         $joinDisplay = $prompt.Join
         $ackDisplay = $prompt.Ack
         if ($prompt.Platform -eq 'Claude Code') {
-            $joinDisplay = $joinDisplay.Replace('\', '/')
-            $ackDisplay = $ackDisplay.Replace('\', '/')
-            [void]$promptLines.Add('Claude Windows Bash 中的文件路径请使用正斜杠（/）。')
+            $ackDisplay = ConvertTo-BashArgumentString @($exe, 'ack', '--addr', $Addr, '--binding-file', $prompt.BindingPath, '--challenge', '挑战值')
+            $joinDisplay = $prompt.Connect
+            [void]$promptLines.Add('Claude Code 的终端类型：Windows Bash。以下代码必须在此 Bash 终端中运行；路径为 Bash 格式（正斜杠），包含空格的路径已按 Bash 引号处理。')
+        } elseif ($prompt.Platform -eq 'Codex') {
+            $joinDisplay = $prompt.Connect
+            $ackDisplay = ConvertTo-PowerShellCommand @($exe, 'ack', '--addr', $Addr, '--binding-file', $prompt.BindingPath, '--challenge', '挑战值')
         }
+        if ($prompt.Platform -eq 'Antigravity') { [void]$promptLines.Add('```powershell') } elseif ($prompt.Platform -eq 'Claude Code') { [void]$promptLines.Add('```bash') } else { [void]$promptLines.Add('```powershell') }
         [void]$promptLines.Add($joinDisplay)
         [void]$promptLines.Add('```')
         [void]$promptLines.Add('')
-        [void]$promptLines.Add('完成 join 后只等待发给本会话的隔离挑战。仅当挑战确实投递给本会话的绑定时，才使用本邀请的 --addr 和上面 join 命令 --out 指定的绑定文件路径运行下面的 ACK 命令，将“挑战值”替换为挑战中的完整 challenge 值。不要 ACK 其他会话的挑战，也不要在收到匹配挑战前运行 ACK。')
+        [void]$promptLines.Add('完成绑定后只等待发给本会话的隔离挑战。仅当挑战确实投递给本会话的绑定时，才运行下面的实际 ACK 命令，将“挑战值”替换为挑战中的完整 challenge 值。不要 ACK 其他会话的挑战，也不要在收到匹配挑战前运行 ACK。')
         [void]$promptLines.Add('')
-        [void]$promptLines.Add('```powershell')
+        if ($prompt.Platform -eq 'Claude Code') { [void]$promptLines.Add('```bash') } else { [void]$promptLines.Add('```powershell') }
         [void]$promptLines.Add($ackDisplay)
         [void]$promptLines.Add('```')
         [void]$promptLines.Add('')
-        [void]$promptLines.Add('成功后只报告返回的绑定 ID，并记住命令 --out 指定的绑定文件路径。只回应该隔离探针，不处理其他任务。不要读取令牌、填写原生会话 ID、修改代码或自任主控。失败时停止并报告错误。')
+        [void]$promptLines.Add('成功后只报告返回的绑定 ID。只回应该隔离探针，不处理其他任务。不要读取令牌、填写原生会话 ID、修改代码或自任主控。失败时停止并报告错误。')
         [void]$promptLines.Add('')
     }
     $promptPath = Join-Path $runDir 'invitations.md'
@@ -306,6 +347,7 @@ try {
         }
         $public | Add-Member -NotePropertyName slots -NotePropertyValue @($slots) -Force
         $public | Add-Member -NotePropertyName invitations_path -NotePropertyValue $promptPath -Force
+        if (-not ($public.PSObject.Properties.Name -contains 'display_name')) { $public | Add-Member -NotePropertyName display_name -NotePropertyValue $ProjectName }
     }
     else {
         $startedBroker.Refresh()
@@ -314,7 +356,7 @@ try {
         }
         $public = [ordered]@{
             project_id = $projectId
-            display_name = 'CrossAgent-Lab'
+            display_name = $ProjectName
             directory = $runDir
             broker_pid = $startedBroker.Id
             broker_started_at = $startedBroker.StartTime.ToUniversalTime().ToString('o')

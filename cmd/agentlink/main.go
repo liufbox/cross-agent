@@ -58,6 +58,31 @@ type inviteFile struct {
 	Platform string `json:"platform"`
 }
 
+type connectManifest struct {
+	ProjectID      string          `json:"project_id"`
+	Addr           string          `json:"addr"`
+	Directory      string          `json:"directory"`
+	Slots          []connectSlot   `json:"slots"`
+	DisplayName    string          `json:"display_name,omitempty"`
+	BrokerPID      json.RawMessage `json:"broker_pid,omitempty"`
+	JoinCommand    json.RawMessage `json:"join_command,omitempty"`
+	ConnectCommand json.RawMessage `json:"connect_command,omitempty"`
+}
+
+type connectSlot struct {
+	Name           string `json:"name"`
+	Platform       string `json:"platform"`
+	InvitationPath string `json:"invitation_path"`
+	BindingPath    string `json:"binding_path"`
+}
+
+type whoamiResponse struct {
+	Binding  string `json:"binding"`
+	Project  string `json:"project"`
+	Platform string `json:"platform"`
+	State    string `json:"state"`
+}
+
 type wireRequest struct {
 	Binding   string `json:"binding,omitempty"`
 	Project   string `json:"project,omitempty"`
@@ -84,7 +109,7 @@ func main() {
 
 func (c *command) run(ctx context.Context, args []string) error {
 	if len(args) == 0 {
-		return errors.New("usage: agentlink <serve|bind|adapter|invite|join|main|challenge|inspect|bridge|agy-hook|ack|status|send|ask|report|reply|accept>")
+		return errors.New("usage: agentlink <serve|bind|adapter|invite|join|connect|main|challenge|inspect|bridge|agy-hook|ack|status|send|ask|report|reply|accept>")
 	}
 	if c.getenv == nil {
 		c.getenv = os.Getenv
@@ -109,6 +134,8 @@ func (c *command) run(ctx context.Context, args []string) error {
 		return c.adminOperation(ctx, "invite", args[1:])
 	case "join":
 		return c.join(ctx, args[1:])
+	case "connect":
+		return c.connect(ctx, args[1:])
 	case "main", "challenge":
 		return c.adminOperation(ctx, args[0], args[1:])
 	case "inspect":
@@ -310,6 +337,10 @@ func (c *command) adminOperation(ctx context.Context, op string, args []string) 
 }
 
 func (c *command) join(ctx context.Context, args []string) error {
+	return c.joinWithOutput(ctx, args, false)
+}
+
+func (c *command) joinWithOutput(ctx context.Context, args []string, asConnect bool) error {
 	fs := flag.NewFlagSet("join", flag.ContinueOnError)
 	fs.SetOutput(c.stderr)
 	addr := fs.String("addr", c.defaultAddr(), "broker loopback address")
@@ -374,8 +405,196 @@ func (c *command) join(ctx context.Context, args []string) error {
 		return fmt.Errorf("save private binding: %w", err)
 	}
 	committed = true
+	if asConnect {
+		return c.printConnectResult(whoamiResponse{Binding: binding.Binding, Project: binding.Project, Platform: binding.Platform, State: "PENDING"})
+	}
 	_, err = fmt.Fprintln(c.stdout, binding.Binding)
 	return err
+}
+
+func (c *command) connect(ctx context.Context, args []string) error {
+	fs := flag.NewFlagSet("connect", flag.ContinueOnError)
+	fs.SetOutput(c.stderr)
+	manifestPath := fs.String("manifest", "", "public project manifest")
+	slotName := fs.String("slot", "", "named native session slot")
+	if err := fs.Parse(args); err != nil {
+		return err
+	}
+	if fs.NArg() != 0 || *manifestPath == "" || *slotName == "" {
+		return errors.New("connect requires --manifest and --slot")
+	}
+	var manifest connectManifest
+	if err := readLimitedJSONFile(*manifestPath, &manifest, false); err != nil {
+		return fmt.Errorf("read project manifest: %w", err)
+	}
+	if !uuidPattern.MatchString(manifest.ProjectID) || manifest.Addr == "" || manifest.Directory == "" || len(manifest.Slots) == 0 {
+		return errors.New("invalid project manifest")
+	}
+	if err := c.useAddr(manifest.Addr); err != nil {
+		return fmt.Errorf("invalid manifest broker address: %w", err)
+	}
+	manifestAbs, err := filepath.Abs(*manifestPath)
+	if err != nil {
+		return err
+	}
+	manifestAbs, err = filepath.EvalSymlinks(manifestAbs)
+	if err != nil {
+		return fmt.Errorf("resolve project manifest: %w", err)
+	}
+	root := manifest.Directory
+	if !filepath.IsAbs(root) {
+		root = filepath.Join(filepath.Dir(manifestAbs), root)
+	}
+	root, err = filepath.EvalSymlinks(filepath.Clean(root))
+	if err != nil {
+		return fmt.Errorf("resolve project directory: %w", err)
+	}
+	rootInfo, err := os.Stat(root)
+	if err != nil || !rootInfo.IsDir() {
+		return errors.New("manifest directory is not an accessible directory")
+	}
+	if !samePath(filepath.Dir(manifestAbs), root) {
+		return errors.New("public manifest must be stored in its project directory")
+	}
+
+	var selected *connectSlot
+	seen := make(map[string]bool, len(manifest.Slots))
+	for i := range manifest.Slots {
+		slot := &manifest.Slots[i]
+		if slot.Name == "" || seen[slot.Name] {
+			return errors.New("manifest contains an empty or duplicate slot name")
+		}
+		seen[slot.Name] = true
+		if slot.Name == *slotName {
+			selected = slot
+		}
+	}
+	if selected == nil {
+		return fmt.Errorf("manifest has no slot named %q", *slotName)
+	}
+	if selected.Platform != "codex" && selected.Platform != "claude" {
+		return fmt.Errorf("manifest slot %q uses unsupported platform", selected.Name)
+	}
+	if selected.InvitationPath == "" || selected.BindingPath == "" {
+		return fmt.Errorf("manifest slot %q has incomplete paths", selected.Name)
+	}
+	invitationPath, err := resolveConnectPath(root, selected.InvitationPath)
+	if err != nil {
+		return fmt.Errorf("invalid invitation path: %w", err)
+	}
+	bindingPath, err := resolveConnectPath(root, selected.BindingPath)
+	if err != nil {
+		return fmt.Errorf("invalid binding path: %w", err)
+	}
+	if samePath(invitationPath, bindingPath) {
+		return errors.New("invitation and binding paths must be distinct")
+	}
+	if info, err := os.Stat(invitationPath); err == nil {
+		if !info.Mode().IsRegular() {
+			return errors.New("invitation path is not a regular file")
+		}
+	} else if !os.IsNotExist(err) {
+		return fmt.Errorf("inspect invitation path: %w", err)
+	}
+	info, statErr := os.Stat(bindingPath)
+	if statErr == nil {
+		if !info.Mode().IsRegular() {
+			return errors.New("binding path is not a regular file")
+		}
+		var binding bindingFile
+		if err := readLimitedJSONFile(bindingPath, &binding, true); err != nil {
+			return fmt.Errorf("read existing binding: %w", err)
+		}
+		if binding.Binding == "" || binding.Token == "" || binding.Project != manifest.ProjectID || binding.Platform != selected.Platform || binding.NativeID == "" {
+			return errors.New("existing binding does not match the manifest slot")
+		}
+		nativeID, err := c.nativeIdentity(selected.Platform)
+		if err != nil {
+			return err
+		}
+		if nativeID != binding.NativeID {
+			return errors.New("runtime identity does not match the existing binding")
+		}
+		request := wireRequest{Binding: binding.Binding, Project: binding.Project, Platform: binding.Platform, NativeID: nativeID}
+		response, err := c.post(ctx, "whoami", binding.Token, request)
+		if err != nil {
+			return err
+		}
+		var identity whoamiResponse
+		if err := json.Unmarshal(response, &identity); err != nil {
+			return fmt.Errorf("invalid whoami response: %w", err)
+		}
+		if identity.Binding != binding.Binding || identity.Project != binding.Project || identity.Platform != binding.Platform || identity.State == "" {
+			return errors.New("whoami response does not match the existing binding")
+		}
+		return c.printConnectResult(identity)
+	}
+	if !os.IsNotExist(statErr) {
+		return fmt.Errorf("inspect binding path: %w", statErr)
+	}
+	var invitation inviteFile
+	if err := readLimitedJSONFile(invitationPath, &invitation, true); err != nil {
+		return fmt.Errorf("read invite file: %w", err)
+	}
+	if invitation.Token == "" || invitation.Project != manifest.ProjectID || invitation.Platform != selected.Platform {
+		return errors.New("invite does not match the manifest project and platform")
+	}
+	joinArgs := []string{"--addr", manifest.Addr, "--invite-file", invitationPath, "--out", bindingPath}
+	return c.joinWithOutput(ctx, joinArgs, true)
+}
+
+func (c *command) printConnectResult(result whoamiResponse) error {
+	data, err := json.Marshal(result)
+	if err != nil {
+		return err
+	}
+	return printJSON(c.stdout, data)
+}
+
+func resolveConnectPath(root, raw string) (string, error) {
+	candidate := raw
+	if !filepath.IsAbs(candidate) {
+		candidate = filepath.Join(root, candidate)
+	}
+	candidate = filepath.Clean(candidate)
+	if !pathWithin(root, candidate) {
+		return "", errors.New("path escapes the project directory")
+	}
+	info, lstatErr := os.Lstat(candidate)
+	if lstatErr == nil && info.Mode()&os.ModeSymlink != 0 {
+		return "", errors.New("symbolic-link slot paths are not allowed")
+	}
+	resolved, err := filepath.EvalSymlinks(candidate)
+	if err != nil {
+		if !os.IsNotExist(err) || !os.IsNotExist(lstatErr) {
+			return "", err
+		}
+		parent, parentErr := filepath.EvalSymlinks(filepath.Dir(candidate))
+		if parentErr != nil {
+			return "", parentErr
+		}
+		resolved = filepath.Join(parent, filepath.Base(candidate))
+	}
+	resolved, err = filepath.Abs(resolved)
+	if err != nil {
+		return "", err
+	}
+	if !pathWithin(root, resolved) {
+		return "", errors.New("resolved path escapes the project directory")
+	}
+	return resolved, nil
+}
+
+func pathWithin(root, path string) bool {
+	rel, err := filepath.Rel(root, path)
+	return err == nil && rel != ".." && !strings.HasPrefix(rel, ".."+string(os.PathSeparator))
+}
+
+func samePath(a, b string) bool {
+	if filepath.Separator == '\\' {
+		return strings.EqualFold(filepath.Clean(a), filepath.Clean(b))
+	}
+	return filepath.Clean(a) == filepath.Clean(b)
 }
 
 func (c *command) sessionOperation(ctx context.Context, op string, args []string) error {
@@ -537,6 +756,35 @@ func readJSONFile(path string, dest any) error {
 		return err
 	}
 	return json.Unmarshal(data, dest)
+}
+
+func readLimitedJSONFile(path string, dest any, strict bool) error {
+	f, err := os.Open(path)
+	if err != nil {
+		return err
+	}
+	defer f.Close()
+	data, err := io.ReadAll(io.LimitReader(f, (1<<20)+1))
+	if err != nil {
+		return err
+	}
+	if len(data) > 1<<20 {
+		return errors.New("JSON file too large")
+	}
+	decoder := json.NewDecoder(bytes.NewReader(data))
+	if strict {
+		decoder.DisallowUnknownFields()
+	}
+	if err := decoder.Decode(dest); err != nil {
+		return err
+	}
+	if err := decoder.Decode(new(any)); err != io.EOF {
+		if err == nil {
+			return errors.New("multiple JSON values")
+		}
+		return err
+	}
+	return nil
 }
 
 func readToken(path string) (string, error) {

@@ -1,7 +1,8 @@
 ﻿param(
     [Parameter(Mandatory = $true)][string]$Manifest,
     [switch]$EnableLogon,
-    [switch]$DisableLogon
+    [switch]$DisableLogon,
+    [switch]$EnableCodex
 )
 
 $ErrorActionPreference = 'Stop'
@@ -149,6 +150,10 @@ if (-not $running) {
 }
 
 $adapterPath = Join-Path $directory 'codex-adapter.json'
+if ($EnableCodex -and -not (Test-Path -LiteralPath $adapterPath -PathType Leaf)) {
+    & $exe adapter --addr $project.addr --admin-file $adminPath --platform codex --out $adapterPath *> $null
+    if ($LASTEXITCODE -ne 0 -or -not (Test-Path -LiteralPath $adapterPath -PathType Leaf)) { throw 'Could not create the Codex adapter.' }
+}
 if (Test-Path -LiteralPath $adapterPath -PathType Leaf) {
     $existingBridge = Get-CimInstance Win32_Process -Filter "Name = 'agentlink.exe'" | Where-Object { $_.CommandLine -and $_.CommandLine.Contains($adapterPath) }
     if (-not $existingBridge) {

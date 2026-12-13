@@ -475,6 +475,257 @@ func TestJoinUsesInvitePlatformIdentityAndWritesSecretPrivately(t *testing.T) {
 	}
 }
 
+func TestConnectJoinsThenReusesNamedCodexAndClaudeSlots(t *testing.T) {
+	for _, platform := range []string{"codex", "claude"} {
+		t.Run(platform, func(t *testing.T) {
+			const projectID = "123e4567-e89b-42d3-a456-426614174099"
+			const bindingID = "binding-existing"
+			const inviteToken = "invite-secret"
+			const sessionToken = "session-secret"
+			const nativeID = "native-session-id"
+			var joinCalls, whoamiCalls int
+			srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				var request map[string]string
+				if err := json.NewDecoder(r.Body).Decode(&request); err != nil {
+					t.Fatal(err)
+				}
+				switch r.URL.Path {
+				case "/v1/join":
+					joinCalls++
+					if r.Header.Get("Authorization") != "Bearer "+inviteToken || request["project"] != projectID || request["platform"] != platform || request["native_id"] != nativeID {
+						t.Errorf("join request auth=%q body=%#v", r.Header.Get("Authorization"), request)
+					}
+					_, _ = fmt.Fprintf(w, `{"binding":%q,"token":%q,"project":%q,"platform":%q,"native_id":%q}`, bindingID, sessionToken, projectID, platform, nativeID)
+				case "/v1/whoami":
+					whoamiCalls++
+					if r.Header.Get("Authorization") != "Bearer "+sessionToken || request["binding"] != bindingID || request["project"] != projectID || request["platform"] != platform || request["native_id"] != nativeID {
+						t.Errorf("whoami request auth=%q body=%#v", r.Header.Get("Authorization"), request)
+					}
+					_, _ = fmt.Fprintf(w, `{"binding":%q,"project":%q,"platform":%q,"state":"PENDING","token":"must-not-be-returned"}`, bindingID, projectID, platform)
+				default:
+					t.Errorf("unexpected endpoint %s", r.URL.Path)
+				}
+			}))
+			defer srv.Close()
+
+			root := t.TempDir()
+			slotDir := filepath.Join(root, platform+"-slot")
+			if err := os.MkdirAll(slotDir, 0700); err != nil {
+				t.Fatal(err)
+			}
+			invitePath := filepath.Join(slotDir, "invite.json")
+			bindingPath := filepath.Join(slotDir, "binding.json")
+			if err := os.WriteFile(invitePath, []byte(fmt.Sprintf(`{"token":%q,"project":%q,"platform":%q}`, inviteToken, projectID, platform)), 0600); err != nil {
+				t.Fatal(err)
+			}
+			manifestPath := writeConnectManifest(t, root, connectManifest{
+				ProjectID: projectID, Addr: strings.TrimPrefix(srv.URL, "http://"), Directory: root,
+				DisplayName: "AgentLink test project", BrokerPID: json.RawMessage(`4312`),
+				JoinCommand: json.RawMessage(`"agentlink join --invite-file ..."`), ConnectCommand: json.RawMessage(`"agentlink connect --manifest public.json --slot codex-5"`),
+				Slots: []connectSlot{
+					{Name: "codex-5", Platform: "codex", InvitationPath: filepath.Join("codex-slot", "invite.json"), BindingPath: filepath.Join("codex-slot", "binding.json")},
+					{Name: "claude-2", Platform: "claude", InvitationPath: filepath.Join("claude-slot", "invite.json"), BindingPath: filepath.Join("claude-slot", "binding.json")},
+					{Name: "antigravity-3", Platform: "antigravity", InvitationPath: filepath.Join("agy-slot", "invite.json"), BindingPath: filepath.Join("agy-slot", "binding.json")},
+				},
+			})
+			getenv := func(key string) string {
+				if platform == "codex" && key == "CODEX_THREAD_ID" || platform == "claude" && key == "CLAUDE_CODE_SESSION_ID" {
+					return nativeID
+				}
+				return ""
+			}
+			var firstOut, firstErr strings.Builder
+			c := command{stdout: &firstOut, stderr: &firstErr, getenv: getenv}
+			slot := "codex-5"
+			if platform == "claude" {
+				slot = "claude-2"
+			}
+			args := []string{"connect", "--manifest", manifestPath, "--slot", slot}
+			if err := c.run(context.Background(), args); err != nil {
+				t.Fatal(err)
+			}
+			if joinCalls != 1 || whoamiCalls != 0 {
+				t.Fatalf("first connect: join=%d whoami=%d stdout=%q", joinCalls, whoamiCalls, firstOut.String())
+			}
+			var firstOutput map[string]any
+			if err := json.Unmarshal([]byte(firstOut.String()), &firstOutput); err != nil {
+				t.Fatalf("first connect output is invalid JSON: %s: %v", firstOut.String(), err)
+			}
+			if len(firstOutput) != 4 || firstOutput["binding"] != bindingID || firstOutput["project"] != projectID || firstOutput["platform"] != platform || firstOutput["state"] != "PENDING" {
+				t.Fatalf("first connect output = %#v", firstOutput)
+			}
+			for _, secret := range []string{inviteToken, sessionToken} {
+				if strings.Contains(firstOut.String()+firstErr.String(), secret) {
+					t.Fatal("connect printed credentials")
+				}
+			}
+			bindingBefore, err := os.ReadFile(bindingPath)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if err := os.Remove(invitePath); err != nil {
+				t.Fatal(err)
+			}
+
+			var secondOut, secondErr strings.Builder
+			c.stdout, c.stderr = &secondOut, &secondErr
+			if err := c.run(context.Background(), args); err != nil {
+				t.Fatal(err)
+			}
+			if joinCalls != 1 || whoamiCalls != 1 {
+				t.Fatalf("repeat connect called join=%d times, whoami=%d times", joinCalls, whoamiCalls)
+			}
+			var output map[string]any
+			if err := json.Unmarshal([]byte(secondOut.String()), &output); err != nil {
+				t.Fatalf("whoami output is invalid JSON: %s: %v", secondOut.String(), err)
+			}
+			if len(output) != 4 || output["binding"] != bindingID || output["project"] != projectID || output["platform"] != platform || output["state"] != "PENDING" {
+				t.Fatalf("whoami output = %#v", output)
+			}
+			if firstOut.String() != secondOut.String() {
+				t.Fatalf("first and repeated connect output differ:\nfirst: %s\nrepeat: %s", firstOut.String(), secondOut.String())
+			}
+			if strings.Contains(secondOut.String()+secondErr.String(), "must-not-be-returned") || strings.Contains(secondOut.String(), sessionToken) {
+				t.Fatal("whoami output leaked a credential")
+			}
+			bindingAfter, err := os.ReadFile(bindingPath)
+			if err != nil || string(bindingAfter) != string(bindingBefore) {
+				t.Fatalf("repeat connect rewrote binding file: err=%v", err)
+			}
+		})
+	}
+}
+
+func TestConnectRejectsInvalidManifestSlotAndIdentityBeforeRequest(t *testing.T) {
+	const projectID = "123e4567-e89b-42d3-a456-426614174099"
+	var calls int
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		calls++
+		w.WriteHeader(http.StatusOK)
+		_, _ = w.Write([]byte(`{}`))
+	}))
+	defer srv.Close()
+	root := t.TempDir()
+	slotDir := filepath.Join(root, "slot")
+	if err := os.MkdirAll(slotDir, 0700); err != nil {
+		t.Fatal(err)
+	}
+	manifest := connectManifest{
+		ProjectID: projectID, Addr: strings.TrimPrefix(srv.URL, "http://"), Directory: root,
+		Slots: []connectSlot{{Name: "codex-5", Platform: "codex", InvitationPath: filepath.Join("slot", "invite.json"), BindingPath: filepath.Join("slot", "binding.json")}},
+	}
+	invitePath := filepath.Join(slotDir, "invite.json")
+	if err := os.WriteFile(invitePath, []byte(`{"token":"invite","project":"`+projectID+`","platform":"codex"}`), 0600); err != nil {
+		t.Fatal(err)
+	}
+	manifestPath := writeConnectManifest(t, root, manifest)
+	makeCommand := func(runtime string) *command {
+		return &command{stdout: &strings.Builder{}, stderr: &strings.Builder{}, getenv: func(key string) string {
+			if key == "CODEX_THREAD_ID" {
+				return runtime
+			}
+			return ""
+		}}
+	}
+	args := []string{"connect", "--manifest", manifestPath, "--slot", "codex-5"}
+
+	bindingPath := filepath.Join(slotDir, "binding.json")
+	if err := os.WriteFile(bindingPath, []byte(`{"binding":"b","token":"t","project":"`+projectID+`","platform":"codex","native_id":"bound-session"}`), 0600); err != nil {
+		t.Fatal(err)
+	}
+	if err := makeCommand("different-session").run(context.Background(), args); err == nil {
+		t.Fatal("runtime identity mismatch must be rejected")
+	}
+	if calls != 0 {
+		t.Fatalf("mismatched runtime reached broker, calls=%d", calls)
+	}
+	if err := os.WriteFile(bindingPath, []byte(`{"binding":"b","token":"t","project":"different-project","platform":"codex","native_id":"bound-session"}`), 0600); err != nil {
+		t.Fatal(err)
+	}
+	if err := makeCommand("bound-session").run(context.Background(), args); err == nil {
+		t.Fatal("binding from another project must be rejected")
+	}
+	if calls != 0 {
+		t.Fatalf("mismatched project reached broker, calls=%d", calls)
+	}
+
+	manifest.Slots[0].BindingPath = filepath.Join("..", "outside-binding.json")
+	manifestPath = writeConnectManifest(t, root, manifest)
+	if err := makeCommand("different-session").run(context.Background(), []string{"connect", "--manifest", manifestPath, "--slot", "codex-5"}); err == nil {
+		t.Fatal("path traversal in manifest must be rejected")
+	}
+	if calls != 0 {
+		t.Fatalf("malicious manifest reached broker, calls=%d", calls)
+	}
+
+	manifest.Slots[0].BindingPath = filepath.Join("slot", "binding.json")
+	manifest.Slots[0].Platform = "antigravity"
+	manifestPath = writeConnectManifest(t, root, manifest)
+	if err := makeCommand("different-session").run(context.Background(), []string{"connect", "--manifest", manifestPath, "--slot", "codex-5"}); err == nil {
+		t.Fatal("unsupported platform must be rejected")
+	}
+	if calls != 0 {
+		t.Fatalf("unsupported platform reached broker, calls=%d", calls)
+	}
+
+	manifest.Slots[0].Platform = "codex"
+	manifest.Slots[0].BindingPath = filepath.Join("slot", "binding.json")
+	manifestPath = writeConnectManifest(t, root, manifest)
+	if err := makeCommand("bound-session").run(context.Background(), []string{"connect", "--manifest", manifestPath, "--slot", "missing-slot"}); err == nil {
+		t.Fatal("missing named slot must be rejected")
+	}
+	if err := os.Remove(bindingPath); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(invitePath, []byte(`{"token":"invite","project":"different-project","platform":"codex"}`), 0600); err != nil {
+		t.Fatal(err)
+	}
+	if err := makeCommand("bound-session").run(context.Background(), []string{"connect", "--manifest", manifestPath, "--slot", "codex-5"}); err == nil {
+		t.Fatal("invite from another project must be rejected")
+	}
+	if calls != 0 {
+		t.Fatalf("invalid invite reached broker, calls=%d", calls)
+	}
+	if err := os.WriteFile(invitePath, []byte(`{"token":"invite","project":"`+projectID+`","platform":"claude"}`), 0600); err != nil {
+		t.Fatal(err)
+	}
+	if err := makeCommand("bound-session").run(context.Background(), []string{"connect", "--manifest", manifestPath, "--slot", "codex-5"}); err == nil {
+		t.Fatal("invite for another platform must be rejected")
+	}
+	if calls != 0 {
+		t.Fatalf("platform-mismatched invite reached broker, calls=%d", calls)
+	}
+
+	copyDir := filepath.Join(root, "copied")
+	if err := os.MkdirAll(copyDir, 0700); err != nil {
+		t.Fatal(err)
+	}
+	copyManifest := filepath.Join(copyDir, "public.json")
+	data, err := os.ReadFile(manifestPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(copyManifest, data, 0600); err != nil {
+		t.Fatal(err)
+	}
+	if err := makeCommand("bound-session").run(context.Background(), []string{"connect", "--manifest", copyManifest, "--slot", "codex-5"}); err == nil {
+		t.Fatal("copied manifest outside its project directory must be rejected")
+	}
+}
+
+func writeConnectManifest(t *testing.T, root string, manifest connectManifest) string {
+	t.Helper()
+	data, err := json.Marshal(manifest)
+	if err != nil {
+		t.Fatal(err)
+	}
+	path := filepath.Join(root, "public.json")
+	if err := os.WriteFile(path, data, 0600); err != nil {
+		t.Fatal(err)
+	}
+	return path
+}
+
 func TestClientDoesNotFollowRedirects(t *testing.T) {
 	var secondHit bool
 	dest := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) { secondHit = true }))
