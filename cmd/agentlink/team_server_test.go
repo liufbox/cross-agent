@@ -305,6 +305,9 @@ func TestTeamHTTPCallMapsKnownErrorsWithoutEchoingUnknownBodies(t *testing.T) {
 		{"native_peer_unavailable", "no verified native peer"},
 		{"storage_space_unavailable", "storage space could not be checked"},
 		{"insufficient_storage", "message was not accepted"},
+		{"invalid_reference", "--ref only for a reply to the original sender"},
+		{"request_id_conflict", "request ID conflicts with a previous request"},
+		{"request_id_expired", "request ID has expired"},
 	} {
 		server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
 			w.WriteHeader(http.StatusBadRequest)
@@ -326,6 +329,37 @@ func TestTeamHTTPCallMapsKnownErrorsWithoutEchoingUnknownBodies(t *testing.T) {
 	err := teamHTTPCall(context.Background(), server.Client(), teamDiscovery{Address: server.URL, Secret: "install"}, team.Request{Op: "join"}, &response)
 	if err == nil || strings.Contains(err.Error(), "private") || strings.Contains(err.Error(), "one-time") {
 		t.Fatalf("unknown service error leaked response body: %v", err)
+	}
+}
+
+func TestTeamServerReferenceAndRequestErrorsUseSafeCodes(t *testing.T) {
+	for _, tc := range []struct {
+		err  error
+		want string
+	}{
+		{errors.New("reference must point to a reverse-direction message in this project"), "invalid_reference"},
+		{errors.New("reference is missing or expired"), "invalid_reference"},
+		{errors.New("reference is no longer an active or retained message"), "invalid_reference"},
+		{errors.New("target not found or not READY: sql: no rows in result set"), "target_not_ready"},
+		{errors.New("request ID was already used with different content"), "request_id_conflict"},
+		{errors.New("request ID is expired or has an invalid timestamp"), "request_id_expired"},
+		{errors.New("request ID must be Unix-seconds followed by a unique suffix"), "request_id_invalid"},
+	} {
+		if got := publicTeamErrorCode(tc.err); got != tc.want {
+			t.Errorf("publicTeamErrorCode(%q) = %q, want %q", tc.err, got, tc.want)
+		}
+	}
+	if got := teamHTTPStatusError(http.StatusBadRequest, []byte(`{"error":"invalid_reference"}`)); got == nil || got.Error() != "team --ref only for a reply to the original sender; omit --ref for a new task to another member" {
+		t.Fatalf("invalid-reference client message = %v", got)
+	}
+}
+
+func TestTeamSendRefHelpExplainsReplyOnlyScope(t *testing.T) {
+	var stderr strings.Builder
+	c := command{stdout: &strings.Builder{}, stderr: &stderr}
+	_ = c.teamOperation(context.Background(), "send", []string{"--help"})
+	if !strings.Contains(stderr.String(), "reply to the original sender") {
+		t.Fatalf("--ref help does not explain its reply-only scope: %s", stderr.String())
 	}
 }
 

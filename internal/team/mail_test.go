@@ -321,6 +321,7 @@ func TestMailStatusCountsUsePartialIndexes(t *testing.T) {
 		name, query, index string
 	}{
 		{"pending", `SELECT COUNT(*) FROM mail_messages WHERE project='p' AND consumed_at=0 AND state<>'CLOSED_UNKNOWN'`, "mail_status_active"},
+		{"member-pending", `SELECT COUNT(*) FROM mail_messages WHERE project='p' AND consumed_at=0 AND state<>'CLOSED_UNKNOWN' AND (sender_id='a' OR target_id='a')`, "mail_status_active"},
 		{"unknown", `SELECT COUNT(*) FROM mail_messages WHERE project='p' AND state='UNKNOWN' AND consumed_at=0 AND state<>'CLOSED_UNKNOWN'`, "mail_status_active"},
 		{"closed", `SELECT COUNT(*) FROM mail_messages WHERE project='p' AND state='CLOSED_UNKNOWN'`, "mail_status_closed"},
 	}

@@ -91,7 +91,7 @@ func (c *command) teamOperation(ctx context.Context, op string, args []string) e
 	target := fs.String("target", "", "member address")
 	textValue := fs.String("text", "", "message text")
 	id := fs.String("id", "", "message ID")
-	ref := fs.String("ref", "", "upstream message ID")
+	ref := fs.String("ref", "", "reply to the original sender; omit for a new task to another member")
 	state := fs.String("state", "", "delivery state")
 	challenge := fs.String("challenge", "", "verification challenge")
 	cursor := fs.String("cursor", "", "page cursor")

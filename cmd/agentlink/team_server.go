@@ -232,6 +232,14 @@ func teamHTTPStatusError(status int, body []byte) error {
 			return errors.New("team storage space could not be checked")
 		case "insufficient_storage":
 			return errors.New("message was not accepted because disk space is low")
+		case "invalid_reference":
+			return errors.New("team --ref only for a reply to the original sender; omit --ref for a new task to another member")
+		case "request_id_conflict":
+			return errors.New("team request ID conflicts with a previous request; check its status before trying again")
+		case "request_id_expired":
+			return errors.New("team request ID has expired; check its status before creating a new request")
+		case "request_id_invalid":
+			return errors.New("team request ID is invalid; check its status before retrying")
 		case "unauthorized":
 			return errors.New("team request was rejected")
 		}
@@ -533,6 +541,13 @@ func publicTeamErrorCode(err error) string {
 	if errors.Is(err, errTeamLowStorage) {
 		return "insufficient_storage"
 	}
+	message := err.Error()
+	if strings.HasPrefix(message, "target not found or not READY:") {
+		return "target_not_ready"
+	}
+	if strings.HasPrefix(message, "reference ") {
+		return "invalid_reference"
+	}
 	switch err.Error() {
 	case "project not found":
 		return "project_not_found"
@@ -546,6 +561,12 @@ func publicTeamErrorCode(err error) string {
 		return "stale_version"
 	case "unauthorized main change":
 		return "unauthorized"
+	case "request ID was already used with different content":
+		return "request_id_conflict"
+	case "request ID is expired or has an invalid timestamp":
+		return "request_id_expired"
+	case "request ID must be Unix-seconds followed by a unique suffix":
+		return "request_id_invalid"
 	default:
 		return "request_rejected"
 	}
