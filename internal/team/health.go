@@ -1,0 +1,148 @@
+package team
+
+import (
+	"context"
+	"database/sql"
+	"errors"
+	"net/url"
+	"path/filepath"
+	"runtime"
+	"strings"
+	"time"
+)
+
+type HealthProject struct {
+	Project             string `json:"project"`
+	Name                string `json:"name"`
+	Ready               int64  `json:"ready"`
+	Joining             int64  `json:"joining"`
+	Queued              int64  `json:"queued"`
+	Stalled             int64  `json:"stalled"`
+	Unconfirmed         int64  `json:"unconfirmed"`
+	Unknown             int64  `json:"unknown"`
+	AwaitingConsumption int64  `json:"awaiting_consumption"`
+	OldestQueuedSeconds int64  `json:"oldest_queued_seconds"`
+}
+
+// ReadHealth reads only counts and timestamps from a project database. It does
+// not use Store.Open because the monitor must never initialize or mutate state.
+func ReadHealth(ctx context.Context, path string, now time.Time) ([]HealthProject, error) {
+	if path == "" {
+		return nil, errors.New("team database path is required")
+	}
+	dsn, err := healthReadOnlyDSN(path)
+	if err != nil {
+		return nil, err
+	}
+	db, err := sql.Open("sqlite", dsn)
+	if err != nil {
+		return nil, err
+	}
+	defer db.Close()
+	db.SetMaxOpenConns(1)
+	if err := db.PingContext(ctx); err != nil {
+		return nil, err
+	}
+	if _, err := db.ExecContext(ctx, `PRAGMA query_only=ON`); err != nil {
+		return nil, err
+	}
+
+	rows, err := db.QueryContext(ctx, `SELECT id,name FROM projects ORDER BY id`)
+	if err != nil {
+		return nil, err
+	}
+	projects := make([]HealthProject, 0)
+	for rows.Next() {
+		var project HealthProject
+		if err := rows.Scan(&project.Project, &project.Name); err != nil {
+			rows.Close()
+			return nil, err
+		}
+		projects = append(projects, project)
+	}
+	if err := rows.Err(); err != nil {
+		rows.Close()
+		return nil, err
+	}
+	if err := rows.Close(); err != nil {
+		return nil, err
+	}
+
+	nowUnix := now.Unix()
+	for i := range projects {
+		if err := ctx.Err(); err != nil {
+			return nil, err
+		}
+		project := &projects[i]
+		if err := db.QueryRowContext(ctx, `
+SELECT
+	COALESCE(SUM(CASE WHEN state='READY' THEN 1 ELSE 0 END),0),
+	COALESCE(SUM(CASE WHEN state='PENDING' THEN 1 ELSE 0 END),0)
+FROM members WHERE project=?`, project.Project).Scan(&project.Ready, &project.Joining); err != nil {
+			return nil, err
+		}
+		var oldestCreated int64
+		if err := db.QueryRowContext(ctx, `
+SELECT
+	COALESCE(SUM(CASE WHEN route='center' AND state='QUEUED' THEN 1 ELSE 0 END),0),
+	COALESCE(SUM(CASE WHEN route='center' AND state='QUEUED' AND created_at<? THEN 1 ELSE 0 END),0),
+	COALESCE(SUM(CASE WHEN state IN ('CLAIMED','ATTEMPTED') AND claim_until>0 AND claim_until<=? THEN 1 ELSE 0 END),0),
+	COALESCE(SUM(CASE WHEN state='UNKNOWN' THEN 1 ELSE 0 END),0),
+	COALESCE(SUM(CASE WHEN state='ACKED' THEN 1 ELSE 0 END),0),
+	COALESCE(MIN(CASE WHEN route='center' AND state='QUEUED' THEN created_at END),0)
+FROM mail_messages
+WHERE project=? AND consumed_at=0 AND state<>'CLOSED_UNKNOWN'`, nowUnix-120, nowUnix, project.Project).Scan(
+			&project.Queued,
+			&project.Stalled,
+			&project.Unconfirmed,
+			&project.Unknown,
+			&project.AwaitingConsumption,
+			&oldestCreated,
+		); err != nil {
+			return nil, err
+		}
+		if project.Queued > 0 && oldestCreated > 0 && nowUnix > oldestCreated {
+			project.OldestQueuedSeconds = nowUnix - oldestCreated
+		}
+	}
+	return projects, nil
+}
+
+func (s *Store) PingHealth(ctx context.Context) error {
+	var one int
+	err := s.db.QueryRowContext(ctx, `SELECT 1 FROM projects LIMIT 1`).Scan(&one)
+	if errors.Is(err, sql.ErrNoRows) {
+		return nil
+	}
+	return err
+}
+
+func healthReadOnlyDSN(path string) (string, error) {
+	absPath, err := filepath.Abs(path)
+	if err != nil {
+		return "", err
+	}
+	p := filepath.ToSlash(filepath.Clean(absPath))
+	u := url.URL{Scheme: "file"}
+	if runtime.GOOS == "windows" {
+		switch {
+		case len(p) >= 3 && p[1] == ':' && p[2] == '/':
+			u.Path = "/" + p
+		case strings.HasPrefix(p, "//"):
+			parts := strings.SplitN(strings.TrimPrefix(p, "//"), "/", 2)
+			if len(parts) != 2 || parts[0] == "" {
+				return "", errors.New("invalid UNC database path")
+			}
+			u.Host = parts[0]
+			u.Path = "/" + parts[1]
+		default:
+			u.Path = p
+		}
+	} else {
+		u.Path = p
+	}
+	query := url.Values{}
+	query.Set("mode", "ro")
+	u.RawQuery = query.Encode()
+	return u.String(), nil
+}

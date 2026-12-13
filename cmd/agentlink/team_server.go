@@ -48,6 +48,20 @@ type teamDiscovery struct {
 }
 
 func teamHome() (string, error) {
+	root, err := teamHomePath()
+	if err != nil {
+		return "", err
+	}
+	if err := os.MkdirAll(root, 0700); err != nil {
+		return "", err
+	}
+	if err := os.Chmod(root, 0700); err != nil {
+		return "", err
+	}
+	return root, nil
+}
+
+func teamHomePath() (string, error) {
 	root := strings.TrimSpace(os.Getenv("AGENTLINK_HOME"))
 	if root != "" {
 		if !filepath.IsAbs(root) {
@@ -62,12 +76,6 @@ func teamHome() (string, error) {
 	}
 	root, err := filepath.Abs(filepath.Clean(root))
 	if err != nil {
-		return "", err
-	}
-	if err := os.MkdirAll(root, 0700); err != nil {
-		return "", err
-	}
-	if err := os.Chmod(root, 0700); err != nil {
 		return "", err
 	}
 	return root, nil

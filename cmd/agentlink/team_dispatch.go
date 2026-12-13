@@ -14,6 +14,7 @@ import (
 	"runtime"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"agentlink/internal/team"
@@ -32,6 +33,7 @@ type teamDispatch struct {
 	locks      map[teamNativeID]*sync.Mutex
 	exeMu      sync.Mutex
 	codexExe   string
+	heartbeat  atomic.Int64
 }
 
 func newTeamDispatch(home string, s *team.Store) *teamDispatch {
@@ -103,6 +105,8 @@ func (d *teamDispatch) challengeTargets() []string {
 
 func (d *teamDispatch) handle(ctx context.Context, r team.Request) (team.Response, error) {
 	switch r.Op {
+	case "health-probe":
+		return d.healthProbe(ctx)
 	case "create", "join":
 		response, err := d.s.Do(r)
 		if err != nil {
@@ -138,6 +142,23 @@ func (d *teamDispatch) handle(ctx context.Context, r team.Request) (team.Respons
 	default:
 		return d.s.Do(r)
 	}
+}
+
+func (d *teamDispatch) healthProbe(ctx context.Context) (team.Response, error) {
+	probeCtx, cancel := context.WithTimeout(ctx, time.Second)
+	defer cancel()
+	if err := d.s.PingHealth(probeCtx); err != nil {
+		return team.Response{}, errors.New("team database is not healthy")
+	}
+	last := d.heartbeat.Load()
+	if last == 0 {
+		return team.Response{}, errors.New("team dispatcher heartbeat has not started")
+	}
+	age := time.Since(time.Unix(0, last))
+	if age < 0 || age > 90*time.Second {
+		return team.Response{}, errors.New("team dispatcher heartbeat is stale")
+	}
+	return team.Response{State: "READY"}, nil
 }
 
 func (d *teamDispatch) wait(ctx context.Context, r team.Request) (team.Response, error) {
@@ -200,6 +221,7 @@ func (d *teamDispatch) run(ctx context.Context) {
 		wake := d.wakeChannel()
 		ids, err := d.s.QueuedCodex()
 		if err == nil {
+			d.heartbeat.Store(time.Now().UnixNano())
 			seen := make(map[string]bool)
 			for _, id := range ids {
 				seen[id] = true
