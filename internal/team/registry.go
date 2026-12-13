@@ -75,9 +75,6 @@ func Open(path string) (*Store, error) {
 	if err = migrateLegacyMasterAliases(db); err != nil {
 		return closeOnError(err)
 	}
-	if err = migrateLegacyMasterAliases(db); err != nil {
-		return closeOnError(err)
-	}
 	return &Store{db: db}, nil
 }
 
