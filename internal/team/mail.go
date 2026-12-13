@@ -4,6 +4,7 @@ import (
 	"crypto/sha256"
 	"database/sql"
 	"encoding/hex"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"strconv"
@@ -56,6 +57,12 @@ CREATE TABLE IF NOT EXISTS member_mail_stats (
 	center INTEGER NOT NULL DEFAULT 0,
 	native INTEGER NOT NULL DEFAULT 0,
 	PRIMARY KEY(project,member_id)
+);
+CREATE TABLE IF NOT EXISTS mail_late_acks (
+	message_id TEXT PRIMARY KEY,
+	project TEXT NOT NULL,
+	receiver_id TEXT NOT NULL,
+	acked_at INTEGER NOT NULL
 );`)
 	if err != nil {
 		return err
@@ -75,6 +82,9 @@ func (s *Store) mail(r Request, me Member) (Response, error) {
 	if state != "READY" || platform != me.Platform {
 		return Response{}, errors.New("member is not READY for this platform")
 	}
+	if !knownMailPlatform(me.Platform) {
+		return Response{}, errors.New("unrecognized sender platform")
+	}
 	if r.Project != "" && r.Project != me.Project {
 		return Response{}, errors.New("project mismatch")
 	}
@@ -82,6 +92,9 @@ func (s *Store) mail(r Request, me Member) (Response, error) {
 		target, err := s.target(me.Project, r.Target)
 		if err != nil {
 			return Response{}, err
+		}
+		if !knownMailPlatform(target.Platform) {
+			return Response{}, errors.New("unrecognized target platform")
 		}
 		route, peer := "center", ""
 		if target.Platform == me.Platform {
@@ -125,6 +138,9 @@ func (s *Store) mail(r Request, me Member) (Response, error) {
 	case "ack", "consume":
 		out, err = mailReceipt(tx, r, me, now)
 		commit = true
+	case "close-unknown":
+		out, err = mailCloseUnknown(tx, r, me, now)
+		commit = true
 	case "status":
 		out, err = mailStatus(tx, r, me)
 		commit = true
@@ -146,8 +162,32 @@ func mailHousekeeping(tx *sql.Tx, now int64) error {
 	if _, err := tx.Exec(`UPDATE mail_messages SET state='UNKNOWN',claim_until=0,updated_at=? WHERE id IN (SELECT id FROM mail_messages WHERE claim_until>0 AND claim_until<=? AND state IN ('CLAIMED','ATTEMPTED') ORDER BY claim_until LIMIT 100)`, now, now); err != nil {
 		return err
 	}
-	_, err := tx.Exec(`DELETE FROM mail_messages WHERE id IN (SELECT id FROM mail_messages WHERE consumed_at>0 AND expires_at>0 AND expires_at<=? ORDER BY expires_at LIMIT 100)`, now)
+	if _, err := tx.Exec(`DELETE FROM mail_late_acks WHERE message_id IN (SELECT id FROM mail_messages WHERE expires_at>0 AND expires_at<=? AND (consumed_at>0 OR state='CLOSED_UNKNOWN') ORDER BY expires_at LIMIT 100)`, now); err != nil {
+		return err
+	}
+	_, err := tx.Exec(`DELETE FROM mail_messages WHERE id IN (SELECT id FROM mail_messages WHERE expires_at>0 AND expires_at<=? AND (consumed_at>0 OR state='CLOSED_UNKNOWN') ORDER BY expires_at LIMIT 100)`, now)
 	return err
+}
+
+func (s *Store) Cleanup() error {
+	tx, err := s.db.Begin()
+	if err != nil {
+		return err
+	}
+	defer tx.Rollback()
+	if err := mailHousekeeping(tx, time.Now().Unix()); err != nil {
+		return err
+	}
+	return tx.Commit()
+}
+
+func knownMailPlatform(platform string) bool {
+	switch strings.ToLower(platform) {
+	case "codex", "claude", "antigravity":
+		return true
+	default:
+		return false
+	}
 }
 
 func mailSend(tx *sql.Tx, r Request, me Member, now int64) (Response, error) {
@@ -192,6 +232,12 @@ func mailSend(tx *sql.Tx, r Request, me Member, now int64) (Response, error) {
 	if err != nil {
 		return Response{}, err
 	}
+	if target.ID == me.ID {
+		return Response{}, errors.New("self-send is not allowed")
+	}
+	if !knownMailPlatform(target.Platform) {
+		return Response{}, errors.New("unrecognized target platform")
+	}
 	if r.Query != "" && r.Query != target.ID {
 		return Response{}, errors.New("resolved target changed; resolve the address again")
 	}
@@ -204,6 +250,11 @@ func mailSend(tx *sql.Tx, r Request, me Member, now int64) (Response, error) {
 	}
 	if route == "native" && target.Peer == "" {
 		return Response{}, errors.New("native target has no verified peer address")
+	}
+	if r.Ref != "" {
+		if err := validateMailRef(tx, me.Project, me.ID, target.ID, r.Ref, now); err != nil {
+			return Response{}, err
+		}
 	}
 	var seq int64
 	if err := tx.QueryRow(`SELECT sent+1 FROM mail_stats WHERE project=?`, me.Project).Scan(&seq); errors.Is(err, sql.ErrNoRows) {
@@ -258,6 +309,30 @@ func mailTarget(tx *sql.Tx, project, address string) (Member, error) {
 	return target, err
 }
 
+func validateMailRef(tx *sql.Tx, project, senderID, targetID, ref string, now int64) error {
+	var refProject, refSender, refTarget, refState string
+	var expiresAt int64
+	err := tx.QueryRow(`SELECT project,sender_id,target_id,state,expires_at FROM mail_messages WHERE id=?`, ref).Scan(&refProject, &refSender, &refTarget, &refState, &expiresAt)
+	if err != nil {
+		if errors.Is(err, sql.ErrNoRows) {
+			return errors.New("reference is missing or expired")
+		}
+		return err
+	}
+	if refProject != project || refSender != targetID || refTarget != senderID {
+		return errors.New("reference must point to a reverse-direction message in this project")
+	}
+	if refState == "CLOSED_UNKNOWN" || (expiresAt > 0 && expiresAt <= now) {
+		return errors.New("reference is no longer an active or retained message")
+	}
+	switch refState {
+	case "QUEUED", "CLAIMED", "ATTEMPTED", "UNKNOWN", "ACKED", "CONSUMED":
+		return nil
+	default:
+		return errors.New("reference is not a business message")
+	}
+}
+
 func validRequestID(id string, now int64) error {
 	stamp, suffix, ok := strings.Cut(id, "-")
 	if !ok || suffix == "" {
@@ -306,8 +381,8 @@ func mailNext(tx *sql.Tx, me Member, now int64) (Response, error) {
 
 func mailInbox(tx *sql.Tx, r Request, me Member) (Response, error) {
 	limit := r.Limit
-	if limit <= 0 || limit > 50 {
-		limit = 50
+	if limit <= 0 || limit > 16 {
+		limit = 16
 	}
 	cursor := int64(0)
 	if r.Cursor != "" {
@@ -317,7 +392,7 @@ func mailInbox(tx *sql.Tx, r Request, me Member) (Response, error) {
 		}
 		cursor = v
 	}
-	rows, err := tx.Query(`SELECT x.id,x.seq,a.alias,b.alias,x.route,COALESCE(x.text,''),x.state,x.ref FROM mail_messages x JOIN members a ON a.id=x.sender_id AND a.project=x.project JOIN members b ON b.id=x.target_id AND b.project=x.project WHERE x.project=? AND x.target_id=? AND x.consumed_at=0 AND x.seq>? ORDER BY x.seq LIMIT ?`, me.Project, me.ID, cursor, limit)
+	rows, err := tx.Query(`SELECT x.id,x.seq,a.alias,b.alias,x.route,COALESCE(x.text,''),x.state,x.ref FROM mail_messages x JOIN members a ON a.id=x.sender_id AND a.project=x.project JOIN members b ON b.id=x.target_id AND b.project=x.project WHERE x.project=? AND x.target_id=? AND x.consumed_at=0 AND x.state<>'CLOSED_UNKNOWN' AND x.seq>? ORDER BY x.seq LIMIT ?`, me.Project, me.ID, cursor, limit)
 	if err != nil {
 		return Response{}, err
 	}
@@ -337,7 +412,24 @@ func mailInbox(tx *sql.Tx, r Request, me Member) (Response, error) {
 	if err := rows.Err(); err != nil {
 		return Response{}, err
 	}
-	return out, nil
+	for {
+		encoded, err := json.Marshal(out)
+		if err != nil {
+			return Response{}, err
+		}
+		if len(encoded) < 1<<20 {
+			return out, nil
+		}
+		if len(out.Messages) == 0 {
+			return Response{}, errors.New("inbox entry exceeds the 1 MiB response limit")
+		}
+		out.Messages = out.Messages[:len(out.Messages)-1]
+		if len(out.Messages) == 0 {
+			out.Cursor = r.Cursor
+		} else {
+			out.Cursor = strconv.FormatInt(out.Messages[len(out.Messages)-1].Seq, 10)
+		}
+	}
 }
 
 func mailMessage(tx *sql.Tx, id string, includeText bool) (Message, error) {
@@ -364,19 +456,35 @@ func mailResult(tx *sql.Tx, r Request, me Member, now int64) error {
 	if r.State != "ATTEMPTED" && r.State != "UNKNOWN" {
 		return errors.New("result state must be ATTEMPTED or UNKNOWN")
 	}
-	var project, sender, target, route string
-	if err := tx.QueryRow(`SELECT project,sender_id,target_id,route FROM mail_messages WHERE id=?`, r.ID).Scan(&project, &sender, &target, &route); err != nil {
+	var project, sender, target, route, state string
+	if err := tx.QueryRow(`SELECT project,sender_id,target_id,route,state FROM mail_messages WHERE id=?`, r.ID).Scan(&project, &sender, &target, &route, &state); err != nil {
 		return err
 	}
 	if project != me.Project || (route == "native" && sender != me.ID) || (route == "center" && target != me.ID) {
 		return errors.New("member is not authorized to report this delivery")
 	}
+	if state == "ACKED" || state == "CONSUMED" || state == "CLOSED_UNKNOWN" {
+		return nil
+	}
+	if state != "CLAIMED" {
+		return fmt.Errorf("delivery result requires CLAIMED state, got %s", state)
+	}
 	claimUntil := int64(0)
 	if r.State == "ATTEMPTED" {
 		claimUntil = now + 300
 	}
-	_, err := tx.Exec(`UPDATE mail_messages SET state=?,claim_until=?,updated_at=? WHERE id=? AND state NOT IN ('ACKED','CONSUMED')`, r.State, claimUntil, now, r.ID)
-	return err
+	result, err := tx.Exec(`UPDATE mail_messages SET state=?,claim_until=?,updated_at=? WHERE id=? AND state='CLAIMED' AND consumed_at=0`, r.State, claimUntil, now, r.ID)
+	if err != nil {
+		return err
+	}
+	changed, err := result.RowsAffected()
+	if err != nil {
+		return err
+	}
+	if changed != 1 {
+		return errors.New("delivery state changed before result was recorded")
+	}
+	return nil
 }
 
 func mailReceipt(tx *sql.Tx, r Request, me Member, now int64) (Response, error) {
@@ -387,6 +495,15 @@ func mailReceipt(tx *sql.Tx, r Request, me Member, now int64) (Response, error) 
 	}
 	if project != me.Project || target != me.ID {
 		return Response{}, errors.New("only the actual recipient may acknowledge or consume this message")
+	}
+	if state == "CLOSED_UNKNOWN" {
+		if r.Op == "consume" {
+			return Response{}, errors.New("CLOSED_UNKNOWN cannot be consumed as a delivered message")
+		}
+		if _, err := tx.Exec(`INSERT INTO mail_late_acks(message_id,project,receiver_id,acked_at) VALUES(?,?,?,?) ON CONFLICT(message_id) DO NOTHING`, r.ID, project, me.ID, now); err != nil {
+			return Response{}, err
+		}
+		return Response{Project: project, ID: r.ID, State: "CLOSED_UNKNOWN"}, nil
 	}
 	if r.Op == "consume" && consumedAt == 0 {
 		if _, err := tx.Exec(`UPDATE mail_messages SET state=CASE WHEN state='ACKED' THEN state ELSE 'ACKED' END,text='',consumed_at=?,expires_at=?,claim_until=0,updated_at=? WHERE id=? AND consumed_at=0`, now, now+int64(mailRequestTTL.Seconds())+300, now, r.ID); err != nil {
@@ -412,6 +529,32 @@ func mailReceipt(tx *sql.Tx, r Request, me Member, now int64) (Response, error) 
 	return Response{Project: project, ID: r.ID, State: state}, nil
 }
 
+func mailCloseUnknown(tx *sql.Tx, r Request, me Member, now int64) (Response, error) {
+	var project, sender, state string
+	if err := tx.QueryRow(`SELECT project,sender_id,state FROM mail_messages WHERE id=?`, r.ID).Scan(&project, &sender, &state); err != nil {
+		return Response{}, err
+	}
+	if project != me.Project || sender != me.ID {
+		return Response{}, errors.New("only the original sender may close this notification")
+	}
+	if state != "UNKNOWN" {
+		return Response{}, errors.New("only UNKNOWN notifications can be closed")
+	}
+	expires := now + int64(mailRequestTTL.Seconds()) + 300
+	result, err := tx.Exec(`UPDATE mail_messages SET state='CLOSED_UNKNOWN',text='',claim_until=0,expires_at=?,updated_at=? WHERE id=? AND project=? AND sender_id=? AND state='UNKNOWN' AND consumed_at=0`, expires, now, r.ID, me.Project, me.ID)
+	if err != nil {
+		return Response{}, err
+	}
+	changed, err := result.RowsAffected()
+	if err != nil {
+		return Response{}, err
+	}
+	if changed != 1 {
+		return Response{}, errors.New("notification state changed before close")
+	}
+	return Response{Project: project, ID: r.ID, State: "CLOSED_UNKNOWN"}, nil
+}
+
 func mailStatus(tx *sql.Tx, r Request, me Member) (Response, error) {
 	var mainID string
 	if err := tx.QueryRow(`SELECT main_id FROM projects WHERE id=?`, me.Project).Scan(&mainID); err != nil {
@@ -429,8 +572,9 @@ func mailStatus(tx *sql.Tx, r Request, me Member) (Response, error) {
 	}
 	out := Response{Project: me.Project, Counts: map[string]int64{"sent": sent, "consumed": consumed, "center": center, "native": native}}
 	for _, pair := range []struct{ key, where string }{
-		{"pending", `consumed_at=0`},
+		{"pending", `consumed_at=0 AND state<>'CLOSED_UNKNOWN'`},
 		{"unknown", `state='UNKNOWN' AND consumed_at=0`},
+		{"closed_unknown", `state='CLOSED_UNKNOWN'`},
 	} {
 		q := `SELECT COUNT(*) FROM mail_messages WHERE project=? AND ` + pair.where
 		args := []any{me.Project}

@@ -19,12 +19,13 @@ import (
 	"agentlink/internal/team"
 )
 
-const teamUsage = "usage: agentlink team <create|join|verify|whoami|members|find|profile|inbox|status|ack|consume|send|result|serve|channel>"
+const teamUsage = "usage: agentlink team <create|join|verify|whoami|members|find|profile|inbox|status|ack|consume|close-unknown|send|result|main|serve|channel>"
 
 var teamCallCLI = teamCall
 var teamHomeCLI = teamHome
 var teamDesktopCodexCLI = desktopCodex
 var teamRunCodex = runTeamCodex
+var teamConfirmMainCLI = confirmTeamMain
 
 var teamMessageIDPattern = regexp.MustCompile(`^[0-9]+-[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$`)
 var teamRefPattern = regexp.MustCompile(`(?i)^[0-9a-f]{8}-[0-9a-f]{4}-[1-8][0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$`)
@@ -82,7 +83,7 @@ func (c *command) teamOperation(ctx context.Context, op string, args []string) e
 	fs := flag.NewFlagSet("team "+op, flag.ContinueOnError)
 	fs.SetOutput(c.stderr)
 	platformFlag := fs.String("platform", "", "native platform when multiple identities are available")
-	project := fs.String("project", "", "project display name for create, UUID for join")
+	project := fs.String("project", "", "project display name for create or join; use UUID when names collide")
 	alias := fs.String("alias", "", "member address without @")
 	role := fs.String("role", "", "short role description")
 	peer := fs.String("peer", "", "native session name")
@@ -95,6 +96,8 @@ func (c *command) teamOperation(ctx context.Context, op string, args []string) e
 	challenge := fs.String("challenge", "", "verification challenge")
 	cursor := fs.String("cursor", "", "page cursor")
 	limit := fs.Int("limit", 0, "page size")
+	nativeTool := fs.Bool("native-tool", false, "request a direct native tool send when supported")
+	version := fs.Int("version", 0, "expected main role version")
 	if err := fs.Parse(args); err != nil {
 		return err
 	}
@@ -103,6 +106,9 @@ func (c *command) teamOperation(ctx context.Context, op string, args []string) e
 	}
 	if op == "create" || op == "join" {
 		return c.teamJoin(ctx, op, *platformFlag, *project, *alias, *role, *peer)
+	}
+	if op == "main" {
+		return c.teamSetMain(ctx, *project, *target, *version)
 	}
 	if op == "result" {
 		if !teamRefPattern.MatchString(*id) || (*state != "ATTEMPTED" && *state != "UNKNOWN") {
@@ -145,8 +151,13 @@ func (c *command) teamOperation(ctx context.Context, op string, args []string) e
 			return fmt.Errorf("team %s requires a message UUID --id", op)
 		}
 		req.ID = *id
+	case "close-unknown":
+		if !teamRefPattern.MatchString(*id) {
+			return errors.New("team close-unknown requires a message UUID --id")
+		}
+		req.ID = *id
 	case "send":
-		return c.teamSend(ctx, req, *target, *textValue, *id, *ref)
+		return c.teamSend(ctx, req, *target, *textValue, *id, *ref, *nativeTool)
 	default:
 		return fmt.Errorf("unknown team operation %q", op)
 	}
@@ -161,12 +172,10 @@ func (c *command) teamJoin(ctx context.Context, op, platformFlag, project, alias
 	if project == "" {
 		return fmt.Errorf("team %s requires --project", op)
 	}
-	if op == "join" && !teamRefPattern.MatchString(project) {
-		return errors.New("team join --project must be a project UUID")
-	}
 	if peer == "" {
 		peer = strings.TrimSpace(c.getenv("AGENTLINK_CLAUDE_PEER"))
 	}
+	needsClaudeRecovery := platform == "claude" && peer == ""
 	if peer != "" && (platform != "claude" || !teamClaudePeerPattern.MatchString(peer)) {
 		return errors.New("AGENTLINK_CLAUDE_PEER must be an al- plus 12-hex Claude peer name")
 	}
@@ -189,7 +198,145 @@ func (c *command) teamJoin(ctx context.Context, op, platformFlag, project, alias
 	}
 	// Challenges are sent to the session by the receiver; never expose them in CLI output.
 	response.Challenge = ""
+	resumeCommand, resumeNote := "", ""
+	if needsClaudeRecovery && strings.EqualFold(response.State, "PENDING") {
+		resumeCommand, resumeNote = teamClaudeRecoveryHint(nativeID)
+	}
+	return printTeamJoinResponse(c.stdout, response, project, resumeCommand, resumeNote)
+}
+
+func (c *command) teamSetMain(ctx context.Context, project, target string, version int) error {
+	if !teamRefPattern.MatchString(project) {
+		return errors.New("team main requires a project UUID")
+	}
+	if !strings.HasPrefix(target, "@") || len(strings.TrimPrefix(target, "@")) == 0 || strings.ContainsAny(target, " \t\r\n") {
+		return errors.New("team main requires --target @address")
+	}
+	if version < 1 {
+		return errors.New("team main requires a positive --version")
+	}
+	home, err := teamHomeCLI()
+	if err != nil {
+		return err
+	}
+	if err := teamConfirmMainCLI(project, target, version); err != nil {
+		return err
+	}
+	secret, err := readToken(filepath.Join(home, "main-admin.key"))
+	if err != nil {
+		return fmt.Errorf("read main administrator key: %w", err)
+	}
+	response, err := teamCallCLI(ctx, home, team.Request{
+		Op: "set-main", Project: project, Target: target, Limit: version, Secret: secret,
+	})
+	if err != nil {
+		return err
+	}
 	return printTeamResponse(c.stdout, response)
+}
+
+func printTeamJoinResponse(out io.Writer, response team.Response, requestedProject, resumeCommand, resumeNote string) error {
+	name := strings.TrimSpace(response.Name)
+	if name == "" {
+		name = strings.TrimSpace(requestedProject)
+	}
+	projectID := response.Project
+	if projectID == "" && teamRefPattern.MatchString(requestedProject) {
+		projectID = requestedProject
+	}
+	response.Challenge = ""
+	data, err := json.Marshal(response)
+	if err != nil {
+		return err
+	}
+	var value map[string]any
+	if err := json.Unmarshal(data, &value); err != nil {
+		return err
+	}
+	if name != "" && projectID != "" {
+		value["join_hint"] = fmt.Sprintf("agentlink team join --project %q (同名项目无法唯一定位时，使用 UUID %q)", name, projectID)
+	}
+	if resumeCommand != "" {
+		value["resume_command"] = resumeCommand
+		value["resume_note"] = resumeNote
+	}
+	encoded, err := json.Marshal(value)
+	if err != nil {
+		return err
+	}
+	return printJSON(out, encoded)
+}
+
+func teamClaudeRecoveryHint(nativeID string) (string, string) {
+	workingDir, err := os.Getwd()
+	if err != nil {
+		return "Set-Location -LiteralPath '.'; & powershell.exe -NoProfile -ExecutionPolicy Bypass -File '.\\scripts\\Start-TeamClaude.ps1' -Session " + quotePowerShellLiteral(nativeID), "无法定位当前工作目录。请到安全点后正常退出本会话，再从同一工作目录运行；不会自动终止客户端。"
+	}
+	exe, err := os.Executable()
+	if err != nil {
+		return teamClaudeRecoveryHintFrom(nativeID, workingDir, "")
+	}
+	return teamClaudeRecoveryHintFrom(nativeID, workingDir, exe)
+}
+
+func teamClaudeRecoveryHintFrom(nativeID, workingDir, exe string) (string, string) {
+	if exe != "" {
+		if absoluteExe, absErr := filepath.Abs(exe); absErr == nil {
+			exe = absoluteExe
+		}
+	}
+	workingDir, err := filepath.Abs(workingDir)
+	if err != nil {
+		return fallbackTeamClaudeRecoveryCommand(".", nativeID), "请到安全点后正常退出本会话，再从同一工作目录运行。不会自动终止当前客户端。"
+	}
+	if script := findTeamClaudeScript(workingDir, exe); script != "" {
+		command := "Set-Location -LiteralPath " + quotePowerShellLiteral(workingDir) + "; & " + quotePowerShellLiteral(script) + " -Session " + quotePowerShellLiteral(nativeID)
+		if exe != "" {
+			command += " -Exe " + quotePowerShellLiteral(exe)
+		}
+		return command, "到安全点后正常退出当前 Claude 会话，再在同一工作目录运行此命令；不会自动终止客户端。"
+	}
+	command := fallbackTeamClaudeRecoveryCommand(workingDir, nativeID)
+	if exe != "" {
+		command += " -Exe " + quotePowerShellLiteral(exe)
+	}
+	return command, "找不到启动脚本：当前目录或 AgentLink 可执行文件的上级均未找到。请到安全点后正常退出本会话，在包含 scripts\\Start-TeamClaude.ps1 的 AgentLink 仓库根目录运行此命令；不会自动终止客户端。"
+}
+
+func findTeamClaudeScript(workingDir, exe string) string {
+	for _, start := range []string{workingDir, exe} {
+		if start == "" {
+			continue
+		}
+		start, err := filepath.Abs(start)
+		if err != nil {
+			continue
+		}
+		if info, statErr := os.Stat(start); statErr == nil && !info.IsDir() {
+			start = filepath.Dir(start)
+		}
+		for dir := start; ; dir = filepath.Dir(dir) {
+			candidate := filepath.Join(dir, "scripts", "Start-TeamClaude.ps1")
+			if info, statErr := os.Stat(candidate); statErr == nil && !info.IsDir() {
+				if abs, absErr := filepath.Abs(candidate); absErr == nil {
+					return abs
+				}
+			}
+			parent := filepath.Dir(dir)
+			if parent == dir {
+				break
+			}
+		}
+	}
+	return ""
+}
+
+func quotePowerShellLiteral(value string) string {
+	return "'" + strings.ReplaceAll(value, "'", "''") + "'"
+}
+
+func fallbackTeamClaudeRecoveryCommand(workingDir, nativeID string) string {
+	return "Set-Location -LiteralPath " + quotePowerShellLiteral(workingDir) + "; & powershell.exe -NoProfile -ExecutionPolicy Bypass -File '.\\scripts\\Start-TeamClaude.ps1' -Session " + quotePowerShellLiteral(nativeID)
 }
 
 func teamCredentialAt(path string) (teamCredential, error) {
@@ -267,7 +414,7 @@ func (c *command) teamRuntimeIdentity(platformFlag string) (string, string, erro
 	}
 }
 
-func (c *command) teamSend(ctx context.Context, req team.Request, target, body, requestID, ref string) error {
+func (c *command) teamSend(ctx context.Context, req team.Request, target, body, requestID, ref string, nativeTool bool) error {
 	if target == "" || !strings.HasPrefix(target, "@") || body == "" {
 		return errors.New("team send requires --target @alias and --text")
 	}
@@ -339,6 +486,18 @@ func (c *command) teamSend(ctx context.Context, req team.Request, target, body, 
 	}
 	if req.Platform != "codex" {
 		return errors.New("native direct send is unavailable for this platform")
+	}
+	if nativeTool {
+		payload := map[string]string{
+			"native_tool":  "mcp__codex_app__send_message_to_thread",
+			"peer":         response.Peer,
+			"hostId":       "local",
+			"id":           response.ID,
+			"request_id":   requestID,
+			"content":      nativeTeamContent(response.ID, route.Self.Alias, body),
+			"instructions": "Send this content once directly to the specified threadId. Then report with team result --id " + response.ID + " --state ATTEMPTED. If the outcome is unknown, report UNKNOWN and do not retry.",
+		}
+		return printTeamValue(c.stdout, payload)
 	}
 	exe, err := teamDesktopCodexCLI(ctx)
 	if err != nil {

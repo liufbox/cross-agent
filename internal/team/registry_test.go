@@ -5,6 +5,7 @@ import (
 	"encoding/hex"
 	"path/filepath"
 	"strings"
+	"sync"
 	"testing"
 )
 
@@ -88,7 +89,7 @@ func TestRegistryMasterAndAliasAreProtected(t *testing.T) {
 	if _, err := s.Do(Request{Op: "verify", Project: created.Project, Platform: "codex", Native: "m", Secret: "s", Challenge: created.Challenge}); err != nil {
 		t.Fatalf("verify master: %v", err)
 	}
-	joined, err := s.Do(Request{Op: "join", Project: created.Project, Platform: "claude", Native: "w", Secret: "s2", Alias: "MASTER"})
+	joined, err := s.Do(Request{Op: "join", Project: created.Project, Platform: "claude", Native: "w", Secret: "s2", Alias: "@master"})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -149,4 +150,239 @@ func TestRegistryReopenInvalidatesChallengeAndStoresSecretDigest(t *testing.T) {
 	if len(ids) != 0 {
 		t.Fatalf("PENDING member returned by ReadyCodex: %#v", ids)
 	}
+}
+
+func TestRegistryJoinResolvesExactUUIDOrUniqueName(t *testing.T) {
+	s, err := Open(filepath.Join(t.TempDir(), "agentlink.db"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer s.Close()
+
+	p1 := registryCreate(t, s, "  Shared\tProject ", "codex", "master-one", "secret-one")
+	p2 := registryCreate(t, s, "Shared Project", "codex", "master-two", "secret-two")
+	if p1.Name != "Shared Project" || p2.Name != p1.Name || p1.Project == p2.Project {
+		t.Fatalf("project names or IDs not normalized/independent: %#v %#v", p1, p2)
+	}
+	byID, err := s.Do(Request{Op: "join", Project: p1.Project, Platform: "claude", Native: "claude-by-id", Secret: "join-id"})
+	if err != nil || byID.Project != p1.Project {
+		t.Fatalf("join by UUID: %#v, %v", byID, err)
+	}
+	byName, err := s.Do(Request{Op: "join", Project: p2.Name, Platform: "claude", Native: "claude-by-name", Secret: "join-name"})
+	if err == nil || byName.Project != "" {
+		t.Fatalf("ambiguous display-name join should fail: %#v, %v", byName, err)
+	}
+	if _, err := s.Do(Request{Op: "join", Project: "Shared Project typo", Platform: "claude", Native: "claude-typo", Secret: "join-typo"}); err == nil {
+		t.Fatal("join accepted a misspelled project name")
+	}
+	if _, err := s.Do(Request{Op: "join", Project: "", Platform: "claude", Native: "claude-empty", Secret: "join-empty"}); err == nil {
+		t.Fatal("join accepted a missing project")
+	}
+}
+
+func TestRegistryClaudePeerFillIsOwnedAndImmutable(t *testing.T) {
+	s, err := Open(filepath.Join(t.TempDir(), "agentlink.db"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer s.Close()
+	project := registryCreate(t, s, "Peer", "codex", "master-peer", "master-secret").Project
+	native := "11111111-2222-4333-8444-abcdef123456"
+	joined, err := s.Do(Request{Op: "join", Project: project, Platform: "claude", Native: native, Secret: "claude-secret", Alias: "worker"})
+	if err != nil || joined.Self.State != "PENDING" {
+		t.Fatalf("initial Claude join: %#v, %v", joined, err)
+	}
+	peer := "al-111111112222"
+	if _, err := s.Do(Request{Op: "join", Project: project, Platform: "claude", Native: "22222222-2222-4333-8444-abcdef123456", Secret: "attacker", Peer: peer}); err == nil {
+		t.Fatal("different native identity claimed the deterministic peer before its owner")
+	}
+	filled, err := s.Do(Request{Op: "join", Project: project, Platform: "claude", Native: native, Secret: "claude-secret", Peer: peer})
+	if err != nil || filled.Self.ID != joined.Self.ID || filled.Challenge != joined.Challenge {
+		t.Fatalf("fill Claude peer: %#v, %v", filled, err)
+	}
+	if got := registryPeer(t, s, joined.Self.ID); got != peer {
+		t.Fatalf("stored peer = %q, want %q", got, peer)
+	}
+	if _, err := s.Do(Request{Op: "join", Project: project, Platform: "claude", Native: native, Secret: "claude-secret", Peer: "al-999999999999"}); err == nil {
+		t.Fatal("same native identity changed its established peer")
+	}
+	if _, err := s.Do(Request{Op: "join", Project: project, Platform: "claude", Native: "22222222-2222-4333-8444-abcdef123456", Secret: "attacker", Peer: peer}); err == nil {
+		t.Fatal("different native identity claimed another member's peer")
+	}
+	for _, bad := range []string{"../bad", "@master", "contains space", strings.Repeat("a", 100)} {
+		if _, err := s.Do(Request{Op: "join", Project: project, Platform: "claude", Native: "claude-" + uid(), Secret: "bad-peer", Peer: bad}); err == nil {
+			t.Errorf("unsafe peer %q was accepted", bad)
+		}
+	}
+}
+
+func TestRegistryRejectsUnsupportedPlatformsAndBoundsProfiles(t *testing.T) {
+	s, err := Open(filepath.Join(t.TempDir(), "agentlink.db"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer s.Close()
+	if _, err := s.Do(Request{Op: "create", Project: "Bad", Platform: "antigravity", Native: "x", Secret: "secret"}); err == nil {
+		t.Fatal("unsupported platform was accepted")
+	}
+	project := registryCreate(t, s, "  Team\nName ", "codex", "master-profile", "secret").Project
+	worker, err := s.Do(Request{Op: "join", Project: project, Platform: "claude", Native: "claude-profile", Secret: "worker"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := s.Do(Request{Op: "join", Project: project, Platform: "antigravity", Native: "other", Secret: "secret"}); err == nil {
+		t.Fatal("join accepted an unsupported platform")
+	}
+	if _, err := s.Do(Request{Op: "verify", Project: project, Platform: "claude", Native: "claude-profile", Secret: "worker", Challenge: worker.Challenge}); err != nil {
+		t.Fatal(err)
+	}
+	profile := Request{Op: "profile", Project: project, Platform: "claude", Native: "claude-profile", Secret: "worker", Role: "  Lead\tEngineer\x00  "}
+	updated, err := s.Do(profile)
+	if err != nil || updated.Self.Role != "Lead Engineer" {
+		t.Fatalf("profile cleanup: %#v, %v", updated.Self, err)
+	}
+	profile.Role = strings.Repeat("r", 257)
+	if _, err := s.Do(profile); err == nil {
+		t.Fatal("oversized profile was accepted")
+	}
+	if _, err := s.Do(Request{Op: "create", Project: strings.Repeat("n", 129), Platform: "codex", Native: "master-long", Secret: "secret"}); err == nil {
+		t.Fatal("oversized project name was accepted")
+	}
+}
+
+func TestRegistryConcurrentCreateAndJoinReuseChallenges(t *testing.T) {
+	s, err := Open(filepath.Join(t.TempDir(), "agentlink.db"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer s.Close()
+	const attempts = 8
+	createResults := make([]Response, attempts)
+	createErrors := make([]error, attempts)
+	var wg sync.WaitGroup
+	for i := 0; i < attempts; i++ {
+		wg.Add(1)
+		go func(i int) {
+			defer wg.Done()
+			createResults[i], createErrors[i] = s.Do(Request{Op: "create", Project: "Concurrent", Platform: "codex", Native: "same-native", Secret: "same-secret", Alias: "master"})
+		}(i)
+	}
+	wg.Wait()
+	for i := range createResults {
+		if createErrors[i] != nil || createResults[i].Project != createResults[0].Project || createResults[i].Self.ID != createResults[0].Self.ID || createResults[i].Challenge != createResults[0].Challenge {
+			t.Fatalf("create result %d differs: %#v, %v", i, createResults[i], createErrors[i])
+		}
+	}
+	var projects, members int
+	if err := s.db.QueryRow(`SELECT COUNT(*) FROM projects`).Scan(&projects); err != nil {
+		t.Fatal(err)
+	}
+	if err := s.db.QueryRow(`SELECT COUNT(*) FROM members`).Scan(&members); err != nil {
+		t.Fatal(err)
+	}
+	if projects != 1 || members != 1 {
+		t.Fatalf("concurrent create produced projects=%d members=%d", projects, members)
+	}
+
+	project := createResults[0].Project
+	joinResults := make([]Response, attempts)
+	joinErrors := make([]error, attempts)
+	for i := 0; i < attempts; i++ {
+		wg.Add(1)
+		go func(i int) {
+			defer wg.Done()
+			joinResults[i], joinErrors[i] = s.Do(Request{Op: "join", Project: project, Platform: "claude", Native: "same-join-native", Secret: "join-secret", Alias: "worker"})
+		}(i)
+	}
+	wg.Wait()
+	for i := range joinResults {
+		if joinErrors[i] != nil || joinResults[i].Self.ID != joinResults[0].Self.ID || joinResults[i].Challenge != joinResults[0].Challenge {
+			t.Fatalf("join result %d differs: %#v, %v", i, joinResults[i], joinErrors[i])
+		}
+	}
+	if err := s.db.QueryRow(`SELECT COUNT(*) FROM members`).Scan(&members); err != nil {
+		t.Fatal(err)
+	}
+	if members != 2 {
+		t.Fatalf("concurrent join produced %d members, want 2", members)
+	}
+}
+
+func TestRegistrySetMainUsesExpectedVersionAndReadyMember(t *testing.T) {
+	s, err := Open(filepath.Join(t.TempDir(), "agentlink.db"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer s.Close()
+	created := registryCreate(t, s, "Leadership", "codex", "leader-native", "leader-secret")
+	worker := registryReadyJoin(t, s, created.Project, "claude", "worker-native", "worker-secret", "worker")
+	currentVersion, err := s.version(created.Project)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := s.SetMain(created.Project, "@worker", currentVersion); err != nil {
+		t.Fatal(err)
+	}
+	main, err := s.target(created.Project, "@master")
+	if err != nil || main.ID != worker.Self.ID {
+		t.Fatalf("main after switch = %#v, %v", main, err)
+	}
+	if _, err := s.SetMain(created.Project, "@leader", currentVersion); err == nil {
+		t.Fatal("SetMain accepted a stale version")
+	}
+	if _, err := s.SetMain(created.Project, "@missing", currentVersion+1); err == nil {
+		t.Fatal("SetMain accepted an unknown alias")
+	}
+	pending, err := s.Do(Request{Op: "join", Project: created.Project, Platform: "codex", Native: "pending", Secret: "pending", Alias: "pending"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	current, err := s.version(created.Project)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := s.SetMain(created.Project, "@pending", current); err == nil {
+		t.Fatal("SetMain accepted a PENDING member")
+	}
+	if pending.Self.Main {
+		t.Fatal("new PENDING member became main")
+	}
+}
+
+func registryCreate(t *testing.T, s *Store, name, platform, native, secret string) Response {
+	t.Helper()
+	created, err := s.Do(Request{Op: "create", Project: name, Platform: platform, Native: native, Secret: secret, Alias: "master"})
+	if err != nil {
+		t.Fatalf("create %q: %v", name, err)
+	}
+	verified, err := s.Do(Request{Op: "verify", Project: created.Project, Platform: platform, Native: native, Secret: secret, Challenge: created.Challenge})
+	if err != nil {
+		t.Fatalf("verify %q: %v", name, err)
+	}
+	created.Version = verified.Version
+	return created
+}
+
+func registryReadyJoin(t *testing.T, s *Store, project, platform, native, secret, alias string) Response {
+	t.Helper()
+	joined, err := s.Do(Request{Op: "join", Project: project, Platform: platform, Native: native, Secret: secret, Alias: alias})
+	if err != nil {
+		t.Fatalf("join %q: %v", alias, err)
+	}
+	ready, err := s.Do(Request{Op: "verify", Project: project, Platform: platform, Native: native, Secret: secret, Challenge: joined.Challenge})
+	if err != nil {
+		t.Fatalf("verify %q: %v", alias, err)
+	}
+	joined.Version = ready.Version
+	joined.Self.State = ready.Self.State
+	return joined
+}
+
+func registryPeer(t *testing.T, s *Store, id string) string {
+	t.Helper()
+	var peer string
+	if err := s.db.QueryRow(`SELECT peer FROM members WHERE id=?`, id).Scan(&peer); err != nil {
+		t.Fatal(err)
+	}
+	return peer
 }

@@ -109,7 +109,7 @@ func main() {
 
 func (c *command) run(ctx context.Context, args []string) error {
 	if len(args) == 0 {
-		return errors.New("usage: agentlink <serve|bind|adapter|invite|join|connect|main|challenge|inspect|bridge|agy-hook|ack|status|send|ask|report|reply|accept>")
+		return errors.New("usage: agentlink <serve|bind|adapter|invite|join|connect|main|challenge|inspect|bridge|agy-hook|team|ack|status|send|ask|report|reply|accept>")
 	}
 	if c.getenv == nil {
 		c.getenv = os.Getenv

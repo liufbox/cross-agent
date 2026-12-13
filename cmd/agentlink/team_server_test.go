@@ -6,6 +6,8 @@ import (
 	"crypto/sha256"
 	"encoding/hex"
 	"encoding/json"
+	"errors"
+	"fmt"
 	"net/http"
 	"net/http/httptest"
 	"os"
@@ -178,4 +180,144 @@ func TestTeamServeCommandRequiresNoArguments(t *testing.T) {
 	if err == nil {
 		t.Fatal("expected invalid serve arguments")
 	}
+}
+
+func TestTeamMainAdminKeyIsPrivateAndStable(t *testing.T) {
+	home := t.TempDir()
+	first, err := teamMainAdminKey(home)
+	if err != nil {
+		t.Fatal(err)
+	}
+	second, err := teamMainAdminKey(home)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if first == "" || first != second {
+		t.Fatalf("admin key not stably reused: first=%q second=%q", first, second)
+	}
+	if first == "install" {
+		t.Fatal("admin key reused the installation credential")
+	}
+	info, err := os.Stat(filepath.Join(home, "main-admin.key"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if runtime.GOOS != "windows" && info.Mode().Perm()&0077 != 0 {
+		t.Fatalf("admin key permissions = %o", info.Mode().Perm())
+	}
+}
+
+func TestTeamMainAdminAuthorizationIsSeparateAndDoesNotDispatch(t *testing.T) {
+	s, worker := serverRegistry(t)
+	defer s.Close()
+	dispatches := 0
+	handle := teamAdminHandler(s, "admin-only", func(context.Context, team.Request) (team.Response, error) {
+		dispatches++
+		return team.Response{State: "DISPATCHED"}, nil
+	})
+	call := func(request team.Request) *httptest.ResponseRecorder {
+		t.Helper()
+		data, err := json.Marshal(request)
+		if err != nil {
+			t.Fatal(err)
+		}
+		req := httptest.NewRequest(http.MethodPost, teamPath, strings.NewReader(string(data)))
+		req.Host = "127.0.0.1:1234"
+		req.Header.Set("Content-Type", "application/json")
+		req.Header.Set("Authorization", "Bearer install")
+		w := httptest.NewRecorder()
+		teamHTTPHandler("install", handle).ServeHTTP(w, req)
+		return w
+	}
+	current, err := s.Do(team.Request{Op: "whoami", Project: worker.Project, Platform: "claude", Native: "worker-native", Secret: "member-secret"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	version := current.Version
+	adminRequest := team.Request{Op: "set-main", Project: worker.Project, Target: "@worker", Limit: int(version), Secret: "admin-only"}
+	w := call(adminRequest)
+	if w.Code != http.StatusOK || dispatches != 0 || strings.Contains(w.Body.String(), "admin-only") {
+		t.Fatalf("authorized admin change status=%d dispatches=%d body=%s", w.Code, dispatches, w.Body.String())
+	}
+	main, err := s.Do(team.Request{Op: "members", Project: worker.Project, Platform: "claude", Native: "worker-native", Secret: "member-secret"})
+	if err != nil || len(main.Members) != 2 {
+		t.Fatalf("authorized admin change did not set target: %#v %v", main.Members, err)
+	}
+	var foundMain bool
+	for _, member := range main.Members {
+		if member.Main && member.ID == worker.ID {
+			foundMain = true
+		}
+	}
+	if !foundMain {
+		t.Fatalf("authorized admin change left wrong master: %#v", main.Members)
+	}
+	for _, bad := range []team.Request{
+		{Op: "set-main", Project: worker.Project, Target: "@worker", Limit: int(version), Secret: "member-secret", Platform: "claude", Native: "worker-native"},
+		{Op: "set-main", Project: worker.Project, Target: "@worker", Limit: int(version + 1), Secret: "admin-only", Platform: "claude", Native: "worker-native"},
+		{Op: "set-main", Project: worker.Project, Target: "@worker", Limit: int(version + 1), Secret: "wrong"},
+	} {
+		w = call(bad)
+		if w.Code == http.StatusOK || strings.Contains(w.Body.String(), "admin-only") || strings.Contains(w.Body.String(), "member-secret") {
+			t.Fatalf("invalid admin request was accepted or leaked a credential: status=%d body=%s", w.Code, w.Body.String())
+		}
+	}
+	if dispatches != 0 {
+		t.Fatalf("unauthorized set-main fell through to ordinary dispatch %d times", dispatches)
+	}
+}
+
+func TestTeamServerErrorResponsesAreWhitelisted(t *testing.T) {
+	for _, tc := range []struct {
+		err  error
+		want string
+	}{
+		{errors.New("project not found"), "project_not_found"},
+		{errors.New("project name is ambiguous"), "project_name_ambiguous"},
+		{errors.New("target not found or not READY"), "target_not_ready"},
+		{errors.New("member has no verified native peer"), "native_peer_unavailable"},
+		{fmt.Errorf("secret=top-secret challenge=one-time"), "request_rejected"},
+	} {
+		handler := teamHTTPHandler("install", func(context.Context, team.Request) (team.Response, error) { return team.Response{}, tc.err })
+		req := httptest.NewRequest(http.MethodPost, teamPath, strings.NewReader(`{"op":"whoami"}`))
+		req.Host = "127.0.0.1:1234"
+		req.Header.Set("Content-Type", "application/json")
+		req.Header.Set("Authorization", "Bearer install")
+		w := httptest.NewRecorder()
+		handler.ServeHTTP(w, req)
+		if w.Code != http.StatusBadRequest || !strings.Contains(w.Body.String(), tc.want) {
+			t.Fatalf("error %q => status=%d body=%s, want %q", tc.err, w.Code, w.Body.String(), tc.want)
+		}
+		if strings.Contains(w.Body.String(), "top-secret") || strings.Contains(w.Body.String(), "one-time") {
+			t.Fatalf("response leaked internal error data: %s", w.Body.String())
+		}
+	}
+}
+
+func serverRegistry(t *testing.T) (*team.Store, team.Member) {
+	t.Helper()
+	s, err := team.Open(filepath.Join(t.TempDir(), "registry.sqlite"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	master, err := s.Do(team.Request{Op: "create", Project: "HTTP Admin", Platform: "codex", Native: "master-native", Secret: "master-secret", Alias: "master"})
+	if err != nil {
+		s.Close()
+		t.Fatal(err)
+	}
+	if _, err := s.Do(team.Request{Op: "verify", Project: master.Project, Platform: "codex", Native: "master-native", Secret: "master-secret", Challenge: master.Challenge}); err != nil {
+		s.Close()
+		t.Fatal(err)
+	}
+	worker, err := s.Do(team.Request{Op: "join", Project: master.Project, Platform: "claude", Native: "worker-native", Secret: "member-secret", Alias: "worker"})
+	if err != nil {
+		s.Close()
+		t.Fatal(err)
+	}
+	if _, err := s.Do(team.Request{Op: "verify", Project: master.Project, Platform: "claude", Native: "worker-native", Secret: "member-secret", Challenge: worker.Challenge}); err != nil {
+		s.Close()
+		t.Fatal(err)
+	}
+	worker.Self.State = "READY"
+	return s, worker.Self
 }

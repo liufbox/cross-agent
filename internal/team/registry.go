@@ -10,6 +10,7 @@ import (
 	"regexp"
 	"strings"
 	"time"
+	"unicode"
 
 	_ "modernc.org/sqlite"
 )
@@ -143,20 +144,26 @@ func (s *Store) Do(r Request) (Response, error) {
 }
 
 func (s *Store) create(r Request) (Response, error) {
-	if r.Project == "" || r.Platform == "" || r.Native == "" || r.Secret == "" {
-		return Response{}, errors.New("create requires project, platform, native, and secret")
+	var err error
+	r, err = normalizeRegistration(r, true)
+	if err != nil {
+		return Response{}, err
 	}
-	if existing, err := s.memberByNative(r.Platform, r.Native); err == nil {
-		var name string
-		if err := s.db.QueryRow(`SELECT name FROM projects WHERE id=?`, existing.Project).Scan(&name); err != nil {
-			return Response{}, err
-		}
-		digest, err := existingSecret(s.db, existing.ID)
-		if err != nil {
+	tx, err := s.db.Begin()
+	if err != nil {
+		return Response{}, err
+	}
+	defer tx.Rollback()
+	if existing, err := memberByNativeTx(tx, r.Platform, r.Native); err == nil {
+		var name, digest string
+		if err := tx.QueryRow(`SELECT p.name,m.secret FROM projects p JOIN members m ON m.project=p.id WHERE m.id=?`, existing.ID).Scan(&name, &digest); err != nil {
 			return Response{}, err
 		}
 		if name != r.Project || !secretMatches(digest, r.Secret) {
 			return Response{}, errors.New("native identity is already registered")
+		}
+		if err := tx.Commit(); err != nil {
+			return Response{}, err
 		}
 		if existing.State == "READY" {
 			return Response{Project: existing.Project, Name: name, Self: publicMember(existing)}, nil
@@ -165,12 +172,13 @@ func (s *Store) create(r Request) (Response, error) {
 	} else if !errors.Is(err, sql.ErrNoRows) {
 		return Response{}, err
 	}
-
-	tx, err := s.db.Begin()
+	peer, err := peerFor(r)
 	if err != nil {
 		return Response{}, err
 	}
-	defer tx.Rollback()
+	if err := ensurePeerAvailable(tx, r.Platform, peer); err != nil {
+		return Response{}, err
+	}
 	projectID, memberID := uid(), uid()
 	alias, err := allocateAlias(tx, projectID, r.Alias, true)
 	if err != nil {
@@ -179,41 +187,20 @@ func (s *Store) create(r Request) (Response, error) {
 	if _, err = tx.Exec(`INSERT INTO projects(id,name,main_id,version) VALUES(?,?,?,1)`, projectID, r.Project, memberID); err != nil {
 		return Response{}, err
 	}
-	peer, err := peerFor(r)
-	if err != nil {
-		return Response{}, err
-	}
 	if _, err = tx.Exec(`INSERT INTO members(id,project,platform,native,alias,role,peer,secret,state) VALUES(?,?,?,?,?,?,?,?, 'PENDING')`, memberID, projectID, r.Platform, r.Native, alias, r.Role, peer, secretDigest(r.Secret)); err != nil {
 		return Response{}, err
 	}
 	if err = tx.Commit(); err != nil {
 		return Response{}, err
 	}
-	member := Member{ID: memberID, Project: projectID, Platform: r.Platform, Alias: alias, Role: r.Role, Peer: r.Peer, State: "PENDING", Main: true}
+	member := Member{ID: memberID, Project: projectID, Platform: r.Platform, Alias: alias, Role: r.Role, Peer: peer, State: "PENDING", Main: true}
 	return s.pendingResponse(member, r.Project)
 }
 
 func (s *Store) join(r Request) (Response, error) {
-	if r.Project == "" || r.Platform == "" || r.Native == "" || r.Secret == "" {
-		return Response{}, errors.New("join requires project, platform, native, and secret")
-	}
-	var projectName string
-	if err := s.db.QueryRow(`SELECT name FROM projects WHERE id=?`, r.Project).Scan(&projectName); err != nil {
-		return Response{}, errors.New("project not found")
-	}
-	if existing, err := s.memberByNative(r.Platform, r.Native); err == nil {
-		digest, err := existingSecret(s.db, existing.ID)
-		if err != nil {
-			return Response{}, err
-		}
-		if existing.Project != r.Project || !secretMatches(digest, r.Secret) {
-			return Response{}, errors.New("native identity is already registered")
-		}
-		if existing.State == "READY" {
-			return Response{Project: r.Project, Name: projectName, Self: publicMember(existing)}, nil
-		}
-		return s.pendingResponse(existing, projectName)
-	} else if !errors.Is(err, sql.ErrNoRows) {
+	var err error
+	r, err = normalizeRegistration(r, false)
+	if err != nil {
 		return Response{}, err
 	}
 	tx, err := s.db.Begin()
@@ -221,8 +208,33 @@ func (s *Store) join(r Request) (Response, error) {
 		return Response{}, err
 	}
 	defer tx.Rollback()
+	projectID, projectName, err := resolveProject(tx, r.Project)
+	if err != nil {
+		return Response{}, err
+	}
+	if existing, err := memberByNativeTx(tx, r.Platform, r.Native); err == nil {
+		var digest string
+		if err := tx.QueryRow(`SELECT secret FROM members WHERE id=?`, existing.ID).Scan(&digest); err != nil {
+			return Response{}, err
+		}
+		if existing.Project != projectID || !secretMatches(digest, r.Secret) {
+			return Response{}, errors.New("native identity is already registered")
+		}
+		if err := updateReconnectPeer(tx, existing, r); err != nil {
+			return Response{}, err
+		}
+		if err := tx.Commit(); err != nil {
+			return Response{}, err
+		}
+		if existing.State == "READY" {
+			return Response{Project: projectID, Name: projectName, Self: publicMember(existing)}, nil
+		}
+		return s.pendingResponse(existing, projectName)
+	} else if !errors.Is(err, sql.ErrNoRows) {
+		return Response{}, err
+	}
 	memberID := uid()
-	alias, err := allocateAlias(tx, r.Project, r.Alias, false)
+	alias, err := allocateAlias(tx, projectID, r.Alias, false)
 	if err != nil {
 		return Response{}, err
 	}
@@ -230,17 +242,237 @@ func (s *Store) join(r Request) (Response, error) {
 	if err != nil {
 		return Response{}, err
 	}
-	if _, err = tx.Exec(`INSERT INTO members(id,project,platform,native,alias,role,peer,secret,state) VALUES(?,?,?,?,?,?,?,?, 'PENDING')`, memberID, r.Project, r.Platform, r.Native, alias, r.Role, peer, secretDigest(r.Secret)); err != nil {
+	if err := ensurePeerAvailable(tx, r.Platform, peer); err != nil {
 		return Response{}, err
 	}
-	if _, err = tx.Exec(`UPDATE projects SET version=version+1 WHERE id=?`, r.Project); err != nil {
+	if _, err = tx.Exec(`INSERT INTO members(id,project,platform,native,alias,role,peer,secret,state) VALUES(?,?,?,?,?,?,?,?, 'PENDING')`, memberID, projectID, r.Platform, r.Native, alias, r.Role, peer, secretDigest(r.Secret)); err != nil {
+		return Response{}, err
+	}
+	if _, err = tx.Exec(`UPDATE projects SET version=version+1 WHERE id=?`, projectID); err != nil {
 		return Response{}, err
 	}
 	if err = tx.Commit(); err != nil {
 		return Response{}, err
 	}
-	member := Member{ID: memberID, Project: r.Project, Platform: r.Platform, Alias: alias, Role: r.Role, Peer: r.Peer, State: "PENDING"}
+	member := Member{ID: memberID, Project: projectID, Platform: r.Platform, Alias: alias, Role: r.Role, Peer: peer, State: "PENDING"}
 	return s.pendingResponse(member, projectName)
+}
+
+func (s *Store) SetMain(project, target string, expected int64) (Response, error) {
+	project = strings.TrimSpace(project)
+	if project == "" {
+		return Response{}, errors.New("project not found")
+	}
+	if !strings.HasPrefix(target, "@") || strings.EqualFold(strings.TrimSpace(target), "@master") {
+		return Response{}, errors.New("target not found or not READY")
+	}
+	alias := normalizeAlias(strings.TrimSpace(target[1:]))
+	if alias == "" || alias == "master" || len([]rune(alias)) > maxAliasRunes {
+		return Response{}, errors.New("target not found or not READY")
+	}
+	tx, err := s.db.Begin()
+	if err != nil {
+		return Response{}, err
+	}
+	defer tx.Rollback()
+	var name string
+	var version int64
+	if err := tx.QueryRow(`SELECT name,version FROM projects WHERE id=?`, project).Scan(&name, &version); err != nil {
+		if errors.Is(err, sql.ErrNoRows) {
+			return Response{}, errors.New("project not found")
+		}
+		return Response{}, err
+	}
+	if version != expected {
+		return Response{}, errors.New("stale project version")
+	}
+	var member Member
+	err = tx.QueryRow(`SELECT id,project,platform,alias,role,peer,state FROM members WHERE project=? AND alias=? AND state='READY'`, project, alias).
+		Scan(&member.ID, &member.Project, &member.Platform, &member.Alias, &member.Role, &member.Peer, &member.State)
+	if errors.Is(err, sql.ErrNoRows) {
+		return Response{}, errors.New("target not found or not READY")
+	}
+	if err != nil {
+		return Response{}, err
+	}
+	if _, err := tx.Exec(`UPDATE projects SET main_id=?,version=version+1 WHERE id=? AND version=?`, member.ID, project, expected); err != nil {
+		return Response{}, err
+	}
+	if err := tx.Commit(); err != nil {
+		return Response{}, err
+	}
+	member.Main = true
+	return Response{Project: project, Name: name, ID: member.ID, State: "MAIN_SET", Version: version + 1, Self: publicMember(member)}, nil
+}
+
+const (
+	maxProjectNameRunes = 128
+	maxRoleRunes        = 256
+	maxAliasRunes       = 64
+	maxNativeBytes      = 512
+	maxSecretBytes      = 4096
+)
+
+var safeClaudePeer = regexp.MustCompile(`^[A-Za-z0-9][A-Za-z0-9_-]{0,63}$`)
+var hexNative = regexp.MustCompile(`^[a-f0-9]+$`)
+
+func normalizeRegistration(r Request, creating bool) (Request, error) {
+	r.Platform = strings.ToLower(strings.TrimSpace(r.Platform))
+	if r.Platform != "codex" && r.Platform != "claude" {
+		return Request{}, errors.New("unsupported platform")
+	}
+	r.Native = strings.TrimSpace(r.Native)
+	if r.Native == "" || len(r.Native) > maxNativeBytes || strings.IndexFunc(r.Native, unicode.IsControl) >= 0 {
+		return Request{}, errors.New("invalid native identity")
+	}
+	if r.Secret == "" || len(r.Secret) > maxSecretBytes {
+		return Request{}, errors.New("invalid member secret")
+	}
+	var err error
+	r.Role, err = cleanField(r.Role, maxRoleRunes, false)
+	if err != nil {
+		return Request{}, errors.New("profile is too long")
+	}
+	if creating {
+		r.Project, err = cleanField(r.Project, maxProjectNameRunes, true)
+	} else {
+		r.Project = strings.TrimSpace(r.Project)
+		if r.Project == "" || len([]rune(r.Project)) > maxProjectNameRunes {
+			err = errors.New("invalid project")
+		}
+	}
+	if err != nil {
+		return Request{}, errors.New("invalid project name")
+	}
+	if strings.TrimSpace(r.Alias) != "" {
+		r.Alias = normalizeAlias(r.Alias)
+		if len([]rune(r.Alias)) > maxAliasRunes {
+			return Request{}, errors.New("alias is too long")
+		}
+	}
+	r.Peer = strings.TrimSpace(r.Peer)
+	if _, err := peerFor(r); err != nil {
+		return Request{}, err
+	}
+	return r, nil
+}
+
+func cleanField(value string, maxRunes int, required bool) (string, error) {
+	value = strings.Map(func(r rune) rune {
+		if unicode.IsControl(r) {
+			return ' '
+		}
+		return r
+	}, value)
+	value = strings.Join(strings.Fields(value), " ")
+	if required && value == "" {
+		return "", errors.New("field is required")
+	}
+	if len([]rune(value)) > maxRunes {
+		return "", errors.New("field is too long")
+	}
+	return value, nil
+}
+
+func resolveProject(tx *sql.Tx, value string) (id, name string, err error) {
+	if value == "" {
+		return "", "", errors.New("project not found")
+	}
+	err = tx.QueryRow(`SELECT id,name FROM projects WHERE id=?`, value).Scan(&id, &name)
+	if err == nil {
+		return id, name, nil
+	}
+	if !errors.Is(err, sql.ErrNoRows) {
+		return "", "", err
+	}
+	cleaned, cleanErr := cleanField(value, maxProjectNameRunes, true)
+	if cleanErr != nil {
+		return "", "", errors.New("project not found")
+	}
+	rows, err := tx.Query(`SELECT id,name FROM projects WHERE name=? COLLATE NOCASE ORDER BY id LIMIT 2`, cleaned)
+	if err != nil {
+		return "", "", err
+	}
+	defer rows.Close()
+	if !rows.Next() {
+		if err := rows.Err(); err != nil {
+			return "", "", err
+		}
+		return "", "", errors.New("project not found")
+	}
+	if err := rows.Scan(&id, &name); err != nil {
+		return "", "", err
+	}
+	if rows.Next() {
+		return "", "", errors.New("project name is ambiguous")
+	}
+	if err := rows.Err(); err != nil {
+		return "", "", err
+	}
+	return id, name, nil
+}
+
+func memberByNativeTx(tx *sql.Tx, platform, native string) (Member, error) {
+	var m Member
+	err := tx.QueryRow(`SELECT id,project,platform,alias,role,peer,state FROM members WHERE platform=? AND native=?`, platform, native).
+		Scan(&m.ID, &m.Project, &m.Platform, &m.Alias, &m.Role, &m.Peer, &m.State)
+	if err != nil {
+		return Member{}, err
+	}
+	var main string
+	if err := tx.QueryRow(`SELECT main_id FROM projects WHERE id=?`, m.Project).Scan(&main); err != nil {
+		return Member{}, err
+	}
+	m.Main = main == m.ID
+	return m, nil
+}
+
+func ensurePeerAvailable(tx *sql.Tx, platform, peer string) error {
+	if peer == "" {
+		return nil
+	}
+	var exists int
+	err := tx.QueryRow(`SELECT 1 FROM members WHERE platform=? AND peer=?`, platform, peer).Scan(&exists)
+	if errors.Is(err, sql.ErrNoRows) {
+		return nil
+	}
+	if err != nil {
+		return err
+	}
+	return errors.New("peer is already registered")
+}
+
+func updateReconnectPeer(tx *sql.Tx, existing Member, r Request) error {
+	if existing.Platform != "claude" || r.Peer == "" || r.Peer == existing.Peer {
+		return nil
+	}
+	if existing.Peer != "" {
+		return errors.New("member peer cannot be changed")
+	}
+	var native string
+	if err := tx.QueryRow(`SELECT native FROM members WHERE id=?`, existing.ID).Scan(&native); err != nil {
+		return err
+	}
+	want := claudePeerForNative(native)
+	if want == "" || r.Peer != want {
+		return errors.New("peer does not match native identity")
+	}
+	if err := ensurePeerAvailable(tx, existing.Platform, r.Peer); err != nil {
+		return err
+	}
+	if _, err := tx.Exec(`UPDATE members SET peer=? WHERE id=?`, r.Peer, existing.ID); err != nil {
+		return err
+	}
+	_, err := tx.Exec(`UPDATE projects SET version=version+1 WHERE id=?`, existing.Project)
+	return err
+}
+
+func claudePeerForNative(native string) string {
+	compact := strings.ReplaceAll(strings.ToLower(native), "-", "")
+	if len(compact) < 12 || !hexNative.MatchString(compact) {
+		return ""
+	}
+	return "al-" + compact[:12]
 }
 
 func (s *Store) verify(r Request, me Member) (Response, error) {
@@ -278,25 +510,31 @@ func (s *Store) verify(r Request, me Member) (Response, error) {
 }
 
 func (s *Store) directory(r Request, me Member) (Response, error) {
-	name := ""
 	version, err := s.version(me.Project)
 	if err != nil {
 		return Response{}, err
 	}
 	out := Response{Project: me.Project, Version: version, Self: publicMember(me)}
-	_ = s.db.QueryRow(`SELECT name FROM projects WHERE id=?`, me.Project).Scan(&name)
+	var name string
+	if err := s.db.QueryRow(`SELECT name FROM projects WHERE id=?`, me.Project).Scan(&name); err != nil {
+		return Response{}, err
+	}
 	out.Name = name
 	if r.Op == "whoami" || r.Op == "profile" {
 		if r.Op == "profile" {
 			if me.State != "READY" {
 				return Response{}, errors.New("member is not READY")
 			}
+			role, err := cleanField(r.Role, maxRoleRunes, false)
+			if err != nil {
+				return Response{}, errors.New("profile is too long or empty")
+			}
 			tx, err := s.db.Begin()
 			if err != nil {
 				return Response{}, err
 			}
 			defer tx.Rollback()
-			if _, err := tx.Exec(`UPDATE members SET role=? WHERE id=?`, r.Role, me.ID); err != nil {
+			if _, err := tx.Exec(`UPDATE members SET role=? WHERE id=?`, role, me.ID); err != nil {
 				return Response{}, err
 			}
 			if _, err := tx.Exec(`UPDATE projects SET version=version+1 WHERE id=?`, me.Project); err != nil {
@@ -305,7 +543,7 @@ func (s *Store) directory(r Request, me Member) (Response, error) {
 			if err := tx.Commit(); err != nil {
 				return Response{}, err
 			}
-			out.Self.Role = r.Role
+			out.Self.Role = role
 			out.Version++
 		}
 		return out, nil
@@ -356,12 +594,26 @@ func (s *Store) authenticate(r Request) (Member, error) {
 }
 
 func (s *Store) pendingResponse(m Member, name string) (Response, error) {
-	challenge := uid()
-	if _, err := s.db.Exec(`INSERT INTO join_challenges(member_id,challenge,issued_at) VALUES(?,?,unixepoch()) ON CONFLICT(member_id) DO UPDATE SET challenge=excluded.challenge,issued_at=excluded.issued_at`, m.ID, challenge); err != nil {
+	tx, err := s.db.Begin()
+	if err != nil {
 		return Response{}, err
 	}
-	version, err := s.version(m.Project)
+	defer tx.Rollback()
+	var challenge string
+	var issued int64
+	err = tx.QueryRow(`SELECT challenge,issued_at FROM join_challenges WHERE member_id=?`, m.ID).Scan(&challenge, &issued)
+	if errors.Is(err, sql.ErrNoRows) || (err == nil && issued < time.Now().Unix()-300) {
+		challenge = uid()
+		_, err = tx.Exec(`INSERT INTO join_challenges(member_id,challenge,issued_at) VALUES(?,?,unixepoch()) ON CONFLICT(member_id) DO UPDATE SET challenge=excluded.challenge,issued_at=excluded.issued_at`, m.ID, challenge)
+	}
 	if err != nil {
+		return Response{}, err
+	}
+	var version int64
+	if err := tx.QueryRow(`SELECT version FROM projects WHERE id=?`, m.Project).Scan(&version); err != nil {
+		return Response{}, err
+	}
+	if err := tx.Commit(); err != nil {
 		return Response{}, err
 	}
 	return Response{Project: m.Project, Name: name, Self: publicMember(m), Challenge: challenge, Version: version}, nil
@@ -432,6 +684,7 @@ var aliasDashes = regexp.MustCompile(`-+`)
 
 func normalizeAlias(value string) string {
 	value = strings.ToLower(strings.TrimSpace(value))
+	value = strings.TrimLeft(value, "@")
 	value = aliasInvalid.ReplaceAllString(value, "-")
 	value = strings.Trim(aliasDashes.ReplaceAllString(value, "-"), "-")
 	if value == "" {
@@ -470,13 +723,22 @@ func secretDigest(secret string) string {
 func secretMatches(digest, secret string) bool { return digest != "" && digest == secretDigest(secret) }
 
 func peerFor(r Request) (string, error) {
-	switch strings.ToLower(r.Platform) {
+	switch r.Platform {
 	case "codex":
 		return r.Native, nil
 	case "claude":
+		if r.Peer == "" {
+			return "", nil
+		}
+		if !safeClaudePeer.MatchString(r.Peer) {
+			return "", errors.New("invalid Claude peer name")
+		}
+		if strings.HasPrefix(strings.ToLower(r.Peer), "al-") && r.Peer != claudePeerForNative(r.Native) {
+			return "", errors.New("peer does not match native identity")
+		}
 		return r.Peer, nil
 	default:
-		return r.Peer, nil
+		return "", errors.New("unsupported platform")
 	}
 }
 

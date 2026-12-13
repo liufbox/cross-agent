@@ -23,6 +23,7 @@ const (
 	teamPath            = "/v1/team"
 	teamMaxRequestBytes = 64 << 10
 	teamDiscoveryName   = "team-service.json"
+	teamMainAdminName   = "main-admin.key"
 )
 
 type teamDiscovery struct {
@@ -283,6 +284,10 @@ func serveTeam(ctx context.Context, home string) error {
 		return err
 	}
 	defer unlock()
+	mainAdminKey, err := teamMainAdminKey(home)
+	if err != nil {
+		return err
+	}
 	s, err := team.Open(dbPath)
 	if err != nil {
 		return err
@@ -307,7 +312,8 @@ func serveTeam(ctx context.Context, home string) error {
 	dispatchCtx, cancel := context.WithCancel(ctx)
 	defer cancel()
 	go d.run(dispatchCtx)
-	server := &http.Server{Handler: teamHTTPHandler(secret, d.handle), ReadHeaderTimeout: 5 * time.Second, ReadTimeout: 30 * time.Second, WriteTimeout: 30 * time.Second, IdleTimeout: 60 * time.Second}
+	handle := teamAdminHandler(s, mainAdminKey, d.handle)
+	server := &http.Server{Handler: teamHTTPHandler(secret, handle), ReadHeaderTimeout: 5 * time.Second, ReadTimeout: 30 * time.Second, WriteTimeout: 30 * time.Second, IdleTimeout: 60 * time.Second}
 	errCh := make(chan error, 1)
 	go func() { errCh <- server.Serve(listener) }()
 	select {
@@ -323,6 +329,46 @@ func serveTeam(ctx context.Context, home string) error {
 			return nil
 		}
 		return err
+	}
+}
+
+func teamMainAdminKey(home string) (string, error) {
+	path := filepath.Join(home, teamMainAdminName)
+	key, err := readToken(path)
+	if err == nil {
+		if len(key) < 32 {
+			return "", errors.New("invalid main admin credential")
+		}
+		if err := os.Chmod(path, 0600); err != nil {
+			return "", err
+		}
+		return key, nil
+	}
+	if !errors.Is(err, os.ErrNotExist) {
+		return "", err
+	}
+	key, err = randomToken()
+	if err != nil {
+		return "", err
+	}
+	if err := writePrivateFile(path, []byte(key+"\n")); err != nil {
+		if os.IsExist(err) {
+			return readToken(path)
+		}
+		return "", err
+	}
+	return key, nil
+}
+
+func teamAdminHandler(s *team.Store, adminKey string, handle func(context.Context, team.Request) (team.Response, error)) func(context.Context, team.Request) (team.Response, error) {
+	return func(ctx context.Context, r team.Request) (team.Response, error) {
+		if r.Op == "set-main" {
+			if r.Platform != "" || r.Native != "" || !hmac.Equal([]byte(r.Secret), []byte(adminKey)) {
+				return team.Response{}, errors.New("unauthorized main change")
+			}
+			return s.SetMain(r.Project, r.Target, int64(r.Limit))
+		}
+		return handle(ctx, r)
 	}
 }
 
@@ -406,11 +452,30 @@ func teamHTTPHandler(installSecret string, handle func(context.Context, team.Req
 		}
 		response, err := handle(r.Context(), request)
 		if err != nil {
-			teamHTTPError(w, http.StatusBadRequest, "request_rejected")
+			teamHTTPError(w, http.StatusBadRequest, publicTeamErrorCode(err))
 			return
 		}
 		teamJSON(w, http.StatusOK, response)
 	})
+}
+
+func publicTeamErrorCode(err error) string {
+	switch err.Error() {
+	case "project not found":
+		return "project_not_found"
+	case "project name is ambiguous":
+		return "project_name_ambiguous"
+	case "target not found or not READY":
+		return "target_not_ready"
+	case "native target has no verified peer address", "member has no verified native peer":
+		return "native_peer_unavailable"
+	case "stale project version":
+		return "stale_version"
+	case "unauthorized main change":
+		return "unauthorized"
+	default:
+		return "request_rejected"
+	}
 }
 
 func validTeamAuthorization(header, secret string) bool {

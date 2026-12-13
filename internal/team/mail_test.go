@@ -3,8 +3,10 @@ package team
 import (
 	"crypto/sha256"
 	"encoding/hex"
+	"encoding/json"
 	"fmt"
 	"path/filepath"
+	"strings"
 	"testing"
 	"time"
 )
@@ -79,15 +81,15 @@ func TestMailCenterConsumeAndPaging(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if len(inbox.Messages) != 50 || inbox.Cursor == "" || inbox.Messages[0].Text == "" {
+	if len(inbox.Messages) != 16 || inbox.Cursor == "" || inbox.Messages[0].Text == "" {
 		t.Fatalf("bad bounded first page: len=%d cursor=%q first=%+v", len(inbox.Messages), inbox.Cursor, inbox.Messages[0])
 	}
 	page2, err := s.mail(Request{Op: "inbox", Limit: 50, Cursor: inbox.Cursor}, carol)
 	if err != nil {
 		t.Fatal(err)
 	}
-	if len(page2.Messages) != 3 {
-		t.Fatalf("expected 3 messages on second page, got %d", len(page2.Messages))
+	if len(page2.Messages) != 16 {
+		t.Fatalf("expected 16 messages on second page, got %d", len(page2.Messages))
 	}
 	first := inbox.Messages[0]
 	if _, err := s.mail(Request{Op: "ack", ID: first.ID}, carol); err != nil {
@@ -113,6 +115,189 @@ func TestMailCenterConsumeAndPaging(t *testing.T) {
 	}
 	if _, err := s.mail(Request{Op: "consume", ID: first.ID}, alice); err == nil {
 		t.Fatal("sender must not consume recipient's message")
+	}
+}
+
+func TestMailRefValidationAndRetryAfterRefExpiry(t *testing.T) {
+	s, alice, carol := mailTestStore(t)
+	parentReq := mailRequest("send", fmt.Sprintf("%d-parent", time.Now().Unix()))
+	parentReq.Target, parentReq.Route, parentReq.Text = "@carol", "center", "question"
+	parent, err := s.mail(parentReq, alice)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := s.mail(Request{Op: "ack", ID: parent.ID}, carol); err != nil {
+		t.Fatal(err)
+	}
+	replyReq := mailRequest("send", fmt.Sprintf("%d-reply", time.Now().Unix()))
+	replyReq.Target, replyReq.Query, replyReq.Route, replyReq.Text, replyReq.Ref = "@alice", "a", "center", "answer", parent.ID
+	reply, err := s.mail(replyReq, carol)
+	if err != nil {
+		t.Fatalf("reverse-direction project ref was rejected: %v", err)
+	}
+
+	invalid := replyReq
+	invalid.ID = fmt.Sprintf("%d-missing-ref", time.Now().Unix())
+	invalid.Ref = "not-a-message"
+	if _, err := s.mail(invalid, carol); err == nil {
+		t.Fatal("missing reference was accepted")
+	}
+	if _, err := s.db.Exec(`INSERT INTO mail_messages(id,project,seq,sender_id,target_id,request_id,target_address,route,digest,text,ref,state,created_at,updated_at)
+		VALUES('foreign-ref','other',1,'a','c','foreign','@carol','center','','body','','ACKED',unixepoch(),unixepoch())`); err != nil {
+		t.Fatal(err)
+	}
+	invalid.ID, invalid.Ref = fmt.Sprintf("%d-foreign-ref", time.Now().Unix()), "foreign-ref"
+	if _, err := s.mail(invalid, carol); err == nil {
+		t.Fatal("cross-project reference was accepted")
+	}
+
+	if _, err := s.db.Exec(`DELETE FROM mail_messages WHERE id=?`, parent.ID); err != nil {
+		t.Fatal(err)
+	}
+	replay, err := s.mail(replyReq, carol)
+	if err != nil || replay.ID != reply.ID || replay.State != "REPLAY" {
+		t.Fatalf("retry depended on expired reference: response=%+v err=%v", replay, err)
+	}
+}
+
+func TestMailResultTransitionsAndCloseUnknown(t *testing.T) {
+	s, alice, carol := mailTestStore(t)
+	r := mailRequest("send", fmt.Sprintf("%d-unknown", time.Now().Unix()))
+	r.Target, r.Route, r.Text = "@carol", "center", "uncertain"
+	sent, err := s.mail(r, alice)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := s.mail(Request{Op: "result", ID: sent.ID, State: "ATTEMPTED"}, carol); err == nil {
+		t.Fatal("QUEUED message was reported attempted before claim")
+	}
+	claimed, err := s.mail(Request{Op: "next"}, carol)
+	if err != nil || len(claimed.Messages) != 1 {
+		t.Fatalf("claim failed: response=%+v err=%v", claimed, err)
+	}
+	if _, err := s.mail(Request{Op: "result", ID: sent.ID, State: "UNKNOWN"}, carol); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := s.mail(Request{Op: "result", ID: sent.ID, State: "ATTEMPTED"}, carol); err == nil {
+		t.Fatal("UNKNOWN regressed to ATTEMPTED")
+	}
+	if _, err := s.mail(Request{Op: "close-unknown", ID: sent.ID}, carol); err == nil {
+		t.Fatal("recipient closed sender's UNKNOWN notification")
+	}
+	if _, err := s.db.Exec(`INSERT INTO projects(id,name,main_id,version) VALUES('other','Other','o',1)`); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := s.db.Exec(`INSERT INTO members(id,project,platform,native,alias,role,peer,secret,state) VALUES('o','other','codex','native-o','other','worker','peer-o','s-o','READY')`); err != nil {
+		t.Fatal(err)
+	}
+	other := Member{ID: "o", Project: "other", Platform: "codex", Alias: "other", State: "READY"}
+	if _, err := s.mail(Request{Op: "close-unknown", Project: "p", ID: sent.ID}, other); err == nil {
+		t.Fatal("cross-project member closed a notification")
+	}
+	closed, err := s.mail(Request{Op: "close-unknown", ID: sent.ID}, alice)
+	if err != nil || closed.State != "CLOSED_UNKNOWN" {
+		t.Fatalf("sender could not close UNKNOWN: response=%+v err=%v", closed, err)
+	}
+	var state, body string
+	var consumedAt, expiresAt int64
+	if err := s.db.QueryRow(`SELECT state,text,consumed_at,expires_at FROM mail_messages WHERE id=?`, sent.ID).Scan(&state, &body, &consumedAt, &expiresAt); err != nil {
+		t.Fatal(err)
+	}
+	if state != "CLOSED_UNKNOWN" || body != "" || consumedAt != 0 || expiresAt <= time.Now().Unix() {
+		t.Fatalf("close-unknown masqueraded as consume: state=%s body=%q consumed=%d expiry=%d", state, body, consumedAt, expiresAt)
+	}
+	if _, err := s.mail(Request{Op: "consume", ID: sent.ID}, carol); err == nil {
+		t.Fatal("CLOSED_UNKNOWN was consumed as an ordinary message")
+	}
+	closedInbox, err := s.mail(Request{Op: "inbox", Limit: 16}, carol)
+	if err != nil || len(closedInbox.Messages) != 0 {
+		t.Fatalf("CLOSED_UNKNOWN remained in recipient inbox: response=%+v err=%v", closedInbox, err)
+	}
+	late, err := s.mail(Request{Op: "ack", ID: sent.ID}, carol)
+	if err != nil || late.State != "CLOSED_UNKNOWN" {
+		t.Fatalf("late ACK did not preserve closed state: response=%+v err=%v", late, err)
+	}
+	if _, err := s.mail(Request{Op: "ack", ID: sent.ID}, carol); err != nil {
+		t.Fatal(err)
+	}
+	var ackRows int
+	if err := s.db.QueryRow(`SELECT COUNT(*) FROM mail_late_acks WHERE message_id=?`, sent.ID).Scan(&ackRows); err != nil || ackRows != 1 {
+		t.Fatalf("late ACK was not deduplicated: count=%d err=%v", ackRows, err)
+	}
+	status, err := s.mail(Request{Op: "status", Limit: 50}, alice)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if status.Counts["pending"] != 0 || status.Counts["unknown"] != 0 || status.Counts["closed_unknown"] != 1 || status.Counts["consumed"] != 0 {
+		t.Fatalf("bad close-unknown status counts: %+v", status.Counts)
+	}
+	if _, err := s.mail(Request{Op: "next"}, carol); err != nil {
+		t.Fatal(err)
+	} else {
+		got, _ := s.mail(Request{Op: "next"}, carol)
+		if len(got.Messages) != 0 {
+			t.Fatal("closed UNKNOWN was redelivered")
+		}
+	}
+	if _, err := s.db.Exec(`UPDATE mail_messages SET expires_at=? WHERE id=?`, time.Now().Unix()-1, sent.ID); err != nil {
+		t.Fatal(err)
+	}
+	if err := s.Cleanup(); err != nil {
+		t.Fatal(err)
+	}
+	if err := s.db.QueryRow(`SELECT COUNT(*) FROM mail_messages WHERE id=?`, sent.ID).Scan(&ackRows); err != nil || ackRows != 0 {
+		t.Fatalf("Cleanup did not expire CLOSED_UNKNOWN: count=%d err=%v", ackRows, err)
+	}
+	if err := s.db.QueryRow(`SELECT COUNT(*) FROM mail_late_acks WHERE message_id=?`, sent.ID).Scan(&ackRows); err != nil || ackRows != 0 {
+		t.Fatalf("Cleanup did not expire late ACK evidence: count=%d err=%v", ackRows, err)
+	}
+}
+
+func TestMailSelfUnknownPlatformAndEscapedPageBound(t *testing.T) {
+	s, alice, carol := mailTestStore(t)
+	digest := sha256.Sum256([]byte("self"))
+	r := mailRequest("send", fmt.Sprintf("%d-self", time.Now().Unix()))
+	r.Target, r.Route, r.Digest = "@alice", "native", hex.EncodeToString(digest[:])
+	if _, err := s.mail(r, alice); err == nil {
+		t.Fatal("self-send was accepted")
+	}
+	if _, err := s.db.Exec(`UPDATE members SET platform='unknown-platform' WHERE id='c'`); err != nil {
+		t.Fatal(err)
+	}
+	unknown := mailRequest("send", fmt.Sprintf("%d-unknown-platform", time.Now().Unix()))
+	unknown.Target, unknown.Route, unknown.Text = "@carol", "center", "text"
+	if _, err := s.mail(unknown, alice); err == nil {
+		t.Fatal("unrecognized target platform was accepted")
+	}
+	if _, err := s.db.Exec(`UPDATE members SET platform='unknown-platform' WHERE id='a'`); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := s.mail(Request{Op: "status"}, alice); err == nil {
+		t.Fatal("unrecognized sender platform was accepted")
+	}
+	if _, err := s.db.Exec(`UPDATE members SET platform='codex' WHERE id='a'`); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := s.db.Exec(`UPDATE members SET platform='claude' WHERE id='c'`); err != nil {
+		t.Fatal(err)
+	}
+	for i := 0; i < 17; i++ {
+		pageReq := mailRequest("send", fmt.Sprintf("%d-escape-%02d", time.Now().Unix(), i))
+		pageReq.Target, pageReq.Route, pageReq.Text = "@carol", "center", strings.Repeat("\x00", 8192)
+		if _, err := s.mail(pageReq, alice); err != nil {
+			t.Fatal(err)
+		}
+	}
+	page, err := s.mail(Request{Op: "inbox", Limit: 50}, carol)
+	if err != nil {
+		t.Fatal(err)
+	}
+	encoded, err := json.Marshal(page)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(page.Messages) != 16 || len(encoded) >= 1<<20 {
+		t.Fatalf("worst-case escaped inbox exceeds page bound: messages=%d bytes=%d", len(page.Messages), len(encoded))
 	}
 }
 

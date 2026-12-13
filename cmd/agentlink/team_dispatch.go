@@ -191,6 +191,8 @@ func (d *teamDispatch) run(ctx context.Context) {
 	done := make(chan finished, 4)
 	active := make(map[string]bool)
 	retryAfter := make(map[string]time.Time)
+	cleanupTicker := time.NewTicker(time.Minute)
+	defer cleanupTicker.Stop()
 	for ctx.Err() == nil {
 		wake := d.wakeChannel()
 		ids, err := d.s.QueuedCodex()
@@ -243,6 +245,11 @@ func (d *teamDispatch) run(ctx context.Context) {
 			}
 		case <-wake:
 			timer.Stop()
+		case <-cleanupTicker.C:
+			timer.Stop()
+			if err := d.s.Cleanup(); err != nil {
+				fmt.Fprintln(os.Stderr, "agentlink team cleanup failed")
+			}
 		case <-timer.C:
 		}
 	}
