@@ -1,41 +1,39 @@
 # Cross Agent
 
-在同一台 Windows 电脑上用 Codex 桌面和 Claude Code 原生会话协作。每个会话拥有独立身份，由用户指定一个主控。项目保存绑定、消息和回执。当前版本适合小型协作验证。
+AgentLink Team 让同一台 Windows 电脑上的多个 Codex 桌面线程和 Claude Code 会话在一个项目里协作。每个会话有自己的地址和职责。主控可以管理项目，成员之间可以直接联系。
 
-## 首次创建项目
+| 收发双方 | 正文走哪条路 |
+| --- | --- |
+| Codex → Codex | 发件线程使用桌面原生消息工具，也可显式选择桌面随附的 `codex queue` |
+| Claude Code → Claude Code | 发件会话使用 Claude Code 内置 `SendMessage` |
+| Codex ↔ Claude Code | AgentLink 通过本地 SQLite 排队，由目标平台的原生入口接收 |
 
-在仓库根目录使用 PowerShell，预先安装 Go 和相应原生客户端。
+同平台的中心记录只含地址、消息标识、哈希和状态。原生发送异常时不把正文改投中心。接收方 `consume` 后中心清除正文，保留短期回执。原生客户端自行管理其聊天历史。
 
-```powershell
-go build -o bin/agentlink.exe ./cmd/agentlink
-go build -o bin/labcheck.exe ./cmd/labcheck
-$manifest = ./scripts/New-ProbeProject.ps1 -ProjectName '示例项目' -Addr 127.0.0.1:17862
-./scripts/Resume-ProbeProject.ps1 -Manifest $manifest -EnableCodex -EnableLogon
-$manifest
-```
+## 开始协作
 
-保留输出的项目清单路径。打开同目录的 `invitations.md`，给每个新会话或已运行的老会话粘贴对应平台的一个独立编号。按[操作指南](docs/probe.md)完成通道接入、身份挑战和主控指定。切勿在聊天中粘贴令牌、绑定文件或快照内容。
-
-## 机器重新登录后
-
-启用登录恢复的项目会启动中心服务和已配置的 Codex 适配器。直接打开原 Codex 线程。每个 Claude 会话从原工作目录用自己的编号启动，按原生提示确认 Channel。下例中的变量在新终端需要重新指定。
+用 Go 在仓库根目录构建。使用单独的输出路径可保留正在运行的旧版探针。
 
 ```powershell
-$manifest = '此前保存的 public.json 完整路径'
-& '仓库完整路径\scripts\Resume-ClaudeSession.ps1' -Manifest $manifest -Slot claude-1
+go build -o bin/team/agentlink.exe ./cmd/agentlink
+$exe = (Resolve-Path ./bin/team/agentlink.exe).Path
+$exe
 ```
 
-回到原项目不需要新邀请。旧会话首次加入指定项目，或恢复时重新核实身份，均可使用该编号的 `connect` 命令。每个项目使用自己的清单，显示名相同也不会自动合并。
-
-## 检查项目
-
-在仓库目录执行以下命令。它只显示汇总数字，不输出会话标识、消息正文或凭据。
+打开[会话使用指南](docs/team.md)，把创建提示交给主控，把同一份加入提示交给其他成员。原生客户端内的命令示例如下。普通 PowerShell 没有会话身份，不能代替原生会话操作。
 
 ```powershell
-$p = Get-Content -Raw -Encoding UTF8 -LiteralPath $manifest | ConvertFrom-Json
-& $p.executable inspect --addr $p.addr --project $p.project_id --admin-file (Join-Path $p.directory 'admin.token') | ./bin/labcheck.exe
+# 在选定的 Codex 会话里执行
+& $exe team create --project Stockflow --alias api --role 'HTTP 接口和集成'
+# 在另一个原生会话里设置相同的 $exe 后执行
+& $exe team join --project Stockflow --alias store --role '库存事务和并发'
 ```
 
-`ok` 为真表示恰有一位主控，没有 PENDING 成员和未确认消息。它不保证原生客户端实时在线，也不表示业务已验收。若投递结果为 UNKNOWN，应先核实原会话再决定是否需要补发。
+先等待各自通道的挑战并完成验证，再查看 `team members`。Claude 需要加载该会话专属的接收通道，旧会话可在安全点从原目录通过 [Start-TeamClaude.ps1](scripts/Start-TeamClaude.ps1) 恢复。保留客户端登录及原生权限确认。
 
-详见[需求规格](docs/spec.md)、[技术方案](docs/design.md)和[实测记录](docs/probe-report.md)。Antigravity 已有适配器，其真实模型会话收发仍待验证。
+## 验证与边界
+
+- [Stockflow 示例项目](examples/stockflow/README.md)包含库存、订单预占、发货、幂等和并发恢复测试。
+- [协作验收记录](docs/team-report.md)区分真实客户端、Go 存储压力测试和模拟时间的容量试验。
+- [需求规格](docs/spec.md)与[技术方案](docs/design.md)列出正式版目标，交付边界以使用指南和实测记录为准。
+- [第一阶段操作手册](docs/probe.md)和[历史测试结果](docs/probe-report.md)适用于原有独立项目。Antigravity 当前只在探针版本中提供适配，尚未通过真实模型收发验收。
