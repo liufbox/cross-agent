@@ -142,6 +142,10 @@ func (s *server) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		s.handleJoin(w, r, body)
 		return
 	}
+	if op == "whoami" {
+		s.handleSession(w, op, r, body)
+		return
+	}
 	if op == "bind" || op == "challenge" || op == "main" || op == "inspect" || op == "adapter" || op == "invite" {
 		if !s.isAdmin(r) {
 			s.fail(w, http.StatusUnauthorized, "unauthorized")
@@ -430,6 +434,10 @@ func (s *server) handleSession(w http.ResponseWriter, op string, r *http.Request
 		s.fail(w, 403, "identity_mismatch")
 		return
 	}
+	if op == "whoami" && v.Platform != "codex" && v.Platform != "claude" {
+		s.fail(w, 403, "whoami_unsupported_platform")
+		return
+	}
 	if v.Platform == "antigravity" {
 		ticketValue := field[string](b, "ticket")
 		t := s.tickets[ticketValue]
@@ -445,6 +453,10 @@ func (s *server) handleSession(w http.ResponseWriter, op string, r *http.Request
 	}
 	if native != v.NativeID {
 		s.fail(w, 403, "identity_mismatch")
+		return
+	}
+	if op == "whoami" {
+		s.ok(w, map[string]string{"binding": v.ID, "project": v.Project, "platform": v.Platform, "state": v.State})
 		return
 	}
 	if op == "ack" {
