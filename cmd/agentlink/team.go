@@ -21,6 +21,18 @@ import (
 
 const teamUsage = "usage: agentlink team <create|join|verify|whoami|members|find|profile|inbox|status|ack|consume|close-unknown|send|result|main|serve|channel>"
 
+const teamHelpExamples = `Examples:
+  agentlink team create --project "Orders"
+  agentlink team join --project "Orders"
+  agentlink team inbox --id <UUID>
+  agentlink team ack --id <UUID>
+  agentlink team consume --id <UUID>
+    Verify project authorization and sender, then acknowledge. Save the message and follow-up before consuming it.
+  agentlink team send --target '@address' --text "..." --ref <UUID>
+    Use --ref only when replying to the original sender.
+  agentlink team send --target '@address' --text "..."
+    The native_tool request is output by default. Call it exactly once, then report with team result. UNKNOWN means do not retry.`
+
 var teamCallCLI = teamCall
 var teamHomeCLI = teamHome
 var teamDesktopCodexCLI = desktopCodex
@@ -36,8 +48,8 @@ type teamCredential struct {
 }
 
 func (c *command) team(ctx context.Context, args []string) error {
-	if len(args) == 0 || args[0] == "help" {
-		_, err := fmt.Fprintln(c.stdout, teamUsage)
+	if len(args) == 0 || len(args) == 1 && (args[0] == "help" || args[0] == "-h" || args[0] == "--help") {
+		_, err := io.WriteString(c.stdout, teamUsage+"\n\n"+teamHelpExamples+"\n")
 		return err
 	}
 	op := args[0]

@@ -28,6 +28,36 @@ func withTeamCLIFakes(t *testing.T, home string, call func(context.Context, stri
 	})
 }
 
+func TestTeamHelpAliasesWorkWithoutIdentityOrService(t *testing.T) {
+	oldCall, oldHome := teamCallCLI, teamHomeCLI
+	teamCallCLI = func(context.Context, string, team.Request) (team.Response, error) {
+		return team.Response{}, errors.New("help tried to call the service")
+	}
+	teamHomeCLI = func() (string, error) { return "", errors.New("help tried to locate a home") }
+	t.Cleanup(func() { teamCallCLI, teamHomeCLI = oldCall, oldHome })
+	var expected string
+	for i, helpArgs := range [][]string{{"team", "help"}, {"team", "-h"}, {"team", "--help"}} {
+		var stdout, stderr strings.Builder
+		c := command{stdout: &stdout, stderr: &stderr, getenv: func(string) string { return "" }}
+		if err := c.run(context.Background(), helpArgs); err != nil {
+			t.Fatalf("%v returned error: %v", helpArgs, err)
+		}
+		if i == 0 {
+			expected = stdout.String()
+		} else if stdout.String() != expected {
+			t.Fatalf("%v output differs from team help:\n%s", helpArgs, stdout.String())
+		}
+		if stderr.Len() != 0 {
+			t.Fatalf("%v wrote errors: %s", helpArgs, stderr.String())
+		}
+	}
+	for _, phrase := range []string{"create|join", "agentlink team inbox --id <UUID>", "agentlink team ack --id <UUID>", "agentlink team consume --id <UUID>", "--ref <UUID>", "original sender", "'@address'", "native_tool request is output by default", "exactly once", "UNKNOWN", "do not retry"} {
+		if !strings.Contains(expected, phrase) {
+			t.Fatalf("team help omitted %q:\n%s", phrase, expected)
+		}
+	}
+}
+
 func TestTeamCreatePersistsCredentialBeforeCallAndHidesChallenge(t *testing.T) {
 	home := t.TempDir()
 	nativeID := "123e4567-e89b-42d3-a456-426614174001"
