@@ -1,17 +1,19 @@
-# CrossAgent-Lab 原生通讯验证
+# Codex 与 Claude Code 多会话协作
 
 这是单机隔离测试项目。项目和成员可以跨进程重启恢复。由用户选择参与会话，其他项目和会话无需加入。邀请只登记成员。测试消息仅用于收发验证，不包含开发、合入或发布授权。
 
 ## 让已有会话加入
 
-1. 操作人启动测试项目，保留生成的 `public.json`。打开同目录的 `invitations.md`，每个会话复制一段本平台的完整提示词。Codex、Claude Code 和 Antigravity 各预生成三个独立邀请，可追加。每份只供一个会话使用，加入顺序与主控角色无关。
-2. 在原生客户端里粘贴下面的提示词，替换最后一行。保持当前会话、当前模型和工作目录。Antigravity 先按下文启用工作区 hook。
+1. 选择目标项目已有的 `public.json`。核对项目显示名与 UUID，再打开同目录的 `invitations.md`。给每个会话复制本平台的一个独立编号。初始每平台三个编号，可追加。编号与角色无关。
+2. 在原生窗口粘贴该编号的提示词。保持当前会话、模型和工作目录。Codex 和 Claude Code 用 `connect`。第一次执行时消耗该编号的邀请，之后用相同命令核对原绑定和服务端角色。Antigravity 仍用下文的工作区 hook 与 `join`。
 
-> 请加入本机 CrossAgent-Lab 通讯测试。用当前原生会话的命令工具直接执行下面这一条命令。不要读取或展示邀请、凭据文件内容，不要手填或修改会话 ID，不切换模型，不改业务代码。成功后只回复平台和绑定 ID，记住本次 --out 路径，后续只用自己的绑定文件确认探针。若失败请报告错误并停止，不尝试其他名额。
+> 请加入下列清单指定的本机协作项目。用当前原生会话的命令工具直接执行本编号的连接命令。不要查看凭据文件、手填会话 ID 或切换模型。成功后报告项目、角色和绑定 ID。后续只用本编号对应的绑定文件回执。若失败请报告错误并停止，不尝试其他名额。
 >
-> 此处粘贴本名额的 join 命令
+> 此处粘贴本编号的连接命令
 
 3. 操作人用 `inspect` 核对成员。加入成功后再启动对应适配器，向明确指定的会话发送一次性挑战。收到挑战的原生会话用 `ack --binding-file <自己的绑定文件> --challenge <挑战>` 确认。由操作人从管理端指定测试主控。普通会话不需要管理凭据。
+
+新成员显示 `PENDING`。回应挑战后显示 `PROBED`，主控显示 `MAIN`。重新连接只核实身份，不会自动通过挑战或获得主控权。已有绑定不会因首次邀请过期而失效。错用编号、原生身份不一致或凭据不属该项目时，应停止并核对原清单。请勿删除绑定文件来强行重新加入。
 
 ## 启动和管理
 
@@ -19,10 +21,12 @@
 
 ```powershell
 go build -o bin/agentlink.exe ./cmd/agentlink
-./scripts/New-ProbeProject.ps1
+go build -o bin/labcheck.exe ./cmd/labcheck
+$manifest = ./scripts/New-ProbeProject.ps1 -ProjectName '订单服务' -Addr 127.0.0.1:17862
+./scripts/Resume-ProbeProject.ps1 -Manifest $manifest -EnableCodex -EnableLogon
 ```
 
-脚本返回项目的 `public.json` 路径。邀请文件最多有效 24 小时，首次成功加入即失效。已登记会话的绑定独立于邀请有效期。无需为增加成员重启服务。假设 `$manifest` 是刚才返回的路径，给现有项目分别追加一个邀请可使用以下命令。
+脚本返回项目的 `public.json` 路径。省略名称采用 CrossAgent-Lab，省略地址采用 127.0.0.1:17861。并行运行独立项目时使用不同的本机端口。项目身份由清单中的 UUID 决定，同名不会复用。独立服务间不共享身份索引，同一原生身份只分配给一个项目。邀请最多有效 24 小时，首次成功加入即失效。追加邀请无需重启，使用原清单即可。
 
 ```powershell
 ./scripts/New-ProbeProject.ps1 -ExistingProject $manifest -Platform codex -Count 1
@@ -31,6 +35,32 @@ go build -o bin/agentlink.exe ./cmd/agentlink
 ```
 
 每次追加后重新打开同目录的 `invitations.md`，使用对应平台新生成的编号。原有编号保持不变。旧提示词会保留在文档中，已经用过的编号不能给其他会话。
+
+### 从登记到开始派工
+
+以一个新项目的 `codex-1` 和 `claude-1` 为例。两边先分别执行邀请里的连接命令。Codex 端保持原线程打开。Claude 若还没有接收通道，先在安全点退出，再从原工作目录用下文的 `Resume-ClaudeSession.ps1` 恢复并确认 Channel。脚本会为已登记的编号配置独立接收端。
+
+在操作人的 PowerShell 中使用建项目时返回的 `$manifest`。以下管理命令应由操作人执行。先核对两位成员报告的绑定 ID，再逐个发起挑战。
+
+```powershell
+$p = Get-Content -LiteralPath $manifest -Raw -Encoding UTF8 | ConvertFrom-Json
+$admin = Join-Path $p.directory 'admin.token'
+$members = (& $p.executable inspect --addr $p.addr --admin-file $admin --project $p.project_id | ConvertFrom-Json).bindings
+$members | Select-Object platform, binding, state
+$id = Read-Host '本次要验证的成员绑定 ID'
+& $p.executable challenge --addr $p.addr --admin-file $admin --binding $id
+```
+
+等原会话收到挑战并执行 ACK 后，重新查询成员。每位成员各验证一次。选定一位已通过的成员为主控，已有主控的项目仅在需要交接时执行下一段。
+
+```powershell
+$members = (& $p.executable inspect --addr $p.addr --admin-file $admin --project $p.project_id | ConvertFrom-Json).bindings
+$members | Select-Object platform, binding, state
+$mainID = Read-Host '指定为主控的已验证成员绑定 ID'
+& $p.executable main --addr $p.addr --admin-file $admin --binding $mainID
+```
+
+邀请提示词只授权登记和挑战。要开始协作，先在各工作会话明确允许的任务范围、目录与交付内容，再向主控发出指令。例如先让工作会话仅在收到本项目测试消息后回执并报告，再告诉主控“用自己的绑定执行 status，向绑定 ID 为……的已验证成员发送一条连通性检查，收到报告后确认并验收，不修改文件”。具体消息顺序见文末。关闭的 Claude 会话须先恢复，已登记身份不代表会话正在监听。
 
 ## 重启后回到原项目
 
@@ -43,7 +73,7 @@ go build -o bin/agentlink.exe ./cmd/agentlink
 | 取消此项目的登录启动，保留现场 | `./scripts/Resume-ProbeProject.ps1 -Manifest $manifest -DisableLogon` |
 | 从原工作目录恢复某个 Claude 会话 | `& '<仓库绝对路径>\scripts\Resume-ClaudeSession.ps1' -Manifest $manifest -Slot claude-1` |
 
-登录启动只恢复本地服务和已经配置的 Codex 适配器。使用桌面安装包的 Codex 适配器时，首次签发的机器级适配器文件名应为项目目录下的 `codex-adapter.json`。Codex 在桌面端打开原线程。Claude 脚本按原 UUID 恢复，仍需遵守客户端对开发 Channel 的交互确认。Antigravity 按原工作区和原对话恢复，确认原 Sidecar 和 hook 可用。新会话、分叉及新账号不继承旧权限。
+登录启动只恢复本地服务和已经配置的 Codex 适配器。`-EnableCodex` 首次创建本项目的 `codex-adapter.json`，后续恢复自动复用。Codex 在桌面端打开原线程。每个 Claude 会话从各自的原工作目录运行上表的恢复命令，选择自己的编号。脚本按原 UUID 恢复，仍需遵守客户端对开发 Channel 的交互确认。Antigravity 按原工作区和原对话恢复，确认原 Sidecar 和 hook 可用。新会话和分叉不继承旧权限。
 
 恢复时先检查原项目、绑定、主控与已回执状态，然后对指定的测试会话发新挑战。只有从原会话实际收到新 ACK 才说明本轮通讯可用。已领取但未确认的 `UNKNOWN` 消息由主控核查，不自动重发。凭据缺失、快照损坏时先保留现场，不能靠重新生成同名项目恢复。
 
