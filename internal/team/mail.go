@@ -1,0 +1,484 @@
+package team
+
+import (
+	"crypto/sha256"
+	"database/sql"
+	"encoding/hex"
+	"errors"
+	"fmt"
+	"strconv"
+	"strings"
+	"time"
+)
+
+const mailRequestTTL = 48 * time.Hour
+
+func initMail(db *sql.DB) error {
+	_, err := db.Exec(`
+CREATE TABLE IF NOT EXISTS mail_messages (
+	id TEXT PRIMARY KEY,
+	project TEXT NOT NULL,
+	seq INTEGER NOT NULL,
+	sender_id TEXT NOT NULL,
+	target_id TEXT NOT NULL,
+	request_id TEXT NOT NULL,
+	target_address TEXT NOT NULL,
+	route TEXT NOT NULL CHECK(route IN ('native','center')),
+	digest TEXT NOT NULL DEFAULT '',
+	text TEXT NOT NULL DEFAULT '',
+	ref TEXT NOT NULL DEFAULT '',
+	state TEXT NOT NULL,
+	created_at INTEGER NOT NULL,
+	updated_at INTEGER NOT NULL,
+	claim_until INTEGER NOT NULL DEFAULT 0,
+	consumed_at INTEGER NOT NULL DEFAULT 0,
+	expires_at INTEGER NOT NULL DEFAULT 0,
+	UNIQUE(project,sender_id,request_id),
+	UNIQUE(project,seq)
+);
+CREATE INDEX IF NOT EXISTS mail_recipient_queue ON mail_messages(project,target_id,route,state,seq);
+CREATE INDEX IF NOT EXISTS mail_recipient_page ON mail_messages(project,target_id,consumed_at,seq);
+CREATE INDEX IF NOT EXISTS mail_sender_page ON mail_messages(project,sender_id,seq);
+CREATE INDEX IF NOT EXISTS mail_expiry ON mail_messages(expires_at) WHERE expires_at > 0;
+CREATE INDEX IF NOT EXISTS mail_claim_expiry ON mail_messages(claim_until) WHERE claim_until > 0 AND state IN ('CLAIMED','ATTEMPTED');
+CREATE TABLE IF NOT EXISTS mail_stats (
+	project TEXT PRIMARY KEY,
+	sent INTEGER NOT NULL DEFAULT 0,
+	consumed INTEGER NOT NULL DEFAULT 0,
+	center INTEGER NOT NULL DEFAULT 0,
+	native INTEGER NOT NULL DEFAULT 0
+);
+CREATE TABLE IF NOT EXISTS member_mail_stats (
+	project TEXT NOT NULL,
+	member_id TEXT NOT NULL,
+	sent INTEGER NOT NULL DEFAULT 0,
+	consumed INTEGER NOT NULL DEFAULT 0,
+	center INTEGER NOT NULL DEFAULT 0,
+	native INTEGER NOT NULL DEFAULT 0,
+	PRIMARY KEY(project,member_id)
+);`)
+	if err != nil {
+		return err
+	}
+	_, err = db.Exec(`UPDATE mail_messages SET state='UNKNOWN',claim_until=0,updated_at=unixepoch() WHERE state IN ('CLAIMED','ATTEMPTED') AND claim_until>0`)
+	return err
+}
+
+func (s *Store) mail(r Request, me Member) (Response, error) {
+	if me.ID == "" || me.Project == "" || me.State != "READY" {
+		return Response{}, errors.New("mail requires an authenticated READY member")
+	}
+	var platform, state string
+	if err := s.db.QueryRow(`SELECT platform,state FROM members WHERE project=? AND id=?`, me.Project, me.ID).Scan(&platform, &state); err != nil {
+		return Response{}, errors.New("member is not registered in this project")
+	}
+	if state != "READY" || platform != me.Platform {
+		return Response{}, errors.New("member is not READY for this platform")
+	}
+	if r.Project != "" && r.Project != me.Project {
+		return Response{}, errors.New("project mismatch")
+	}
+	if r.Op == "resolve" {
+		target, err := s.target(me.Project, r.Target)
+		if err != nil {
+			return Response{}, err
+		}
+		route, peer := "center", ""
+		if target.Platform == me.Platform {
+			route, peer = "native", target.Peer
+			if peer == "" {
+				return Response{}, errors.New("native target has no verified peer address")
+			}
+		}
+		self := me
+		self.Peer = ""
+		return Response{Project: me.Project, Target: target.ID, Route: route, Peer: peer, Self: self}, nil
+	}
+	now := time.Now().Unix()
+	tx, err := s.db.Begin()
+	if err != nil {
+		return Response{}, err
+	}
+	defer tx.Rollback()
+	if err := mailHousekeeping(tx, now); err != nil {
+		return Response{}, err
+	}
+	var out Response
+	var commit bool
+	switch r.Op {
+	case "send":
+		out, err = mailSend(tx, r, me, now)
+		commit = true
+	case "next":
+		out, err = mailNext(tx, me, now)
+		commit = true
+	case "inbox":
+		out, err = mailInbox(tx, r, me)
+		commit = true
+	case "result":
+		err = mailResult(tx, r, me, now)
+		if err == nil {
+			err = tx.QueryRow(`SELECT state FROM mail_messages WHERE id=?`, r.ID).Scan(&r.State)
+		}
+		out = Response{Project: me.Project, ID: r.ID, State: r.State}
+		commit = true
+	case "ack", "consume":
+		out, err = mailReceipt(tx, r, me, now)
+		commit = true
+	case "status":
+		out, err = mailStatus(tx, r, me)
+		commit = true
+	default:
+		return Response{}, fmt.Errorf("unsupported mail operation %q", r.Op)
+	}
+	if err != nil {
+		return Response{}, err
+	}
+	if commit {
+		if err := tx.Commit(); err != nil {
+			return Response{}, err
+		}
+	}
+	return out, nil
+}
+
+func mailHousekeeping(tx *sql.Tx, now int64) error {
+	if _, err := tx.Exec(`UPDATE mail_messages SET state='UNKNOWN',claim_until=0,updated_at=? WHERE id IN (SELECT id FROM mail_messages WHERE claim_until>0 AND claim_until<=? AND state IN ('CLAIMED','ATTEMPTED') ORDER BY claim_until LIMIT 100)`, now, now); err != nil {
+		return err
+	}
+	_, err := tx.Exec(`DELETE FROM mail_messages WHERE id IN (SELECT id FROM mail_messages WHERE consumed_at>0 AND expires_at>0 AND expires_at<=? ORDER BY expires_at LIMIT 100)`, now)
+	return err
+}
+
+func mailSend(tx *sql.Tx, r Request, me Member, now int64) (Response, error) {
+	if r.ID == "" || r.Target == "" {
+		return Response{}, errors.New("send requires request ID and target")
+	}
+	if len(r.ID) > 200 || len(r.Target) > 255 || len(r.Ref) > 2048 {
+		return Response{}, errors.New("request ID, target, or reference is too long")
+	}
+	if err := validRequestID(r.ID, now); err != nil {
+		return Response{}, err
+	}
+	if r.Route != "native" && r.Route != "center" {
+		return Response{}, errors.New("route must be native or center")
+	}
+	wantDigest := r.Digest
+	if r.Route == "native" {
+		if r.Text != "" || !validDigest(r.Digest) {
+			return Response{}, errors.New("native messages require SHA-256 digest and empty text")
+		}
+	} else {
+		if len([]byte(r.Text)) == 0 || len([]byte(r.Text)) > 8192 || r.Digest != "" {
+			return Response{}, errors.New("center messages require 1..8192 bytes of text and no native digest")
+		}
+		h := sha256.Sum256([]byte(r.Text))
+		wantDigest = hex.EncodeToString(h[:])
+	}
+	var oldID string
+	var oldTargetID string
+	var oldTargetAddress, oldRoute, oldDigest, oldRef string
+	err := tx.QueryRow(`SELECT id,target_id,target_address,route,digest,ref FROM mail_messages WHERE project=? AND sender_id=? AND request_id=?`, me.Project, me.ID, r.ID).Scan(&oldID, &oldTargetID, &oldTargetAddress, &oldRoute, &oldDigest, &oldRef)
+	if err == nil {
+		if oldTargetAddress != r.Target || (r.Query != "" && oldTargetID != r.Query) || oldRoute != r.Route || oldDigest != wantDigest || oldRef != r.Ref {
+			return Response{}, errors.New("request ID was already used with different content")
+		}
+		return Response{Project: me.Project, ID: oldID, Route: r.Route, State: "REPLAY"}, nil
+	}
+	if !errors.Is(err, sql.ErrNoRows) {
+		return Response{}, err
+	}
+	target, err := mailTarget(tx, me.Project, r.Target)
+	if err != nil {
+		return Response{}, err
+	}
+	if r.Query != "" && r.Query != target.ID {
+		return Response{}, errors.New("resolved target changed; resolve the address again")
+	}
+	route := "center"
+	if target.Platform == me.Platform {
+		route = "native"
+	}
+	if r.Route != route {
+		return Response{}, errors.New("route does not match target platform; resolve the address again")
+	}
+	if route == "native" && target.Peer == "" {
+		return Response{}, errors.New("native target has no verified peer address")
+	}
+	var seq int64
+	if err := tx.QueryRow(`SELECT sent+1 FROM mail_stats WHERE project=?`, me.Project).Scan(&seq); errors.Is(err, sql.ErrNoRows) {
+		seq = 1
+	} else if err != nil {
+		return Response{}, err
+	}
+	serverID := uid()
+	state, body := "QUEUED", r.Text
+	peer := ""
+	if route == "native" {
+		state, body, peer = "CLAIMED", "", target.Peer
+	}
+	digest := wantDigest
+	claimUntil := int64(0)
+	if route == "native" {
+		claimUntil = now + 300
+	}
+	if _, err := tx.Exec(`INSERT INTO mail_messages(id,project,seq,sender_id,target_id,request_id,target_address,route,digest,text,ref,state,created_at,updated_at,claim_until) VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)`, serverID, me.Project, seq, me.ID, target.ID, r.ID, r.Target, route, digest, body, r.Ref, state, now, now, claimUntil); err != nil {
+		return Response{}, err
+	}
+	statCol := "center"
+	if route == "native" {
+		statCol = "native"
+	}
+	if _, err := tx.Exec(`INSERT INTO mail_stats(project,sent,consumed,center,native) VALUES(?,1,0,?,?) ON CONFLICT(project) DO UPDATE SET sent=sent+1,`+statCol+`=`+statCol+`+1`, me.Project, boolInt(route == "center"), boolInt(route == "native")); err != nil {
+		return Response{}, err
+	}
+	if _, err := tx.Exec(`INSERT INTO member_mail_stats(project,member_id,sent,center,native) VALUES(?,?,1,?,?) ON CONFLICT(project,member_id) DO UPDATE SET sent=sent+1,`+statCol+`=`+statCol+`+1`, me.Project, me.ID, boolInt(route == "center"), boolInt(route == "native")); err != nil {
+		return Response{}, err
+	}
+	return Response{Project: me.Project, ID: serverID, Route: route, Peer: peer, State: state}, nil
+}
+
+func mailTarget(tx *sql.Tx, project, address string) (Member, error) {
+	var target Member
+	var mainID string
+	if address == "@master" {
+		if err := tx.QueryRow(`SELECT main_id FROM projects WHERE id=?`, project).Scan(&mainID); err != nil {
+			return Member{}, err
+		}
+		if mainID == "" {
+			return Member{}, errors.New("project has no master")
+		}
+		err := tx.QueryRow(`SELECT id,project,platform,alias,role,peer,state FROM members WHERE project=? AND id=? AND state='READY'`, project, mainID).Scan(&target.ID, &target.Project, &target.Platform, &target.Alias, &target.Role, &target.Peer, &target.State)
+		return target, err
+	}
+	if !strings.HasPrefix(address, "@") || len(address) == 1 {
+		return Member{}, errors.New("target must be @master or a member address")
+	}
+	err := tx.QueryRow(`SELECT id,project,platform,alias,role,peer,state FROM members WHERE project=? AND alias=? AND state='READY'`, project, strings.TrimPrefix(address, "@")).Scan(&target.ID, &target.Project, &target.Platform, &target.Alias, &target.Role, &target.Peer, &target.State)
+	return target, err
+}
+
+func validRequestID(id string, now int64) error {
+	stamp, suffix, ok := strings.Cut(id, "-")
+	if !ok || suffix == "" {
+		return errors.New("request ID must be Unix-seconds followed by a unique suffix")
+	}
+	sec, err := strconv.ParseInt(stamp, 10, 64)
+	if err != nil || sec <= 0 || sec < now-int64(mailRequestTTL.Seconds()) || sec > now+300 {
+		return errors.New("request ID is expired or has an invalid timestamp")
+	}
+	return nil
+}
+
+func validDigest(digest string) bool {
+	if len(digest) != 64 {
+		return false
+	}
+	_, err := hex.DecodeString(digest)
+	return err == nil
+}
+
+func boolInt(v bool) int {
+	if v {
+		return 1
+	}
+	return 0
+}
+
+func mailNext(tx *sql.Tx, me Member, now int64) (Response, error) {
+	var id string
+	err := tx.QueryRow(`SELECT id FROM mail_messages WHERE project=? AND target_id=? AND route='center' AND state='QUEUED' AND consumed_at=0 ORDER BY seq LIMIT 1`, me.Project, me.ID).Scan(&id)
+	if errors.Is(err, sql.ErrNoRows) {
+		return Response{Project: me.Project}, nil
+	}
+	if err != nil {
+		return Response{}, err
+	}
+	if _, err := tx.Exec(`UPDATE mail_messages SET state='CLAIMED',claim_until=?,updated_at=? WHERE id=? AND state='QUEUED'`, now+300, now, id); err != nil {
+		return Response{}, err
+	}
+	msg, err := mailMessage(tx, id, true)
+	if err != nil {
+		return Response{}, err
+	}
+	return Response{Project: me.Project, ID: id, Route: msg.Route, State: msg.State, Messages: []Message{msg}}, nil
+}
+
+func mailInbox(tx *sql.Tx, r Request, me Member) (Response, error) {
+	limit := r.Limit
+	if limit <= 0 || limit > 50 {
+		limit = 50
+	}
+	cursor := int64(0)
+	if r.Cursor != "" {
+		v, err := strconv.ParseInt(r.Cursor, 10, 64)
+		if err != nil || v < 0 {
+			return Response{}, errors.New("invalid sequence cursor")
+		}
+		cursor = v
+	}
+	rows, err := tx.Query(`SELECT x.id,x.seq,a.alias,b.alias,x.route,COALESCE(x.text,''),x.state,x.ref FROM mail_messages x JOIN members a ON a.id=x.sender_id AND a.project=x.project JOIN members b ON b.id=x.target_id AND b.project=x.project WHERE x.project=? AND x.target_id=? AND x.consumed_at=0 AND x.seq>? ORDER BY x.seq LIMIT ?`, me.Project, me.ID, cursor, limit)
+	if err != nil {
+		return Response{}, err
+	}
+	defer rows.Close()
+	out := Response{Project: me.Project}
+	for rows.Next() {
+		var m Message
+		if err := rows.Scan(&m.ID, &m.Seq, &m.From, &m.To, &m.Route, &m.Text, &m.State, &m.Ref); err != nil {
+			return Response{}, err
+		}
+		if m.Route == "native" {
+			m.Text = ""
+		}
+		out.Messages = append(out.Messages, m)
+		out.Cursor = strconv.FormatInt(m.Seq, 10)
+	}
+	if err := rows.Err(); err != nil {
+		return Response{}, err
+	}
+	return out, nil
+}
+
+func mailMessage(tx *sql.Tx, id string, includeText bool) (Message, error) {
+	var m Message
+	var sender, target string
+	query := `SELECT id,seq,sender_id,target_id,route,text,state,ref FROM mail_messages WHERE id=?`
+	if !includeText {
+		query = `SELECT id,seq,sender_id,target_id,route,'' AS text,state,ref FROM mail_messages WHERE id=?`
+	}
+	err := tx.QueryRow(query, id).Scan(&m.ID, &m.Seq, &sender, &target, &m.Route, &m.Text, &m.State, &m.Ref)
+	if err != nil {
+		return Message{}, err
+	}
+	if err := tx.QueryRow(`SELECT alias FROM members WHERE id=?`, sender).Scan(&m.From); err != nil {
+		return Message{}, err
+	}
+	if err := tx.QueryRow(`SELECT alias FROM members WHERE id=?`, target).Scan(&m.To); err != nil {
+		return Message{}, err
+	}
+	return m, nil
+}
+
+func mailResult(tx *sql.Tx, r Request, me Member, now int64) error {
+	if r.State != "ATTEMPTED" && r.State != "UNKNOWN" {
+		return errors.New("result state must be ATTEMPTED or UNKNOWN")
+	}
+	var project, sender, target, route string
+	if err := tx.QueryRow(`SELECT project,sender_id,target_id,route FROM mail_messages WHERE id=?`, r.ID).Scan(&project, &sender, &target, &route); err != nil {
+		return err
+	}
+	if project != me.Project || (route == "native" && sender != me.ID) || (route == "center" && target != me.ID) {
+		return errors.New("member is not authorized to report this delivery")
+	}
+	claimUntil := int64(0)
+	if r.State == "ATTEMPTED" {
+		claimUntil = now + 300
+	}
+	_, err := tx.Exec(`UPDATE mail_messages SET state=?,claim_until=?,updated_at=? WHERE id=? AND state NOT IN ('ACKED','CONSUMED')`, r.State, claimUntil, now, r.ID)
+	return err
+}
+
+func mailReceipt(tx *sql.Tx, r Request, me Member, now int64) (Response, error) {
+	var project, target, state string
+	var consumedAt int64
+	if err := tx.QueryRow(`SELECT project,target_id,state,consumed_at FROM mail_messages WHERE id=?`, r.ID).Scan(&project, &target, &state, &consumedAt); err != nil {
+		return Response{}, err
+	}
+	if project != me.Project || target != me.ID {
+		return Response{}, errors.New("only the actual recipient may acknowledge or consume this message")
+	}
+	if r.Op == "consume" && consumedAt == 0 {
+		if _, err := tx.Exec(`UPDATE mail_messages SET state=CASE WHEN state='ACKED' THEN state ELSE 'ACKED' END,text='',consumed_at=?,expires_at=?,claim_until=0,updated_at=? WHERE id=? AND consumed_at=0`, now, now+int64(mailRequestTTL.Seconds())+300, now, r.ID); err != nil {
+			return Response{}, err
+		}
+		if _, err := tx.Exec(`INSERT INTO mail_stats(project,sent,consumed) VALUES(?,0,1) ON CONFLICT(project) DO UPDATE SET consumed=consumed+1`, project); err != nil {
+			return Response{}, err
+		}
+		if _, err := tx.Exec(`INSERT INTO member_mail_stats(project,member_id,consumed) VALUES(?,?,1) ON CONFLICT(project,member_id) DO UPDATE SET consumed=consumed+1`, project, me.ID); err != nil {
+			return Response{}, err
+		}
+		return Response{Project: project, ID: r.ID, State: "CONSUMED"}, nil
+	}
+	if r.Op == "ack" && consumedAt == 0 && state != "CONSUMED" {
+		if _, err := tx.Exec(`UPDATE mail_messages SET state='ACKED',claim_until=0,updated_at=? WHERE id=? AND consumed_at=0`, now, r.ID); err != nil {
+			return Response{}, err
+		}
+		state = "ACKED"
+	}
+	if consumedAt > 0 {
+		state = "CONSUMED"
+	}
+	return Response{Project: project, ID: r.ID, State: state}, nil
+}
+
+func mailStatus(tx *sql.Tx, r Request, me Member) (Response, error) {
+	var mainID string
+	if err := tx.QueryRow(`SELECT main_id FROM projects WHERE id=?`, me.Project).Scan(&mainID); err != nil {
+		return Response{}, err
+	}
+	statTable, statScope := "mail_stats", "project=?"
+	statArgs := []any{me.Project}
+	if me.ID != mainID {
+		statTable, statScope = "member_mail_stats", "project=? AND member_id=?"
+		statArgs = append(statArgs, me.ID)
+	}
+	var sent, consumed, center, native int64
+	if err := tx.QueryRow(`SELECT sent,consumed,center,native FROM `+statTable+` WHERE `+statScope, statArgs...).Scan(&sent, &consumed, &center, &native); err != nil && !errors.Is(err, sql.ErrNoRows) {
+		return Response{}, err
+	}
+	out := Response{Project: me.Project, Counts: map[string]int64{"sent": sent, "consumed": consumed, "center": center, "native": native}}
+	for _, pair := range []struct{ key, where string }{
+		{"pending", `consumed_at=0`},
+		{"unknown", `state='UNKNOWN' AND consumed_at=0`},
+	} {
+		q := `SELECT COUNT(*) FROM mail_messages WHERE project=? AND ` + pair.where
+		args := []any{me.Project}
+		if me.ID != mainID {
+			q += ` AND (sender_id=? OR target_id=?)`
+			args = append(args, me.ID, me.ID)
+		}
+		var count int64
+		if err := tx.QueryRow(q, args...).Scan(&count); err != nil {
+			return Response{}, err
+		}
+		out.Counts[pair.key] = count
+	}
+	limit := r.Limit
+	if limit <= 0 || limit > 50 {
+		limit = 50
+	}
+	cursor := int64(0)
+	if r.Cursor != "" {
+		v, err := strconv.ParseInt(r.Cursor, 10, 64)
+		if err != nil || v < 0 {
+			return Response{}, errors.New("invalid sequence cursor")
+		}
+		cursor = v
+	}
+	q := `SELECT x.id,x.seq,a.alias,b.alias,x.route,'' AS text,CASE WHEN x.consumed_at>0 THEN 'CONSUMED' ELSE x.state END,x.ref FROM mail_messages x JOIN members a ON a.id=x.sender_id AND a.project=x.project JOIN members b ON b.id=x.target_id AND b.project=x.project WHERE x.project=? AND x.seq>?`
+	args := []any{me.Project, cursor}
+	if me.ID != mainID {
+		q += ` AND (x.sender_id=? OR x.target_id=?)`
+		args = append(args, me.ID, me.ID)
+	}
+	q += ` ORDER BY x.seq LIMIT ?`
+	args = append(args, limit)
+	rows, err := tx.Query(q, args...)
+	if err != nil {
+		return Response{}, err
+	}
+	defer rows.Close()
+	for rows.Next() {
+		var m Message
+		if err := rows.Scan(&m.ID, &m.Seq, &m.From, &m.To, &m.Route, &m.Text, &m.State, &m.Ref); err != nil {
+			return Response{}, err
+		}
+		out.Messages = append(out.Messages, m)
+		out.Cursor = strconv.FormatInt(m.Seq, 10)
+	}
+	if err := rows.Err(); err != nil {
+		return Response{}, err
+	}
+	return out, nil
+}
