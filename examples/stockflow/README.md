@@ -4,6 +4,16 @@
 
 ## 运行与接口
 
+在仓库根目录可以一次复验全部交付。两个脚本分别启动独立进程和临时数据库，结束后自动清理。
+
+```powershell
+go test ./examples/stockflow -count=1
+go build -o bin/stockflow.exe ./examples/stockflow
+$stockflow = (Resolve-Path ./bin/stockflow.exe).Path
+python -X utf8 -B examples/stockflow/functional.py $stockflow
+python -X utf8 -B examples/stockflow/recovery.py $stockflow
+```
+
 在仓库根目录运行 `go build -o bin/stockflow.exe ./examples/stockflow`。在空的测试目录中运行 `stockflow.exe --addr 127.0.0.1:0 --db store.db`。首行标准输出必须是实际的 `http://127.0.0.1:端口`。服务一直运行到被停止。重启同一数据库要恢复库存、订单、流水及请求去重信息。
 
 | 请求 | 输入及成功响应 |
