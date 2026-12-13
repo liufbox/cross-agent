@@ -10,8 +10,17 @@ $uuidPattern = '^[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-
 function Set-PrivateDirectoryAcl([string]$Path) {
     $currentSid = [System.Security.Principal.WindowsIdentity]::GetCurrent().User
     if ($null -eq $currentSid) { throw 'Could not determine the current Windows user SID.' }
-    $security = New-Object System.Security.AccessControl.DirectorySecurity
+    $directory = New-Object System.IO.DirectoryInfo($Path)
+    $accessSections = [System.Security.AccessControl.AccessControlSections]::Access
+    if ($PSVersionTable.PSVersion.Major -ge 6) {
+        $security = [System.IO.FileSystemAclExtensions]::GetAccessControl($directory, $accessSections)
+    } else {
+        $security = [System.IO.Directory]::GetAccessControl($Path, $accessSections)
+    }
     $security.SetAccessRuleProtection($true, $false)
+    foreach ($existingRule in @($security.GetAccessRules($true, $true, [System.Security.Principal.SecurityIdentifier]))) {
+        [void]$security.RemoveAccessRuleSpecific($existingRule)
+    }
     $inheritance = [System.Security.AccessControl.InheritanceFlags]::ContainerInherit -bor [System.Security.AccessControl.InheritanceFlags]::ObjectInherit
     $identities = @(
         $currentSid,
@@ -28,7 +37,11 @@ function Set-PrivateDirectoryAcl([string]$Path) {
         )
         [void]$security.AddAccessRule($rule)
     }
-    Set-Acl -LiteralPath $Path -AclObject $security
+    if ($PSVersionTable.PSVersion.Major -ge 6) {
+        [System.IO.FileSystemAclExtensions]::SetAccessControl($directory, $security)
+    } else {
+        [System.IO.Directory]::SetAccessControl($Path, $security)
+    }
 }
 
 if ($Session -eq '') { $Session = [Guid]::NewGuid().ToString() }
@@ -36,7 +49,7 @@ if ($Session -notmatch $uuidPattern) { throw 'Session must be a UUID.' }
 $Session = $Session.ToLowerInvariant()
 
 $repoRoot = Split-Path -Parent $PSScriptRoot
-if ($Exe -eq '') { $Exe = Join-Path $repoRoot 'bin\agentlink.exe' }
+if ($Exe -eq '') { $Exe = Join-Path $repoRoot 'bin\team\agentlink.exe' }
 $agentLinkExe = [System.IO.Path]::GetFullPath($Exe)
 if (-not (Test-Path -LiteralPath $agentLinkExe -PathType Leaf)) { throw "AgentLink executable not found: $agentLinkExe" }
 
