@@ -16,6 +16,16 @@ function Get-AgentLinkPrompt([string]$Kind, [string]$Project) {
     }
 }
 
+function Get-AgentLinkNamedSendHint {
+    return '用户明确指定原生会话名称时，可执行 team send --target "<完整原生名称>" --text "<内容>"；若名称以 @ 开头，使用 --target-name "<完整原生名称>"。命令只接受完整且唯一的原生名称；若重名，先展示个人地址、平台和职责并询问用户选择。不要把职责、主控身份或近似名称当作收件人，不要发送探针。明确 @地址仍用 team send --target @alias。'
+}
+
+function Get-AgentLinkPromptForKind([string]$Kind, [string]$Project) {
+    $text = Get-AgentLinkPrompt -Kind $Kind -Project $Project
+    if ($Kind -eq 'Create' -or $Kind -eq 'Join') { $text += ' ' + (Get-AgentLinkNamedSendHint) }
+    return $text
+}
+
 function Copy-AgentLinkPrompt([string]$Text) {
     try {
         Set-Clipboard -Value $Text -ErrorAction Stop
@@ -230,7 +240,7 @@ function Start-AgentLinkMenu {
             catch { Write-Host $_.Exception.Message -ForegroundColor Yellow; [void](Read-Host '回车返回'); continue }
         }
         $kind = @{ '1'='Create'; '2'='Join'; '3'='Leave'; '4'='Events' }[$choice]
-        Copy-AgentLinkPrompt (Get-AgentLinkPrompt -Kind $kind -Project $project)
+        Copy-AgentLinkPrompt (Get-AgentLinkPromptForKind -Kind $kind -Project $project)
         [void](Read-Host '回车返回')
     }
 }

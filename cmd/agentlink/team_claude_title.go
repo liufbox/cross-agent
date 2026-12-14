@@ -66,22 +66,29 @@ func claudeTitlePath(home, nativeID string) (string, bool) {
 }
 
 func readTeamClaudeTitle(home, nativeID string) string {
+	title, _ := readTeamClaudeTitleWithExactness(home, nativeID)
+	return title
+}
+
+func readTeamClaudeTitleWithExactness(home, nativeID string) (string, bool) {
 	path, ok := claudeTitlePath(home, nativeID)
 	if !ok {
-		return ""
+		return "", false
 	}
 	var data struct {
 		SessionID string `json:"session_id"`
 		Title     string `json:"title"`
+		ExactName bool   `json:"exact_name,omitempty"`
 	}
 	info, err := os.Lstat(path)
 	if err != nil || !info.Mode().IsRegular() || info.Mode()&os.ModeSymlink != 0 {
-		return ""
+		return "", false
 	}
 	if readLimitedJSONFile(path, &data, true) != nil || !strings.EqualFold(data.SessionID, nativeID) {
-		return ""
+		return "", false
 	}
-	return cleanTeamSessionName(data.Title)
+	title := cleanTeamSessionName(data.Title)
+	return title, data.ExactName && title != "" && title == data.Title && exactTeamSessionName(data.Title) == data.Title
 }
 
 func saveTeamClaudeTitle(home, nativeID, title string) error {
@@ -90,10 +97,12 @@ func saveTeamClaudeTitle(home, nativeID, title string) error {
 		return nil
 	}
 	clean := cleanTeamSessionName(title)
+	exactName := clean != "" && strings.TrimSpace(title) == clean
 	data, err := json.Marshal(struct {
 		SessionID string `json:"session_id"`
 		Title     string `json:"title"`
-	}{strings.ToLower(nativeID), clean})
+		ExactName bool   `json:"exact_name,omitempty"`
+	}{strings.ToLower(nativeID), clean, exactName})
 	if err != nil {
 		return err
 	}

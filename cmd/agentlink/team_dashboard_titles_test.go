@@ -23,6 +23,23 @@ func TestCleanTeamSessionName(t *testing.T) {
 	}
 }
 
+func TestExactTeamSessionNameRejectsLossyDisplayCleaning(t *testing.T) {
+	if got := exactTeamSessionName("  PM  "); got != "PM" {
+		t.Fatalf("trim-only title should remain exact: %q", got)
+	}
+	for _, raw := range []string{
+		"Alpha\nBeta",
+		"Alpha\u202eBeta",
+		"title  with  repeated spaces",
+		"PM 11111111-2222-4333-8444-abcdefabcdef",
+		strings.Repeat("x", 129),
+	} {
+		if got := exactTeamSessionName(raw); got != "" {
+			t.Errorf("lossily cleaned title %q became exact %q", raw, got)
+		}
+	}
+}
+
 func TestReadTeamCodexTitlesUsesLatestAndHonorsClearing(t *testing.T) {
 	home := t.TempDir()
 	oldHome := os.Getenv("CODEX_HOME")

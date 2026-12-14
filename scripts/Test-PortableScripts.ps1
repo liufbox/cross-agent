@@ -47,7 +47,7 @@ try {
     foreach ($required in @('team leave','--state begin','--state cancel','--state finish','--state withdraw','--project','--id <member UUID>','--version N')) {
         if ($prompt -notlike "*$required*") { throw "Exit prompt omitted required workflow item: $required" }
     }
-    $joinPrompt = Get-AgentLinkPrompt -Kind Join -Project '11111111-2222-4333-8444-555555555555'
+    $joinPrompt = Get-AgentLinkPromptForKind -Kind Join -Project '11111111-2222-4333-8444-555555555555'
     if ($joinPrompt -notlike '*11111111-2222-4333-8444-555555555555*' -or $joinPrompt -notlike '*否则省略 --role*' -or $joinPrompt -like '*<challenge>*') { throw 'Join prompt did not preserve the selected UUID/optional responsibility/privacy flow.' }
     foreach ($required in @('根据用户明确分工和当前项目上下文提炼简短职责','有可靠职责时执行 team join','接受新任务','READY','更新自己的职责','读回确认')) {
         if ($joinPrompt -notlike "*$required*") { throw "Join prompt omitted role synchronization instruction: $required" }
@@ -58,7 +58,10 @@ try {
     foreach ($required in @('resume_command','resume_note','原样交付 PowerShell 命令','保存工作','安全点','原工作目录','本地开发 Channel','不要新开其他会话','交付说明后立即结束当前轮','若无恢复要求，立即结束当前轮并等待原生挑战','PowerShell 执行策略','菜单 7')) {
         if ($joinPrompt -notlike "*$required*") { throw "Join prompt omitted old-Claude recovery instruction: $required" }
     }
-    $createPrompt = Get-AgentLinkPrompt -Kind Create -Project ''
+    foreach ($required in @('team send --target','--target-name','完整且唯一','询问用户选择','不要发送探针','明确 @地址')) {
+        if ($joinPrompt -notlike "*$required*") { throw "Join prompt omitted exact native-name send guidance: $required" }
+    }
+    $createPrompt = Get-AgentLinkPromptForKind -Kind Create -Project ''
     if ($createPrompt -notlike '*当前会话即为主控*' -or $createPrompt -like '*<challenge>*') { throw 'Create prompt did not use the creating session as main or exposed challenge text.' }
     foreach ($required in @('根据用户明确分工和当前项目上下文提炼简短职责','有可靠职责时执行 team create','省略 --role','接受新任务','READY','更新自己的职责','读回确认')) {
         if ($createPrompt -notlike "*$required*") { throw "Create prompt omitted role synchronization instruction: $required" }

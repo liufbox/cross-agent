@@ -20,7 +20,16 @@ func TestSaveAndReadTeamClaudeTitle(t *testing.T) {
 	if got := readTeamClaudeTitle(home, id); got != "订单 API" {
 		t.Fatalf("title = %q", got)
 	}
+	if _, exact := readTeamClaudeTitleWithExactness(home, id); exact {
+		t.Fatal("lossily cleaned Claude title was marked exact")
+	}
 	path := filepath.Join(dir, "title.json")
+	if err := saveTeamClaudeTitle(home, id, "订单 API"); err != nil {
+		t.Fatal(err)
+	}
+	if _, exact := readTeamClaudeTitleWithExactness(home, id); !exact {
+		t.Fatal("lossless Claude title was not marked exact")
+	}
 	before, err := os.Stat(path)
 	if err != nil {
 		t.Fatal(err)
@@ -40,6 +49,22 @@ func TestSaveAndReadTeamClaudeTitle(t *testing.T) {
 	}
 	if got := readTeamClaudeTitle(home, id); got != "" {
 		t.Fatalf("cleared title = %q", got)
+	}
+}
+
+func TestReadLegacyClaudeTitleIsNotDirectlyExact(t *testing.T) {
+	home := t.TempDir()
+	id := "12345678-1234-4234-8234-123456789abd"
+	dir := filepath.Join(home, "claude-sessions", id)
+	if err := os.MkdirAll(dir, 0700); err != nil {
+		t.Fatal(err)
+	}
+	data := `{"session_id":"` + id + `","title":"PM"}`
+	if err := os.WriteFile(filepath.Join(dir, "title.json"), []byte(data), 0600); err != nil {
+		t.Fatal(err)
+	}
+	if title, exact := readTeamClaudeTitleWithExactness(home, id); title != "PM" || exact {
+		t.Fatalf("legacy title = %q exact=%t; want display only", title, exact)
 	}
 }
 

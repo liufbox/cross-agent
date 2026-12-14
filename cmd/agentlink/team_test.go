@@ -133,6 +133,299 @@ func TestTeamProfileWithoutScopeKeepsLegacyOperation(t *testing.T) {
 	}
 }
 
+func withTeamNamedMemberFake(t *testing.T, members []teamNamedMember) {
+	t.Helper()
+	old := resolveTeamNamedMembersCLI
+	resolveTeamNamedMembersCLI = func(_ context.Context, _ string, roster team.Response) ([]teamNamedMember, error) {
+		if roster.Project == "" || roster.Self.Project != roster.Project {
+			t.Fatalf("name helper received inconsistent roster project: %#v", roster)
+		}
+		return append([]teamNamedMember(nil), members...), nil
+	}
+	t.Cleanup(func() { resolveTeamNamedMembersCLI = old })
+}
+
+func withTeamNamedMemberError(t *testing.T, want error) {
+	t.Helper()
+	old := resolveTeamNamedMembersCLI
+	resolveTeamNamedMembersCLI = func(context.Context, string, team.Response) ([]teamNamedMember, error) { return nil, want }
+	t.Cleanup(func() { resolveTeamNamedMembersCLI = old })
+}
+
+func newTeamNamedCLITestCommand(t *testing.T, home, nativeID string, call func(context.Context, string, team.Request) (team.Response, error)) command {
+	t.Helper()
+	path, err := teamCredentialPath(home, "claude", nativeID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := writePrivateFile(path, []byte(`{"secret":"named-send-secret"}`)); err != nil {
+		t.Fatal(err)
+	}
+	withTeamCLIFakes(t, home, call)
+	return command{stdout: &strings.Builder{}, stderr: &strings.Builder{}, getenv: func(key string) string {
+		if key == "CLAUDE_CODE_SESSION_ID" {
+			return nativeID
+		}
+		return ""
+	}}
+}
+
+func TestTeamNamedSendResolvesExactNameLocallyAndPinsTargetID(t *testing.T) {
+	const nativeID = "123e4567-e89b-42d3-a456-426614174201"
+	const projectID = "123e4567-e89b-42d3-a456-426614174202"
+	const targetID = "123e4567-e89b-42d3-a456-426614174203"
+	const requestID = "1790000000-123e4567-e89b-42d3-a456-426614174204"
+	home := t.TempDir()
+	withTeamNamedMemberFake(t, []teamNamedMember{{Member: team.Member{ID: targetID, Project: projectID, Alias: "pm-owner", Role: "Release manager", Platform: "codex", State: "READY"}, SessionName: "PM", NameSource: "codex", ExactName: "PM"}})
+	var calls []team.Request
+	c := newTeamNamedCLITestCommand(t, home, nativeID, func(_ context.Context, _ string, req team.Request) (team.Response, error) {
+		calls = append(calls, req)
+		switch req.Op {
+		case "members":
+			return team.Response{Project: projectID, Self: team.Member{Project: projectID, Alias: "sender", State: "READY"}}, nil
+		case "resolve":
+			if req.Project != projectID || req.Target != "@pm-owner" || req.Query != targetID || strings.Contains(req.Target, "PM") || strings.Contains(req.Query, "PM") {
+				t.Fatalf("resolve request = %#v", req)
+			}
+			return team.Response{Project: projectID, Target: targetID, Route: "center", State: "READY"}, nil
+		case "send":
+			if req.Project != projectID || req.Target != "@pm-owner" || req.Query != targetID || req.Route != "center" || req.Text != "Deploy notice" {
+				t.Fatalf("send request = %#v", req)
+			}
+			return team.Response{Project: projectID, ID: "message-id", State: "QUEUED"}, nil
+		default:
+			t.Fatalf("unexpected operation: %#v", req)
+			return team.Response{}, nil
+		}
+	})
+	if err := c.run(context.Background(), []string{"team", "send", "--target", " PM ", "--text", "Deploy notice", "--id", requestID}); err != nil {
+		t.Fatal(err)
+	}
+	if len(calls) != 3 || calls[0].Op != "members" || calls[1].Op != "resolve" || calls[2].Op != "send" {
+		t.Fatalf("requests = %#v", calls)
+	}
+}
+
+func TestTeamNamedSendRejectsMissingAmbiguousAndLossyNamesBeforeResolve(t *testing.T) {
+	const nativeID = "123e4567-e89b-42d3-a456-426614174210"
+	const projectID = "123e4567-e89b-42d3-a456-426614174211"
+	const requestID = "1790000000-123e4567-e89b-42d3-a456-426614174212"
+	for _, tc := range []struct {
+		name    string
+		members []teamNamedMember
+		want    string
+	}{
+		{name: "lossy title", members: []teamNamedMember{{Member: team.Member{ID: "id-1", Alias: "one", Platform: "claude", Role: "Backend"}, SessionName: "PM", ExactName: ""}}, want: "no exact native session name match"},
+		{name: "duplicate title", members: []teamNamedMember{{Member: team.Member{ID: "id-1", Alias: "one", Platform: "claude", Role: "Backend"}, SessionName: "PM", ExactName: "PM"}, {Member: team.Member{ID: "id-2", Alias: "two", Platform: "codex", Role: "Release"}, SessionName: "pm", ExactName: "pm"}}, want: "@one（claude，Backend）"},
+		{name: "lossy display collision", members: []teamNamedMember{{Member: team.Member{ID: "id-1", Alias: "one", Platform: "claude", Role: "Backend"}, SessionName: "PM", ExactName: "PM"}, {Member: team.Member{ID: "id-2", Alias: "two", Platform: "codex", Role: "Release"}, SessionName: "PM", ExactName: "PM renamed"}}, want: "lossy display-name collision"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			home := t.TempDir()
+			withTeamNamedMemberFake(t, tc.members)
+			calls := 0
+			c := newTeamNamedCLITestCommand(t, home, nativeID, func(_ context.Context, _ string, req team.Request) (team.Response, error) {
+				calls++
+				if req.Op != "members" {
+					t.Fatalf("unexpected RPC before name decision: %#v", req)
+				}
+				return team.Response{Project: projectID, Self: team.Member{Project: projectID, State: "READY"}}, nil
+			})
+			err := c.run(context.Background(), []string{"team", "send", "--target", "PM", "--text", "hello", "--id", requestID})
+			if err == nil || !strings.Contains(err.Error(), tc.want) {
+				t.Fatalf("error = %v, want substring %q", err, tc.want)
+			}
+			if calls != 1 {
+				t.Fatalf("RPC calls = %d; resolve must not run", calls)
+			}
+		})
+	}
+}
+
+func TestTeamNamedSendChecksReplayProjectAndTargetBeforeReturning(t *testing.T) {
+	const nativeID = "123e4567-e89b-42d3-a456-426614174220"
+	const projectID = "123e4567-e89b-42d3-a456-426614174221"
+	const memberID = "123e4567-e89b-42d3-a456-426614174222"
+	const requestID = "1790000000-123e4567-e89b-42d3-a456-426614174223"
+	for _, tc := range []struct{ name, routeProject, routeTarget string }{
+		{name: "wrong project", routeProject: "123e4567-e89b-42d3-a456-426614174229", routeTarget: memberID},
+		{name: "wrong target", routeProject: projectID, routeTarget: "123e4567-e89b-42d3-a456-426614174228"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			home := t.TempDir()
+			withTeamNamedMemberFake(t, []teamNamedMember{{Member: team.Member{ID: memberID, Project: projectID, Alias: "pm", Platform: "codex", State: "READY"}, SessionName: "PM", ExactName: "PM"}})
+			calls := 0
+			c := newTeamNamedCLITestCommand(t, home, nativeID, func(_ context.Context, _ string, req team.Request) (team.Response, error) {
+				calls++
+				if req.Op == "members" {
+					return team.Response{Project: projectID, Self: team.Member{Project: projectID, State: "READY"}}, nil
+				}
+				if req.Op != "resolve" {
+					t.Fatalf("unexpected operation: %#v", req)
+				}
+				return team.Response{Project: tc.routeProject, Target: tc.routeTarget, Route: "center", State: "REPLAY"}, nil
+			})
+			err := c.run(context.Background(), []string{"team", "send", "--target-name", "PM", "--text", "hello", "--id", requestID})
+			if err == nil || !strings.Contains(err.Error(), "selected project and native-name target") {
+				t.Fatalf("error = %v", err)
+			}
+			if calls != 2 {
+				t.Fatalf("RPC calls = %d; replay must stop before send", calls)
+			}
+		})
+	}
+}
+
+func TestTeamNamedSendRequiresMatchingRosterBindingAndExclusiveFlags(t *testing.T) {
+	const nativeID = "123e4567-e89b-42d3-a456-426614174224"
+	const projectID = "123e4567-e89b-42d3-a456-426614174225"
+	const requestID = "1790000000-123e4567-e89b-42d3-a456-426614174226"
+	t.Run("roster mismatch stops before local lookup and resolve", func(t *testing.T) {
+		home := t.TempDir()
+		withTeamNamedMemberFake(t, nil)
+		calls := 0
+		c := newTeamNamedCLITestCommand(t, home, nativeID, func(_ context.Context, _ string, req team.Request) (team.Response, error) {
+			calls++
+			return team.Response{Project: projectID, Self: team.Member{Project: "123e4567-e89b-42d3-a456-426614174229", State: "READY"}}, nil
+		})
+		err := c.run(context.Background(), []string{"team", "send", "--target", "PM", "--text", "hello", "--id", requestID})
+		if err == nil || !strings.Contains(err.Error(), "roster project does not match") || calls != 1 {
+			t.Fatalf("mismatch result err=%v calls=%d", err, calls)
+		}
+	})
+	t.Run("target flags are mutually exclusive", func(t *testing.T) {
+		home := t.TempDir()
+		calls := 0
+		c := newTeamNamedCLITestCommand(t, home, nativeID, func(context.Context, string, team.Request) (team.Response, error) {
+			calls++
+			return team.Response{}, nil
+		})
+		err := c.run(context.Background(), []string{"team", "send", "--target", "PM", "--target-name", "PM", "--text", "hello", "--id", requestID})
+		if err == nil || !strings.Contains(err.Error(), "only one of --target and --target-name") || calls != 0 {
+			t.Fatalf("mutually exclusive flags result err=%v calls=%d", err, calls)
+		}
+	})
+}
+
+func TestTeamNamedListFallsBackButNamedSendFailsClosedWhenNamesUnavailable(t *testing.T) {
+	const nativeID = "123e4567-e89b-42d3-a456-426614174227"
+	const projectID = "123e4567-e89b-42d3-a456-426614174228"
+	home := t.TempDir()
+	withTeamNamedMemberError(t, errors.New("private title index path"))
+	calls := 0
+	c := newTeamNamedCLITestCommand(t, home, nativeID, func(_ context.Context, _ string, req team.Request) (team.Response, error) {
+		calls++
+		if req.Op != "members" || req.Query != "" {
+			t.Fatalf("unexpected service query: %#v", req)
+		}
+		return team.Response{Project: projectID, Self: team.Member{Project: projectID, State: "READY"}, Members: []team.Member{{ID: "member-1", Project: projectID, Alias: "release", Role: "Backend", Platform: "codex", State: "READY"}}}, nil
+	})
+	var stdout strings.Builder
+	c.stdout = &stdout
+	if err := c.run(context.Background(), []string{"team", "members"}); err != nil {
+		t.Fatal(err)
+	}
+	var output struct {
+		Warning string            `json:"warning"`
+		Members []teamNamedMember `json:"members"`
+	}
+	if err := json.Unmarshal([]byte(stdout.String()), &output); err != nil {
+		t.Fatal(err)
+	}
+	if !strings.Contains(output.Warning, "原生标题暂不可用") || strings.Contains(stdout.String(), "private title index path") || len(output.Members) != 1 || output.Members[0].Alias != "release" || output.Members[0].SessionName != "" {
+		t.Fatalf("unsafe or incomplete list fallback: %s", stdout.String())
+	}
+	stdout.Reset()
+	if err := c.run(context.Background(), []string{"team", "find", "--query", "Backend"}); err != nil {
+		t.Fatal(err)
+	}
+	if err := json.Unmarshal([]byte(stdout.String()), &output); err != nil || len(output.Members) != 1 || !strings.Contains(output.Warning, "原生标题暂不可用") {
+		t.Fatalf("find fallback failed: %s (%v)", stdout.String(), err)
+	}
+	if calls != 2 {
+		t.Fatalf("list RPC calls=%d", calls)
+	}
+	if err := c.run(context.Background(), []string{"team", "send", "--target", "PM", "--text", "hello"}); err == nil || !strings.Contains(err.Error(), "resolve native session name locally") {
+		t.Fatalf("named send should fail closed: %v", err)
+	}
+	if calls != 3 {
+		t.Fatalf("named send reached resolve after local-name failure: calls=%d", calls)
+	}
+}
+
+func TestTeamSendTrimsAddressBeforeNameDispatch(t *testing.T) {
+	const nativeID = "123e4567-e89b-42d3-a456-426614174229"
+	home := t.TempDir()
+	var calls []team.Request
+	c := newTeamNamedCLITestCommand(t, home, nativeID, func(_ context.Context, _ string, req team.Request) (team.Response, error) {
+		calls = append(calls, req)
+		if req.Op == "resolve" {
+			if req.Target != "@master" || req.Query != "" {
+				t.Fatalf("trimmed @master became name lookup: %#v", req)
+			}
+			return team.Response{Target: "main-id", Route: "center", State: "READY"}, nil
+		}
+		if req.Op == "send" {
+			return team.Response{ID: "message-id", State: "QUEUED"}, nil
+		}
+		t.Fatalf("unexpected operation %#v", req)
+		return team.Response{}, nil
+	})
+	if err := c.run(context.Background(), []string{"team", "send", "--target", " @master ", "--text", "hello"}); err != nil {
+		t.Fatal(err)
+	}
+	if len(calls) != 2 || calls[0].Op != "resolve" || calls[1].Op != "send" {
+		t.Fatalf("@master address calls=%#v", calls)
+	}
+}
+
+func TestTeamFindUsesLocalNameSearchWithoutSendingQueryToService(t *testing.T) {
+	const nativeID = "123e4567-e89b-42d3-a456-426614174230"
+	const projectID = "123e4567-e89b-42d3-a456-426614174231"
+	home := t.TempDir()
+	withTeamNamedMemberFake(t, []teamNamedMember{{Member: team.Member{ID: "member-id", Project: projectID, Alias: "release", Role: "Build lead", Platform: "codex", State: "READY"}, SessionName: "PM Team", NameSource: "codex", ExactName: "PM Team"}})
+	callCount := 0
+	c := newTeamNamedCLITestCommand(t, home, nativeID, func(_ context.Context, _ string, req team.Request) (team.Response, error) {
+		callCount++
+		if req.Op != "members" || req.Query != "" {
+			t.Fatalf("find leaked local title query to service: %#v", req)
+		}
+		return team.Response{Project: projectID, RoleHint: "preserve this role hint", Self: team.Member{Project: projectID, State: "READY"}, Members: []team.Member{{ID: "member-id", Project: projectID, Alias: "release", Role: "Build lead", Platform: "codex", State: "READY"}}}, nil
+	})
+	var stdout strings.Builder
+	c.stdout = &stdout
+	if err := c.run(context.Background(), []string{"team", "find", "--query", "PM"}); err != nil {
+		t.Fatal(err)
+	}
+	var output struct {
+		RoleHint string `json:"role_hint"`
+		Members  []struct {
+			Alias       string `json:"alias"`
+			SessionName string `json:"session_name"`
+			NameSource  string `json:"name_source"`
+		} `json:"members"`
+	}
+	if err := json.Unmarshal([]byte(stdout.String()), &output); err != nil {
+		t.Fatalf("find output invalid: %v", err)
+	}
+	if len(output.Members) != 1 || output.Members[0].Alias != "release" || output.Members[0].SessionName != "PM Team" || output.Members[0].NameSource != "codex" || output.RoleHint != "preserve this role hint" {
+		t.Fatalf("local name search output = %#v", output)
+	}
+	stdout.Reset()
+	if err := c.run(context.Background(), []string{"team", "members"}); err != nil {
+		t.Fatal(err)
+	}
+	if err := json.Unmarshal([]byte(stdout.String()), &output); err != nil || output.RoleHint != "preserve this role hint" || len(output.Members) != 1 || output.Members[0].SessionName != "PM Team" {
+		t.Fatalf("members output lost local name or role hint: %s (%v)", stdout.String(), err)
+	}
+	stdout.Reset()
+	if err := c.run(context.Background(), []string{"team", "find", "--query", "@release"}); err != nil {
+		t.Fatal(err)
+	}
+	if callCount != 3 {
+		t.Fatalf("members/find calls = %d; expected one members call per query", callCount)
+	}
+}
+
 func TestTeamCreatePersistsCredentialBeforeCallAndHidesChallenge(t *testing.T) {
 	home := t.TempDir()
 	nativeID := "123e4567-e89b-42d3-a456-426614174001"

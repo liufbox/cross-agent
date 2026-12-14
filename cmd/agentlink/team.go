@@ -31,6 +31,8 @@ const teamHelpExamples = `Examples:
     Verify project authorization and sender, then acknowledge. Save the message and follow-up before consuming it.
   agentlink team send --target '@address' --text "..." --ref <UUID>
     Use --ref only when replying to the original sender.
+  agentlink team send --target "PM" --text "..."
+    Match one exact native session name; use --target-name to match a name beginning with @. Resolve duplicates with the user.
   agentlink team send --target '@address' --text "..."
     The native_tool request is output by default. Call it exactly once, then report with team result. UNKNOWN means do not retry.
   agentlink team leave
@@ -127,6 +129,7 @@ func (c *command) teamOperation(ctx context.Context, op string, args []string) e
 	peer := fs.String("peer", "", "native session name")
 	query := fs.String("query", "", "member search query")
 	target := fs.String("target", "", "member address")
+	targetName := fs.String("target-name", "", "exact native session name, including names beginning with @")
 	textValue := fs.String("text", "", "message text")
 	id := fs.String("id", "", "message ID")
 	ref := fs.String("ref", "", "reply to the original sender; omit for a new task to another member")
@@ -256,12 +259,14 @@ func (c *command) teamOperation(ctx context.Context, op string, args []string) e
 			}
 			req.Peer = peer
 		}
-	case "whoami", "members":
+	case "whoami":
+	case "members":
+		return c.teamNamedList(ctx, req, "")
 	case "find":
-		if *query == "" {
+		if strings.TrimSpace(*query) == "" {
 			return errors.New("team find requires --query")
 		}
-		req.Query = *query
+		return c.teamNamedList(ctx, req, *query)
 	case "profile":
 		if strings.TrimSpace(*role) == "" {
 			return errors.New("team profile requires a nonblank --role")
@@ -286,7 +291,22 @@ func (c *command) teamOperation(ctx context.Context, op string, args []string) e
 		}
 		req.ID = *id
 	case "send":
-		return c.teamSend(ctx, req, *target, *textValue, *id, *ref, *nativeTool)
+		var targetUsed, targetNameUsed bool
+		fs.Visit(func(f *flag.Flag) {
+			if f.Name == "target" {
+				targetUsed = true
+			}
+			if f.Name == "target-name" {
+				targetNameUsed = true
+			}
+		})
+		if targetUsed && targetNameUsed {
+			return errors.New("team send accepts only one of --target and --target-name")
+		}
+		if targetNameUsed && strings.TrimSpace(*targetName) == "" {
+			return errors.New("team send --target-name requires a nonblank native session name")
+		}
+		return c.teamSend(ctx, req, *target, *targetName, *textValue, *id, *ref, *nativeTool)
 	default:
 		return fmt.Errorf("unknown team operation %q", op)
 	}
@@ -710,9 +730,15 @@ func (c *command) teamRuntimeIdentity(platformFlag string) (string, string, erro
 	}
 }
 
-func (c *command) teamSend(ctx context.Context, req team.Request, target, body, requestID, ref string, nativeTool bool) error {
-	if target == "" || !strings.HasPrefix(target, "@") || body == "" {
-		return errors.New("team send requires --target @alias and --text")
+func (c *command) teamSend(ctx context.Context, req team.Request, target, targetName, body, requestID, ref string, nativeTool bool) error {
+	target = strings.TrimSpace(target)
+	targetName = strings.TrimSpace(targetName)
+	if (target != "" && targetName != "") || body == "" {
+		return errors.New("team send requires exactly one recipient option and --text")
+	}
+	namedTarget := targetName != "" || target != "" && !strings.HasPrefix(target, "@")
+	if !namedTarget && (target == "" || !strings.HasPrefix(target, "@")) {
+		return errors.New("team send requires --target @alias, --target <native name>, or --target-name <native name>")
 	}
 	if len([]byte(body)) > 8<<10 {
 		return errors.New("team message exceeds the 8 KiB limit")
@@ -734,14 +760,50 @@ func (c *command) teamSend(ctx context.Context, req team.Request, target, body, 
 	if err != nil {
 		return err
 	}
+	originalTargetID := ""
+	if namedTarget {
+		name := targetName
+		if name == "" {
+			name = target
+		}
+		roster, members, err := c.teamNamedDirectory(ctx, home, req, "", false)
+		if err != nil {
+			return fmt.Errorf("resolve native session name locally: %w", err)
+		}
+		matches := exactTeamNamedMatches(members, name)
+		candidates := teamNamedNameCandidates(members, name)
+		switch len(matches) {
+		case 0:
+			return fmt.Errorf("no exact native session name match for %q; inspect team find --query or use an exact @address", strings.TrimSpace(name))
+		case 1:
+		default:
+			return fmt.Errorf("native session name %q is ambiguous; ask the user to choose a member: %s", strings.TrimSpace(name), describeTeamNameCandidates(candidates))
+		}
+		if len(candidates) > len(matches) {
+			return fmt.Errorf("native session name %q has a lossy display-name collision; ask the user to choose a member: %s", strings.TrimSpace(name), describeTeamNameCandidates(candidates))
+		}
+		selected := matches[0]
+		if selected.ID == "" || selected.Alias == "" {
+			return errors.New("native session name resolved without a valid member ID or address")
+		}
+		originalTargetID = selected.ID
+		target = "@" + selected.Alias
+		req.Project = roster.Project
+	}
 	resolve := req
 	resolve.Op, resolve.Target, resolve.ID = "resolve", target, requestID
+	if namedTarget {
+		resolve.Query = originalTargetID
+	}
 	digest := sha256.Sum256([]byte(body))
 	resolve.Ref, resolve.Text, resolve.Route = ref, "", ""
 	resolve.Digest = hex.EncodeToString(digest[:])
 	route, err := teamCallCLI(ctx, home, resolve)
 	if err != nil {
 		return fmt.Errorf("request_id %s: %w", requestID, err)
+	}
+	if namedTarget && (!strings.EqualFold(route.Project, req.Project) || route.Target != originalTargetID) {
+		return errors.New("team resolve did not preserve the selected project and native-name target")
 	}
 	if strings.EqualFold(route.State, "REPLAY") {
 		return printTeamResponse(c.stdout, route)
@@ -751,6 +813,9 @@ func (c *command) teamSend(ctx context.Context, req team.Request, target, body, 
 	}
 	send := req
 	send.Op, send.Target, send.Query, send.Route, send.ID, send.Ref = "send", target, route.Target, route.Route, requestID, ref
+	if namedTarget {
+		send.Query = originalTargetID
+	}
 	if route.Route == "center" {
 		send.Text = body
 		response, err := teamCallCLI(ctx, home, send)
