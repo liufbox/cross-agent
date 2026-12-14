@@ -2,7 +2,8 @@
     [string]$Session = '',
     [string]$Exe = '',
     [string[]]$AllowedTools = @(),
-    [string]$Directory = ''
+    [string]$Directory = '',
+    [string[]]$ExtraClaudeArgs = @()
 )
 
 $ErrorActionPreference = 'Stop'
@@ -115,6 +116,9 @@ try {
     if ($AllowedTools.Count -gt 0) {
         $claudeArgs += '--allowedTools'
         $claudeArgs += $AllowedTools
+    }
+    if ($ExtraClaudeArgs.Count -gt 0) {
+        $claudeArgs += $ExtraClaudeArgs
     }
     & $claude.Source @claudeArgs
     $result = $LASTEXITCODE

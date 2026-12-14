@@ -52,6 +52,7 @@ blockquote,.note{margin:12px 0;padding:13px 17px;background:#eaf5f2;border-left:
 <li>同一平台允许多个会话。每个原生会话同时只绑定一个项目。若同一人另做一个项目，可新建其他会话。不可用其他成员的身份、密钥或验证消息代办。</li>
 <li>选 <kbd>9</kbd>，确认项目下有四个不同地址、一个主控标识，四人均已验证。再让两位成员互发一条带编号的测试通知，检查对方答复。登记成功不保证模型当前有额度或能立即收件。</li></ol>
 <h3>Claude Code 的新旧会话</h3>
+<p><b>可选启动参数</b>　直接用 PowerShell 运行 <code>scripts\Start-TeamClaude.ps1</code> 时，可追加 <code>-ExtraClaudeArgs @('--verbose')</code>。只传自己核对过的参数，启动失败时去掉该选项再试。菜单 <kbd>7</kbd> 无需配置。</p>
 <p><b>加入提示通用。</b>新终端建议先选 <kbd>7</kbd>，输入实际工作目录，原生会话 UUID 留空。另开菜单选 <kbd>2</kbd>。老终端直接粘贴同一条加入提示。已有接收通道时等待本人的验证即可。</p>
 <p><b>老终端卡在 PENDING</b>　如果返回 <code>resume_command</code>，先保存工作并正常退出原会话，再在 PowerShell 运行这条命令。也可选 <kbd>7</kbd> 输入原目录和原 Claude 会话 UUID，勿填项目 UUID。确认可信工作区和本地开发 Channel。不要同时打开同一会话两次。恢复后由原会话完成验证，未收到验证时可再贴一次加入提示。以看板显示“已验证”为准。</p>
 <h3>Antigravity 只观察</h3>
