@@ -98,17 +98,31 @@ func TestReadDashboardWithNamesOnlyResolvesReadyUUIDMembers(t *testing.T) {
 	s := healthTestStore(t, path)
 	defer s.Close()
 	healthAddProject(t, s, "p", "Project", "ready")
+	healthAddProject(t, s, "q", "Other project", "other")
 	healthAddMember(t, s, "ready", "p", "READY")
 	healthAddMember(t, s, "handoff", "p", "READY")
 	healthAddMember(t, s, "pending", "p", "PENDING")
+	healthAddMember(t, s, "invalid", "p", "READY")
+	healthAddMember(t, s, "other", "q", "READY")
+	healthAddMember(t, s, "old", "q", "READY")
 	readyID := "11111111-2222-4333-8444-abcdefabcdef"
 	handoffID := "aaaaaaaa-bbbb-4ccc-8ddd-eeeeeeeeeeee"
-	for _, update := range []struct{ id, native, peer string }{{"ready", readyID, "private-peer-ready"}, {"handoff", handoffID, "private-peer-handoff"}, {"pending", "not-a-uuid", "private-peer-pending"}} {
-		if _, err := s.db.Exec(`UPDATE members SET native=?,peer=? WHERE id=?`, update.native, update.peer, update.id); err != nil {
+	pendingID := "22222222-2222-4333-8444-abcdefabcdef"
+	otherID := "33333333-2222-4333-8444-abcdefabcdef"
+	oldID := "44444444-2222-4333-8444-abcdefabcdef"
+	for _, update := range []struct{ id, native, peer, alias string }{
+		{"ready", readyID, "private-peer-ready", "shared"},
+		{"handoff", handoffID, "private-peer-handoff", "handoff"},
+		{"pending", pendingID, "private-peer-pending", "pending"},
+		{"invalid", "not-a-uuid", "private-peer-invalid", "invalid"},
+		{"other", otherID, "private-peer-other", "shared"},
+		{"old", oldID, "private-peer-old", "old"},
+	} {
+		if _, err := s.db.Exec(`UPDATE members SET native=?,peer=?,alias=? WHERE id=?`, update.native, update.peer, update.alias, update.id); err != nil {
 			t.Fatal(err)
 		}
 	}
-	if _, err := s.db.Exec(`INSERT INTO member_exits(member_id,project,state,started_at) VALUES('handoff','p','HANDOFF',1)`); err != nil {
+	if _, err := s.db.Exec(`INSERT INTO member_exits(member_id,project,state,started_at) VALUES('handoff','p','HANDOFF',1),('old','q','LEFT',2)`); err != nil {
 		t.Fatal(err)
 	}
 	var called []DashboardNameTarget
@@ -116,7 +130,8 @@ func TestReadDashboardWithNamesOnlyResolvesReadyUUIDMembers(t *testing.T) {
 		called = append(called, targets...)
 		names := make(map[DashboardNameTarget]DashboardSessionName)
 		for _, target := range targets {
-			names[target] = DashboardSessionName{Name: "Shown name", Source: "codex"}
+			title := map[string]string{readyID: "Project P title", handoffID: "Handoff title", otherID: "Project Q title"}[target.Native]
+			names[target] = DashboardSessionName{Name: title, Source: "codex"}
 		}
 		return names
 	})
@@ -127,24 +142,44 @@ func TestReadDashboardWithNamesOnlyResolvesReadyUUIDMembers(t *testing.T) {
 	for _, target := range called {
 		gotTargets[target.Native] = target
 	}
-	if len(gotTargets) != 2 || gotTargets[readyID] != (DashboardNameTarget{Platform: "codex", Native: readyID, Peer: "private-peer-ready"}) || gotTargets[handoffID] != (DashboardNameTarget{Platform: "codex", Native: handoffID, Peer: "private-peer-handoff"}) {
+	if len(gotTargets) != 3 || gotTargets[readyID] != (DashboardNameTarget{Platform: "codex", Native: readyID, Peer: "private-peer-ready"}) || gotTargets[handoffID] != (DashboardNameTarget{Platform: "codex", Native: handoffID, Peer: "private-peer-handoff"}) || gotTargets[otherID] != (DashboardNameTarget{Platform: "codex", Native: otherID, Peer: "private-peer-other"}) {
 		t.Fatalf("resolver called for wrong identities: %v", called)
+	}
+	if _, ok := gotTargets[pendingID]; ok {
+		t.Fatalf("pending member was resolved despite valid UUID: %v", called)
+	}
+	if _, ok := gotTargets[oldID]; ok {
+		t.Fatalf("exited binding was resolved: %v", called)
+	}
+	for _, target := range called {
+		if target.Native == "not-a-uuid" {
+			t.Fatalf("READY member with invalid native ID was resolved: %v", called)
+		}
 	}
 	encoded, err := json.Marshal(projects)
 	if err != nil {
 		t.Fatal(err)
 	}
-	for _, secret := range []string{readyID, handoffID, "private-peer-ready", "private-peer-handoff", "private-peer-pending"} {
+	for _, secret := range []string{readyID, handoffID, pendingID, otherID, oldID, "private-peer-ready", "private-peer-handoff", "private-peer-pending", "private-peer-invalid", "private-peer-other", "private-peer-old"} {
 		if strings.Contains(string(encoded), secret) {
 			t.Fatalf("dashboard exposed private identity %q: %s", secret, encoded)
 		}
 	}
-	byAlias := make(map[string]DashboardMember, len(projects[0].Members))
-	for _, member := range projects[0].Members {
-		byAlias[member.Alias] = member
+	byProject := make(map[string]map[string]DashboardMember, len(projects))
+	for _, project := range projects {
+		byProject[project.Project] = make(map[string]DashboardMember, len(project.Members))
+		for _, member := range project.Members {
+			byProject[project.Project][member.Alias] = member
+		}
 	}
-	if byAlias["ready"].SessionName != "Shown name" || byAlias["handoff"].SessionName != "Shown name" || byAlias["pending"].SessionName != "" {
-		t.Fatalf("unexpected title projection: %+v", projects[0].Members)
+	if byProject["p"]["shared"].SessionName != "Project P title" || byProject["p"]["handoff"].SessionName != "Handoff title" || byProject["p"]["pending"].SessionName != "" || byProject["p"]["invalid"].SessionName != "" {
+		t.Fatalf("unexpected first project title projection: %+v", byProject["p"])
+	}
+	if byProject["q"]["shared"].SessionName != "Project Q title" || byProject["q"]["old"].Alias != "" {
+		t.Fatalf("title reused across project bindings or exited binding retained: %+v", byProject["q"])
+	}
+	if byProject["p"]["shared"].SessionName == byProject["q"]["shared"].SessionName {
+		t.Fatalf("same alias reused the other project's title: p=%+v q=%+v", byProject["p"]["shared"], byProject["q"]["shared"])
 	}
 }
 
