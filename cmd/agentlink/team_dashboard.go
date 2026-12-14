@@ -43,7 +43,7 @@ type teamDashboardSnapshot struct {
 }
 
 var (
-	teamDashboardRead        = team.ReadDashboard
+	teamDashboardRead        = teamDashboardReadWithNames
 	teamDashboardOpen        = openTeamDashboard
 	teamDashboardListen      = net.Listen
 	teamDashboardNow         = time.Now

@@ -93,6 +93,61 @@ func TestReadDashboardReadOnlyAndCanceled(t *testing.T) {
 	}
 }
 
+func TestReadDashboardWithNamesOnlyResolvesReadyUUIDMembers(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "dashboard-names.db")
+	s := healthTestStore(t, path)
+	defer s.Close()
+	healthAddProject(t, s, "p", "Project", "ready")
+	healthAddMember(t, s, "ready", "p", "READY")
+	healthAddMember(t, s, "handoff", "p", "READY")
+	healthAddMember(t, s, "pending", "p", "PENDING")
+	readyID := "11111111-2222-4333-8444-abcdefabcdef"
+	handoffID := "aaaaaaaa-bbbb-4ccc-8ddd-eeeeeeeeeeee"
+	for _, update := range []struct{ id, native, peer string }{{"ready", readyID, "private-peer-ready"}, {"handoff", handoffID, "private-peer-handoff"}, {"pending", "not-a-uuid", "private-peer-pending"}} {
+		if _, err := s.db.Exec(`UPDATE members SET native=?,peer=? WHERE id=?`, update.native, update.peer, update.id); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if _, err := s.db.Exec(`INSERT INTO member_exits(member_id,project,state,started_at) VALUES('handoff','p','HANDOFF',1)`); err != nil {
+		t.Fatal(err)
+	}
+	var called []DashboardNameTarget
+	projects, err := ReadDashboardWithNames(context.Background(), path, func(targets []DashboardNameTarget) map[DashboardNameTarget]DashboardSessionName {
+		called = append(called, targets...)
+		names := make(map[DashboardNameTarget]DashboardSessionName)
+		for _, target := range targets {
+			names[target] = DashboardSessionName{Name: "Shown name", Source: "codex"}
+		}
+		return names
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	gotTargets := make(map[string]DashboardNameTarget, len(called))
+	for _, target := range called {
+		gotTargets[target.Native] = target
+	}
+	if len(gotTargets) != 2 || gotTargets[readyID] != (DashboardNameTarget{Platform: "codex", Native: readyID, Peer: "private-peer-ready"}) || gotTargets[handoffID] != (DashboardNameTarget{Platform: "codex", Native: handoffID, Peer: "private-peer-handoff"}) {
+		t.Fatalf("resolver called for wrong identities: %v", called)
+	}
+	encoded, err := json.Marshal(projects)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, secret := range []string{readyID, handoffID, "private-peer-ready", "private-peer-handoff", "private-peer-pending"} {
+		if strings.Contains(string(encoded), secret) {
+			t.Fatalf("dashboard exposed private identity %q: %s", secret, encoded)
+		}
+	}
+	byAlias := make(map[string]DashboardMember, len(projects[0].Members))
+	for _, member := range projects[0].Members {
+		byAlias[member.Alias] = member
+	}
+	if byAlias["ready"].SessionName != "Shown name" || byAlias["handoff"].SessionName != "Shown name" || byAlias["pending"].SessionName != "" {
+		t.Fatalf("unexpected title projection: %+v", projects[0].Members)
+	}
+}
+
 func TestDashboardLifecycleProjectionAndOldDatabase(t *testing.T) {
 	path := filepath.Join(t.TempDir(), "team.db")
 	s := healthTestStore(t, path)

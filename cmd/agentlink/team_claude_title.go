@@ -1,0 +1,146 @@
+package main
+
+import (
+	"bytes"
+	"encoding/json"
+	"flag"
+	"fmt"
+	"io"
+	"os"
+	"path/filepath"
+	"strings"
+)
+
+type claudeTitleHook struct {
+	HookEventName string  `json:"hook_event_name"`
+	SessionID     string  `json:"session_id"`
+	SessionTitle  *string `json:"session_title"`
+}
+
+func (c *command) teamClaudeTitle(args []string) error {
+	fs := flag.NewFlagSet("team claude-title", flag.ContinueOnError)
+	fs.SetOutput(io.Discard)
+	session := fs.String("session", "", "Claude native session UUID")
+	if fs.Parse(args) != nil || fs.NArg() != 0 || !uuidPattern.MatchString(*session) {
+		return nil
+	}
+	home, err := teamHomePath()
+	if err != nil {
+		return nil
+	}
+	return processTeamClaudeTitle(os.Stdin, home, *session)
+}
+
+func processTeamClaudeTitle(input io.Reader, home, session string) error {
+	var event claudeTitleHook
+	decoder := json.NewDecoder(io.LimitReader(input, 64<<10))
+	if decoder.Decode(&event) != nil || (event.HookEventName != "SessionStart" && event.HookEventName != "UserPromptSubmit") || !strings.EqualFold(event.SessionID, session) {
+		return nil
+	}
+	if event.SessionTitle == nil && event.HookEventName == "UserPromptSubmit" {
+		return nil
+	}
+	title := ""
+	if event.SessionTitle != nil {
+		title = *event.SessionTitle
+	}
+	return saveTeamClaudeTitle(home, strings.ToLower(session), title)
+}
+
+func claudeTitlePath(home, nativeID string) (string, bool) {
+	if !uuidPattern.MatchString(nativeID) || home == "" {
+		return "", false
+	}
+	root, err := filepath.Abs(filepath.Clean(home))
+	if err != nil || !filepath.IsAbs(root) {
+		return "", false
+	}
+	dir := filepath.Join(root, "claude-sessions", strings.ToLower(nativeID))
+	for _, path := range []string{filepath.Join(root, "claude-sessions"), dir} {
+		info, err := os.Lstat(path)
+		if err != nil || !info.IsDir() || info.Mode()&os.ModeSymlink != 0 {
+			return "", false
+		}
+	}
+	return filepath.Join(dir, "title.json"), true
+}
+
+func readTeamClaudeTitle(home, nativeID string) string {
+	path, ok := claudeTitlePath(home, nativeID)
+	if !ok {
+		return ""
+	}
+	var data struct {
+		SessionID string `json:"session_id"`
+		Title     string `json:"title"`
+	}
+	info, err := os.Lstat(path)
+	if err != nil || !info.Mode().IsRegular() || info.Mode()&os.ModeSymlink != 0 {
+		return ""
+	}
+	if readLimitedJSONFile(path, &data, true) != nil || !strings.EqualFold(data.SessionID, nativeID) {
+		return ""
+	}
+	return cleanTeamSessionName(data.Title)
+}
+
+func saveTeamClaudeTitle(home, nativeID, title string) error {
+	path, ok := claudeTitlePath(home, nativeID)
+	if !ok {
+		return nil
+	}
+	clean := cleanTeamSessionName(title)
+	data, err := json.Marshal(struct {
+		SessionID string `json:"session_id"`
+		Title     string `json:"title"`
+	}{strings.ToLower(nativeID), clean})
+	if err != nil {
+		return err
+	}
+	data = append(data, '\n')
+	if info, err := os.Lstat(path); err == nil && (!info.Mode().IsRegular() || info.Mode()&os.ModeSymlink != 0) {
+		return fmt.Errorf("unsafe Claude title file")
+	} else if err != nil && !os.IsNotExist(err) {
+		return err
+	}
+	if oldFile, err := os.Open(path); err == nil {
+		old, readErr := io.ReadAll(io.LimitReader(oldFile, (1<<20)+1))
+		closeErr := oldFile.Close()
+		if readErr != nil {
+			return readErr
+		}
+		if closeErr != nil {
+			return closeErr
+		}
+		if len(old) <= 1<<20 && bytes.Equal(old, data) {
+			return nil
+		}
+	} else if !os.IsNotExist(err) {
+		return err
+	}
+	tmp, err := os.CreateTemp(filepath.Dir(path), ".title-*.tmp")
+	if err != nil {
+		return err
+	}
+	tmpName := tmp.Name()
+	defer os.Remove(tmpName)
+	if err := tmp.Chmod(0600); err != nil {
+		tmp.Close()
+		return err
+	}
+	if _, err := tmp.Write(data); err != nil {
+		tmp.Close()
+		return err
+	}
+	if err := tmp.Sync(); err != nil {
+		tmp.Close()
+		return err
+	}
+	if err := tmp.Close(); err != nil {
+		return err
+	}
+	if err := os.Rename(tmpName, path); err != nil {
+		return err
+	}
+	return nil
+}

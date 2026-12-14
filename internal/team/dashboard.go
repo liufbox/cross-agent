@@ -28,6 +28,8 @@ type DashboardProject struct {
 type DashboardMember struct {
 	Alias         string `json:"alias"`
 	Platform      string `json:"platform"`
+	SessionName   string `json:"session_name,omitempty"`
+	NameSource    string `json:"name_source,omitempty"`
 	Role          string `json:"role"`
 	State         string `json:"state"`
 	Main          bool   `json:"main"`
@@ -45,6 +47,8 @@ type DashboardMember struct {
 	SessionStatus string `json:"session_status"`
 	LastContact   int64  `json:"last_contact"`
 	LastChannel   int64  `json:"last_channel"`
+	nativeID      string
+	peerID        string
 }
 
 const dashboardProjectActiveSQL = `
@@ -91,6 +95,23 @@ SELECT project,member_id,MAX(activity_at) last_activity FROM (
 // is limited to evidence retained within the last two hours; incoming delivery
 // alone does not count as member activity.
 func ReadDashboard(ctx context.Context, path string) ([]DashboardProject, error) {
+	return ReadDashboardWithNames(ctx, path, nil)
+}
+
+type DashboardNameTarget struct {
+	Platform string
+	Native   string
+	Peer     string
+}
+
+type DashboardSessionName struct {
+	Name   string
+	Source string
+}
+
+// ReadDashboardWithNames resolves display-only session names from the READY
+// identities included in the dashboard snapshot.
+func ReadDashboardWithNames(ctx context.Context, path string, resolve func([]DashboardNameTarget) map[DashboardNameTarget]DashboardSessionName) ([]DashboardProject, error) {
 	if path == "" {
 		return nil, errors.New("team database path is required")
 	}
@@ -144,7 +165,6 @@ ORDER BY p.id`)
 	if err := rows.Close(); err != nil {
 		return nil, err
 	}
-
 	now := time.Now().Unix()
 	cutoff := now - int64((2 * time.Hour).Seconds())
 	receiptMin := cutoff + int64(mailRequestTTL.Seconds()) + 300
@@ -152,6 +172,12 @@ ORDER BY p.id`)
 	activity, err := dashboardActivity(ctx, db, cutoff, now, receiptMin, receiptMax)
 	if err != nil {
 		return nil, err
+	}
+	var targets []DashboardNameTarget
+	var targetList *[]DashboardNameTarget
+	if resolve != nil {
+		targets = make([]DashboardNameTarget, 0)
+		targetList = &targets
 	}
 	for i := range projects {
 		if err := ctx.Err(); err != nil {
@@ -163,7 +189,7 @@ ORDER BY p.id`)
 		); err != nil {
 			return nil, err
 		}
-		members, err := dashboardMembers(ctx, db, p.Project, exitSource, now-120, now, activity)
+		members, err := dashboardMembers(ctx, db, p.Project, exitSource, now-120, now, activity, targetList)
 		if err != nil {
 			return nil, err
 		}
@@ -171,6 +197,20 @@ ORDER BY p.id`)
 		if exitSource == "member_exits" {
 			if err := dashboardEvents(ctx, db, p); err != nil {
 				return nil, err
+			}
+		}
+	}
+	if err := db.Commit(); err != nil {
+		return nil, err
+	}
+	if resolve != nil {
+		names := resolve(targets)
+		for i := range projects {
+			for j := range projects[i].Members {
+				m := &projects[i].Members[j]
+				name := names[DashboardNameTarget{Platform: m.Platform, Native: m.nativeID, Peer: m.peerID}]
+				m.SessionName, m.NameSource = name.Name, name.Source
+				m.nativeID, m.peerID = "", ""
 			}
 		}
 	}
@@ -227,9 +267,9 @@ func dashboardActivity(ctx context.Context, db *sql.Tx, cutoff, now, receiptMin,
 	return activity, nil
 }
 
-func dashboardMembers(ctx context.Context, db *sql.Tx, project, exitSource string, stalledCutoff, now int64, activity map[dashboardMemberKey]int64) ([]DashboardMember, error) {
+func dashboardMembers(ctx context.Context, db *sql.Tx, project, exitSource string, stalledCutoff, now int64, activity map[dashboardMemberKey]int64, targets *[]DashboardNameTarget) ([]DashboardMember, error) {
 	rows, err := db.QueryContext(ctx, `
-SELECT m.id,m.alias,m.platform,m.role,m.state,(m.id=p.main_id),(x.state IS NOT NULL),
+SELECT m.id,m.alias,m.platform,m.role,m.state,(m.id=p.main_id),(x.state IS NOT NULL),m.native,m.peer,
        COALESCE(st.sent,0),COALESCE(st.consumed,0),COALESCE(st.center,0),COALESCE(st.native,0),
        COALESCE(a.pending,0),COALESCE(a.unknown,0),COALESCE(a.queued,0),COALESCE(a.stalled,0),COALESCE(a.unconfirmed,0)
 FROM members m
@@ -249,13 +289,18 @@ ORDER BY m.alias,m.id`,
 	for rows.Next() {
 		var m DashboardMember
 		var memberID string
+		var native, peer string
 		var main bool
-		if err := rows.Scan(&memberID, &m.Alias, &m.Platform, &m.Role, &m.State, &main, &m.Handoff,
+		if err := rows.Scan(&memberID, &m.Alias, &m.Platform, &m.Role, &m.State, &main, &m.Handoff, &native, &peer,
 			&m.Sent, &m.Consumed, &m.Center, &m.Native, &m.Pending, &m.Unknown, &m.Queued, &m.Stalled, &m.Unconfirmed); err != nil {
 			return nil, err
 		}
 		m.Main = main
 		m.LastActivity = activity[dashboardMemberKey{project: project, member: memberID}]
+		if targets != nil && m.State == "READY" && uuidNative.MatchString(native) {
+			m.nativeID, m.peerID = native, peer
+			*targets = append(*targets, DashboardNameTarget{Platform: m.Platform, Native: native, Peer: peer})
+		}
 		members = append(members, m)
 	}
 	if err := rows.Err(); err != nil {

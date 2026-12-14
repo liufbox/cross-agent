@@ -56,6 +56,7 @@ if (-not (Test-Path -LiteralPath $agentLinkExe -PathType Leaf)) { throw "AgentLi
 
 $oldHome = [Environment]::GetEnvironmentVariable('AGENTLINK_HOME', 'Process')
 $oldPeer = [Environment]::GetEnvironmentVariable('AGENTLINK_CLAUDE_PEER', 'Process')
+$oldTitleExe = [Environment]::GetEnvironmentVariable('AGENTLINK_CLAUDE_TITLE_EXE', 'Process')
 $claude = Get-Command claude.exe -ErrorAction Stop
 if ($Directory) {
     $Directory = [System.IO.Path]::GetFullPath($Directory)
@@ -75,6 +76,7 @@ if (-not (Test-Path -LiteralPath $sessionDir -PathType Container)) {
 }
 Set-PrivateDirectoryAcl $sessionDir
 $mcpPath = Join-Path $sessionDir 'mcp.json'
+$settingsPath = Join-Path $sessionDir 'settings.json'
 $mcp = [ordered]@{
     mcpServers = [ordered]@{
         agentlink = [ordered]@{
@@ -88,10 +90,20 @@ $mcp = [ordered]@{
 $json = ConvertTo-Json -InputObject $mcp -Depth 8
 $encoding = New-Object System.Text.UTF8Encoding($false)
 [System.IO.File]::WriteAllText($mcpPath, $json + [Environment]::NewLine, $encoding)
+$hookCommand = '"$AGENTLINK_CLAUDE_TITLE_EXE" team claude-title --session ' + $Session
+$settings = [ordered]@{
+    hooks = [ordered]@{
+        SessionStart = @(@{ hooks = @(@{ type = 'command'; command = $hookCommand }) })
+        UserPromptSubmit = @(@{ hooks = @(@{ type = 'command'; command = $hookCommand }) })
+    }
+}
+$settingsJson = ConvertTo-Json -InputObject $settings -Depth 8
+[System.IO.File]::WriteAllText($settingsPath, $settingsJson + [Environment]::NewLine, $encoding)
 
 try {
     [Environment]::SetEnvironmentVariable('AGENTLINK_HOME', $teamHome, 'Process')
     [Environment]::SetEnvironmentVariable('AGENTLINK_CLAUDE_PEER', $peerName, 'Process')
+    [Environment]::SetEnvironmentVariable('AGENTLINK_CLAUDE_TITLE_EXE', $agentLinkExe, 'Process')
     if ($Directory) { Push-Location -LiteralPath $Directory }
     $claudeArgs = @()
     if ($PSBoundParameters.ContainsKey('Session') -and $PSBoundParameters['Session'] -ne '') {
@@ -99,7 +111,7 @@ try {
     } else {
         $claudeArgs += @('--session-id', $Session)
     }
-    $claudeArgs += @('--name', $peerName, '--mcp-config', $mcpPath, '--dangerously-load-development-channels', 'server:agentlink')
+    $claudeArgs += @('--name', $peerName, '--mcp-config', $mcpPath, '--settings', $settingsPath, '--dangerously-load-development-channels', 'server:agentlink')
     if ($AllowedTools.Count -gt 0) {
         $claudeArgs += '--allowedTools'
         $claudeArgs += $AllowedTools
@@ -110,5 +122,6 @@ try {
     if ($Directory) { Pop-Location }
     [Environment]::SetEnvironmentVariable('AGENTLINK_HOME', $oldHome, 'Process')
     [Environment]::SetEnvironmentVariable('AGENTLINK_CLAUDE_PEER', $oldPeer, 'Process')
+    [Environment]::SetEnvironmentVariable('AGENTLINK_CLAUDE_TITLE_EXE', $oldTitleExe, 'Process')
 }
 exit $result

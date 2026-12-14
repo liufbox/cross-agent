@@ -20,7 +20,7 @@ AgentLink Team 让同一台 Windows 电脑上的多个 Codex 桌面线程和 Cla
 
 **Windows x64 试用**　将便携 ZIP 完整解压到固定目录，双击 [安装到开始菜单.cmd](安装到开始菜单.cmd)，从开始菜单打开 **AgentLink** 或 **AgentLink 项目看板**。若系统要求手动固定，搜索 AgentLink 后分别右键固定。也可以直接运行 [Start-AgentLink.cmd](Start-AgentLink.cmd)。选 1 把创建提示粘贴给主控，选 2 按项目编号生成其他成员共用的加入提示，选 9 看项目。客户端仍由本人登录和授权。操作详见[会话指南](docs/team.md)，实测范围见[单机专项验收](docs/session-acceptance.md)。
 
-运行 `bin\team\agentlink.exe team dashboard` 打开本机项目看板，按会话状态筛选成员，查看最近联系、收信通道、待核实的投递和通讯量。Antigravity 桌面会话可以按项目选择仅展示状态。运行 `bin\team\agentlink.exe team health` 检查服务、数据库、派发循环、监控心跳和队列。状态含义、Antigravity 接入及独立监控见[运行指南](docs/monitor.md)。
+运行 `bin\team\agentlink.exe team dashboard` 打开本机项目看板，按会话状态筛选成员，核对原生会话名称、名称来源、项目地址和职责，查看最近联系、收信通道、待核实的投递和通讯量。名称仅供人识别，通讯按项目成员和已验证的平台会话身份寻址。Antigravity 桌面会话可按项目登记观察，支持手工对照名，原生客户端验证待补。运行 `bin\team\agentlink.exe team health` 检查服务、数据库、派发循环、监控心跳和队列。状态含义、Antigravity 接入及独立监控见[运行指南](docs/monitor.md)。
 
 ## 开始协作
 

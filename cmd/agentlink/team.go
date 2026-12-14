@@ -74,6 +74,9 @@ func (c *command) team(ctx context.Context, args []string) error {
 	if op == "agy-presence" {
 		return c.teamAGYPresence(ctx, args[1:])
 	}
+	if op == "claude-title" {
+		return c.teamClaudeTitle(args[1:])
+	}
 	if op == "serve" || op == "channel" {
 		return c.teamService(ctx, op, args[1:])
 	}

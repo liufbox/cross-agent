@@ -23,17 +23,20 @@ var agyLabelPattern = regexp.MustCompile(`^[\p{Han}A-Za-z0-9_-]{1,32}$`)
 var agyHashFilePattern = regexp.MustCompile(`^[0-9a-f]{64}\.json$`)
 
 type agyHookEvent struct {
-	HookEventName      string `json:"hookEventName"`
-	ConversationID     string `json:"conversationId"`
-	RootConversationID string `json:"rootConversationId"`
-	LastUserInput      string `json:"lastUserInput"`
-	FullyIdle          bool   `json:"fullyIdle"`
+	HookEventName      string  `json:"hookEventName"`
+	ConversationID     string  `json:"conversationId"`
+	RootConversationID string  `json:"rootConversationId"`
+	LastUserInput      string  `json:"lastUserInput"`
+	ConversationTitle  *string `json:"conversationTitle"`
+	FullyIdle          bool    `json:"fullyIdle"`
 }
 
 type agySessionStatus struct {
-	Label     string `json:"label"`
-	State     string `json:"state"`
-	EventTime int64  `json:"event_time"`
+	NativeSessionName string `json:"native_session_name,omitempty"`
+	ManualSessionName string `json:"manual_session_name,omitempty"`
+	Label             string `json:"label"`
+	State             string `json:"state"`
+	EventTime         int64  `json:"event_time"`
 }
 
 func (c *command) teamAGYPresence(ctx context.Context, args []string) error {
@@ -109,12 +112,20 @@ func processAGYHook(ctx context.Context, home, project string, input io.Reader, 
 		}
 		return nil
 	}
+	manualName, manualSet, clearName := "", false, false
+	if event.HookEventName == "PreInvocation" {
+		manualName, manualSet, clearName = agySessionNameInstruction(event.LastUserInput)
+	}
 	current, err := readAGYStatus(path)
 	missing := errors.Is(err, os.ErrNotExist)
 	if err != nil && !missing {
 		return errors.New("could not read Antigravity status")
 	}
-	next := agySessionStatus{Label: current.Label, State: "ACTIVE", EventTime: now}
+	next := agySessionStatus{
+		Label: current.Label, NativeSessionName: current.NativeSessionName,
+		ManualSessionName: current.ManualSessionName,
+		State:             "ACTIVE", EventTime: now,
+	}
 	if register {
 		next.Label = label
 	} else if missing {
@@ -122,10 +133,30 @@ func processAGYHook(ctx context.Context, home, project string, input io.Reader, 
 	} else if event.HookEventName == "Stop" && event.FullyIdle {
 		next.State = "IDLE"
 	}
-	if current.State == next.State && current.Label == next.Label && now >= current.EventTime && now-current.EventTime < 60 {
+	if manualSet {
+		next.ManualSessionName = manualName
+	}
+	if clearName {
+		next.ManualSessionName = ""
+	}
+	if event.ConversationTitle != nil {
+		next.NativeSessionName = cleanTeamSessionName(*event.ConversationTitle)
+	}
+	if current.State == next.State && current.Label == next.Label && current.NativeSessionName == next.NativeSessionName && current.ManualSessionName == next.ManualSessionName && now >= current.EventTime && now-current.EventTime < 60 {
 		return nil
 	}
 	return writeAGYStatus(path, next)
+}
+
+func agySessionNameInstruction(input string) (name string, set, clear bool) {
+	if strings.ContainsAny(input, "\r\n") {
+		return "", false, false
+	}
+	const prefix = "AgentLink 看板名称 "
+	if strings.HasPrefix(input, prefix) {
+		return cleanTeamSessionName(strings.TrimPrefix(input, prefix)), true, false
+	}
+	return "", false, input == "AgentLink 看板清除名称"
 }
 
 func lockAGYStatus(ctx context.Context, dir string) (func(), error) {
@@ -192,6 +223,8 @@ func readAGYStatus(path string) (agySessionStatus, error) {
 	if err := readLimitedJSONFile(path, &status, true); err != nil {
 		return status, err
 	}
+	status.NativeSessionName = cleanTeamSessionName(status.NativeSessionName)
+	status.ManualSessionName = cleanTeamSessionName(status.ManualSessionName)
 	if !agyLabelPattern.MatchString(status.Label) || status.State != "ACTIVE" && status.State != "IDLE" || status.EventTime <= 0 {
 		return agySessionStatus{}, errors.New("invalid Antigravity status file")
 	}
@@ -322,8 +355,10 @@ func appendAGYPresence(home string, projects []team.DashboardProject, now int64)
 			if status.EventTime == 0 || now-status.EventTime > int64(15*time.Minute/time.Second) {
 				state = "UNKNOWN"
 			}
+			sessionName, nameSource := agyProjectedSessionName(status)
 			projects[i].Members = append(projects[i].Members, team.DashboardMember{
 				Platform: "antigravity", Alias: "agy-" + name[:8], Role: status.Label,
+				SessionName: sessionName, NameSource: nameSource,
 				State: "OBSERVED", LastContact: status.EventTime, SessionStatus: state,
 			})
 		}
@@ -332,4 +367,14 @@ func appendAGYPresence(home string, projects []team.DashboardProject, now int64)
 		return errors.New("some Antigravity status files could not be read")
 	}
 	return nil
+}
+
+func agyProjectedSessionName(status agySessionStatus) (string, string) {
+	if status.NativeSessionName != "" {
+		return status.NativeSessionName, "agy"
+	}
+	if status.ManualSessionName != "" {
+		return status.ManualSessionName, "agy_manual"
+	}
+	return "", ""
 }
