@@ -215,7 +215,12 @@ func TestTeamDashboardSnapshotKeepsServiceFailureAndSanitizesDBError(t *testing.
 	if err != nil {
 		t.Fatal(err)
 	}
-	channelState.enqueue([]teamMonitorTransition{{Event: "ALERT", Issue: teamMonitorIssue{Code: "UNKNOWN", Project: "8e449f93-864f-47c0-bcf5-4fcfd0d9c593", Count: 1}}})
+	unknown := teamMonitorTransition{Event: "ALERT", Issue: teamMonitorIssue{Code: "UNKNOWN", Project: "8e449f93-864f-47c0-bcf5-4fcfd0d9c593", Count: 1}}
+	service := teamMonitorTransition{Event: "ALERT", Issue: teamMonitorIssue{Code: "SERVICE_UNAVAILABLE", Count: 1}}
+	channelState.enqueue([]teamMonitorTransition{unknown, service})
+	if len(channelState.NotifyPending) != 1 || channelState.NotifyPending[0] != service {
+		t.Fatalf("dashboard state should keep only allowed alerts for notification: %#v", channelState.NotifyPending)
+	}
 	if err := channelState.persist(); err != nil {
 		t.Fatal(err)
 	}

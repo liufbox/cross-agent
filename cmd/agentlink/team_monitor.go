@@ -22,12 +22,13 @@ import (
 )
 
 const (
-	teamMonitorInterval     = 30 * time.Second
-	teamMonitorProbeTimeout = 2 * time.Second
-	teamMonitorDBTimeout    = 3 * time.Second
-	teamMonitorMaxLogBytes  = 1 << 20
-	teamMonitorQueueAge     = 120
-	teamMonitorHeartbeatAge = 150 * time.Second
+	teamMonitorInterval      = 30 * time.Second
+	teamMonitorProbeTimeout  = 2 * time.Second
+	teamMonitorDBTimeout     = 3 * time.Second
+	teamMonitorMaxLogBytes   = 1 << 20
+	teamMonitorMaxLogPending = 512
+	teamMonitorQueueAge      = 120
+	teamMonitorHeartbeatAge  = 150 * time.Second
 )
 
 var (
@@ -85,11 +86,12 @@ type teamMonitorAlertState struct {
 }
 
 type teamMonitorChannelState struct {
-	LogPending    []teamMonitorTransition `json:"log_pending,omitempty"`
-	NotifyPending []teamMonitorTransition `json:"notify_pending,omitempty"`
-	path          string
-	persistFailed bool
-	dirty         bool
+	LogPending     []teamMonitorTransition `json:"log_pending,omitempty"`
+	NotifyPending  []teamMonitorTransition `json:"notify_pending,omitempty"`
+	path           string
+	persistFailed  bool
+	dirty          bool
+	notifyDeferred map[string]bool
 }
 
 func (c *command) teamHealth(ctx context.Context) error {
@@ -163,6 +165,7 @@ func (c *command) teamWatch(ctx context.Context, args []string) error {
 		report := collectTeamMonitorReport(ctx, home, now)
 		transitions := state.Update(teamMonitorWatchIssues(report))
 		channelState.enqueue(transitions)
+		channelState.reconcileNotifyPending(state)
 		channelState.flush(logPath, now, teamMonitorNotify)
 		if channelState.persistFailed {
 			writeTeamMonitorDiagnostic(c.stderr, "ALERT_STATE_FAILED")
@@ -488,6 +491,7 @@ func loadTeamMonitorChannelState(home string) (*teamMonitorChannelState, error) 
 			return state, errors.New("monitor alert state is invalid")
 		}
 	}
+	state.filterNotifyPending()
 	return state, nil
 }
 
@@ -521,10 +525,70 @@ func (s *teamMonitorChannelState) enqueue(transitions []teamMonitorTransition) {
 		if !validTeamMonitorTransition(transition) {
 			continue
 		}
-		s.LogPending = upsertTeamMonitorTransition(s.LogPending, transition)
-		s.NotifyPending = upsertTeamMonitorTransition(s.NotifyPending, transition)
+		s.LogPending = append(s.LogPending, transition)
+		if isTeamMonitorNotifiableAlert(transition) {
+			s.NotifyPending = upsertTeamMonitorTransition(s.NotifyPending, transition)
+		} else {
+			s.removeNotifyPending(teamMonitorIssueKey(transition.Issue))
+		}
 		s.dirty = true
 	}
+}
+
+func isTeamMonitorNotifiableAlert(transition teamMonitorTransition) bool {
+	if transition.Event != "ALERT" || transition.Issue.Project != "" {
+		return false
+	}
+	switch transition.Issue.Code {
+	case "SERVICE_UNAVAILABLE", "SERVICE_INCOMPATIBLE", "DATABASE_UNAVAILABLE":
+		return true
+	default:
+		return false
+	}
+}
+
+func (s *teamMonitorChannelState) filterNotifyPending() {
+	filtered := s.NotifyPending[:0]
+	for _, transition := range s.NotifyPending {
+		if isTeamMonitorNotifiableAlert(transition) {
+			filtered = append(filtered, transition)
+		}
+	}
+	if len(filtered) != len(s.NotifyPending) {
+		s.NotifyPending = filtered
+		s.dirty = true
+	}
+}
+
+func (s *teamMonitorChannelState) removeNotifyPending(key string) {
+	filtered := s.NotifyPending[:0]
+	for _, transition := range s.NotifyPending {
+		if teamMonitorIssueKey(transition.Issue) != key {
+			filtered = append(filtered, transition)
+		}
+	}
+	if len(filtered) != len(s.NotifyPending) {
+		s.NotifyPending = filtered
+		s.dirty = true
+	}
+}
+
+func (s *teamMonitorChannelState) reconcileNotifyPending(alerts *teamMonitorAlertState) {
+	s.filterNotifyPending()
+	s.notifyDeferred = make(map[string]bool)
+	filtered := s.NotifyPending[:0]
+	for _, transition := range s.NotifyPending {
+		key := teamMonitorIssueKey(transition.Issue)
+		if _, active := alerts.active[key]; !active {
+			s.dirty = true
+			continue
+		}
+		filtered = append(filtered, transition)
+		if alerts.recoveryRuns[key] > 0 {
+			s.notifyDeferred[key] = true
+		}
+	}
+	s.NotifyPending = filtered
 }
 
 func upsertTeamMonitorTransition(pending []teamMonitorTransition, next teamMonitorTransition) []teamMonitorTransition {
@@ -540,16 +604,32 @@ func upsertTeamMonitorTransition(pending []teamMonitorTransition, next teamMonit
 
 func (s *teamMonitorChannelState) flush(logPath string, now time.Time, notify func(string, string) error) {
 	before := s.pendingJSON()
+	s.filterNotifyPending()
 	for len(s.LogPending) > 0 {
 		if err := appendTeamMonitorEvent(logPath, now, s.LogPending[0]); err != nil {
 			break
 		}
 		s.LogPending = s.LogPending[1:]
 	}
-	if len(s.NotifyPending) > 0 {
-		batch := append([]teamMonitorTransition(nil), s.NotifyPending...)
+	if len(s.LogPending) > teamMonitorMaxLogPending {
+		s.LogPending = append([]teamMonitorTransition(nil), s.LogPending[len(s.LogPending)-teamMonitorMaxLogPending:]...)
+		s.dirty = true
+	}
+	var batch []teamMonitorTransition
+	for _, transition := range s.NotifyPending {
+		if !s.notifyDeferred[teamMonitorIssueKey(transition.Issue)] {
+			batch = append(batch, transition)
+		}
+	}
+	if len(batch) > 0 {
 		if notify(teamMonitorNoticeTitle(batch), teamMonitorNoticeText(batch)) == nil {
-			s.NotifyPending = nil
+			filtered := s.NotifyPending[:0]
+			for _, transition := range s.NotifyPending {
+				if s.notifyDeferred[teamMonitorIssueKey(transition.Issue)] {
+					filtered = append(filtered, transition)
+				}
+			}
+			s.NotifyPending = filtered
 		}
 	}
 	if s.dirty || before != s.pendingJSON() || s.persistFailed {
@@ -828,60 +908,22 @@ func appendTeamMonitorEvent(path string, now time.Time, transition teamMonitorTr
 }
 
 func teamMonitorNoticeTitle(transitions []teamMonitorTransition) string {
-	for _, transition := range transitions {
-		if transition.Event == "ALERT" {
-			return "AgentLink 健康告警"
-		}
-	}
-	return "AgentLink 告警恢复"
+	return "AgentLink 健康告警"
 }
 
 func teamMonitorNoticeText(transitions []teamMonitorTransition) string {
-	ordered := append([]teamMonitorTransition(nil), transitions...)
-	sort.SliceStable(ordered, func(i, j int) bool {
-		if ordered[i].Event != ordered[j].Event {
-			return ordered[i].Event == "ALERT"
+	ordered := make([]teamMonitorTransition, 0, len(transitions))
+	for _, transition := range transitions {
+		if isTeamMonitorNotifiableAlert(transition) {
+			ordered = append(ordered, transition)
 		}
-		if ordered[i].Issue.Project != ordered[j].Issue.Project {
-			return ordered[i].Issue.Project < ordered[j].Issue.Project
-		}
-		return ordered[i].Issue.Code < ordered[j].Issue.Code
-	})
-	var parts []string
-	for i, transition := range ordered {
-		if i == 3 {
-			break
-		}
-		prefix := "恢复"
-		if transition.Event == "ALERT" {
-			prefix = "告警"
-		}
-		item := prefix + " " + transition.Issue.Code
-		if transition.Issue.Code == "ROLE_REMINDER" {
-			item = "告警 职责提醒 项目 " + teamMonitorShortProjectID(transition.Issue.Project) + " " + fmt.Sprintf("%d", transition.Issue.Count) + " 人"
-			if transition.Event == "RECOVERY" {
-				item = "职责提醒已解除 项目 " + teamMonitorShortProjectID(transition.Issue.Project)
-			}
-			parts = append(parts, item)
-			continue
-		}
-		if transition.Issue.Project != "" {
-			item += " 项目 " + teamMonitorShortProjectID(transition.Issue.Project)
-		}
-		parts = append(parts, item)
 	}
-	if len(ordered) > len(parts) {
-		parts = append(parts, fmt.Sprintf("另有 %d 项", len(ordered)-len(parts)))
+	sort.Slice(ordered, func(i, j int) bool { return ordered[i].Issue.Code < ordered[j].Issue.Code })
+	parts := make([]string, 0, len(ordered))
+	for _, transition := range ordered {
+		parts = append(parts, "告警 "+transition.Issue.Code)
 	}
 	return strings.Join(parts, "；") + "。运行 agentlink team health 排查。"
-}
-
-func teamMonitorShortProjectID(project string) string {
-	project = strings.ReplaceAll(project, "-", "")
-	if len(project) > 8 {
-		return project[:8]
-	}
-	return project
 }
 
 func writeTeamMonitorDiagnostic(out io.Writer, code string) {

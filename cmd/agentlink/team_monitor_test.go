@@ -4,6 +4,7 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"io"
 	"os"
 	"path/filepath"
@@ -15,19 +16,23 @@ import (
 )
 
 func TestTeamMonitorTransientFailureNeedsConsecutiveChecks(t *testing.T) {
-	state := newTeamMonitorAlertState()
-	issue := teamMonitorIssue{Code: "SERVICE_UNAVAILABLE", Count: 1}
-	if got := state.Update([]teamMonitorIssue{issue}); len(got) != 0 {
-		t.Fatalf("first failure transitions = %#v", got)
-	}
-	if got := state.Update(nil); len(got) != 0 {
-		t.Fatalf("healthy check transitions = %#v", got)
-	}
-	if got := state.Update([]teamMonitorIssue{issue}); len(got) != 0 {
-		t.Fatalf("failure after recovery transitions = %#v", got)
-	}
-	if got := state.Update([]teamMonitorIssue{issue}); len(got) != 1 || got[0].Event != "ALERT" {
-		t.Fatalf("second consecutive failure transitions = %#v", got)
+	for _, code := range []string{"SERVICE_UNAVAILABLE", "SERVICE_INCOMPATIBLE", "DATABASE_UNAVAILABLE"} {
+		t.Run(code, func(t *testing.T) {
+			state := newTeamMonitorAlertState()
+			issue := teamMonitorIssue{Code: code, Count: 1}
+			if got := state.Update([]teamMonitorIssue{issue}); len(got) != 0 {
+				t.Fatalf("first failure transitions = %#v", got)
+			}
+			if got := state.Update(nil); len(got) != 0 {
+				t.Fatalf("healthy check transitions = %#v", got)
+			}
+			if got := state.Update([]teamMonitorIssue{issue}); len(got) != 0 {
+				t.Fatalf("failure after recovery transitions = %#v", got)
+			}
+			if got := state.Update([]teamMonitorIssue{issue}); len(got) != 1 || got[0].Event != "ALERT" {
+				t.Fatalf("second consecutive failure transitions = %#v", got)
+			}
+		})
 	}
 }
 
@@ -51,6 +56,13 @@ func TestTeamMonitorFreezesUnobservableIssues(t *testing.T) {
 }
 
 func TestTeamMonitorRoleReminderPersistenceDedupAndRecovery(t *testing.T) {
+	oldConfig := teamMonitorUserConfigDir
+	config := t.TempDir()
+	teamMonitorUserConfigDir = func() (string, error) { return config, nil }
+	t.Cleanup(func() { teamMonitorUserConfigDir = oldConfig })
+	if err := os.MkdirAll(filepath.Join(config, "AgentLink"), 0700); err != nil {
+		t.Fatal(err)
+	}
 	project := "8e449f93-864f-47c0-bcf5-4fcfd0d9c593"
 	issue := teamMonitorIssue{Code: "ROLE_REMINDER", Project: project, Count: 3}
 	report := teamMonitorReport{Projects: []team.HealthProject{{Project: project, RoleReminders: 3}}}
@@ -67,8 +79,8 @@ func TestTeamMonitorRoleReminderPersistenceDedupAndRecovery(t *testing.T) {
 		t.Fatalf("duplicate reminder alert = %#v", got)
 	}
 	text := teamMonitorNoticeText(transitions)
-	if !strings.Contains(text, "3 人") || strings.Contains(text, "ROLE_REMINDER") || strings.Contains(text, "正文") {
-		t.Fatalf("role notice should contain only project count: %q", text)
+	if strings.Contains(text, "3 人") || strings.Contains(text, "ROLE_REMINDER") || strings.Contains(text, "正文") {
+		t.Fatalf("quiet role reminder reached notification text: %q", text)
 	}
 	if got := state.Update([]teamMonitorIssue{{Code: "DATABASE_UNAVAILABLE", Count: 1}}); len(got) != 0 {
 		t.Fatalf("database outage caused recovery: %#v", got)
@@ -89,9 +101,25 @@ func TestTeamMonitorRoleReminderPersistenceDedupAndRecovery(t *testing.T) {
 	if len(recovery) != 1 || recovery[0].Event != "RECOVERY" || recovery[0].Issue != issue {
 		t.Fatalf("persisted role recovery = %#v", recovery)
 	}
-	recoveryText := teamMonitorNoticeText(recovery)
-	if !strings.Contains(recoveryText, "职责提醒已解除") || strings.Contains(recoveryText, "3 人") {
-		t.Fatalf("role recovery should not repeat the old count: %q", recoveryText)
+	if got := teamMonitorNoticeText(recovery); strings.Contains(got, "职责提醒") || strings.Contains(got, "3 人") {
+		t.Fatalf("quiet role recovery reached notification text: %q", got)
+	}
+
+	// Role reminders and their recoveries remain in the audit log, but never
+	// reach the desktop notification callback.
+	channel, err := loadTeamMonitorChannelState(t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+	channel.enqueue(append(transitions, recovery...))
+	channel.reconcileNotifyPending(restarted)
+	notices := 0
+	channel.flush(filepath.Join(t.TempDir(), "monitor.jsonl"), time.Now(), func(string, string) error {
+		notices++
+		return nil
+	})
+	if notices != 0 {
+		t.Fatalf("role reminder/recovery reached notification callback %d times", notices)
 	}
 }
 
@@ -236,7 +264,7 @@ func TestTeamMonitorAlertChannelsRetryIndependentlyAcrossRestart(t *testing.T) {
 		t.Fatal(err)
 	}
 	home := t.TempDir()
-	issue := teamMonitorIssue{Code: "UNKNOWN", Project: "8e449f93-864f-47c0-bcf5-4fcfd0d9c593", Count: 1}
+	issue := teamMonitorIssue{Code: "SERVICE_UNAVAILABLE", Count: 1}
 	transition := teamMonitorTransition{Event: "ALERT", Issue: issue}
 	state, err := loadTeamMonitorChannelState(home)
 	if err != nil {
@@ -244,6 +272,7 @@ func TestTeamMonitorAlertChannelsRetryIndependentlyAcrossRestart(t *testing.T) {
 	}
 	state.enqueue([]teamMonitorTransition{transition})
 	notices := 0
+	state.reconcileNotifyPending(&teamMonitorAlertState{active: map[string]teamMonitorIssue{teamMonitorIssueKey(issue): issue}})
 	state.flush(filepath.Join(home, "missing", "monitor.jsonl"), time.Now(), func(string, string) error { notices++; return nil })
 	if notices != 1 || len(state.LogPending) != 1 || len(state.NotifyPending) != 0 {
 		t.Fatalf("first independent result: %#v notices=%d", state, notices)
@@ -259,6 +288,7 @@ func TestTeamMonitorAlertChannelsRetryIndependentlyAcrossRestart(t *testing.T) {
 		t.Fatal(err)
 	}
 	logPath := filepath.Join(home, "logs", "monitor.jsonl")
+	restarted.reconcileNotifyPending(&teamMonitorAlertState{active: map[string]teamMonitorIssue{teamMonitorIssueKey(issue): issue}})
 	restarted.flush(logPath, time.Now(), func(string, string) error { notices++; return nil })
 	if notices != 1 || len(restarted.LogPending) != 0 {
 		t.Fatalf("successful notification was repeated or log wasn't retried: notices=%d state=%#v", notices, restarted)
@@ -272,6 +302,7 @@ func TestTeamMonitorAlertChannelsRetryIndependentlyAcrossRestart(t *testing.T) {
 		t.Fatal(err)
 	}
 	state.enqueue([]teamMonitorTransition{transition})
+	state.reconcileNotifyPending(&teamMonitorAlertState{active: map[string]teamMonitorIssue{teamMonitorIssueKey(issue): issue}})
 	state.flush(logPath, time.Now(), func(string, string) error { return errors.New("simulated notification failure") })
 	if len(state.LogPending) != 0 || len(state.NotifyPending) != 1 {
 		t.Fatalf("log and notification were not tracked separately: %#v", state)
@@ -283,6 +314,7 @@ func TestTeamMonitorAlertChannelsRetryIndependentlyAcrossRestart(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
+	restarted.reconcileNotifyPending(&teamMonitorAlertState{active: map[string]teamMonitorIssue{teamMonitorIssueKey(issue): issue}})
 	restarted.flush(logPath, time.Now(), func(string, string) error { notices++; return nil })
 	if notices != 2 || len(restarted.NotifyPending) != 0 {
 		t.Fatalf("notification wasn't retried after restart: notices=%d state=%#v", notices, restarted)
@@ -293,6 +325,230 @@ func TestTeamMonitorAlertChannelsRetryIndependentlyAcrossRestart(t *testing.T) {
 	}
 	if strings.Count(string(data), `"event":"ALERT"`) != 2 {
 		t.Fatalf("successful log channel was repeated: %s", data)
+	}
+}
+
+func TestTeamMonitorOnlyConfirmedFailureAlertsReachNotificationCallback(t *testing.T) {
+	project := "8e449f93-864f-47c0-bcf5-4fcfd0d9c593"
+	transitions := []teamMonitorTransition{
+		{Event: "ALERT", Issue: teamMonitorIssue{Code: "SERVICE_UNAVAILABLE", Count: 1}},
+		{Event: "ALERT", Issue: teamMonitorIssue{Code: "SERVICE_INCOMPATIBLE", Count: 1}},
+		{Event: "ALERT", Issue: teamMonitorIssue{Code: "DATABASE_UNAVAILABLE", Count: 1}},
+		{Event: "ALERT", Issue: teamMonitorIssue{Code: "STORAGE_CHECK_FAILED", Count: 1}},
+		{Event: "ALERT", Issue: teamMonitorIssue{Code: "DISK_LOW", Count: 1}},
+		{Event: "ALERT", Issue: teamMonitorIssue{Code: "UNKNOWN", Project: project, Count: 2}},
+		{Event: "ALERT", Issue: teamMonitorIssue{Code: "ROLE_REMINDER", Project: project, Count: 3}},
+		{Event: "RECOVERY", Issue: teamMonitorIssue{Code: "UNCONFIRMED", Project: project, Count: 1}},
+	}
+	alerts := newTeamMonitorAlertState()
+	for _, transition := range transitions {
+		if transition.Event == "ALERT" {
+			alerts.active[teamMonitorIssueKey(transition.Issue)] = transition.Issue
+		}
+	}
+	channel := &teamMonitorChannelState{path: filepath.Join(t.TempDir(), "channel.json")}
+	channel.enqueue(transitions)
+	channel.reconcileNotifyPending(alerts)
+	logPath := filepath.Join(t.TempDir(), "monitor.jsonl")
+	notices := 0
+	var gotTitle, gotText string
+	notify := func(title, body string) error {
+		notices++
+		gotTitle, gotText = title, body
+		return nil
+	}
+	channel.flush(logPath, time.Now(), notify)
+	if notices != 1 {
+		t.Fatalf("notification callback calls=%d, want one mixed batch", notices)
+	}
+	if gotTitle != "AgentLink 健康告警" {
+		t.Fatalf("notification title=%q", gotTitle)
+	}
+	for _, code := range []string{"SERVICE_UNAVAILABLE", "SERVICE_INCOMPATIBLE", "DATABASE_UNAVAILABLE"} {
+		if !strings.Contains(gotText, "告警 "+code) {
+			t.Errorf("notification omitted allowed alert %s: %q", code, gotText)
+		}
+	}
+	for _, code := range []string{"STORAGE_CHECK_FAILED", "DISK_LOW", "UNKNOWN", "ROLE_REMINDER", "恢复"} {
+		if strings.Contains(gotText, code) {
+			t.Errorf("notification included quiet transition %s: %q", code, gotText)
+		}
+	}
+	if strings.Contains(gotText, "另有") {
+		t.Fatalf("filtered mixed batch should not count quiet items: %q", gotText)
+	}
+	channel.flush(logPath, time.Now(), notify)
+	if notices != 1 {
+		t.Fatalf("successful notification was duplicated on next flush: %d calls", notices)
+	}
+
+	data, err := os.ReadFile(logPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var events []teamMonitorLogEvent
+	for _, line := range strings.Split(strings.TrimSpace(string(data)), "\n") {
+		var event teamMonitorLogEvent
+		if err := json.Unmarshal([]byte(line), &event); err != nil {
+			t.Fatalf("invalid monitor event %q: %v", line, err)
+		}
+		events = append(events, event)
+	}
+	if len(events) != len(transitions) {
+		t.Fatalf("log event count=%d, want every transition (%d): %s", len(events), len(transitions), data)
+	}
+	seen := map[string]bool{}
+	for _, event := range events {
+		seen[event.Event+":"+event.Code] = true
+	}
+	for _, transition := range transitions {
+		if !seen[transition.Event+":"+transition.Issue.Code] {
+			t.Errorf("monitor log omitted %s %s: %#v", transition.Event, transition.Issue.Code, events)
+		}
+	}
+}
+
+func TestTeamMonitorHealthyCheckDoesNotNotify(t *testing.T) {
+	state := newTeamMonitorAlertState()
+	transitions := state.Update(nil)
+	if len(transitions) != 0 {
+		t.Fatalf("healthy check transitions=%#v", transitions)
+	}
+	channel := &teamMonitorChannelState{path: filepath.Join(t.TempDir(), "channel.json")}
+	channel.enqueue(transitions)
+	notices := 0
+	channel.flush(filepath.Join(t.TempDir(), "monitor.jsonl"), time.Now(), func(string, string) error {
+		notices++
+		return nil
+	})
+	if notices != 0 {
+		t.Fatalf("healthy check triggered %d notifications", notices)
+	}
+}
+
+func TestTeamMonitorLegacyPendingAlertIsNotReplayedAfterHealthyProbe(t *testing.T) {
+	oldConfig := teamMonitorUserConfigDir
+	config := t.TempDir()
+	teamMonitorUserConfigDir = func() (string, error) { return config, nil }
+	t.Cleanup(func() { teamMonitorUserConfigDir = oldConfig })
+	if err := os.MkdirAll(filepath.Join(config, "AgentLink"), 0700); err != nil {
+		t.Fatal(err)
+	}
+	home := t.TempDir()
+	issue := teamMonitorIssue{Code: "SERVICE_UNAVAILABLE", Count: 1}
+	alert := teamMonitorTransition{Event: "ALERT", Issue: issue}
+	channelPath, err := teamMonitorAlertStatePath(home)
+	if err != nil {
+		t.Fatal(err)
+	}
+	legacy, err := json.Marshal(struct {
+		LogPending    []teamMonitorTransition `json:"log_pending,omitempty"`
+		NotifyPending []teamMonitorTransition `json:"notify_pending,omitempty"`
+	}{[]teamMonitorTransition{alert}, []teamMonitorTransition{alert}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(channelPath, legacy, 0600); err != nil {
+		t.Fatal(err)
+	}
+	channel, err := loadTeamMonitorChannelState(home)
+	if err != nil {
+		t.Fatal(err)
+	}
+	state := newTeamMonitorAlertState()
+	channel.applyLogPending(state)
+	logPath := filepath.Join(home, "monitor.jsonl")
+	notices := 0
+	notify := func(string, string) error { notices++; return nil }
+
+	if transitions := state.Update(nil); len(transitions) != 0 {
+		t.Fatalf("first healthy sample transitions=%#v", transitions)
+	}
+	channel.reconcileNotifyPending(state)
+	channel.flush(logPath, time.Now(), notify)
+	if notices != 0 {
+		t.Fatalf("legacy failure notification replayed after one healthy probe: calls=%d", notices)
+	}
+	if len(channel.LogPending) != 0 || len(channel.NotifyPending) != 1 {
+		t.Fatalf("first healthy sample should log old alert and defer its notification: %#v", channel)
+	}
+
+	transitions := state.Update(nil)
+	if len(transitions) != 1 || transitions[0].Event != "RECOVERY" {
+		t.Fatalf("second healthy sample recovery=%#v", transitions)
+	}
+	channel.enqueue(transitions)
+	channel.reconcileNotifyPending(state)
+	channel.flush(logPath, time.Now(), notify)
+	if notices != 0 || len(channel.NotifyPending) != 0 {
+		t.Fatalf("stale notification survived confirmed recovery: notices=%d state=%#v", notices, channel)
+	}
+	data, err := os.ReadFile(logPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if strings.Count(string(data), `"event":"ALERT"`) != 1 || strings.Count(string(data), `"event":"RECOVERY"`) != 1 {
+		t.Fatalf("legacy alert and recovery were not both logged exactly once: %s", data)
+	}
+}
+
+func TestTeamMonitorLogPendingFIFOIsBoundedAndPreservesAlertRecovery(t *testing.T) {
+	const limit = 512
+	state := &teamMonitorChannelState{path: filepath.Join(t.TempDir(), "channel.json")}
+	transitions := make([]teamMonitorTransition, 0, limit+1)
+	for i := 0; i < limit+1; i++ {
+		issue := teamMonitorIssue{Code: "UNKNOWN", Project: fmt.Sprintf("00000000-0000-0000-0000-%012x", i+1), Count: int64(i + 1)}
+		transitions = append(transitions, teamMonitorTransition{Event: "ALERT", Issue: issue})
+	}
+	state.enqueue(transitions)
+	if len(state.LogPending) != limit+1 {
+		t.Fatalf("successful write queue was truncated early: pending=%d", len(state.LogPending))
+	}
+	writePath := filepath.Join(t.TempDir(), "monitor.jsonl")
+	state.flush(writePath, time.Now(), func(string, string) error { return nil })
+	if len(state.LogPending) != 0 {
+		t.Fatalf("successful batch left events pending: %d", len(state.LogPending))
+	}
+	data, err := os.ReadFile(writePath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if strings.Count(string(data), `"event":"ALERT"`) != limit+1 {
+		t.Fatalf("successful batch dropped log events: %d", strings.Count(string(data), `"event":"ALERT"`))
+	}
+
+	failed := &teamMonitorChannelState{path: filepath.Join(t.TempDir(), "channel.json")}
+	failed.enqueue(transitions)
+	failed.flush(filepath.Join(t.TempDir(), "missing", "monitor.jsonl"), time.Now(), func(string, string) error { return nil })
+	if len(failed.LogPending) != limit {
+		t.Fatalf("failed write queue length=%d, want last %d", len(failed.LogPending), limit)
+	}
+	if got := failed.LogPending[0].Issue.Project; got != fmt.Sprintf("00000000-0000-0000-0000-%012x", 2) {
+		t.Fatalf("oldest pending event=%q, want second event after eviction", got)
+	}
+	if got := failed.LogPending[len(failed.LogPending)-1].Issue.Project; got != fmt.Sprintf("00000000-0000-0000-0000-%012x", limit+1) {
+		t.Fatalf("newest pending event=%q", got)
+	}
+
+	home := t.TempDir()
+	issue := teamMonitorIssue{Code: "SERVICE_UNAVAILABLE", Count: 1}
+	alert := teamMonitorTransition{Event: "ALERT", Issue: issue}
+	recovery := teamMonitorTransition{Event: "RECOVERY", Issue: issue}
+	channel := &teamMonitorChannelState{path: filepath.Join(home, "state.json")}
+	channel.enqueue([]teamMonitorTransition{alert})
+	channel.flush(filepath.Join(home, "missing", "monitor.jsonl"), time.Now(), func(string, string) error { return nil })
+	channel.enqueue([]teamMonitorTransition{recovery})
+	if len(channel.LogPending) != 2 || channel.LogPending[0].Event != "ALERT" || channel.LogPending[1].Event != "RECOVERY" {
+		t.Fatalf("pending audit transitions lost FIFO order: %#v", channel.LogPending)
+	}
+	logPath := filepath.Join(home, "monitor.jsonl")
+	channel.flush(logPath, time.Now(), func(string, string) error { return nil })
+	data, err = os.ReadFile(logPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if strings.Count(string(data), `"event":"ALERT"`) != 1 || strings.Count(string(data), `"event":"RECOVERY"`) != 1 {
+		t.Fatalf("recovered log write omitted alert/recovery: %s", data)
 	}
 }
 
@@ -320,8 +576,8 @@ func TestTeamMonitorNoticePrioritizesAlertsAndCountsRemainder(t *testing.T) {
 		{Event: "ALERT", Issue: teamMonitorIssue{Code: "DATABASE_UNAVAILABLE"}},
 		{Event: "ALERT", Issue: teamMonitorIssue{Code: "DISK_LOW"}},
 	})
-	if strings.Index(text, "告警 DATABASE_UNAVAILABLE") < 0 || strings.Index(text, "告警 DISK_LOW") < 0 || strings.Index(text, "告警 SERVICE_UNAVAILABLE") < 0 || !strings.Contains(text, "另有 2 项") {
-		t.Fatalf("notice order/truncation not clear: %s", text)
+	if strings.Index(text, "告警 DATABASE_UNAVAILABLE") < 0 || strings.Index(text, "告警 SERVICE_UNAVAILABLE") < 0 || strings.Contains(text, "DISK_LOW") || strings.Contains(text, "另有") {
+		t.Fatalf("notice should include only notifiable alerts: %s", text)
 	}
 	if strings.Contains(text, "恢复 ") {
 		t.Fatalf("recovery appeared before a pending alert: %s", text)
