@@ -34,6 +34,24 @@ func TestTeamDispatchKeepsChallengePrivateAndSessionScoped(t *testing.T) {
 	}
 }
 
+func TestTeamDispatchChallengeIsBoundToCredentialAndOldVerifyCannotClearNewOne(t *testing.T) {
+	d := newTeamDispatch(t.TempDir(), nil)
+	d.putChallengeFor("codex", "same-native", "new-challenge", "new-secret")
+	if got := d.challengeFor("codex", "same-native", "old-secret"); got != "" {
+		t.Fatalf("old credential read challenge %q", got)
+	}
+	d.clearChallengeFor("codex", "same-native", "old-secret", "old-challenge")
+	if got := d.challengeFor("codex", "same-native", "new-secret"); got != "new-challenge" {
+		t.Fatalf("old verify removed new challenge: %q", got)
+	}
+	if got := d.takeChallengeFor("codex", "same-native", "old-secret"); got != "" {
+		t.Fatalf("old credential consumed challenge %q", got)
+	}
+	if got := d.takeChallengeFor("codex", "same-native", "new-secret"); got != "new-challenge" || d.challengeFor("codex", "same-native", "new-secret") != "" {
+		t.Fatalf("new challenge was not one-time: %q", got)
+	}
+}
+
 func TestTeamDispatchChallengePromptUsesShellSpecificAbsoluteExecutable(t *testing.T) {
 	challenge := "random-value"
 	got := teamChallengePrompt("claude", challenge)
@@ -106,5 +124,50 @@ func TestTeamDispatchWaitIsClaudeOnly(t *testing.T) {
 	d := newTeamDispatch(t.TempDir(), s)
 	if _, err := d.handle(context.Background(), team.Request{Op: "wait", Platform: "codex", Native: "untrusted", Secret: "secret"}); err == nil {
 		t.Fatal("Codex was allowed to use Claude wait polling")
+	}
+}
+
+func TestTeamWithdrawAndRejoinChallengeIsolation(t *testing.T) {
+	h := t.TempDir()
+	s, err := team.Open(filepath.Join(h, "team.db"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer s.Close()
+	d := newTeamDispatch(h, s)
+	ctx := context.Background()
+	main, err := d.handle(ctx, team.Request{Op: "create", Project: "lab", Platform: "codex", Native: "creator", Secret: "one"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	member := team.Request{Op: "join", Project: main.Project, Alias: "review", Platform: "codex", Native: "123E4567-E89B-42D3-A456-426614174003", Secret: "old"}
+	first, err := d.handle(ctx, member)
+	if err != nil {
+		t.Fatal(err)
+	}
+	member.Native = strings.ToLower(member.Native)
+	old := d.challengeFor(member.Platform, member.Native, member.Secret)
+	if old == "" {
+		t.Fatal("missing challenge")
+	}
+	withdraw := member
+	withdraw.Op, withdraw.State, withdraw.Limit, withdraw.ID = "leave", "withdraw", int(first.Version), first.Self.ID
+	if _, err = d.handle(ctx, withdraw); err != nil {
+		t.Fatal(err)
+	}
+	if d.challengeFor(member.Platform, member.Native, member.Secret) != "" {
+		t.Fatal("challenge survived withdrawal")
+	}
+	next := member
+	next.Secret = "new"
+	if _, err = d.handle(ctx, next); err != nil {
+		t.Fatal(err)
+	}
+	if d.claimCodexChallenge(member, old) {
+		t.Fatal("old dispatch claimed a replacement's challenge")
+	}
+	fresh := d.challengeFor(next.Platform, next.Native, next.Secret)
+	if fresh == old || !d.claimCodexChallenge(next, fresh) {
+		t.Fatal("replacement could not claim own challenge")
 	}
 }

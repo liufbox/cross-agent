@@ -9,7 +9,9 @@ import (
 	"os"
 	"path/filepath"
 	"strings"
+	"sync"
 	"testing"
+	"time"
 
 	"agentlink/internal/team"
 )
@@ -128,6 +130,274 @@ func TestTeamCloseUnknownIsExplicitOrdinaryRequest(t *testing.T) {
 	}
 	if len(calls) != 1 || calls[0].Op != "close-unknown" || calls[0].ID != wantID || calls[0].Secret != "local-secret" {
 		t.Fatalf("close-unknown request = %#v", calls)
+	}
+}
+
+func TestTeamLeavePreviewAndExplicitLifecycleRequest(t *testing.T) {
+	const nativeID = "123e4567-e89b-42d3-a456-426614174070"
+	const projectID = "123e4567-e89b-42d3-a456-426614174071"
+	const memberID = "123e4567-e89b-42d3-a456-426614174072"
+	home := t.TempDir()
+	path, _ := teamCredentialPath(home, "claude", nativeID)
+	if err := writePrivateFile(path, []byte(`{"secret":"leave-secret"}`)); err != nil {
+		t.Fatal(err)
+	}
+	var calls []team.Request
+	withTeamCLIFakes(t, home, func(_ context.Context, _ string, req team.Request) (team.Response, error) {
+		calls = append(calls, req)
+		if req.State == "" {
+			return team.Response{State: "READY", Project: projectID, Self: team.Member{ID: memberID, Alias: "@me", Main: true}, Version: 7}, nil
+		}
+		return team.Response{State: "HANDOFF", Project: projectID, Version: 8}, nil
+	})
+	c := command{stdout: &strings.Builder{}, stderr: &strings.Builder{}, getenv: func(key string) string {
+		if key == "CLAUDE_CODE_SESSION_ID" {
+			return nativeID
+		}
+		return ""
+	}}
+	if err := c.run(context.Background(), []string{"team", "leave"}); err != nil {
+		t.Fatal(err)
+	}
+	if err := c.run(context.Background(), []string{"team", "leave", "--state", "begin", "--project", projectID, "--id", memberID, "--version", "7"}); err != nil {
+		t.Fatal(err)
+	}
+	if len(calls) != 2 || calls[0].Op != "leave" || calls[0].Project != "" || calls[0].ID != "" || calls[0].Limit != 0 || calls[1].Op != "leave" || calls[1].State != "begin" || calls[1].Project != projectID || calls[1].ID != memberID || calls[1].Limit != 7 || calls[1].Secret != "leave-secret" {
+		t.Fatalf("leave requests = %#v", calls)
+	}
+}
+
+func TestTeamLeaveBlockedPrintsCountsAndActionableError(t *testing.T) {
+	const nativeID = "123e4567-e89b-42d3-a456-426614174073"
+	home := t.TempDir()
+	path, _ := teamCredentialPath(home, "claude", nativeID)
+	if err := writePrivateFile(path, []byte(`{"secret":"leave-secret"}`)); err != nil {
+		t.Fatal(err)
+	}
+	withTeamCLIFakes(t, home, func(_ context.Context, _ string, _ team.Request) (team.Response, error) {
+		return team.Response{State: "BLOCKED", Counts: map[string]int64{"incoming": 1, "outgoing": 0}}, nil
+	})
+	var stdout strings.Builder
+	c := command{stdout: &stdout, stderr: &strings.Builder{}, getenv: func(key string) string {
+		if key == "CLAUDE_CODE_SESSION_ID" {
+			return nativeID
+		}
+		return ""
+	}}
+	err := c.run(context.Background(), []string{"team", "leave"})
+	if err == nil || !strings.Contains(err.Error(), "inspect team inbox and status") || !strings.Contains(stdout.String(), `"incoming": 1`) {
+		t.Fatalf("blocked leave output=%q err=%v", stdout.String(), err)
+	}
+}
+
+func TestTeamEventsUsesNumericAckIDAndRejectsOtherIDs(t *testing.T) {
+	const nativeID = "123e4567-e89b-42d3-a456-426614174074"
+	home := t.TempDir()
+	path, _ := teamCredentialPath(home, "claude", nativeID)
+	if err := writePrivateFile(path, []byte(`{"secret":"events-secret"}`)); err != nil {
+		t.Fatal(err)
+	}
+	var got team.Request
+	withTeamCLIFakes(t, home, func(_ context.Context, _ string, req team.Request) (team.Response, error) {
+		got = req
+		return team.Response{PendingEvents: 1}, nil
+	})
+	c := command{stdout: &strings.Builder{}, stderr: &strings.Builder{}, getenv: func(key string) string {
+		if key == "CLAUDE_CODE_SESSION_ID" {
+			return nativeID
+		}
+		return ""
+	}}
+	if err := c.run(context.Background(), []string{"team", "events", "--id", "12"}); err != nil {
+		t.Fatal(err)
+	}
+	if got.Op != "events" || got.ID != "12" || got.Secret != "events-secret" {
+		t.Fatalf("event acknowledgement request=%#v", got)
+	}
+	if err := c.run(context.Background(), []string{"team", "events", "--id", "12-123e4567-e89b-42d3-a456-426614174074"}); err == nil {
+		t.Fatal("non-numeric event ID was accepted")
+	}
+	if err := c.run(context.Background(), []string{"team", "events", "--project", "123e4567-e89b-42d3-a456-426614174080", "--cursor", "4", "--limit", "8"}); err != nil {
+		t.Fatal(err)
+	}
+	if got.Op != "events" || got.Project != "123e4567-e89b-42d3-a456-426614174080" || got.Cursor != "4" || got.Limit != 8 || got.ID != "" {
+		t.Fatalf("event list request did not carry page scope: %#v", got)
+	}
+	if err := c.run(context.Background(), []string{"team", "events", "--state", "PENDING"}); err == nil || !strings.Contains(err.Error(), "does not accept --state") {
+		t.Fatalf("unrelated events flag was accepted: %v", err)
+	}
+	if err := c.run(context.Background(), []string{"team", "events", "--id", "12", "--limit", "8"}); err == nil || !strings.Contains(err.Error(), "cannot be combined") {
+		t.Fatalf("acknowledgement accepted list paging flags: %v", err)
+	}
+}
+
+func TestRuntimeAndStoredIdentityNormalizeUUIDCase(t *testing.T) {
+	const upper = "123E4567-E89B-42D3-A456-426614174081"
+	const lower = "123e4567-e89b-42d3-a456-426614174081"
+	c := command{getenv: func(key string) string {
+		if key == "CLAUDE_CODE_SESSION_ID" {
+			return upper
+		}
+		return ""
+	}}
+	platform, native, err := c.teamRuntimeIdentity("")
+	if err != nil || platform != "claude" || native != lower {
+		t.Fatalf("runtime identity = (%q,%q), err=%v", platform, native, err)
+	}
+	home := t.TempDir()
+	path, _ := teamCredentialPath(home, "claude", lower)
+	if err := writePrivateFile(path, []byte(`{"secret":"case-secret"}`)); err != nil {
+		t.Fatal(err)
+	}
+	req, err := teamIdentity(home, "claude", upper)
+	if err != nil || req.Native != lower || req.Secret != "case-secret" {
+		t.Fatalf("stored identity = %#v, err=%v", req, err)
+	}
+}
+
+func TestRetiredCredentialRotatesOnlyAfterServiceConfirmation(t *testing.T) {
+	const nativeID = "123e4567-e89b-42d3-a456-426614174075"
+	home := t.TempDir()
+	path, _ := teamCredentialPath(home, "claude", nativeID)
+	if err := writePrivateFile(path, []byte(`{"secret":"retired-secret"}`)); err != nil {
+		t.Fatal(err)
+	}
+	var secrets []string
+	withTeamCLIFakes(t, home, func(_ context.Context, _ string, req team.Request) (team.Response, error) {
+		secrets = append(secrets, req.Secret)
+		if len(secrets) == 1 {
+			return team.Response{}, team.ErrRetiredCredential
+		}
+		return team.Response{State: "PENDING"}, nil
+	})
+	var stdout strings.Builder
+	c := command{stdout: &stdout, stderr: &strings.Builder{}, getenv: func(key string) string {
+		if key == "CLAUDE_CODE_SESSION_ID" {
+			return nativeID
+		}
+		return ""
+	}}
+	if err := c.run(context.Background(), []string{"team", "join", "--project", "Orders"}); err != nil {
+		t.Fatal(err)
+	}
+	var saved teamCredential
+	if err := readLimitedJSONFile(path, &saved, true); err != nil {
+		t.Fatal(err)
+	}
+	if len(secrets) != 2 || secrets[0] != "retired-secret" || secrets[1] == "retired-secret" || saved.Secret != secrets[1] {
+		t.Fatalf("credential retry secrets=%q saved=%q", secrets, saved.Secret)
+	}
+}
+
+func TestRetiredCredentialRotationDoesNotClobberConcurrentReplacement(t *testing.T) {
+	const nativeID = "123e4567-e89b-42d3-a456-426614174076"
+	home := t.TempDir()
+	path, _ := teamCredentialPath(home, "claude", nativeID)
+	if err := writePrivateFile(path, []byte(`{"secret":"old-secret"}`)); err != nil {
+		t.Fatal(err)
+	}
+	var secrets []string
+	withTeamCLIFakes(t, home, func(_ context.Context, _ string, req team.Request) (team.Response, error) {
+		secrets = append(secrets, req.Secret)
+		if len(secrets) == 1 {
+			if err := os.WriteFile(path, []byte(`{"secret":"concurrent-secret"}`), 0600); err != nil {
+				t.Fatal(err)
+			}
+			return team.Response{}, team.ErrRetiredCredential
+		}
+		return team.Response{State: "READY"}, nil
+	})
+	c := command{stdout: &strings.Builder{}, stderr: &strings.Builder{}, getenv: func(key string) string {
+		if key == "CLAUDE_CODE_SESSION_ID" {
+			return nativeID
+		}
+		return ""
+	}}
+	if err := c.run(context.Background(), []string{"team", "create", "--project", "Orders"}); err != nil {
+		t.Fatal(err)
+	}
+	var saved teamCredential
+	if err := readLimitedJSONFile(path, &saved, true); err != nil {
+		t.Fatal(err)
+	}
+	if len(secrets) != 2 || secrets[1] != "concurrent-secret" || saved.Secret != "concurrent-secret" {
+		t.Fatalf("stale response clobbered replacement: requests=%q saved=%q", secrets, saved.Secret)
+	}
+}
+
+func TestJoinAndLateLeaveSerializeOnOneNativeCredentialGeneration(t *testing.T) {
+	const nativeID = "123e4567-e89b-42d3-a456-426614174082"
+	home := t.TempDir()
+	path, _ := teamCredentialPath(home, "claude", nativeID)
+	if err := writePrivateFile(path, []byte(`{"secret":"old-secret"}`)); err != nil {
+		t.Fatal(err)
+	}
+	joinEntered, releaseJoin := make(chan struct{}), make(chan struct{})
+	leaveCalled := make(chan team.Request, 1)
+	var mu sync.Mutex
+	joinCalls := 0
+	withTeamCLIFakes(t, home, func(ctx context.Context, _ string, req team.Request) (team.Response, error) {
+		if req.Op == "join" {
+			mu.Lock()
+			joinCalls++
+			call := joinCalls
+			mu.Unlock()
+			if call == 1 {
+				close(joinEntered)
+				select {
+				case <-releaseJoin:
+				case <-ctx.Done():
+					return team.Response{}, ctx.Err()
+				}
+				return team.Response{}, team.ErrRetiredCredential
+			}
+			return team.Response{State: "PENDING"}, nil
+		}
+		if req.Op == "leave" {
+			leaveCalled <- req
+			return team.Response{State: "PREVIEW"}, nil
+		}
+		return team.Response{}, errors.New("unexpected operation")
+	})
+	getenv := func(key string) string {
+		if key == "CLAUDE_CODE_SESSION_ID" {
+			return nativeID
+		}
+		return ""
+	}
+	joinCmd := command{stdout: &strings.Builder{}, stderr: &strings.Builder{}, getenv: getenv}
+	joinDone := make(chan error, 1)
+	go func() { joinDone <- joinCmd.run(context.Background(), []string{"team", "join", "--project", "Orders"}) }()
+	<-joinEntered
+	leaveCmd := command{stdout: &strings.Builder{}, stderr: &strings.Builder{}, getenv: getenv}
+	leaveDone := make(chan error, 1)
+	go func() { leaveDone <- leaveCmd.run(context.Background(), []string{"team", "leave"}) }()
+	select {
+	case req := <-leaveCalled:
+		t.Fatalf("leave overlapped credential rotation with stale secret %q", req.Secret)
+	case <-time.After(150 * time.Millisecond):
+	}
+	close(releaseJoin)
+	if err := <-joinDone; err != nil {
+		t.Fatal(err)
+	}
+	if err := <-leaveDone; err != nil {
+		t.Fatal(err)
+	}
+	select {
+	case req := <-leaveCalled:
+		if req.Secret == "old-secret" {
+			t.Fatal("late leave used retired credential generation")
+		}
+		var saved teamCredential
+		if err := readLimitedJSONFile(path, &saved, true); err != nil {
+			t.Fatal(err)
+		}
+		if req.Secret != saved.Secret {
+			t.Fatalf("leave secret %q did not match current credential %q", req.Secret, saved.Secret)
+		}
+	case <-time.After(time.Second):
+		t.Fatal("serialized leave did not call service")
 	}
 }
 

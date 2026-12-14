@@ -600,6 +600,35 @@ func TestTeamServerReferenceAndRequestErrorsUseSafeCodes(t *testing.T) {
 	}
 }
 
+func TestLifecycleErrorsHavePublicCodesAndUsefulClientMessages(t *testing.T) {
+	for _, tc := range []struct{ message, code, client string }{
+		{"current main must transfer first", "main_transfer_required", "team main"},
+		{"unsettled messages block exit", "unsettled_messages", "inbox and status"},
+		{"member is not READY", "member_not_ready", "not READY"},
+		{"not authorized to confirm member events", "events_for_main_only", "current project main"},
+		{"project and member ID must match authenticated member", "leave_identity_mismatch", "current identity"},
+		{"member is not in handoff", "leave_not_started", "current handoff"},
+		{"only a pending member can withdraw", "withdraw_not_pending", "unverified pending member"},
+		{"event not found", "event_not_found", "not found"},
+		{"event ID must be numeric", "event_id_invalid", "positive event number"},
+	} {
+		if got := publicTeamErrorCode(errors.New(tc.message)); got != tc.code {
+			t.Errorf("public code for %q = %q, want %q", tc.message, got, tc.code)
+		}
+		got := teamHTTPStatusError(http.StatusBadRequest, []byte(`{"error":"`+tc.code+`"}`))
+		if got == nil || !strings.Contains(got.Error(), tc.client) {
+			t.Errorf("client message for %q = %v", tc.code, got)
+		}
+	}
+	if got := publicTeamErrorCode(team.ErrRetiredCredential); got != "credential_retired" {
+		t.Fatalf("retired credential public code = %q", got)
+	}
+	got := teamHTTPStatusError(http.StatusBadRequest, []byte(`{"error":"credential_retired"}`))
+	if !errors.Is(got, team.ErrRetiredCredential) {
+		t.Fatalf("retired credential client error = %v", got)
+	}
+}
+
 func TestTeamSendRefHelpExplainsReplyOnlyScope(t *testing.T) {
 	var stderr strings.Builder
 	c := command{stdout: &strings.Builder{}, stderr: &stderr}

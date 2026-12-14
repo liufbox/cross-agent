@@ -13,13 +13,14 @@ import (
 	"os/exec"
 	"path/filepath"
 	"regexp"
+	"strconv"
 	"strings"
 	"time"
 
 	"agentlink/internal/team"
 )
 
-const teamUsage = "usage: agentlink team <create|join|verify|whoami|members|find|profile|inbox|status|ack|consume|close-unknown|send|result|main|health|watch|dashboard|serve|channel>"
+const teamUsage = "usage: agentlink team <create|join|verify|whoami|members|find|profile|inbox|status|ack|consume|close-unknown|send|result|main|leave|events|health|watch|dashboard|serve|channel|agy-presence>"
 
 const teamHelpExamples = `Examples:
   agentlink team create --project "Orders"
@@ -31,7 +32,10 @@ const teamHelpExamples = `Examples:
   agentlink team send --target '@address' --text "..." --ref <UUID>
     Use --ref only when replying to the original sender.
   agentlink team send --target '@address' --text "..."
-    The native_tool request is output by default. Call it exactly once, then report with team result. UNKNOWN means do not retry.`
+    The native_tool request is output by default. Call it exactly once, then report with team result. UNKNOWN means do not retry.
+  agentlink team leave
+  agentlink team leave --state begin|cancel|finish|withdraw --project <UUID> --id <memberUUID> --version N
+  agentlink team events [--id <event-number>]`
 
 var teamCallCLI = teamCall
 var teamHomeCLI = teamHome
@@ -41,6 +45,7 @@ var teamConfirmMainCLI = confirmTeamMain
 
 var teamMessageIDPattern = regexp.MustCompile(`^[0-9]+-[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$`)
 var teamRefPattern = regexp.MustCompile(`(?i)^[0-9a-f]{8}-[0-9a-f]{4}-[1-8][0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$`)
+var teamEventIDPattern = regexp.MustCompile(`^[1-9][0-9]*$`)
 var teamClaudePeerPattern = regexp.MustCompile(`^al-[0-9a-fA-F]{12}$`)
 
 type teamCredential struct {
@@ -65,6 +70,9 @@ func (c *command) team(ctx context.Context, args []string) error {
 	if op == "dashboard" {
 		return c.teamDashboard(ctx, args[1:])
 	}
+	if op == "agy-presence" {
+		return c.teamAGYPresence(ctx, args[1:])
+	}
 	if op == "serve" || op == "channel" {
 		return c.teamService(ctx, op, args[1:])
 	}
@@ -73,6 +81,7 @@ func (c *command) team(ctx context.Context, args []string) error {
 
 // teamIdentity looks up the private credential for the current native session.
 func teamIdentity(home, platform, native string) (team.Request, error) {
+	native = strings.ToLower(native)
 	path, err := teamCredentialPath(home, platform, native)
 	if err != nil {
 		return team.Request{}, err
@@ -145,6 +154,22 @@ func (c *command) teamOperation(ctx context.Context, op string, args []string) e
 		req.Op, req.ID, req.State = op, *id, *state
 		return c.teamCallPrint(ctx, req)
 	}
+	if op == "leave" {
+		return c.teamLeave(ctx, *state, *project, *id, *version)
+	}
+	if op == "events" {
+		allowed := map[string]bool{"project": true, "cursor": true, "limit": true, "id": true}
+		var unrelated string
+		fs.Visit(func(f *flag.Flag) {
+			if !allowed[f.Name] && unrelated == "" {
+				unrelated = f.Name
+			}
+		})
+		if unrelated != "" {
+			return fmt.Errorf("team events does not accept --%s", unrelated)
+		}
+		return c.teamEvents(ctx, *project, *cursor, *limit, *id)
+	}
 
 	req, err := c.teamCurrentIdentity()
 	if err != nil {
@@ -201,6 +226,93 @@ func (c *command) teamOperation(ctx context.Context, op string, args []string) e
 	return c.teamCallPrint(ctx, req)
 }
 
+func (c *command) teamLeave(ctx context.Context, state, project, id string, version int) error {
+	if state == "" {
+		if project != "" || id != "" || version != 0 {
+			return errors.New("team leave preview accepts no --project, --id, or --version")
+		}
+	} else {
+		switch state {
+		case "begin", "cancel", "finish", "withdraw":
+		default:
+			return errors.New("team leave --state must be begin|cancel|finish|withdraw")
+		}
+		if !teamRefPattern.MatchString(project) || !teamRefPattern.MatchString(id) || version < 1 {
+			return errors.New("team leave --state requires --project UUID --id memberUUID --version N")
+		}
+	}
+	platform, nativeID, err := c.teamRuntimeIdentity("")
+	if err != nil {
+		return err
+	}
+	home, err := teamHomeCLI()
+	if err != nil {
+		return err
+	}
+	path, err := teamCredentialPath(home, platform, nativeID)
+	if err != nil {
+		return err
+	}
+	unlock, err := lockTeamIdentity(ctx, path)
+	if err != nil {
+		return err
+	}
+	defer unlock()
+	req, err := teamIdentity(home, platform, nativeID)
+	if err != nil {
+		return err
+	}
+	req.Op, req.State = "leave", state
+	if state != "" {
+		req.Project, req.ID, req.Limit = project, id, version
+	}
+	response, err := teamCallCLI(ctx, home, req)
+	if err != nil {
+		return err
+	}
+	if err := printTeamResponse(c.stdout, response); err != nil {
+		return err
+	}
+	if strings.EqualFold(response.State, "BLOCKED") && (response.Counts["incoming"] != 0 || response.Counts["outgoing"] != 0) {
+		return errors.New("unsettled messages block exit; inspect team inbox and status, resolve or hand off outstanding work, then preview again")
+	}
+	return nil
+}
+
+func (c *command) teamEvents(ctx context.Context, project, cursor string, limit int, id string) error {
+	if project != "" && !teamRefPattern.MatchString(project) {
+		return errors.New("team events --project requires a project UUID")
+	}
+	if limit < 0 || limit > 100 {
+		return errors.New("team events --limit must be between 0 and 100")
+	}
+	if cursor != "" {
+		if !teamEventIDPattern.MatchString(cursor) {
+			return errors.New("team events --cursor requires a positive decimal event ID")
+		}
+		if _, err := strconv.ParseInt(cursor, 10, 64); err != nil {
+			return errors.New("team events --cursor must fit a positive 64-bit event ID")
+		}
+	}
+	if id != "" {
+		if cursor != "" || limit != 0 {
+			return errors.New("team events --id cannot be combined with --cursor or --limit")
+		}
+		if !teamEventIDPattern.MatchString(id) {
+			return errors.New("team events --id requires a positive event number")
+		}
+		if _, err := strconv.ParseInt(id, 10, 64); err != nil {
+			return errors.New("team events --id must fit a positive 64-bit event number")
+		}
+	}
+	req, err := c.teamCurrentIdentity()
+	if err != nil {
+		return err
+	}
+	req.Op, req.Project, req.Cursor, req.Limit, req.ID = "events", project, cursor, limit, id
+	return c.teamCallPrint(ctx, req)
+}
+
 func (c *command) teamJoin(ctx context.Context, op, platformFlag, project, alias, role, peer string) error {
 	platform, nativeID, err := c.teamRuntimeIdentity(platformFlag)
 	if err != nil {
@@ -224,14 +336,29 @@ func (c *command) teamJoin(ctx context.Context, op, platformFlag, project, alias
 	if err != nil {
 		return err
 	}
+	unlock, err := lockTeamIdentity(ctx, path)
+	if err != nil {
+		return err
+	}
+	defer unlock()
 	credential, err := teamCredentialAt(path)
 	if err != nil {
 		return err
 	}
-	req := team.Request{Op: op, Project: project, Platform: platform, Native: nativeID, Secret: credential.Secret, Alias: alias, Role: role, Peer: peer}
-	response, err := teamCallCLI(ctx, home, req)
-	if err != nil {
-		return err
+	var response team.Response
+	for attempt := 0; ; attempt++ {
+		req := team.Request{Op: op, Project: project, Platform: platform, Native: nativeID, Secret: credential.Secret, Alias: alias, Role: role, Peer: peer}
+		response, err = teamCallCLI(ctx, home, req)
+		if !errors.Is(err, team.ErrRetiredCredential) || attempt != 0 {
+			if err != nil {
+				return err
+			}
+			break
+		}
+		credential, err = rotateTeamCredential(path, credential.Secret)
+		if err != nil {
+			return err
+		}
 	}
 	// Challenges are sent to the session by the receiver; never expose them in CLI output.
 	response.Challenge = ""
@@ -240,6 +367,67 @@ func (c *command) teamJoin(ctx context.Context, op, platformFlag, project, alias
 		resumeCommand, resumeNote = teamClaudeRecoveryHint(nativeID)
 	}
 	return printTeamJoinResponse(c.stdout, response, project, resumeCommand, resumeNote)
+}
+
+// rotateTeamCredential is called only after the service rejects the submitted
+// credential as retired, while the caller holds the native identity lock.
+func rotateTeamCredential(path, rejected string) (teamCredential, error) {
+	var current teamCredential
+	if err := readLimitedJSONFile(path, &current, true); err != nil {
+		return teamCredential{}, fmt.Errorf("reread team credential: %w", err)
+	}
+	if current.Secret == "" {
+		return teamCredential{}, errors.New("invalid team credential")
+	}
+	if current.Secret != rejected {
+		return current, nil
+	}
+	secret, err := randomToken()
+	if err != nil {
+		return teamCredential{}, err
+	}
+	data, err := json.Marshal(teamCredential{Secret: secret})
+	if err != nil {
+		return teamCredential{}, err
+	}
+	temp, err := os.CreateTemp(filepath.Dir(path), ".rotate-*")
+	if err != nil {
+		return teamCredential{}, err
+	}
+	defer os.Remove(temp.Name())
+	writeErr := writeReservedFile(temp, append(data, '\n'))
+	closeErr := temp.Close()
+	if err := errors.Join(writeErr, closeErr); err != nil {
+		return teamCredential{}, fmt.Errorf("save rotated team credential: %w", err)
+	}
+	if err := os.Rename(temp.Name(), path); err != nil {
+		return teamCredential{}, fmt.Errorf("replace retired team credential: %w", err)
+	}
+	return teamCredential{Secret: secret}, nil
+}
+
+func lockTeamIdentity(ctx context.Context, path string) (func(), error) {
+	const attempts = 100
+	const delay = 100 * time.Millisecond
+	var lastErr error
+	for attempt := 0; attempt < attempts; attempt++ {
+		unlock, err := lockStateFile(path)
+		if err == nil {
+			return unlock, nil
+		}
+		lastErr = err
+		if attempt+1 == attempts {
+			break
+		}
+		timer := time.NewTimer(delay)
+		select {
+		case <-ctx.Done():
+			timer.Stop()
+			return nil, ctx.Err()
+		case <-timer.C:
+		}
+	}
+	return nil, fmt.Errorf("team identity is busy; retry the command: %w", lastErr)
 }
 
 func (c *command) teamSetMain(ctx context.Context, project, target string, version int) error {
@@ -434,12 +622,12 @@ func (c *command) teamRuntimeIdentity(platformFlag string) (string, string, erro
 		if claudeID == "" {
 			return "", "", errors.New("runtime identity CLAUDE_CODE_SESSION_ID is unavailable")
 		}
-		return platform, claudeID, nil
+		return platform, strings.ToLower(claudeID), nil
 	case "codex":
 		if codexID == "" {
 			return "", "", errors.New("runtime identity CODEX_THREAD_ID is unavailable")
 		}
-		return platform, codexID, nil
+		return platform, strings.ToLower(codexID), nil
 	default:
 		return "", "", errors.New("no supported native runtime identity is available")
 	}

@@ -8,35 +8,43 @@ import (
 )
 
 type DashboardProject struct {
-	Project     string            `json:"project"`
-	Name        string            `json:"name"`
-	Version     int64             `json:"version"`
-	Sent        int64             `json:"sent"`
-	Consumed    int64             `json:"consumed"`
-	Center      int64             `json:"center"`
-	Native      int64             `json:"native"`
-	Queued      int64             `json:"queued"`
-	Unknown     int64             `json:"unknown"`
-	Pending     int64             `json:"pending"`
-	Stalled     int64             `json:"stalled"`
-	Unconfirmed int64             `json:"unconfirmed"`
-	Members     []DashboardMember `json:"members"`
+	Project       string            `json:"project"`
+	Name          string            `json:"name"`
+	Version       int64             `json:"version"`
+	Sent          int64             `json:"sent"`
+	Consumed      int64             `json:"consumed"`
+	Center        int64             `json:"center"`
+	Native        int64             `json:"native"`
+	Queued        int64             `json:"queued"`
+	Unknown       int64             `json:"unknown"`
+	Pending       int64             `json:"pending"`
+	Stalled       int64             `json:"stalled"`
+	Unconfirmed   int64             `json:"unconfirmed"`
+	Members       []DashboardMember `json:"members"`
+	PendingEvents int64             `json:"pending_events"`
+	Events        []MemberEvent     `json:"events,omitempty"`
 }
 
 type DashboardMember struct {
-	Alias        string `json:"alias"`
-	Platform     string `json:"platform"`
-	Role         string `json:"role"`
-	State        string `json:"state"`
-	Main         bool   `json:"main"`
-	Sent         int64  `json:"sent"`
-	Consumed     int64  `json:"consumed"`
-	Center       int64  `json:"center"`
-	Native       int64  `json:"native"`
-	Pending      int64  `json:"pending"`
-	Unknown      int64  `json:"unknown"`
-	Queued       int64  `json:"queued"`
-	LastActivity int64  `json:"last_activity"`
+	Alias         string `json:"alias"`
+	Platform      string `json:"platform"`
+	Role          string `json:"role"`
+	State         string `json:"state"`
+	Main          bool   `json:"main"`
+	Handoff       bool   `json:"handoff,omitempty"`
+	Sent          int64  `json:"sent"`
+	Consumed      int64  `json:"consumed"`
+	Center        int64  `json:"center"`
+	Native        int64  `json:"native"`
+	Pending       int64  `json:"pending"`
+	Unknown       int64  `json:"unknown"`
+	Queued        int64  `json:"queued"`
+	Stalled       int64  `json:"stalled"`
+	Unconfirmed   int64  `json:"unconfirmed"`
+	LastActivity  int64  `json:"last_activity"`
+	SessionStatus string `json:"session_status"`
+	LastContact   int64  `json:"last_contact"`
+	LastChannel   int64  `json:"last_channel"`
 }
 
 const dashboardProjectActiveSQL = `
@@ -53,7 +61,9 @@ const dashboardMemberActiveSQL = `
 SELECT target_id,
        COUNT(*) pending,
        SUM(CASE WHEN state='UNKNOWN' THEN 1 ELSE 0 END) unknown,
-       SUM(CASE WHEN state='QUEUED' AND route='center' THEN 1 ELSE 0 END) queued
+       SUM(CASE WHEN state='QUEUED' AND route='center' THEN 1 ELSE 0 END) queued,
+       SUM(CASE WHEN state='QUEUED' AND route='center' AND created_at<? THEN 1 ELSE 0 END) stalled,
+       SUM(CASE WHEN state IN ('CLAIMED','ATTEMPTED') AND claim_until>0 AND claim_until<=? THEN 1 ELSE 0 END) unconfirmed
 FROM mail_messages INDEXED BY mail_status_active
 WHERE project=? AND consumed_at=0 AND state<>'CLOSED_UNKNOWN'
 GROUP BY target_id`
@@ -88,18 +98,25 @@ func ReadDashboard(ctx context.Context, path string) ([]DashboardProject, error)
 	if err != nil {
 		return nil, err
 	}
-	db, err := sql.Open("sqlite", dsn)
+	conn, err := sql.Open("sqlite", dsn)
 	if err != nil {
 		return nil, err
 	}
-	defer db.Close()
-	db.SetMaxOpenConns(1)
-	if err := db.PingContext(ctx); err != nil {
+	defer conn.Close()
+	conn.SetMaxOpenConns(1)
+	if _, err := conn.ExecContext(ctx, `PRAGMA query_only=ON`); err != nil {
 		return nil, err
 	}
-	if _, err := db.ExecContext(ctx, `PRAGMA query_only=ON`); err != nil {
+	exitSource, err := memberExitSource(ctx, conn)
+	if err != nil {
 		return nil, err
 	}
+	// Directory version, event badges and recipient counts must be one snapshot.
+	db, err := conn.BeginTx(ctx, &sql.TxOptions{ReadOnly: true})
+	if err != nil {
+		return nil, err
+	}
+	defer db.Rollback()
 
 	rows, err := db.QueryContext(ctx, `
 SELECT p.id,p.name,p.version,
@@ -146,11 +163,16 @@ ORDER BY p.id`)
 		); err != nil {
 			return nil, err
 		}
-		members, err := dashboardMembers(ctx, db, p.Project, activity)
+		members, err := dashboardMembers(ctx, db, p.Project, exitSource, now-120, now, activity)
 		if err != nil {
 			return nil, err
 		}
 		p.Members = members
+		if exitSource == "member_exits" {
+			if err := dashboardEvents(ctx, db, p); err != nil {
+				return nil, err
+			}
+		}
 	}
 	return projects, nil
 }
@@ -160,7 +182,26 @@ type dashboardMemberKey struct {
 	member  string
 }
 
-func dashboardActivity(ctx context.Context, db *sql.DB, cutoff, now, receiptMin, receiptMax int64) (map[dashboardMemberKey]int64, error) {
+func dashboardEvents(ctx context.Context, db *sql.Tx, p *DashboardProject) error {
+	if err := db.QueryRowContext(ctx, `SELECT COUNT(*) FROM member_events WHERE project=? AND confirmed_at=0`, p.Project).Scan(&p.PendingEvents); err != nil {
+		return err
+	}
+	rows, err := db.QueryContext(ctx, `SELECT id,kind,alias,at,version FROM member_events WHERE project=? ORDER BY id DESC LIMIT 12`, p.Project)
+	if err != nil {
+		return err
+	}
+	defer rows.Close()
+	for rows.Next() {
+		var ev MemberEvent
+		if err := rows.Scan(&ev.ID, &ev.Kind, &ev.Alias, &ev.At, &ev.Version); err != nil {
+			return err
+		}
+		p.Events = append(p.Events, ev)
+	}
+	return rows.Err()
+}
+
+func dashboardActivity(ctx context.Context, db *sql.Tx, cutoff, now, receiptMin, receiptMax int64) (map[dashboardMemberKey]int64, error) {
 	rows, err := db.QueryContext(ctx, dashboardActivitySQL,
 		cutoff, now,
 		receiptMin, receiptMax, cutoff, now,
@@ -186,18 +227,19 @@ func dashboardActivity(ctx context.Context, db *sql.DB, cutoff, now, receiptMin,
 	return activity, nil
 }
 
-func dashboardMembers(ctx context.Context, db *sql.DB, project string, activity map[dashboardMemberKey]int64) ([]DashboardMember, error) {
+func dashboardMembers(ctx context.Context, db *sql.Tx, project, exitSource string, stalledCutoff, now int64, activity map[dashboardMemberKey]int64) ([]DashboardMember, error) {
 	rows, err := db.QueryContext(ctx, `
-SELECT m.id,m.alias,m.platform,m.role,m.state,(m.id=p.main_id),
+SELECT m.id,m.alias,m.platform,m.role,m.state,(m.id=p.main_id),(x.state IS NOT NULL),
        COALESCE(st.sent,0),COALESCE(st.consumed,0),COALESCE(st.center,0),COALESCE(st.native,0),
-       COALESCE(a.pending,0),COALESCE(a.unknown,0),COALESCE(a.queued,0)
+       COALESCE(a.pending,0),COALESCE(a.unknown,0),COALESCE(a.queued,0),COALESCE(a.stalled,0),COALESCE(a.unconfirmed,0)
 FROM members m
 JOIN projects p ON p.id=m.project
+LEFT JOIN `+exitSource+` x ON x.member_id=m.id
 LEFT JOIN member_mail_stats st ON st.project=m.project AND st.member_id=m.id
 LEFT JOIN (`+dashboardMemberActiveSQL+`) a ON a.target_id=m.id
-WHERE m.project=?
+WHERE m.project=? AND (x.state IS NULL OR x.state='HANDOFF')
 ORDER BY m.alias,m.id`,
-		project, project,
+		stalledCutoff, now, project, project,
 	)
 	if err != nil {
 		return nil, err
@@ -208,8 +250,8 @@ ORDER BY m.alias,m.id`,
 		var m DashboardMember
 		var memberID string
 		var main bool
-		if err := rows.Scan(&memberID, &m.Alias, &m.Platform, &m.Role, &m.State, &main,
-			&m.Sent, &m.Consumed, &m.Center, &m.Native, &m.Pending, &m.Unknown, &m.Queued); err != nil {
+		if err := rows.Scan(&memberID, &m.Alias, &m.Platform, &m.Role, &m.State, &main, &m.Handoff,
+			&m.Sent, &m.Consumed, &m.Center, &m.Native, &m.Pending, &m.Unknown, &m.Queued, &m.Stalled, &m.Unconfirmed); err != nil {
 			return nil, err
 		}
 		m.Main = main

@@ -20,6 +20,7 @@ import (
 )
 
 const (
+	teamProtocolVersion = 2
 	teamPath            = "/v1/team"
 	teamMaxRequestBytes = 64 << 10
 	teamDiscoveryName   = "team-service.json"
@@ -32,6 +33,7 @@ const (
 )
 
 var (
+	errTeamIncompatible = errors.New("incompatible AgentLink service; close the old Team service at a safe point before using this version")
 	errTeamStorageProbe = errors.New("storage space could not be checked")
 	errTeamLowStorage   = errors.New("message was not accepted because disk space is low")
 )
@@ -183,6 +185,9 @@ func verifyTeamService(ctx context.Context, client *http.Client, d teamDiscovery
 	if !hmac.Equal([]byte(response.Challenge), []byte(want)) {
 		return errors.New("team service identity verification failed")
 	}
+	if response.Version != teamProtocolVersion {
+		return errTeamIncompatible
+	}
 	return nil
 }
 
@@ -234,6 +239,26 @@ func teamHTTPStatusError(status int, body []byte) error {
 	}
 	if json.Unmarshal(body, &envelope) == nil {
 		switch envelope.Error {
+		case "credential_retired":
+			return team.ErrRetiredCredential
+		case "leave_identity_mismatch":
+			return errors.New("team leave project and member ID must match the current identity")
+		case "leave_not_started":
+			return errors.New("team leave cancel requires a current handoff; run team leave to refresh the preview")
+		case "withdraw_not_pending":
+			return errors.New("team leave withdraw is only for an unverified pending member")
+		case "event_not_found":
+			return errors.New("team event was not found in this project")
+		case "event_id_invalid":
+			return errors.New("team events --id requires a positive event number")
+		case "main_transfer_required":
+			return errors.New("current main must transfer first with team main")
+		case "unsettled_messages":
+			return errors.New("unsettled messages block exit; inspect team inbox and status before retrying")
+		case "member_not_ready":
+			return errors.New("team member is not READY")
+		case "events_for_main_only":
+			return errors.New("only the current project main can confirm team events")
 		case "project_not_found":
 			return errors.New("team project was not found; check its name or UUID")
 		case "project_name_ambiguous":
@@ -670,7 +695,7 @@ func teamHTTPHandler(installSecret string, handle func(context.Context, team.Req
 				teamHTTPError(w, http.StatusForbidden, "unauthorized")
 				return
 			}
-			teamJSON(w, http.StatusOK, team.Response{State: "VERIFIED", Challenge: teamHandshakeServerMAC(installSecret, request.Challenge)})
+			teamJSON(w, http.StatusOK, team.Response{State: "VERIFIED", Version: teamProtocolVersion, Challenge: teamHandshakeServerMAC(installSecret, request.Challenge)})
 			return
 		}
 		if !validTeamAuthorization(r.Header.Get("Authorization"), installSecret) {
@@ -687,6 +712,9 @@ func teamHTTPHandler(installSecret string, handle func(context.Context, team.Req
 }
 
 func publicTeamErrorCode(err error) string {
+	if errors.Is(err, team.ErrRetiredCredential) {
+		return "credential_retired"
+	}
 	if errors.Is(err, errTeamStorageProbe) {
 		return "storage_space_unavailable"
 	}
@@ -701,6 +729,24 @@ func publicTeamErrorCode(err error) string {
 		return "invalid_reference"
 	}
 	switch err.Error() {
+	case "project and member ID must match authenticated member":
+		return "leave_identity_mismatch"
+	case "member is not in handoff":
+		return "leave_not_started"
+	case "only a pending member can withdraw":
+		return "withdraw_not_pending"
+	case "event not found":
+		return "event_not_found"
+	case "event ID must be numeric":
+		return "event_id_invalid"
+	case "current main must transfer first":
+		return "main_transfer_required"
+	case "unsettled messages block exit":
+		return "unsettled_messages"
+	case "member is not READY":
+		return "member_not_ready"
+	case "not authorized to confirm member events":
+		return "events_for_main_only"
 	case "project not found":
 		return "project_not_found"
 	case "project name is ambiguous":

@@ -34,21 +34,39 @@ type Member struct {
 }
 
 type Response struct {
-	Project   string           `json:"project,omitempty"`
-	Name      string           `json:"name,omitempty"`
-	ID        string           `json:"id,omitempty"`
-	Route     string           `json:"route,omitempty"`
-	State     string           `json:"state,omitempty"`
-	Target    string           `json:"target,omitempty"`
-	Peer      string           `json:"peer,omitempty"`
-	Challenge string           `json:"challenge,omitempty"`
-	Cursor    string           `json:"cursor,omitempty"`
-	Version   int64            `json:"version,omitempty"`
-	Warning   string           `json:"warning,omitempty"`
-	Self      Member           `json:"self,omitempty"`
-	Members   []Member         `json:"members,omitempty"`
-	Messages  []Message        `json:"messages,omitempty"`
-	Counts    map[string]int64 `json:"counts,omitempty"`
+	Project       string           `json:"project,omitempty"`
+	Name          string           `json:"name,omitempty"`
+	ID            string           `json:"id,omitempty"`
+	Route         string           `json:"route,omitempty"`
+	State         string           `json:"state,omitempty"`
+	Target        string           `json:"target,omitempty"`
+	Peer          string           `json:"peer,omitempty"`
+	Challenge     string           `json:"challenge,omitempty"`
+	Cursor        string           `json:"cursor,omitempty"`
+	Version       int64            `json:"version,omitempty"`
+	Warning       string           `json:"warning,omitempty"`
+	Self          Member           `json:"self,omitempty"`
+	Members       []Member         `json:"members,omitempty"`
+	Messages      []Message        `json:"messages,omitempty"`
+	Counts        map[string]int64 `json:"counts,omitempty"`
+	Presence      []Presence       `json:"presence,omitempty"`
+	PendingEvents int64            `json:"pending_events"`
+	Events        []MemberEvent    `json:"events,omitempty"`
+}
+
+type MemberEvent struct {
+	ID      int64  `json:"id"`
+	Kind    string `json:"kind"`
+	Alias   string `json:"alias"`
+	At      int64  `json:"at"`
+	Version int64  `json:"version"`
+}
+
+type Presence struct {
+	Project     string `json:"project"`
+	Alias       string `json:"alias"`
+	LastContact int64  `json:"last_contact"`
+	LastChannel int64  `json:"last_channel"`
 }
 
 type Message struct {

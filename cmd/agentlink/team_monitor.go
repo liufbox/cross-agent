@@ -54,13 +54,15 @@ type teamMonitorWatchdog struct {
 }
 
 type teamMonitorReport struct {
-	Healthy       bool                 `json:"healthy"`
-	CheckedAtUTC  string               `json:"checked_at_utc"`
-	DiskKnown     bool                 `json:"disk_known"`
-	DiskFreeBytes uint64               `json:"disk_free_bytes,omitempty"`
-	Watchdog      teamMonitorWatchdog  `json:"watchdog"`
-	Projects      []team.HealthProject `json:"projects"`
-	Issues        []teamMonitorIssue   `json:"issues"`
+	MonitorKey        string               `json:"monitor_key,omitempty"`
+	ServiceCompatible *bool                `json:"service_compatible,omitempty"`
+	Healthy           bool                 `json:"healthy"`
+	CheckedAtUTC      string               `json:"checked_at_utc"`
+	DiskKnown         bool                 `json:"disk_known"`
+	DiskFreeBytes     uint64               `json:"disk_free_bytes,omitempty"`
+	Watchdog          teamMonitorWatchdog  `json:"watchdog"`
+	Projects          []team.HealthProject `json:"projects"`
+	Issues            []teamMonitorIssue   `json:"issues"`
 }
 
 type teamMonitorLogEvent struct {
@@ -96,6 +98,10 @@ func (c *command) teamHealth(ctx context.Context) error {
 		return printTeamMonitorConfigError(c.stdout, err, teamMonitorNow())
 	}
 	report := collectTeamMonitorReport(ctx, home, teamMonitorNow())
+	// The launcher must use the same physical-directory key for junctions.
+	if lock, err := teamMonitorLockPath(home); err == nil {
+		report.MonitorKey = filepath.Base(lock)
+	}
 	if err := writeTeamMonitorReport(c.stdout, report); err != nil {
 		return err
 	}
@@ -220,7 +226,14 @@ func collectTeamMonitorReport(ctx context.Context, home string, now time.Time) t
 		}
 	}
 	probeCtx, cancelProbe := context.WithTimeout(ctx, teamMonitorProbeTimeout)
-	if err := teamMonitorProbeService(probeCtx, home); err != nil {
+	probeErr := teamMonitorProbeService(probeCtx, home)
+	if probeErr == nil || errors.Is(probeErr, errTeamIncompatible) {
+		compatible := probeErr == nil
+		report.ServiceCompatible = &compatible
+		if !compatible {
+			report.Issues = append(report.Issues, teamMonitorIssue{Code: "SERVICE_INCOMPATIBLE", Count: 1})
+		}
+	} else {
 		report.Issues = append(report.Issues, teamMonitorIssue{Code: "SERVICE_UNAVAILABLE", Count: 1})
 	}
 	cancelProbe()
@@ -473,7 +486,7 @@ func validTeamMonitorTransition(transition teamMonitorTransition) bool {
 		return false
 	}
 	switch transition.Issue.Code {
-	case "STORAGE_CHECK_FAILED", "SERVICE_UNAVAILABLE", "DATABASE_UNAVAILABLE", "DISK_LOW":
+	case "STORAGE_CHECK_FAILED", "SERVICE_UNAVAILABLE", "SERVICE_INCOMPATIBLE", "DATABASE_UNAVAILABLE", "DISK_LOW":
 		return transition.Issue.Project == ""
 	case "UNKNOWN", "UNCONFIRMED", "QUEUED_OVER_120S":
 		return uuidPattern.MatchString(transition.Issue.Project)
@@ -720,7 +733,7 @@ func isTeamMonitorObservationBlocked(issue teamMonitorIssue, raw map[string]team
 
 func isTeamMonitorTransientFailure(code string) bool {
 	switch code {
-	case "SERVICE_UNAVAILABLE", "DATABASE_UNAVAILABLE", "STORAGE_CHECK_FAILED":
+	case "SERVICE_UNAVAILABLE", "SERVICE_INCOMPATIBLE", "DATABASE_UNAVAILABLE", "STORAGE_CHECK_FAILED":
 		return true
 	default:
 		return false

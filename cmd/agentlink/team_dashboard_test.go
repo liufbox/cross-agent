@@ -49,6 +49,153 @@ func TestTeamDashboardRoutesRequireLocalRequestAndHeaders(t *testing.T) {
 	}
 }
 
+func TestApplyTeamDashboardPresenceStatusBoundariesAndEvidence(t *testing.T) {
+	now := int64(1_900_000_000)
+	projects := []team.DashboardProject{{Project: "p1", Members: []team.DashboardMember{
+		{Alias: "channel", Platform: "claude", State: "READY"},
+		{Alias: "stale", Platform: "claude", State: "READY"},
+		{Alias: "active-contact", Platform: "codex", State: "READY"},
+		{Alias: "active-activity", Platform: "codex", State: "READY", LastActivity: now - 900},
+		{Alias: "unknown", Platform: "claude", State: "READY"},
+		{Alias: "pending", Platform: "claude", State: "PENDING"},
+		{Alias: "unregistered", Platform: "claude", State: "INVITED"},
+		{Alias: "future", Platform: "claude", State: "READY", LastActivity: now + 1},
+		{Alias: "too-old", Platform: "codex", State: "READY", LastActivity: now - 7201},
+	}}}
+	presence := []team.Presence{
+		{Project: "p1", Alias: "channel", LastChannel: now - 60, LastContact: now + 10},
+		{Project: "p1", Alias: "stale", LastChannel: now - 7200},
+		{Project: "p1", Alias: "active-contact", LastContact: now - 900, LastChannel: now - 30},
+		{Project: "p1", Alias: "unknown", LastChannel: now - 7201, LastContact: now - 7201},
+		{Project: "p1", Alias: "pending", LastChannel: now, LastContact: now},
+		{Project: "p1", Alias: "future", LastContact: now + 1},
+		{Project: "p1", Alias: "too-old", LastContact: now - 7201},
+	}
+	applyTeamDashboardPresence(projects, presence, now)
+	want := map[string]string{"channel": "CHANNEL", "stale": "STALE", "active-contact": "ACTIVE", "active-activity": "ACTIVE", "unknown": "UNKNOWN", "pending": "PENDING", "unregistered": "UNKNOWN", "future": "UNKNOWN", "too-old": "UNKNOWN"}
+	for _, member := range projects[0].Members {
+		if member.SessionStatus != want[member.Alias] {
+			t.Errorf("%s status=%q want %q", member.Alias, member.SessionStatus, want[member.Alias])
+		}
+		if member.Alias == "channel" && member.LastContact != 0 {
+			t.Errorf("future contact was retained: %d", member.LastContact)
+		}
+		if member.Alias == "active-contact" && member.LastChannel != 0 {
+			t.Errorf("non-Claude channel was retained: %d", member.LastChannel)
+		}
+	}
+}
+
+func TestTeamDashboardPresenceJoinsByProjectAliasAndKeepsOptionalFailures(t *testing.T) {
+	oldProbe, oldDisk, oldRead, oldConfig, oldNow := teamMonitorProbeService, teamMonitorDiskAvailable, teamDashboardRead, teamMonitorUserConfigDir, teamDashboardNow
+	t.Cleanup(func() {
+		teamMonitorProbeService, teamMonitorDiskAvailable, teamDashboardRead, teamMonitorUserConfigDir, teamDashboardNow = oldProbe, oldDisk, oldRead, oldConfig, oldNow
+	})
+	config := t.TempDir()
+	teamMonitorUserConfigDir = func() (string, error) { return config, nil }
+	teamMonitorProbeService = func(context.Context, string) error { return nil }
+	teamMonitorDiskAvailable = func(string) (uint64, error) { return teamRecommendedFree + 1, nil }
+	teamDashboardNow = func() time.Time { return time.Unix(1_900_000_000, 0) }
+	teamDashboardRead = func(context.Context, string) ([]team.DashboardProject, error) {
+		return []team.DashboardProject{
+			{Project: "uuid-a", Members: []team.DashboardMember{{Alias: "same", Platform: "claude", State: "READY"}}},
+			{Project: "uuid-b", Members: []team.DashboardMember{{Alias: "same", Platform: "claude", State: "READY"}}},
+		}, nil
+	}
+	server := presenceTestServer(t, func(w http.ResponseWriter, r *http.Request) {
+		var request team.Request
+		if err := json.NewDecoder(r.Body).Decode(&request); err != nil {
+			t.Error(err)
+			return
+		}
+		if request.Op == "handshake" {
+			_ = json.NewEncoder(w).Encode(team.Response{Version: teamProtocolVersion, Challenge: teamHandshakeServerMAC("test-secret", request.Challenge)})
+			return
+		}
+		if request.Op != "dashboard-presence" || r.Header.Get("Authorization") != "Bearer test-secret" {
+			t.Errorf("unexpected presence request: op=%q auth=%q", request.Op, r.Header.Get("Authorization"))
+			return
+		}
+		_ = json.NewEncoder(w).Encode(team.Response{State: "READY", Presence: []team.Presence{{Project: "uuid-a", Alias: "same", LastChannel: 1_900_000_000}}})
+	})
+	home := t.TempDir()
+	writePresenceDiscovery(t, home, strings.TrimPrefix(server.URL, "http://"))
+	snapshot, err := readTeamDashboardSnapshot(context.Background(), home, time.Unix(1_899_999_950, 0))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !snapshot.PresenceOK || snapshot.Now != 1_900_000_000 || snapshot.Projects[0].Members[0].SessionStatus != "CHANNEL" || snapshot.Projects[1].Members[0].SessionStatus != "UNKNOWN" {
+		t.Fatalf("project-scoped presence merge failed: %#v", snapshot)
+	}
+
+	// Old servers reject the optional operation; dashboard snapshot remains available.
+	unsupported := presenceTestServer(t, func(w http.ResponseWriter, r *http.Request) {
+		var request team.Request
+		_ = json.NewDecoder(r.Body).Decode(&request)
+		if request.Op == "handshake" {
+			_ = json.NewEncoder(w).Encode(team.Response{Challenge: teamHandshakeServerMAC("test-secret", request.Challenge)})
+			return
+		}
+		http.NotFound(w, r)
+	})
+	writePresenceDiscovery(t, home, strings.TrimPrefix(unsupported.URL, "http://"))
+	snapshot, err = readTeamDashboardSnapshot(context.Background(), home, time.Unix(1_899_999_950, 0))
+	if err != nil || snapshot.PresenceOK || len(snapshot.Projects) != 2 {
+		t.Fatalf("unsupported optional operation broke snapshot: err=%v snapshot=%#v", err, snapshot)
+	}
+
+	teamMonitorProbeService = func(context.Context, string) error { return errors.New("service down") }
+	snapshot, err = readTeamDashboardSnapshot(context.Background(), t.TempDir(), time.Unix(1_899_999_950, 0))
+	if err != nil || snapshot.PresenceOK || len(snapshot.Projects) != 2 {
+		t.Fatalf("service outage broke snapshot: err=%v snapshot=%#v", err, snapshot)
+	}
+}
+
+func presenceTestServer(t *testing.T, handler http.HandlerFunc) *httptest.Server {
+	t.Helper()
+	server := httptest.NewServer(handler)
+	t.Cleanup(server.Close)
+	return server
+}
+
+func TestTeamLegacyHandshakeNeverReceivesBusinessRequest(t *testing.T) {
+	home := t.TempDir()
+	legacy := presenceTestServer(t, func(w http.ResponseWriter, r *http.Request) {
+		var req team.Request
+		if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
+			t.Error(err)
+			return
+		}
+		if req.Op != "handshake" {
+			t.Errorf("unexpected request on old service: %s", req.Op)
+			return
+		}
+		_ = json.NewEncoder(w).Encode(team.Response{State: "VERIFIED", Challenge: teamHandshakeServerMAC("test-secret", req.Challenge)})
+	})
+	writePresenceDiscovery(t, home, strings.TrimPrefix(legacy.URL, "http://"))
+	if _, err := teamCall(context.Background(), home, team.Request{Op: "join", Secret: "must-not-send"}); !errors.Is(err, errTeamIncompatible) {
+		t.Fatalf("expected compatibility error, got %v", err)
+	}
+	report := collectTeamMonitorReport(context.Background(), home, time.Now())
+	if report.ServiceCompatible == nil || *report.ServiceCompatible {
+		t.Fatal("did not flag old service")
+	}
+}
+
+func writePresenceDiscovery(t *testing.T, home, address string) {
+	t.Helper()
+	if err := os.MkdirAll(home, 0700); err != nil {
+		t.Fatal(err)
+	}
+	data, err := json.Marshal(teamDiscovery{Address: address, Secret: "test-secret"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(home, teamDiscoveryName), data, 0600); err != nil {
+		t.Fatal(err)
+	}
+}
+
 func TestTeamDashboardSnapshotKeepsServiceFailureAndSanitizesDBError(t *testing.T) {
 	oldProbe, oldDisk, oldRead, oldConfig := teamMonitorProbeService, teamMonitorDiskAvailable, teamDashboardRead, teamMonitorUserConfigDir
 	config := t.TempDir()

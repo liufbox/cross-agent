@@ -3,6 +3,7 @@ package main
 import (
 	"bufio"
 	"context"
+	"crypto/sha256"
 	"encoding/json"
 	"errors"
 	"flag"
@@ -21,13 +22,20 @@ import (
 )
 
 type teamNativeID struct{ platform, native string }
+type teamPresenceKey struct{ project, alias string }
+type teamChallenge struct {
+	value       string
+	fingerprint [32]byte
+}
 
 type teamDispatch struct {
 	home string
 	s    *team.Store
 
+	bindingMu  sync.Mutex
 	mu         sync.Mutex
-	challenges map[teamNativeID]string
+	challenges map[teamNativeID]teamChallenge
+	presence   map[teamPresenceKey]team.Presence
 	wake       chan struct{}
 	locksMu    sync.Mutex
 	locks      map[teamNativeID]*sync.Mutex
@@ -37,7 +45,7 @@ type teamDispatch struct {
 }
 
 func newTeamDispatch(home string, s *team.Store) *teamDispatch {
-	return &teamDispatch{home: home, s: s, challenges: make(map[teamNativeID]string), wake: make(chan struct{}), locks: make(map[teamNativeID]*sync.Mutex)}
+	return &teamDispatch{home: home, s: s, challenges: make(map[teamNativeID]teamChallenge), presence: make(map[teamPresenceKey]team.Presence), wake: make(chan struct{}), locks: make(map[teamNativeID]*sync.Mutex)}
 }
 
 func (d *teamDispatch) signal() {
@@ -57,7 +65,7 @@ func (d *teamDispatch) takeChallenge(platform, native string) string {
 	d.mu.Lock()
 	defer d.mu.Unlock()
 	id := teamNativeID{platform, native}
-	value := d.challenges[id]
+	value := d.challenges[id].value
 	delete(d.challenges, id)
 	return value
 }
@@ -65,14 +73,50 @@ func (d *teamDispatch) takeChallenge(platform, native string) string {
 func (d *teamDispatch) peekChallenge(platform, native string) string {
 	d.mu.Lock()
 	defer d.mu.Unlock()
-	return d.challenges[teamNativeID{platform, native}]
+	return d.challenges[teamNativeID{platform, native}].value
 }
 
 func (d *teamDispatch) putChallenge(platform, native, value string) {
+	d.putChallengeFor(platform, native, value, "")
+}
+
+func (d *teamDispatch) putChallengeFor(platform, native, value, secret string) {
 	d.mu.Lock()
-	d.challenges[teamNativeID{platform, native}] = value
+	d.challenges[teamNativeID{platform, native}] = teamChallenge{value: value, fingerprint: sha256.Sum256([]byte(secret))}
 	d.mu.Unlock()
 	d.signal()
+}
+
+func (d *teamDispatch) challengeFor(platform, native, secret string) string {
+	d.mu.Lock()
+	defer d.mu.Unlock()
+	challenge := d.challenges[teamNativeID{platform, native}]
+	if challenge.fingerprint != sha256.Sum256([]byte(secret)) {
+		return ""
+	}
+	return challenge.value
+}
+
+func (d *teamDispatch) takeChallengeFor(platform, native, secret string) string {
+	d.mu.Lock()
+	defer d.mu.Unlock()
+	id := teamNativeID{platform, native}
+	challenge := d.challenges[id]
+	if challenge.fingerprint != sha256.Sum256([]byte(secret)) {
+		return ""
+	}
+	delete(d.challenges, id)
+	return challenge.value
+}
+
+func (d *teamDispatch) clearChallengeFor(platform, native, secret, value string) {
+	d.mu.Lock()
+	defer d.mu.Unlock()
+	id := teamNativeID{platform, native}
+	challenge := d.challenges[id]
+	if challenge.fingerprint == sha256.Sum256([]byte(secret)) && challenge.value == value {
+		delete(d.challenges, id)
+	}
 }
 
 func (d *teamDispatch) codexExecutable(ctx context.Context) (string, error) {
@@ -104,7 +148,19 @@ func (d *teamDispatch) challengeTargets() []string {
 }
 
 func (d *teamDispatch) handle(ctx context.Context, r team.Request) (team.Response, error) {
+	if uuidPattern.MatchString(r.Native) {
+		r.Native = strings.ToLower(r.Native)
+	}
+	// Binding changes and their challenge cache changes must be ordered together.
+	// Neither a long poll nor a native subprocess runs under this lock.
 	switch r.Op {
+	case "create", "join", "verify", "leave":
+		d.bindingMu.Lock()
+		defer d.bindingMu.Unlock()
+	}
+	switch r.Op {
+	case "dashboard-presence":
+		return d.dashboardPresence()
 	case "health-probe":
 		return d.healthProbe(ctx)
 	case "create", "join":
@@ -113,18 +169,28 @@ func (d *teamDispatch) handle(ctx context.Context, r team.Request) (team.Respons
 			return team.Response{}, err
 		}
 		if response.Challenge != "" {
-			d.putChallenge(r.Platform, r.Native, response.Challenge)
+			d.putChallengeFor(r.Platform, r.Native, response.Challenge, r.Secret)
 			response.Challenge = ""
 		}
 		d.signal()
+		d.recordPresence(response, false)
 		return response, nil
+	case "leave":
+		response, err := d.s.Do(r)
+		if err == nil && (response.State == "WITHDRAWN" || response.State == "LEFT") {
+			d.takeChallengeFor(r.Platform, r.Native, r.Secret)
+			d.mu.Lock()
+			delete(d.presence, teamPresenceKey{project: response.Project, alias: response.Self.Alias})
+			d.mu.Unlock()
+			d.signal()
+		}
+		return response, err
 	case "verify", "send", "result":
 		response, err := d.s.Do(r)
 		if err == nil {
 			if r.Op == "verify" {
-				d.mu.Lock()
-				delete(d.challenges, teamNativeID{r.Platform, r.Native})
-				d.mu.Unlock()
+				d.clearChallengeFor(r.Platform, r.Native, r.Secret, r.Challenge)
+				d.recordPresence(response, false)
 			}
 			d.signal()
 		}
@@ -140,8 +206,66 @@ func (d *teamDispatch) handle(ctx context.Context, r team.Request) (team.Respons
 		}
 		return d.wait(ctx, r)
 	default:
-		return d.s.Do(r)
+		response, err := d.s.Do(r)
+		if err == nil && clientPresenceOperation(r.Op) {
+			d.recordPresence(response, false)
+		}
+		return response, err
 	}
+}
+
+func clientPresenceOperation(op string) bool {
+	switch op {
+	case "whoami", "members", "find", "profile":
+		return true
+	default:
+		return false
+	}
+}
+
+func (d *teamDispatch) recordPresence(response team.Response, channel bool) {
+	self := response.Self
+	project := self.Project
+	if project == "" {
+		project = response.Project
+	}
+	if self.State != "READY" || project == "" || self.Alias == "" || self.ID == "" {
+		return
+	}
+	key := teamPresenceKey{project: project, alias: self.Alias}
+	now := time.Now().UTC().Unix()
+	d.mu.Lock()
+	defer d.mu.Unlock()
+	if d.presence == nil {
+		d.presence = make(map[teamPresenceKey]team.Presence)
+	}
+	entry := d.presence[key]
+	entry.Project = project
+	entry.Alias = self.Alias
+	if channel {
+		entry.LastChannel = now
+	} else {
+		entry.LastContact = now
+	}
+	d.presence[key] = entry
+}
+
+func (d *teamDispatch) dashboardPresence() (team.Response, error) {
+	now := time.Now().Unix()
+	d.mu.Lock()
+	defer d.mu.Unlock()
+	response := team.Response{State: "READY"}
+	for key, entry := range d.presence {
+		entry.LastContact = validDashboardEvidence(entry.LastContact, now)
+		entry.LastChannel = validDashboardEvidence(entry.LastChannel, now)
+		if entry.LastContact == 0 && entry.LastChannel == 0 {
+			delete(d.presence, key)
+			continue
+		}
+		d.presence[key] = entry
+		response.Presence = append(response.Presence, entry)
+	}
+	return response, nil
 }
 
 func (d *teamDispatch) healthProbe(ctx context.Context) (team.Response, error) {
@@ -168,12 +292,13 @@ func (d *teamDispatch) wait(ctx context.Context, r team.Request) (team.Response,
 	if err != nil {
 		return team.Response{}, err
 	}
-	if challenge := d.takeChallenge(r.Platform, r.Native); challenge != "" {
+	if challenge := d.takeChallengeFor(r.Platform, r.Native, r.Secret); challenge != "" {
 		return team.Response{Challenge: challenge}, nil
 	}
-	if identity.Self.State != "READY" {
+	if identity.Self.State != "READY" && identity.Self.State != "HANDOFF" {
 		return team.Response{}, errors.New("team member is not READY")
 	}
+	d.recordPresence(identity, true)
 	deadline := time.NewTimer(20 * time.Second)
 	defer deadline.Stop()
 	for {
@@ -285,13 +410,13 @@ func (d *teamDispatch) dispatchCodex(ctx context.Context, nativeID string) bool 
 	if err != nil {
 		return false
 	}
-	challenge := d.peekChallenge("codex", nativeID)
+	challenge := d.challengeFor("codex", nativeID, req.Secret)
 	if challenge != "" {
 		exe, err := d.codexExecutable(ctx)
 		if err != nil || ctx.Err() != nil {
 			return false
 		}
-		if d.takeChallenge("codex", nativeID) == "" {
+		if !d.claimCodexChallenge(req, challenge) {
 			return false
 		}
 		if runTeamCodex(ctx, exe, nativeID, teamChallengePrompt("codex", challenge)) != nil {
@@ -318,6 +443,20 @@ func (d *teamDispatch) dispatchCodex(ctx context.Context, nativeID string) bool 
 	result.Op, result.ID, result.State = "result", msg.ID, state
 	_, _ = d.s.Do(result)
 	return true
+}
+
+func (d *teamDispatch) claimCodexChallenge(req team.Request, expected string) bool {
+	d.bindingMu.Lock()
+	defer d.bindingMu.Unlock()
+	if expected == "" || d.challengeFor("codex", req.Native, req.Secret) != expected {
+		return false
+	}
+	req.Op = "whoami"
+	identity, err := d.s.Do(req)
+	if err != nil || identity.Self.State != "PENDING" {
+		return false
+	}
+	return d.takeChallengeFor("codex", req.Native, req.Secret) == expected
 }
 
 func desktopCodex(ctx context.Context) (string, error) {

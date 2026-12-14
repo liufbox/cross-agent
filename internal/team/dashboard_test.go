@@ -58,7 +58,7 @@ func TestReadDashboardAggregatesWithoutPrivateFields(t *testing.T) {
 	if a.Sent != 5 || a.Consumed != 1 || a.Center != 2 || a.Native != 3 || a.Pending != 0 || a.LastActivity != now-10 {
 		t.Fatalf("unexpected sender member counters/activity: %+v", a)
 	}
-	if b.Sent != 2 || b.Consumed != 2 || b.Pending != 5 || b.Unknown != 1 || b.Queued != 1 || b.LastActivity != now-15 {
+	if b.Sent != 2 || b.Consumed != 2 || b.Pending != 5 || b.Unknown != 1 || b.Queued != 1 || b.Stalled != 1 || b.Unconfirmed != 1 || b.LastActivity != now-15 {
 		t.Fatalf("unexpected receiver member counters/activity: %+v", b)
 	}
 	if projects[1].Members == nil || len(projects[1].Members) != 1 || projects[1].Pending != 0 {
@@ -93,6 +93,51 @@ func TestReadDashboardReadOnlyAndCanceled(t *testing.T) {
 	}
 }
 
+func TestDashboardLifecycleProjectionAndOldDatabase(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "team.db")
+	s := healthTestStore(t, path)
+	defer s.Close()
+	healthAddProject(t, s, "alpha", "A", "lead")
+	healthAddProject(t, s, "beta", "B", "")
+	for _, alias := range []string{"lead", "handoff", "retired"} {
+		healthAddMember(t, s, alias, "alpha", "READY")
+	}
+	healthAddMember(t, s, "withdrawn", "alpha", "PENDING")
+	_, err := s.db.Exec(`
+INSERT INTO member_exits(member_id,project,state,started_at) VALUES
+ ('handoff','alpha','HANDOFF',1),('retired','alpha','LEFT',1),('withdrawn','alpha','WITHDRAWN',1);
+INSERT INTO member_events(project,member_id,kind,alias,at,version,confirmed_at) VALUES
+ ('alpha','lead','JOINED','lead',100,1,101),('alpha','handoff','HANDOFF','handoff',102,2,0),('alpha','retired','LEFT','retired',103,3,0);`)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for i := 0; i < 2; i++ {
+		p, err := ReadDashboard(context.Background(), path)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if len(p) != 2 || len(p[0].Members) != 2 || !p[0].Members[0].Handoff || p[0].Members[1].Handoff || p[0].PendingEvents != 2 || len(p[0].Events) != 3 || p[0].Events[0].Kind != "LEFT" || p[1].PendingEvents != 0 || len(p[1].Events) > 0 {
+			t.Fatalf("incorrect lifecycle view: %+v", p)
+		}
+	}
+	h, err := ReadHealth(context.Background(), path, time.Now())
+	if err != nil || h[0].Ready != 1 || h[0].Joining != 0 || h[0].Handoff != 1 {
+		t.Fatalf("incorrect health counts %v %v", h, err)
+	}
+	// Simulate the schema available before the first lifecycle-aware startup.
+	if _, err = s.db.Exec("DROP TABLE member_events; DROP TABLE member_exits"); err != nil {
+		t.Fatal(err)
+	}
+	p, err := ReadDashboard(context.Background(), path)
+	if err != nil || len(p[0].Members) != 4 || p[0].PendingEvents != 0 {
+		t.Fatalf("legacy snapshot: %v %v", p, err)
+	}
+	h, err = ReadHealth(context.Background(), path, time.Now())
+	if err != nil || h[0].Ready != 3 || h[0].Joining != 1 || h[0].Handoff != 0 {
+		t.Fatalf("legacy health: %v %v", h, err)
+	}
+}
+
 func TestDashboardAggregateQueryPlansUseMailIndexes(t *testing.T) {
 	s := healthTestStore(t, filepath.Join(t.TempDir(), "dashboard-plans.db"))
 	now := time.Now().Unix()
@@ -106,7 +151,7 @@ func TestDashboardAggregateQueryPlansUseMailIndexes(t *testing.T) {
 		index string
 	}{
 		{"project active aggregate", dashboardProjectActiveSQL, []any{now - 120, now, "p"}, "mail_status_active"},
-		{"member active aggregate", dashboardMemberActiveSQL, []any{"p"}, "mail_status_active"},
+		{"member active aggregate", dashboardMemberActiveSQL, []any{now - 120, now, "p"}, "mail_status_active"},
 		{"health active aggregate", healthActiveCountsSQL, []any{now - 120, now, "p"}, "mail_status_active"},
 		{"bounded activity aggregate", dashboardActivitySQL, []any{cutoff, now, receiptMin, receiptMax, cutoff, now, cutoff, now, receiptMin, receiptMax, cutoff, now}, "mail_status_active"},
 	}

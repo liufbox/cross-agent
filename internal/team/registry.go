@@ -9,13 +9,17 @@ import (
 	"fmt"
 	"regexp"
 	"strings"
+	"sync"
 	"time"
 	"unicode"
 
 	_ "modernc.org/sqlite"
 )
 
-type Store struct{ db *sql.DB }
+type Store struct {
+	db *sql.DB
+	mu sync.Mutex
+}
 
 func Open(path string) (*Store, error) {
 	db, err := sql.Open("sqlite", path)
@@ -69,6 +73,9 @@ func Open(path string) (*Store, error) {
 	`); err != nil {
 		return closeOnError(err)
 	}
+	if err = initMemberLifecycle(db); err != nil {
+		return closeOnError(err)
+	}
 	if err = initMail(db); err != nil {
 		return closeOnError(err)
 	}
@@ -81,7 +88,7 @@ func Open(path string) (*Store, error) {
 func (s *Store) Close() error { return s.db.Close() }
 
 func (s *Store) ReadyCodex() ([]string, error) {
-	rows, err := s.db.Query(`SELECT native FROM members WHERE platform='codex' AND state='READY' ORDER BY native`)
+	rows, err := s.db.Query(`SELECT native FROM members m WHERE platform='codex' AND state='READY' AND native NOT LIKE 'retired:%' AND NOT EXISTS (SELECT 1 FROM member_exits x WHERE x.member_id=m.id AND x.state IN ('HANDOFF','LEFT','WITHDRAWN')) ORDER BY native`)
 	if err != nil {
 		return nil, err
 	}
@@ -98,7 +105,7 @@ func (s *Store) ReadyCodex() ([]string, error) {
 }
 
 func (s *Store) QueuedCodex() ([]string, error) {
-	rows, err := s.db.Query(`SELECT m.native FROM members m WHERE m.platform='codex' AND m.state='READY' AND EXISTS (
+	rows, err := s.db.Query(`SELECT m.native FROM members m WHERE m.platform='codex' AND m.state='READY' AND m.native NOT LIKE 'retired:%' AND NOT EXISTS (SELECT 1 FROM member_exits x WHERE x.member_id=m.id AND x.state IN ('LEFT','WITHDRAWN')) AND EXISTS (
 		SELECT 1 FROM mail_messages q WHERE q.project=m.project AND q.target_id=m.id AND q.route='center' AND q.state='QUEUED'
 	) ORDER BY m.native`)
 	if err != nil {
@@ -117,6 +124,24 @@ func (s *Store) QueuedCodex() ([]string, error) {
 }
 
 func (s *Store) Do(r Request) (Response, error) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	out, err := s.do(r)
+	if err == nil && r.Op != "events" && r.Op != "leave" && r.Platform != "" && r.Native != "" {
+		switch r.Op {
+		case "whoami", "members", "find", "profile", "status", "inbox":
+			var pending int64
+			e := s.db.QueryRow(`SELECT COUNT(*) FROM member_events WHERE project=(SELECT project FROM members m JOIN projects p ON p.id=m.project WHERE m.platform=? AND ((m.native=?) OR (?=1 AND lower(m.native)=?)) AND p.main_id=m.id) AND confirmed_at=0`, r.Platform, r.Native, boolInt(uuidNative.MatchString(r.Native)), strings.ToLower(r.Native)).Scan(&pending)
+			if e != nil {
+				return Response{}, e
+			}
+			out.PendingEvents = pending
+		}
+	}
+	return out, err
+}
+
+func (s *Store) do(r Request) (Response, error) {
 	switch r.Op {
 	case "create":
 		return s.create(r)
@@ -128,6 +153,18 @@ func (s *Store) Do(r Request) (Response, error) {
 			return Response{}, err
 		}
 		return s.verify(r, me)
+	case "leave":
+		me, err := s.authenticate(r)
+		if err != nil {
+			return Response{}, err
+		}
+		return s.leave(r, me)
+	case "events":
+		me, err := s.authenticate(r)
+		if err != nil {
+			return Response{}, err
+		}
+		return s.events(r, me)
 	case "whoami", "members", "find", "profile":
 		me, err := s.authenticate(r)
 		if err != nil {
@@ -162,6 +199,16 @@ func (s *Store) create(r Request) (Response, error) {
 		if err := tx.QueryRow(`SELECT p.name,m.secret FROM projects p JOIN members m ON m.project=p.id WHERE m.id=?`, existing.ID).Scan(&name, &digest); err != nil {
 			return Response{}, err
 		}
+		if !secretMatches(digest, r.Secret) {
+			if err := retiredCredential(tx, r.Secret); err != nil {
+				return Response{}, err
+			}
+		}
+		if exitState, err := lifecycleStateTx(tx, existing.ID); err != nil {
+			return Response{}, err
+		} else if exitState == "HANDOFF" {
+			return Response{}, errors.New("member is in handoff")
+		}
 		if name != r.Project || !secretMatches(digest, r.Secret) {
 			return Response{}, errors.New("native identity is already registered")
 		}
@@ -176,6 +223,8 @@ func (s *Store) create(r Request) (Response, error) {
 		}
 		return s.pendingResponse(existing, name)
 	} else if !errors.Is(err, sql.ErrNoRows) {
+		return Response{}, err
+	} else if err := retiredCredential(tx, r.Secret); err != nil {
 		return Response{}, err
 	}
 	peer, err := peerFor(r)
@@ -223,6 +272,16 @@ func (s *Store) join(r Request) (Response, error) {
 		if err := tx.QueryRow(`SELECT secret FROM members WHERE id=?`, existing.ID).Scan(&digest); err != nil {
 			return Response{}, err
 		}
+		if !secretMatches(digest, r.Secret) {
+			if err := retiredCredential(tx, r.Secret); err != nil {
+				return Response{}, err
+			}
+		}
+		if exitState, err := lifecycleStateTx(tx, existing.ID); err != nil {
+			return Response{}, err
+		} else if exitState == "HANDOFF" {
+			return Response{}, errors.New("member is in handoff")
+		}
 		if existing.Project != projectID || !secretMatches(digest, r.Secret) {
 			return Response{}, errors.New("native identity is already registered")
 		}
@@ -237,6 +296,8 @@ func (s *Store) join(r Request) (Response, error) {
 		}
 		return s.pendingResponse(existing, projectName)
 	} else if !errors.Is(err, sql.ErrNoRows) {
+		return Response{}, err
+	} else if err := retiredCredential(tx, r.Secret); err != nil {
 		return Response{}, err
 	}
 	memberID := uid()
@@ -265,6 +326,8 @@ func (s *Store) join(r Request) (Response, error) {
 }
 
 func (s *Store) SetMain(project, target string, expected int64) (Response, error) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
 	project = strings.TrimSpace(project)
 	if project == "" {
 		return Response{}, errors.New("project not found")
@@ -293,7 +356,7 @@ func (s *Store) SetMain(project, target string, expected int64) (Response, error
 		return Response{}, errors.New("stale project version")
 	}
 	var member Member
-	err = tx.QueryRow(`SELECT id,project,platform,alias,role,peer,state FROM members WHERE project=? AND alias=? AND state='READY'`, project, alias).
+	err = tx.QueryRow(`SELECT id,project,platform,alias,role,peer,state FROM members WHERE project=? AND alias=? AND state='READY' AND native NOT LIKE 'retired:%' AND NOT EXISTS (SELECT 1 FROM member_exits x WHERE x.member_id=members.id AND x.state='HANDOFF')`, project, alias).
 		Scan(&member.ID, &member.Project, &member.Platform, &member.Alias, &member.Role, &member.Peer, &member.State)
 	if errors.Is(err, sql.ErrNoRows) {
 		return Response{}, errors.New("target not found or not READY")
@@ -301,7 +364,21 @@ func (s *Store) SetMain(project, target string, expected int64) (Response, error
 	if err != nil {
 		return Response{}, err
 	}
+	var currentMain string
+	if err := tx.QueryRow(`SELECT main_id FROM projects WHERE id=?`, project).Scan(&currentMain); err != nil {
+		return Response{}, err
+	}
+	if currentMain == member.ID {
+		if err := tx.Commit(); err != nil {
+			return Response{}, err
+		}
+		member.Main = true
+		return Response{Project: project, Name: name, ID: member.ID, State: "MAIN_SET", Version: version, Self: publicMember(member)}, nil
+	}
 	if _, err := tx.Exec(`UPDATE projects SET main_id=?,version=version+1 WHERE id=? AND version=?`, member.ID, project, expected); err != nil {
+		return Response{}, err
+	}
+	if _, err := tx.Exec(`INSERT INTO member_events(project,member_id,kind,alias,at,version) VALUES(?,?,'MAIN_CHANGED',?,unixepoch(),?)`, project, member.ID, member.Alias, version+1); err != nil {
 		return Response{}, err
 	}
 	if err := tx.Commit(); err != nil {
@@ -321,6 +398,7 @@ const (
 
 var safeClaudePeer = regexp.MustCompile(`^[A-Za-z0-9][A-Za-z0-9_-]{0,63}$`)
 var hexNative = regexp.MustCompile(`^[a-f0-9]+$`)
+var uuidNative = regexp.MustCompile(`(?i)^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$`)
 var safeAlias = regexp.MustCompile(`^[a-z0-9]+(?:-[a-z0-9]+)*$`)
 
 func normalizeRegistration(r Request, creating bool) (Request, error) {
@@ -331,6 +409,12 @@ func normalizeRegistration(r Request, creating bool) (Request, error) {
 	r.Native = strings.TrimSpace(r.Native)
 	if r.Native == "" || len(r.Native) > maxNativeBytes || strings.IndexFunc(r.Native, unicode.IsControl) >= 0 {
 		return Request{}, errors.New("invalid native identity")
+	}
+	if strings.HasPrefix(strings.ToLower(r.Native), "retired:") {
+		return Request{}, errors.New("invalid native identity")
+	}
+	if uuidNative.MatchString(r.Native) {
+		r.Native = strings.ToLower(r.Native)
 	}
 	if r.Secret == "" || len(r.Secret) > maxSecretBytes {
 		return Request{}, errors.New("invalid member secret")
@@ -423,6 +507,38 @@ func memberByNativeTx(tx *sql.Tx, platform, native string) (Member, error) {
 	var m Member
 	err := tx.QueryRow(`SELECT id,project,platform,alias,role,peer,state FROM members WHERE platform=? AND native=?`, platform, native).
 		Scan(&m.ID, &m.Project, &m.Platform, &m.Alias, &m.Role, &m.Peer, &m.State)
+	if err == nil && uuidNative.MatchString(native) {
+		var matches int
+		if countErr := tx.QueryRow(`SELECT COUNT(*) FROM members WHERE platform=? AND lower(native)=? AND native NOT LIKE 'retired:%'`, platform, strings.ToLower(native)).Scan(&matches); countErr != nil {
+			return Member{}, countErr
+		}
+		if matches > 1 {
+			return Member{}, errors.New("native UUID identity is ambiguous")
+		}
+	}
+	if errors.Is(err, sql.ErrNoRows) && uuidNative.MatchString(native) {
+		rows, queryErr := tx.Query(`SELECT id,project,platform,alias,role,peer,state FROM members WHERE platform=? AND lower(native)=? AND native NOT LIKE 'retired:%' ORDER BY id LIMIT 2`, platform, strings.ToLower(native))
+		if queryErr != nil {
+			return Member{}, queryErr
+		}
+		defer rows.Close()
+		if !rows.Next() {
+			if rows.Err() != nil {
+				return Member{}, rows.Err()
+			}
+			return Member{}, sql.ErrNoRows
+		}
+		if err := rows.Scan(&m.ID, &m.Project, &m.Platform, &m.Alias, &m.Role, &m.Peer, &m.State); err != nil {
+			return Member{}, err
+		}
+		if rows.Next() {
+			return Member{}, errors.New("native UUID identity is ambiguous")
+		}
+		if err := rows.Err(); err != nil {
+			return Member{}, err
+		}
+		err = nil
+	}
 	if err != nil {
 		return Member{}, err
 	}
@@ -439,7 +555,7 @@ func ensurePeerAvailable(tx *sql.Tx, platform, peer string) error {
 		return nil
 	}
 	var exists int
-	err := tx.QueryRow(`SELECT 1 FROM members WHERE platform=? AND peer=?`, platform, peer).Scan(&exists)
+	err := tx.QueryRow(`SELECT 1 FROM members WHERE platform=? AND peer=? AND native NOT LIKE 'retired:%'`, platform, peer).Scan(&exists)
 	if errors.Is(err, sql.ErrNoRows) {
 		return nil
 	}
@@ -539,6 +655,9 @@ func (s *Store) verify(r Request, me Member) (Response, error) {
 	if me.State == "READY" {
 		return Response{}, errors.New("member is already READY")
 	}
+	if me.State != "PENDING" {
+		return Response{}, errors.New("member is not PENDING")
+	}
 	tx, err := s.db.Begin()
 	if err != nil {
 		return Response{}, err
@@ -566,6 +685,13 @@ func (s *Store) verify(r Request, me Member) (Response, error) {
 		return Response{}, err
 	}
 	if _, err := tx.Exec(`UPDATE projects SET version=version+1 WHERE id=?`, me.Project); err != nil {
+		return Response{}, err
+	}
+	var joinedVersion int64
+	if err := tx.QueryRow(`SELECT version FROM projects WHERE id=?`, me.Project).Scan(&joinedVersion); err != nil {
+		return Response{}, err
+	}
+	if _, err := tx.Exec(`INSERT INTO member_events(project,member_id,kind,alias,at,version) VALUES(?,?,'JOINED',?,unixepoch(),?)`, me.Project, me.ID, me.Alias, joinedVersion); err != nil {
 		return Response{}, err
 	}
 	if _, err := tx.Exec(`DELETE FROM join_challenges WHERE member_id=?`, me.ID); err != nil {
@@ -628,7 +754,7 @@ func (s *Store) directory(r Request, me Member) (Response, error) {
 	if err != nil {
 		return Response{}, err
 	}
-	rows, err := s.db.Query(`SELECT id,project,platform,alias,role,peer,state FROM members WHERE project=? AND state='READY' ORDER BY alias`, me.Project)
+	rows, err := s.db.Query(`SELECT id,project,platform,alias,role,peer,state FROM members WHERE project=? AND state='READY' AND native NOT LIKE 'retired:%' AND NOT EXISTS (SELECT 1 FROM member_exits x WHERE x.member_id=members.id AND x.state='HANDOFF') ORDER BY alias`, me.Project)
 	if err != nil {
 		return Response{}, err
 	}
@@ -654,9 +780,42 @@ func (s *Store) authenticate(r Request) (Member, error) {
 	}
 	var m Member
 	var digest string
-	err := s.db.QueryRow(`SELECT id,project,platform,alias,role,peer,state,secret FROM members WHERE platform=? AND native=?`, r.Platform, r.Native).Scan(&m.ID, &m.Project, &m.Platform, &m.Alias, &m.Role, &m.Peer, &m.State, &digest)
+	rows, err := s.db.Query(`SELECT id,project,platform,alias,role,peer,state,secret FROM members WHERE platform=? AND ((native=?) OR (?=1 AND lower(native)=?)) AND native NOT LIKE 'retired:%' ORDER BY CASE WHEN native=? THEN 0 ELSE 1 END LIMIT 2`, r.Platform, r.Native, boolInt(uuidNative.MatchString(r.Native)), strings.ToLower(r.Native), r.Native)
+	if err != nil {
+		return Member{}, err
+	}
+	if !rows.Next() {
+		rows.Close()
+		return Member{}, errors.New("authentication failed")
+	}
+	err = rows.Scan(&m.ID, &m.Project, &m.Platform, &m.Alias, &m.Role, &m.Peer, &m.State, &digest)
+	if err != nil {
+		rows.Close()
+		return Member{}, err
+	}
+	if rows.Next() {
+		rows.Close()
+		return Member{}, errors.New("authentication failed")
+	}
+	if err := rows.Err(); err != nil {
+		rows.Close()
+		return Member{}, err
+	}
+	if err := rows.Close(); err != nil {
+		return Member{}, err
+	}
 	if err != nil || !secretMatches(digest, r.Secret) || (r.Project != "" && r.Project != m.Project) {
 		return Member{}, errors.New("authentication failed")
+	}
+	exitState, err := lifecycleState(s.db, m.ID)
+	if err != nil {
+		return Member{}, err
+	}
+	if exitState == "LEFT" || exitState == "WITHDRAWN" {
+		return Member{}, errors.New("authentication failed")
+	}
+	if exitState == "HANDOFF" {
+		m.State = "HANDOFF"
 	}
 	main, err := mainID(s.db, m.Project)
 	if err != nil {
@@ -698,11 +857,11 @@ func (s *Store) target(project, alias string) (Member, error) {
 	if strings.EqualFold(strings.TrimPrefix(alias, "@"), "master") {
 		var main string
 		if err = s.db.QueryRow(`SELECT main_id FROM projects WHERE id=?`, project).Scan(&main); err == nil {
-			err = s.db.QueryRow(`SELECT id,project,platform,alias,role,peer,state FROM members WHERE id=? AND project=? AND state='READY'`, main, project).Scan(&m.ID, &m.Project, &m.Platform, &m.Alias, &m.Role, &m.Peer, &m.State)
+			err = s.db.QueryRow(`SELECT id,project,platform,alias,role,peer,state FROM members WHERE id=? AND project=? AND state='READY' AND native NOT LIKE 'retired:%' AND NOT EXISTS (SELECT 1 FROM member_exits x WHERE x.member_id=members.id AND x.state='HANDOFF')`, main, project).Scan(&m.ID, &m.Project, &m.Platform, &m.Alias, &m.Role, &m.Peer, &m.State)
 		}
 	} else {
 		alias = strings.TrimPrefix(alias, "@")
-		err = s.db.QueryRow(`SELECT id,project,platform,alias,role,peer,state FROM members WHERE project=? AND alias=? AND state='READY'`, project, alias).Scan(&m.ID, &m.Project, &m.Platform, &m.Alias, &m.Role, &m.Peer, &m.State)
+		err = s.db.QueryRow(`SELECT id,project,platform,alias,role,peer,state FROM members WHERE project=? AND alias=? AND state='READY' AND native NOT LIKE 'retired:%' AND NOT EXISTS (SELECT 1 FROM member_exits x WHERE x.member_id=members.id AND x.state='HANDOFF')`, project, alias).Scan(&m.ID, &m.Project, &m.Platform, &m.Alias, &m.Role, &m.Peer, &m.State)
 	}
 	if err != nil {
 		return Member{}, fmt.Errorf("target not found or not READY: %w", err)

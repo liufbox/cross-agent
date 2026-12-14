@@ -16,6 +16,7 @@ import (
 	"os/exec"
 	"path/filepath"
 	"runtime"
+	"strings"
 	"sync/atomic"
 	"time"
 
@@ -26,13 +27,15 @@ import (
 var teamDashboardFS embed.FS
 
 const (
-	teamDashboardIdle         = 4 * time.Minute
-	teamDashboardCheckTimeout = 4 * time.Second
+	teamDashboardIdle            = 4 * time.Minute
+	teamDashboardCheckTimeout    = 4 * time.Second
+	teamDashboardPresenceTimeout = 700 * time.Millisecond
 )
 
 type teamDashboardSnapshot struct {
 	Now           int64                   `json:"now"`
 	ServiceOK     bool                    `json:"service_ok"`
+	PresenceOK    bool                    `json:"presence_ok"`
 	WatchOK       bool                    `json:"watch_ok"`
 	DiskFreeBytes int64                   `json:"disk_free_bytes"`
 	Issues        []string                `json:"issues"`
@@ -172,9 +175,12 @@ func readTeamDashboardSnapshot(ctx context.Context, home string, now time.Time) 
 		snapshot.Issues = append(snapshot.Issues, "STORAGE_CHECK_FAILED")
 	}
 	probeCtx, cancel := context.WithTimeout(ctx, teamMonitorProbeTimeout)
-	snapshot.ServiceOK = teamMonitorProbeService(probeCtx, home) == nil
+	serviceErr := teamMonitorProbeService(probeCtx, home)
+	snapshot.ServiceOK = serviceErr == nil
 	cancel()
-	if !snapshot.ServiceOK {
+	if errors.Is(serviceErr, errTeamIncompatible) {
+		snapshot.Issues = append(snapshot.Issues, "SERVICE_INCOMPATIBLE")
+	} else if !snapshot.ServiceOK {
 		snapshot.Issues = append(snapshot.Issues, "SERVICE_UNAVAILABLE")
 	}
 	watchdog := inspectTeamMonitorHeartbeat(home, now)
@@ -193,8 +199,92 @@ func readTeamDashboardSnapshot(ctx context.Context, home string, now time.Time) 
 		return teamDashboardSnapshot{}, err
 	}
 	snapshot.Projects = projects
+	var presence []team.Presence
+	if snapshot.ServiceOK {
+		presence, snapshot.PresenceOK = readTeamDashboardPresence(ctx, home)
+	}
+	snapshot.Now = teamDashboardNow().Unix()
+	applyTeamDashboardPresence(snapshot.Projects, presence, snapshot.Now)
+	if err := appendAGYPresence(home, snapshot.Projects, snapshot.Now); err != nil {
+		snapshot.Issues = append(snapshot.Issues, "AGY_PRESENCE_UNAVAILABLE")
+	}
 	snapshot.Issues = append(snapshot.Issues, teamMonitorChannelIssueCodes(home)...)
 	return snapshot, nil
+}
+
+func readTeamDashboardPresence(ctx context.Context, home string) ([]team.Presence, bool) {
+	ctx, cancel := context.WithTimeout(ctx, teamDashboardPresenceTimeout)
+	defer cancel()
+	discovery, err := readTeamDiscovery(filepath.Join(home, teamDiscoveryName))
+	if err != nil {
+		return nil, false
+	}
+	client := teamHTTPClient()
+	if err := verifyTeamService(ctx, client, discovery); err != nil {
+		return nil, false
+	}
+	var response team.Response
+	if err := teamHTTPCall(ctx, client, discovery, team.Request{Op: "dashboard-presence"}, &response); err != nil || response.State != "READY" {
+		return nil, false
+	}
+	return response.Presence, true
+}
+
+func applyTeamDashboardPresence(projects []team.DashboardProject, presence []team.Presence, now int64) {
+	byMember := make(map[dashboardPresenceKey]team.Presence, len(presence))
+	for _, signal := range presence {
+		byMember[dashboardPresenceKey{project: signal.Project, alias: signal.Alias}] = signal
+	}
+	for i := range projects {
+		for j := range projects[i].Members {
+			member := &projects[i].Members[j]
+			if member.State != "READY" {
+				if member.State == "PENDING" {
+					member.SessionStatus = "PENDING"
+				} else {
+					member.SessionStatus = "UNKNOWN"
+				}
+				continue
+			}
+			signal, ok := byMember[dashboardPresenceKey{project: projects[i].Project, alias: member.Alias}]
+			if ok {
+				member.LastContact = validDashboardEvidence(signal.LastContact, now)
+				if strings.EqualFold(member.Platform, "claude") {
+					member.LastChannel = validDashboardEvidence(signal.LastChannel, now)
+				}
+			}
+			if strings.EqualFold(member.Platform, "claude") && member.LastChannel > 0 {
+				age := now - member.LastChannel
+				if age <= 60 {
+					member.SessionStatus = "CHANNEL"
+					continue
+				}
+				member.SessionStatus = "STALE"
+				continue
+			}
+			activity := validDashboardEvidence(member.LastActivity, now)
+			if member.LastContact > activity {
+				activity = member.LastContact
+			}
+			if activity > 0 && now-activity <= 900 {
+				member.SessionStatus = "ACTIVE"
+			} else {
+				member.SessionStatus = "UNKNOWN"
+			}
+		}
+	}
+}
+
+type dashboardPresenceKey struct {
+	project string
+	alias   string
+}
+
+func validDashboardEvidence(at, now int64) int64 {
+	if at <= 0 || at > now || now-at > 7200 {
+		return 0
+	}
+	return at
 }
 
 func setTeamDashboardHeaders(w http.ResponseWriter) {

@@ -16,6 +16,7 @@ type HealthProject struct {
 	Name                string `json:"name"`
 	Ready               int64  `json:"ready"`
 	Joining             int64  `json:"joining"`
+	Handoff             int64  `json:"handoff"`
 	Queued              int64  `json:"queued"`
 	Stalled             int64  `json:"stalled"`
 	Unconfirmed         int64  `json:"unconfirmed"`
@@ -79,6 +80,10 @@ func ReadHealth(ctx context.Context, path string, now time.Time) ([]HealthProjec
 		return nil, err
 	}
 
+	exitSource, err := memberExitSource(ctx, db)
+	if err != nil {
+		return nil, err
+	}
 	nowUnix := now.Unix()
 	for i := range projects {
 		if err := ctx.Err(); err != nil {
@@ -87,9 +92,10 @@ func ReadHealth(ctx context.Context, path string, now time.Time) ([]HealthProjec
 		project := &projects[i]
 		if err := db.QueryRowContext(ctx, `
 SELECT
-	COALESCE(SUM(CASE WHEN state='READY' THEN 1 ELSE 0 END),0),
-	COALESCE(SUM(CASE WHEN state='PENDING' THEN 1 ELSE 0 END),0)
-FROM members WHERE project=?`, project.Project).Scan(&project.Ready, &project.Joining); err != nil {
+	COALESCE(SUM(CASE WHEN m.state='READY' AND x.state IS NULL THEN 1 ELSE 0 END),0),
+	COALESCE(SUM(CASE WHEN m.state='PENDING' AND x.state IS NULL THEN 1 ELSE 0 END),0),
+	COALESCE(SUM(CASE WHEN x.state='HANDOFF' THEN 1 ELSE 0 END),0)
+FROM members m LEFT JOIN `+exitSource+` x ON x.member_id=m.id WHERE m.project=?`, project.Project).Scan(&project.Ready, &project.Joining, &project.Handoff); err != nil {
 			return nil, err
 		}
 		var oldestCreated int64
@@ -108,6 +114,18 @@ FROM members WHERE project=?`, project.Project).Scan(&project.Ready, &project.Jo
 		}
 	}
 	return projects, nil
+}
+
+// The startup check runs before Open upgrades an existing database.
+func memberExitSource(ctx context.Context, db *sql.DB) (string, error) {
+	var found bool
+	if err := db.QueryRowContext(ctx, "SELECT EXISTS(SELECT 1 FROM sqlite_master WHERE type='table' AND name='member_exits')").Scan(&found); err != nil {
+		return "", err
+	}
+	if !found {
+		return "(SELECT NULL member_id,NULL state WHERE 0)", nil
+	}
+	return "member_exits", nil
 }
 
 func (s *Store) PingHealth(ctx context.Context) error {
