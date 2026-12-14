@@ -41,6 +41,7 @@ $exe
 ## 验证与边界
 
 - [Stockflow 示例项目](examples/stockflow/README.md)包含库存、订单预占、发货、幂等和并发恢复测试。
+- [DepotFlow 七会话示例](examples/depotflow/README.md)覆盖多仓调拨、在途库存、签收对账、接口变更及两套独立黑盒测试。
 - [协作验收记录](docs/team-report.md)区分真实客户端、Go 存储压力测试和模拟时间的容量试验。
 - [需求规格](docs/spec.md)与[技术方案](docs/design.md)列出正式版目标，交付边界以使用指南和实测记录为准。
 - [第一阶段操作手册](docs/probe.md)和[历史测试结果](docs/probe-report.md)适用于原有独立项目。Antigravity 的消息适配仍在探针阶段，Team 看板中的观察会话没有消息收发或主控权限。

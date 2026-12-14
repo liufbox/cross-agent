@@ -2,6 +2,18 @@
 
 这是一次本机多会话协作验收的独立 Go 示例，使用仓库现有的 SQLite 驱动和标准库。只监听回环地址，不存放用户数据。各文件使用 package main。所有写操作必须是一次原子事务，失败不记流水，崩溃重开不能丢掉先前提交的业务和请求去重记录。
 
+## 本地复验
+
+在仓库根目录用 PowerShell 执行。Go 负责构建服务和包内测试，两个外部客户端只依赖 Python 3 标准库。每个套件使用自己的临时数据库及回环随机端口。并发套件会终止自己启动的测试服务并重开同一个数据库。下面的命令可重复检查业务结果，不启动任何 AI 会话，也不会代替原生客户端协作验收。
+
+```powershell
+go test ./examples/depotflow -count=1 -v
+go build -o bin/depotflow.exe ./examples/depotflow
+$app = (Resolve-Path ./bin/depotflow.exe).Path
+python -X utf8 -B examples/depotflow/functional.py $app
+python -X utf8 -B examples/depotflow/race.py $app
+```
+
 ## 业务契约 v1
 
 程序启动参数为 --addr 127.0.0.1:0 --db <临时数据库路径>。标准输出首行写实际 http://127.0.0.1:端口。返回 JSON，成功 200。错误响应含非空字符串 error。非法参数或多余字段/多段正文 400，资源不存在 404，不支持的方法 405，库存不足、重复业务号、状态冲突、幂等冲突 409。所有标识（key、id、src、dst、sku）限 ASCII 字母数字、下划线、连字符，1 到 48 字符。qty 为 1..1000000 的整数。以下清单列出全部允许的 JSON 字段，均必填。路径不带 body 的 GET 无参数。
