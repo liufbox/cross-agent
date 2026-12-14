@@ -23,8 +23,14 @@ try {
     }
     $joinPrompt = Get-AgentLinkPrompt -Kind Join -Project '11111111-2222-4333-8444-555555555555'
     if ($joinPrompt -notlike '*11111111-2222-4333-8444-555555555555*' -or $joinPrompt -notlike '*待分配*' -or $joinPrompt -like '*<challenge>*') { throw 'Join prompt did not preserve the selected UUID/default responsibility/privacy flow.' }
+    foreach ($required in @('PENDING','立即结束当前轮','等待原生挑战','禁止忙等','先做长任务','挑战过期','核对本人身份','原项目 UUID','team join --project','不得重复创建项目','泄露挑战')) {
+        if ($joinPrompt -notlike "*$required*") { throw "Join prompt omitted pending/expiry recovery instruction: $required" }
+    }
     $createPrompt = Get-AgentLinkPrompt -Kind Create -Project ''
     if ($createPrompt -notlike '*当前会话即为主控*' -or $createPrompt -like '*<challenge>*') { throw 'Create prompt did not use the creating session as main or exposed challenge text.' }
+    foreach ($required in @('PENDING','立即结束当前轮','等待原生挑战','禁止忙等','先做长任务','挑战过期','核对本人身份','原项目 UUID','team join --project','不得重复创建项目','泄露挑战')) {
+        if ($createPrompt -notlike "*$required*") { throw "Create prompt omitted pending/expiry recovery instruction: $required" }
+    }
     Assert-AgentLinkCompatible ([pscustomobject]@{ service_compatible = $true })
     $blockedCompatibility = $false
     try { Assert-AgentLinkCompatible ([pscustomobject]@{ service_compatible = $false }) } catch { $blockedCompatibility = $true }
