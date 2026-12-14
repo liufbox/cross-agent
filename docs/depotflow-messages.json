@@ -1,0 +1,151 @@
+{
+  "project": "DepotFlow1412",
+  "time_zone": "UTC+08:00",
+  "source": "isolated Team DB + test client tool records, redacted",
+  "messages": [
+    {
+      "seq": 1,
+      "id_prefix": "0c574e0d",
+      "source": "codex/api",
+      "target": "codex/ledger",
+      "route": "native",
+      "accepted_at": "2026-12-14T08:50:29+08:00",
+      "consumed_at": "2026-12-14T08:51:17+08:00",
+      "elapsed_seconds": 48,
+      "receipt": "ACKED",
+      "remaining_body_chars": 0,
+      "tool_checks": [
+        "Codex send_message_to_thread completed"
+      ]
+    },
+    {
+      "seq": 2,
+      "id_prefix": "8e3ef041",
+      "source": "codex/ledger",
+      "target": "codex/api",
+      "route": "native",
+      "accepted_at": "2026-12-14T08:52:17+08:00",
+      "consumed_at": "2026-12-14T08:53:01+08:00",
+      "elapsed_seconds": 44,
+      "receipt": "ACKED",
+      "remaining_body_chars": 0,
+      "tool_checks": [
+        "Codex send_message_to_thread completed"
+      ]
+    },
+    {
+      "seq": 3,
+      "id_prefix": "00aafe14",
+      "source": "codex/api",
+      "target": "codex/report",
+      "route": "native",
+      "accepted_at": "2026-12-14T08:52:25+08:00",
+      "consumed_at": "2026-12-14T08:54:01+08:00",
+      "elapsed_seconds": 96,
+      "receipt": "ACKED",
+      "remaining_body_chars": 0,
+      "tool_checks": [
+        "Codex send_message_to_thread completed"
+      ]
+    },
+    {
+      "seq": 4,
+      "id_prefix": "0bc654de",
+      "source": "codex/domain",
+      "target": "claude/spec",
+      "route": "center",
+      "accepted_at": "2026-12-14T08:52:53+08:00",
+      "consumed_at": "2026-12-14T09:06:58+08:00",
+      "elapsed_seconds": 845,
+      "receipt": "ACKED",
+      "remaining_body_chars": 0,
+      "tool_checks": [
+        "spec: team inbox",
+        "spec: team ack",
+        "spec: team consume"
+      ]
+    },
+    {
+      "seq": 5,
+      "id_prefix": "c6e464f3",
+      "source": "claude/race",
+      "target": "claude/spec",
+      "route": "native",
+      "accepted_at": "2026-12-14T09:02:42+08:00",
+      "consumed_at": "2026-12-14T09:07:11+08:00",
+      "elapsed_seconds": 269,
+      "receipt": "ACKED",
+      "remaining_body_chars": 0,
+      "tool_checks": [
+        "Claude ListAgents",
+        "Claude SendMessage matched target + message ID",
+        "race: team send",
+        "race: team result",
+        "spec: team ack",
+        "spec: team consume"
+      ]
+    },
+    {
+      "seq": 6,
+      "id_prefix": "7c3fb5a7",
+      "source": "codex/ledger",
+      "target": "claude/race",
+      "route": "center",
+      "accepted_at": "2026-12-14T09:04:31+08:00",
+      "consumed_at": "2026-12-14T09:08:45+08:00",
+      "elapsed_seconds": 254,
+      "receipt": "ACKED",
+      "remaining_body_chars": 0,
+      "tool_checks": [
+        "race: team inbox",
+        "race: team ack",
+        "race: team consume"
+      ]
+    },
+    {
+      "seq": 7,
+      "id_prefix": "bac86fba",
+      "source": "claude/race",
+      "target": "codex/ledger",
+      "route": "center",
+      "accepted_at": "2026-12-14T09:08:20+08:00",
+      "consumed_at": "2026-12-14T09:10:18+08:00",
+      "elapsed_seconds": 118,
+      "receipt": "ACKED",
+      "remaining_body_chars": 0,
+      "tool_checks": [
+        "race: team send"
+      ]
+    },
+    {
+      "seq": 8,
+      "id_prefix": "b292505b",
+      "source": "codex/api",
+      "target": "codex/report",
+      "route": "native",
+      "accepted_at": "2026-12-14T09:17:11+08:00",
+      "consumed_at": "2026-12-14T09:19:26+08:00",
+      "elapsed_seconds": 135,
+      "receipt": "ACKED",
+      "remaining_body_chars": 0,
+      "tool_checks": [
+        "Codex send_message_to_thread completed"
+      ]
+    },
+    {
+      "seq": 9,
+      "id_prefix": "d7c34d1f",
+      "source": "codex/report",
+      "target": "codex/ledger",
+      "route": "native",
+      "accepted_at": "2026-12-14T09:18:54+08:00",
+      "consumed_at": "2026-12-14T09:20:22+08:00",
+      "elapsed_seconds": 88,
+      "receipt": "ACKED",
+      "remaining_body_chars": 0,
+      "tool_checks": [
+        "Codex send_message_to_thread completed"
+      ]
+    }
+  ]
+}

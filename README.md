@@ -10,6 +10,12 @@ AgentLink Team 让同一台 Windows 电脑上的多个 Codex 桌面线程和 Cla
 
 同平台的中心记录只含地址、消息标识、哈希和状态。原生发送异常时不把正文改投中心。接收方 `consume` 后中心清除正文，保留短期回执。原生客户端自行管理其聊天历史。
 
+## 使用手册与验收
+
+先看[完整使用手册](使用手册.html)。可在本机直接双击打开或从菜单 17 进入。覆盖安装、多个原生会话加入、分工与变更通知、验收收尾、恢复、监控和升级。使用方式发生变化时，手册随代码和发布包同步更新。
+
+[七会话联合验收](docs/depotflow-report.md)和[Claude Code 原生终端实测](docs/claude-code-acceptance.md)区分四种实际收发方向。下一阶段的结构化职责协作及验收条件见[职责专项验收](docs/role-acceptance.md)。
+
 ## 查看项目和故障
 
 **Windows x64 试用**　将便携 ZIP 完整解压到固定目录，双击 [Start-AgentLink.cmd](Start-AgentLink.cmd)。选 1 把创建提示粘贴给主控，选 2 按项目编号生成其他成员共用的加入提示，选 9 看项目。客户端仍由本人登录和授权。操作详见[会话指南](docs/team.md)，实测范围见[单机专项验收](docs/session-acceptance.md)。

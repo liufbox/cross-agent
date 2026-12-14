@@ -10,7 +10,7 @@ function Get-AgentLinkPrompt([string]$Kind, [string]$Project) {
     switch ($Kind) {
         'Create' { return "请按以下本机发布文件操作：AgentLink 可执行文件：$exe；操作指南：$guide。先执行该文件的 team health，只读核对 service_compatible。若显式为 false，停止并提示使用原安装；干净新安装且无服务时允许继续创建。只询问项目名称，执行 team create --project <名称>；创建此项目的当前会话即为主控。按指南完成原生身份核验，逐项说明需要我的平台许可；不得显示一次性挑战值。若 CLI 返回 PENDING，立即结束当前轮并等待原生挑战；禁止忙等或先做长任务。若挑战过期，先核对本人身份和原项目 UUID，再用 team join --project <原项目 UUID> 恢复；不得重复创建项目或泄露挑战。" }
         'Join' { return "请使用本机 AgentLink：$exe；操作指南：$guide。所选项目完整 UUID：$Project。先执行 team health，只读核对 service_compatible；显式不兼容时停止。执行 team join --project $Project。地址别名和职责使用 CLI 自动建议；无可靠职责证据时标记为待分配，不要追问我补写。按指南完成原生身份核验，说明需要我的平台许可；不得显示一次性挑战值，也不得在核验完成前报告就绪。若 CLI 返回 PENDING，立即结束当前轮并等待原生挑战；禁止忙等或先做长任务。若挑战过期，先核对本人身份及原项目 UUID $Project，再执行 team join --project $Project 恢复；不得重复创建项目或泄露挑战。" }
-        'Events' { return "请使用本机 AgentLink：$exe；操作指南：$guide。只读执行 team events，列出未确认事件及项目、事件 ID、类型、成员地址和时间。不要自动确认；如我明确指定某事件确认，再核实当前会话为该项目现任主控后执行 team events --id <数字事件 ID>，否则保持未确认。" }
+        'Events' { return "请使用本机 AgentLink：$exe；操作指南：$guide。只读执行 team events，列出未确认事件及项目、事件 ID、类型、成员地址和时间。查指定编号只从列表中筛选，严禁把 --id 当成只读查询。不要自动确认。如我明确指定某事件确认，再核实当前会话为该项目现任主控后执行 team events --confirm --id <数字事件 ID>，只确认我指定的编号。" }
         'Leave' { return "请使用本机 AgentLink：$exe；操作指南：$guide。先执行 team health，只读核对 service_compatible；显式不兼容时停止。先执行无参数的 team leave 预览本人当前项目、绑定、角色和未结收发；如有多个项目，按项目名称和短 ID 编号让我选择，不要让我抄写 UUID。使用预览返回的完整项目 UUID、成员 UUID 和版本执行 team leave --state begin --project <项目 UUID> --id <member UUID> --version N。展示清单，只有我确认处理完毕后再执行 team leave --state finish --project <项目 UUID> --id <member UUID> --version N。若我取消，执行 team leave --state cancel --project <项目 UUID> --id <member UUID> --version N；若加错项目且尚未验证且 CLI 明确允许撤销，执行 team leave --state withdraw --project <项目 UUID> --id <member UUID> --version N。不得自行决定继任者或代替我批准。" }
         default { throw 'Unknown prompt kind.' }
     }
@@ -216,7 +216,12 @@ function Start-AgentLinkMenu {
             try { & (Join-Path $PSScriptRoot 'scripts\Install-TeamMonitor.ps1') @installArgs } catch { Write-Host $_.Exception.Message -ForegroundColor Red }
             [void](Read-Host '回车返回'); continue
         }
-        if ($choice -eq '17') { Start-Process -FilePath 'notepad.exe' -ArgumentList ('"' + (Join-Path $PSScriptRoot 'docs\team.md') + '"'); continue }
+        if ($choice -eq '17') {
+            $manual = Join-Path $PSScriptRoot '使用手册.html'
+            if (Test-Path -LiteralPath $manual -PathType Leaf) { Start-Process -FilePath $manual }
+            else { Write-Host "缺少使用手册：$manual。请重新解压完整 ZIP。" -ForegroundColor Red; [void](Read-Host '回车返回') }
+            continue
+        }
         if ($choice -notin @('1','2','3','4')) { continue }
         $project = ''
         if ($choice -eq '1' -and -not (Get-AgentLinkDataState -CheckCreate)) { Write-Host (Get-AgentLinkDataState) -ForegroundColor Red; [void](Read-Host '回车返回'); continue }

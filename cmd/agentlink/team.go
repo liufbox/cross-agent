@@ -35,7 +35,8 @@ const teamHelpExamples = `Examples:
     The native_tool request is output by default. Call it exactly once, then report with team result. UNKNOWN means do not retry.
   agentlink team leave
   agentlink team leave --state begin|cancel|finish|withdraw --project <UUID> --id <memberUUID> --version N
-  agentlink team events [--id <event-number>]`
+  agentlink team events [--project <UUID>] [--cursor <event-number>] [--limit N]
+  agentlink team events --confirm --id <event-number>`
 
 var teamCallCLI = teamCall
 var teamHomeCLI = teamHome
@@ -131,6 +132,7 @@ func (c *command) teamOperation(ctx context.Context, op string, args []string) e
 	limit := fs.Int("limit", 0, "page size")
 	nativeTool := fs.Bool("native-tool", true, "request native tool delivery; use --native-tool=false to use Codex queue")
 	version := fs.Int("version", 0, "expected main role version")
+	confirm := fs.Bool("confirm", false, "explicitly acknowledge one team event (events only)")
 	if err := fs.Parse(args); err != nil {
 		return err
 	}
@@ -158,17 +160,42 @@ func (c *command) teamOperation(ctx context.Context, op string, args []string) e
 		return c.teamLeave(ctx, *state, *project, *id, *version)
 	}
 	if op == "events" {
-		allowed := map[string]bool{"project": true, "cursor": true, "limit": true, "id": true}
+		allowed := map[string]bool{"project": true, "cursor": true, "limit": true, "id": true, "confirm": true}
 		var unrelated string
+		var cursorUsed, limitUsed bool
 		fs.Visit(func(f *flag.Flag) {
 			if !allowed[f.Name] && unrelated == "" {
 				unrelated = f.Name
+			}
+			if f.Name == "cursor" {
+				cursorUsed = true
+			}
+			if f.Name == "limit" {
+				limitUsed = true
 			}
 		})
 		if unrelated != "" {
 			return fmt.Errorf("team events does not accept --%s", unrelated)
 		}
+		if *confirm && *id == "" {
+			return errors.New("team events --confirm requires --id and cannot be combined with paging options")
+		}
+		if !*confirm && *id != "" {
+			return errors.New("team events --id is a write; use team events for the read-only list, or team events --confirm --id N to acknowledge explicitly")
+		}
+		if *confirm && (cursorUsed || limitUsed) {
+			return errors.New("team events --confirm --id cannot be combined with --cursor or --limit")
+		}
 		return c.teamEvents(ctx, *project, *cursor, *limit, *id)
+	}
+	confirmUsed := false
+	fs.Visit(func(f *flag.Flag) {
+		if f.Name == "confirm" {
+			confirmUsed = true
+		}
+	})
+	if confirmUsed {
+		return fmt.Errorf("team %s does not accept --confirm", op)
 	}
 
 	req, err := c.teamCurrentIdentity()

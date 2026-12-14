@@ -1,0 +1,170 @@
+<!doctype html>
+<html lang="zh-CN"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">
+<title>AgentLink Team · 使用手册</title>
+<style>
+*{box-sizing:border-box}html{scroll-behavior:smooth;scroll-padding-top:20px}
+body{margin:0;background:#f2f5f4;color:#172f37;font:16px/1.75 "Microsoft YaHei UI","PingFang SC",sans-serif}
+a{color:#006957;text-decoration-thickness:1px;text-underline-offset:3px}
+main{width:min(100% - 32px,1100px);margin:32px auto;display:grid;grid-template-columns:206px minmax(0,1fr);gap:26px}
+aside{position:sticky;top:28px;align-self:start;padding:10px 4px}aside strong{font-size:19px;letter-spacing:.02em}nav{margin-top:18px}nav a{display:block;text-decoration:none;padding:8px 0;color:#36505a}nav a:hover{color:#006957;text-decoration:underline}
+section{background:white;padding:34px 42px;margin-bottom:24px;box-shadow:0 1px 5px #1232;border-radius:10px;overflow-wrap:anywhere}
+header{color:#006957;display:flex;gap:12px;justify-content:space-between;align-items:center;border-bottom:2px solid #006957;margin-bottom:18px;padding-bottom:9px;font-weight:600;font-size:14px}
+h1,h2,h3{line-height:1.35;color:#102f36}h1{font-size:32px}h2{font-size:26px;margin:10px 0 15px}h3{font-size:18px;margin:20px 0 6px}p{margin:7px 0 12px}
+ul,ol{padding-left:1.45em;margin:5px 0 12px}li{margin:5px 0}li::marker{font-weight:700;color:#007360}
+table{width:100%;border-collapse:collapse;margin:12px 0 16px;font-size:15px;line-height:1.6}th,td{text-align:left;vertical-align:top;border-bottom:1px solid #dbe4e4;padding:8px}thead{background:#edf4f3}tbody th{color:#006957;min-width:5.3em}
+code,kbd{font-family:Consolas,"Microsoft YaHei",monospace;font-size:.94em;overflow-wrap:anywhere}code{color:#155869}kbd{color:#fff;background:#006957;padding:2px 6px;border-radius:4px;white-space:nowrap}
+blockquote,.note{margin:12px 0;padding:13px 17px;background:#eaf5f2;border-left:3px solid #007463;border-radius:2px}.note{background:#fff4df;border-color:#c38025;color:#624110}small{color:#516972}button{background:#fff;color:#006957;padding:6px 12px;border:1px solid #8eaca6;border-radius:6px;cursor:pointer;margin:6px 0}button:hover{background:#eaf5f2}.prompt button{display:block}.prompt span{display:block}.index tbody th{min-width:0}.index td:nth-child(2){width:43%}
+@media(max-width:800px){main{display:block;width:calc(100% - 18px);margin:10px auto}aside{position:static;padding:10px}nav{display:grid;grid-template-columns:1fr 1fr;margin-top:6px;font-size:14px}section{padding:20px 16px}h1{font-size:26px}h2{font-size:23px}table{font-size:14px}th,td{padding:6px 4px}tbody th{min-width:4.4em}}
+@page{size:A4;margin:14mm 15mm}
+@media print{html{scroll-behavior:auto}body{background:white;font-size:10.8pt;line-height:1.62;print-color-adjust:exact;-webkit-print-color-adjust:exact}aside,button,.prompt button{display:none}main{display:block;width:100%;margin:0}section{padding:0;box-shadow:none;border-radius:0;margin:0;break-before:page}section:first-child{break-before:auto}header{font-size:10pt}h1{font-size:23pt}h2{font-size:19pt}h3{font-size:13pt;margin-top:13px}p{margin:5px 0 8px}li{margin:3px 0}th,td{padding:6px}table{font-size:10.2pt;line-height:1.45}tr,blockquote,.note{break-inside:avoid}blockquote,.note{padding:9px 12px}a{color:inherit;text-decoration:none}.index{font-size:10pt}}
+</style></head><body><main>
+<aside><strong>AgentLink Team</strong><br><small>Windows x64 · 单机版<br>2026-12-14 · R3</small>
+<nav aria-label="章节"><a href="#start">01　安装与准备</a><a href="#join">02　建项与多会话加入</a><a href="#roles">03　分工与联系同事</a><a href="#change">04　派工与规格变更</a><a href="#finish">05　交付验收与收尾</a><a href="#recover">06　换人及恢复</a><a href="#status">07　看板与排障</a><a href="#menu">08　菜单速查与维护</a></nav>
+<button type="button" onclick="window.print()">打印或另存 PDF</button></aside>
+<article>
+<section id="start"><header><span>AgentLink Team　/　使用手册</span><span>01　准备</span></header>
+<h1>让多个原生会话一起做项目</h1>
+<p>适用 Windows x64 单机版 R3，2026-12-14。一个人使用同一 Windows 账户，在多个 Codex 桌面线程和 Claude Code 终端中分工。你决定谁参与、目标是什么、什么结果可以接受。会话负责查名册、发送消息和执行任务。</p>
+<blockquote><b>第一次使用只记三个数字</b><br><kbd>1</kbd> 给主控建项目　 <kbd>2</kbd> 给其他会话生成加入提示　 <kbd>9</kbd> 打开看板核对</blockquote>
+<h3>准备原生客户端</h3>
+<table><thead><tr><th>客户端</th><th>你要准备什么</th><th>本版可做什么</th></tr></thead><tbody>
+<tr><th>Codex 桌面版</th><td>登录并打开目标工作区。为不同职责各开一个线程。</td><td>建项、加入、主控、收发和交付。沿用原生模型。</td></tr>
+<tr><th>Claude Code</th><td>安装并登录交互式命令行版本。先确认在项目目录可用。每个会话一个独立终端。</td><td>同上。收件需要加载本机 Channel 并按提示授权。</td></tr>
+<tr><th>Antigravity</th><td>使用支持 Hook 的原生桌面客户端，按第 2 页选择工作区。</td><td>仅登记和查看状态。不能收发 Team 任务、验收或担任主控。真实客户端触发尚待验证。</td></tr>
+</tbody></table>
+<h3>新机器安装</h3>
+<ol><li>取得可信的 <code>AgentLink-Team-windows-x64-…-r3.zip</code>。在资源管理器选择“全部解压”，放到当前用户可长期使用的固定目录。不要从压缩包内直接启动或只复制 exe。</li>
+<li>双击解压目录中的 <code>Start-AgentLink.cmd</code>。看到中文菜单后输入编号并按回车。选 <kbd>17</kbd> 可随时打开本手册。客户端协作无需安装 Go、Python 或单独的数据库。</li>
+<li>选 <kbd>5</kbd> 检查数据位置。首次使用未发现团队数据属于正常情况。已有数据时再选 <kbd>6</kbd>，若显示版本不兼容、凭据缺失或数据库不完整，先按第 7、8 页处理。</li>
+<li>进入第 2 页创建项目。创建完成后可按需选 <kbd>13</kbd> 设置服务登录自启。监控是独立选项，默认流程不要求开启。原生客户端仍由你打开和登录。</li></ol>
+<div class="note">一台电脑只用一份安装目录和一份数据目录，可以建立多个项目。不同成员可使用不同工作目录，但路径、代码分支和文件写入范围要先约定。跨物理机协作尚未开放。</div>
+</section>
+<section id="join"><header><span>AgentLink Team　/　上手</span><span>02　建项与加入</span></header>
+<h2>第一次组队，先选一个主控</h2>
+<p>例如用两个 Codex 线程、两个 Claude Code 终端开发“仓库调拨”。项目名用于识别，完整项目编号 UUID 用于区分重名项目。创建者成为首任主控，已验证的成员以后可以接任。</p>
+<h3>第一步　建项一次</h3>
+<ol><li>选好主控会话。若选 Claude Code，先按下文用 <kbd>7</kbd> 打开它。</li>
+<li>菜单选 <kbd>1</kbd>，把提示粘贴到该会话，补一句“项目名为仓库调拨，你负责总控和接口协调”。允许它执行本机程序。首次创建会启动共享服务。剪贴板不可用时复制菜单显示的文字。</li>
+<li>会话会收到仅发给本人的一次性验证挑战，验证成功后应报告项目名、项目编号、地址和 <code>READY</code>。不要复制挑战给其他会话。若仍为 <code>PENDING</code>，先结束当前轮等原生挑战，暂不派工。</li></ol>
+<h3>第二步　其他每个会话各加入一次</h3>
+<ol><li>菜单选 <kbd>2</kbd>，按项目编号选择。重名时核对短 ID。把生成的同一份提示分别粘贴到其余三个目标会话，可各补一句职责。已在工作的旧线程同样适用。</li>
+<li>同一平台允许多个会话。每个原生会话同时只绑定一个项目。若同一人另做一个项目，可新建其他会话。不可用其他成员的身份、密钥或验证消息代办。</li>
+<li>选 <kbd>9</kbd>，确认项目下有四个不同地址、一个主控标识，四人均已验证。再让两位成员互发一条带编号的测试通知，检查对方答复。登记成功不保证模型当前有额度或能立即收件。</li></ol>
+<h3>Claude Code 的新旧会话</h3>
+<p>菜单选 <kbd>7</kbd>，输入实际工作目录。新会话在 UUID 一栏留空回车。旧会话先保存工作、记下原生会话 UUID 并正常退出，再输入原目录和原 UUID。不同终端分别启动，不要同时恢复同一 UUID。按原生提示确认可信工作区和本地开发 Channel。命令行被占用时再开一个菜单窗口。原终端没有 Channel 时可先加入，再按它给出的恢复指引操作。</p>
+<h3>Antigravity 只观察</h3>
+<p>菜单选 <kbd>8</kbd>，选工作区和项目，按提示启用。让客户端加载 Hook 后，在目标会话单独发送 <code>AgentLink 看板登记 接口评审</code>。标签可改。移除前先在原会话单独发送 <code>AgentLink 看板移除</code>，再用同一菜单输入 <code>R</code> 撤销配置。配置冲突时保持原文件。</p>
+</section>
+<section id="roles"><header><span>AgentLink Team　/　日常协作</span><span>03　职责</span></header>
+<h2>让会话知道该找谁</h2>
+<p>把职责和任务号放在名片里。职责明确时在加入提示后附一句即可。没有上下文的会话可先以“待分配”加入，再由主控安排分工。下表是示例，实际地址以看板和名册为准。</p>
+<table><thead><tr><th>地址</th><th>客户端</th><th>职责示例</th></tr></thead><tbody>
+<tr><th>@plan</th><td>Codex</td><td>主控，同时负责规格确认，库存接口，任务 DF-02</td></tr>
+<tr><th>@report</th><td>Codex</td><td>任务开发，流水筛选，DF-02</td></tr>
+<tr><th>@check</th><td>Claude Code</td><td>交付接收和验收，库存查询，DF-02</td></tr>
+<tr><th>@race</th><td>Claude Code</td><td>并发与恢复验收，调拨状态机，DF-05</td></tr>
+</tbody></table>
+<h3>把下面这段交给主控</h3>
+<blockquote class="prompt"><span>请查看本项目全部成员、平台、职责和接收状态。按已有分工协调每个成员更新本人的职责名片，写清“职责 | 负责模块 | 任务号”。列出每项任务的规格确认人、开发人、交付接收人、验收人及依赖；同名或缺失时请告诉我。将确认后的分工记入项目任务清单。各成员可直接联系，不用你转发。</span></blockquote>
+<h3>成员实际怎样找人</h3>
+<p>会话用 <code>team members</code> 查看项目名册，用 <code>team profile --role</code> 更新自己的职责，用 <code>team find --query DF-02</code> 找候选人。程序允许按别名、职责文字和平台做子串搜索。核对完整任务号、范围和状态，DF-02 不等于 DF-020。名册有变动时重新查询。</p>
+<p>若同一角色多人，按负责范围选择。多人共同受影响时分别通知；需要唯一决定人却查到多个候选时，请主控协调。本人名片不自动赋予验收、审批或发布权限。主控看名册的主控标识，不能仅看职责里是否有“主控”二字。</p>
+<div class="note"><b>本版边界</b>　当前由会话理解任务清单和分工文字，程序校验地址与通道。自动维护任务依赖、计算全部影响范围、一次批量通知和审批状态流转已写入规格，尚未在本版提供。请保留项目自己的任务清单和决定记录。</div>
+</section>
+<section id="change"><header><span>AgentLink Team　/　日常协作</span><span>04　派工与变更</span></header>
+<h2>人下达目标，会话直接协作</h2>
+<h3>派工时发送给主控</h3>
+<blockquote class="prompt"><span>任务 DF-02，依据项目规格第 3 节版本 V2，为流水列表增加按 SKU 筛选。保持旧接口不变，先筛选再取最近 100 条，结果按原序号递增。请确认开发、规格和验收分工，按文件范围分配任务，要求提交代码位置、测试命令和结果。不要自动合入或发布。遇到超出范围的决定先问我。</span></blockquote>
+<h3>遇到问题或规格变化</h3>
+<ol><li>开发会话查任务清单和名册，直接询问该任务的规格确认人，带上任务号、条款版本、复现条件和需要决定的选项。未得到明确答复前保留阻塞记录。</li>
+<li>规格会话核对官方项目文档、接口和依赖，列出受影响任务及依据，重新查名册。给相关开发、交付和验收成员逐人发送变更，合并同一人的重复项。无责任人时记录缺口，请主控处理。</li>
+<li>各成员分别答复“已采纳”“无影响及理由”或“受阻”。主控汇总遗漏项，必要时再请人决定。仅收到消息不能视为同意规格。</li></ol>
+<blockquote class="prompt"><span>变更 DF-02-R2。请按当前规格核对依赖，向所有相关开发和验收会话说明先筛选 SKU、再按全局流水序号取最近 100 条。请列出任务号、收件地址、通知结果和未答复者。不要通知无关任务，不要把两个不同项目的同名成员混用。</span></blockquote>
+<h3>是否需要人判断通道？</h3>
+<table><thead><tr><th>双方</th><th>程序和发件会话的动作</th></tr></thead><tbody>
+<tr><th>Codex 内部</th><td>程序返回原生投递信息，发件会话调用桌面线程工具一次并登记结果。</td></tr>
+<tr><th>Claude 内部</th><td>发件会话核对唯一原生目标，通过 SendMessage 传递原信封一次并登记结果。</td></tr>
+<tr><th>两个平台之间</th><td>中心持久排队，向收件端发送通知，收件会话查原消息并确认。普通成员可直发，主控无需中转。</td></tr>
+</tbody></table>
+<p>统一由会话使用 <code>team send</code>。返回 <code>native_tool</code> 时仍需原生调用。返回 <code>QUEUED</code> 时不要另发一份。原生工具不通时不得私自切换通道。</p>
+</section>
+<section id="finish"><header><span>AgentLink Team　/　交付</span><span>05　验收与收尾</span></header>
+<h2>怎样判断一项工作真正完成</h2>
+<table><thead><tr><th>阶段</th><th>由谁做</th><th>人需要核对什么</th></tr></thead><tbody>
+<tr><th>提交结果</th><td>执行会话先保存工作，按授权提交代码，带任务号、规格版本、文件或提交、测试命令、结果和已知风险交付。</td><td>成果可定位，验证条件明确，未验证项没有被省略。</td></tr>
+<tr><th>登记接收</th><td>交付接收人核对材料完整性，标明批次，交给指定验收人。</td><td>收到成果和验收通过是两个决定。</td></tr>
+<tr><th>独立验收</th><td>验收会话按标准复测，给出通过、退回或待补充及依据。退回时向执行者提供失败步骤和期望。</td><td>核对任务号、版本、批次和证据。要求独立验收时开发者不得自验。</td></tr>
+<tr><th>补交与结案</th><td>修复后提交新批次，关联原问题。主控将最终结论、残余风险和需要人的决定写回项目记录。</td><td>旧版结果不能覆盖新提交。合入、发布或对外发送仍按原授权处理。</td></tr>
+</tbody></table>
+<h3>让主控做一次收尾检查</h3>
+<blockquote class="prompt"><span>请按任务清单逐项核对交付位置、当前规格版本、验收人、复验结论和遗留问题。请各成员核查自己的收件箱和未结发件，把未处理、结果未知、待答复、已退回的项目单独列出。不要代替别人确认消息。请给我已验收清单、未结事项、负责人、下一步，以及哪些决定仍需要我批准。</span></blockquote>
+<h3>完成以后，人只需做选择</h3>
+<ul><li><b>明天继续</b>　保存代码、任务清单与恢复说明，正常关闭窗口。不要正式退组。</li>
+<li><b>成员不再参与</b>　先交接工作，再按第 6 页正式退出。若只完成了一项任务，可保留成员身份并更新职责。</li>
+<li><b>项目阶段结束</b>　核对所有验收结果及待办，保存归档位置和必要证据，关闭原生会话。没有继任者的最后一位主控可以暂时关闭。当前没有一键归档或删除项目的菜单，不要手删数据库。</li></ul>
+<div class="note"><code>ACKED</code> 表示实际收件。<code>consume</code> 表示已处理或已可靠保存，中心会清除对应正文。二者都不能代替业务验收。代码和验收证据应存入项目权威位置。</div>
+</section>
+<section id="recover"><header><span>AgentLink Team　/　成员管理</span><span>06　换人及恢复</span></header>
+<h2>临时关闭、转交、正式退出</h2>
+<h3>临时关闭或机器重启</h3>
+<ol><li>先保存手头工作和未完成任务。临时关闭无需退组。启用服务自启后，Windows 登录时会尝试恢复已有数据；没有自启时可用 <kbd>6</kbd> 检查，已有完整数据且服务未运行时选 <kbd>10</kbd>。</li>
+<li>重新打开原 Codex 线程，或用 <kbd>7</kbd> 从原工作区和原 UUID 恢复 Claude。原生登录、模型额度、Channel 与工具权限仍由各平台决定。新开窗口不会自动继承另一会话的身份。</li>
+<li>让每个恢复的会话检查自己的项目、地址和收件箱，再看 <kbd>9</kbd> 中的状态。积压时按原消息编号处理。只有身份缺失或确需新成员时才重新加入，不要另建同名项目。</li></ol>
+<blockquote class="prompt"><span>请在原项目先执行 team whoami、team members、team inbox 和 team status，核对身份、当前分工、未读消息与未结发件。只处理实际收到的原消息，恢复工作前先读项目里的最新规格和任务清单。身份或项目不符时停止并报告。</span></blockquote>
+<h3>更换主控</h3>
+<p>让当前会话核对名册、项目 UUID、继任者地址及最新版本。告诉它“将这个项目的主控移交给已验证的 @ledger，请先核实项目和目标，再发起本机授权”。会话执行 <code>team main --project 项目UUID --target '@ledger' --version 当前版本</code>。本人在 Windows 弹窗核对项目、目标和版本后点“是”。不匹配则取消。版本已变化时重新查询，不能沿用旧确认。</p>
+<p>让新旧主控分别检查身份和看板的主控标识。移交不会自动转移原主控个人任务。新主控用 <kbd>4</kbd> 查看未确认变更。仅查看用 <code>team events</code>。本版明确确认某一条用 <code>team events --confirm --id 事件编号</code>。旧客户端仅传编号就可能确认，勿混用。</p>
+<h3>正式退出或加错项目</h3>
+<p>菜单选 <kbd>3</kbd>，把退出提示粘贴到要退出的原会话。先核对预览。开始交接后不再接新任务，但要结清旧收发。确认已交接后才允许完成退出；改变主意可以取消交接。普通待验证成员加错项目可撤销。主控要先移交。会话若已丢失，先尝试恢复原会话，不能由他人代消费。退出后旧身份失效，重新参与需重新加入。</p>
+<div class="note">单独测过服务重启和原生会话恢复。未验证整台电脑重启后所有客户端无人值守恢复。服务自启不会替人启动或登录原生客户端。</div>
+</section><section id="status"><header><span>AgentLink Team　/　日常巡检</span><span>07　看板与排障</span></header>
+<h2>怎样知道系统运行正常</h2>
+<p>先选 <kbd>6</kbd> 查看服务兼容性、项目和异常，再选 <kbd>9</kbd> 选中项目，按成员筛选，查看地址、职责、登记状态、最近活动、收信通道、消息量和告警。只读看板不替人收信，也不会清除主控事件。</p>
+<ul><li><b>已验证</b>　表示身份曾通过验证。近期活动、通道在线、通道待核实、在线未知是另一组证据。通道在线也不能证明模型有额度或已完成工作。</li>
+<li><b>通道待核实</b>　Claude 最近一次通道信号已超过约 60 秒。先恢复原终端或授权。活动证据一般看最近 15 分钟；服务重启后需重新积累。没有消息不等于离线。</li>
+<li><b>有待处理</b>　看具体阶段和收件人。处理中、尚未消费可能正常。重要通知应让对方回报业务编号和结果。</li></ul>
+<h3>想收到异常提醒时</h3>
+<p>建项后选 <kbd>11</kbd> 启动本次独立监控，选 <kbd>15</kbd> 使下次登录也启动。<kbd>12</kbd> 只停止菜单有权管理的监控，<kbd>16</kbd> 只移除登录项。服务自启和监控自启互相独立。监控约每 30 秒检查一次，持续的服务故障通常需两次检查才提醒。暂停时不会自动报警，也不会唤醒你的主控聊天。</p>
+<table><thead><tr><th>看到什么</th><th>你可以采取的下一步</th></tr></thead><tbody>
+<tr><th>一直待验证</th><td>确认是原线程或原终端，已放行通道。不要让模型忙等。超过五分钟先核实原项目和本人身份，再在同一会话用原项目 UUID 重新加入。不要重复创建。</td></tr>
+<tr><th>排队超过 120 秒</th><td>让目标会话恢复原生通道并查收。核对项目和原消息 ID，不要改发给另一个同名人。</td></tr>
+<tr><th>未确认或 UNKNOWN</th><td>原发件人查看状态，收件人按 ID 核对原生消息或收件箱。确实收到才确认并处理。不要直接重发、切换通道或为清告警而代收。</td></tr>
+<tr><th>监控心跳缺失或过期</th><td>主动暂停时属预期。若需要告警，检查独立监控状态及登录项。只看这一项不能判断消息服务中断。</td></tr>
+<tr><th>服务不可用</th><td>稍后再查。持续异常时用 5 核对数据盘和文件，完整且确实未运行才选 10。不要并行启动第二套程序。版本冲突按第 8 页处理。</td></tr>
+<tr><th>磁盘或数据库异常</th><td>先停止新派工，检查原磁盘、空闲空间、目录联接和权限。禁止新建同名空库覆盖，也不要清理未消费消息。</td></tr>
+</tbody></table>
+<p>求助时提供时间、操作步骤、项目短 ID、成员别名、消息 ID、错误码和已脱敏截图。监控日志在团队数据目录的 <code>monitor.jsonl</code>。不要发送密钥、整库、原生会话日志或含私信的完整截图。</p>
+</section>
+<section id="menu"><header><span>AgentLink Team　/　参考</span><span>08　速查与维护</span></header>
+<h2>菜单速查</h2>
+<table class="index"><thead><tr><th>编号</th><th>菜单文字</th><th>使用时机</th></tr></thead><tbody>
+<tr data-menu="1"><th>1</th><td>生成创建项目提示</td><td>仅发给初始主控一次</td></tr>
+<tr data-menu="2"><th>2</th><td>生成加入项目提示</td><td>发给每个参与会话</td></tr>
+<tr data-menu="3"><th>3</th><td>生成退出项目提示（先预览）</td><td>交接、取消交接、完成退出或撤销误加</td></tr>
+<tr data-menu="4"><th>4</th><td>生成主控事件查询提示</td><td>查看加入、交接、退出、主控变更</td></tr>
+<tr data-menu="5"><th>5</th><td>只读检查本机数据目录</td><td>首次使用、升级和故障时</td></tr>
+<tr data-menu="6"><th>6</th><td>只读检查正在运行的服务兼容性</td><td>核对健康状态和版本</td></tr>
+<tr data-menu="7"><th>7</th><td>在选定目录启动 Claude Code 接收通道</td><td>每个新终端或原 UUID 恢复</td></tr>
+<tr data-menu="8"><th>8</th><td>为选定工作区启用/撤销 Antigravity Hook</td><td>授权工作区的观察配置</td></tr>
+<tr data-menu="9"><th>9</th><td>打开本机看板</td><td>查成员、收件人和异常</td></tr>
+<tr data-menu="10"><th>10</th><td>显式恢复已有数据服务</td><td>已有库和管理凭据都完整时恢复</td></tr>
+<tr data-menu="11"><th>11</th><td>显式启动本机监控</td><td>本次登录开始接收告警</td></tr>
+<tr data-menu="12"><th>12</th><td>停止由此菜单启动的监控</td><td>不移除登录项</td></tr>
+<tr data-menu="13"><th>13</th><td>启用当前用户登录时启动服务</td><td>仅适用于已有数据</td></tr>
+<tr data-menu="14"><th>14</th><td>移除本工具的服务登录项</td><td>不停止正在运行的服务</td></tr>
+<tr data-menu="15"><th>15</th><td>启用当前用户登录时启动监控</td><td>不改变服务自启</td></tr>
+<tr data-menu="16"><th>16</th><td>移除本工具的监控登录项</td><td>不停止正在运行的监控</td></tr>
+<tr data-menu="17"><th>17</th><td>打开操作说明</td><td>离线打开本手册</td></tr>
+<tr data-menu="0"><th>0</th><td>退出</td><td>只关闭菜单，不退组</td></tr>
+</tbody></table>
+<h3>升级、迁移或停用前</h3>
+<p>先暂停新任务，结清在途工作，用旧菜单取消不再需要的自启项和工作区 Hook，关闭客户端。先核对所有项目均已暂停，再由维护人员停止对应的本机监控和服务，完整备份 <code>%APPDATA%\AgentLink\team</code> 指向的实际目录，保留原访问权限。程序与项目数据分开保存。不得仅复制运行中的 team.db、删除 WAL 或共享凭据。</p>
+<p>统一升级到同一可信版本，重新核对 5、6、9，按需要恢复 10、13、15 和原生接收通道。移动安装目录后要更新路径相关的登录项、Hook 和各会话的程序路径。停用时保留数据，直到确认所有项目归档。包内 <code>docs</code> 提供命令、故障和验收说明。</p>
+</section></article></main>
+<script>
+for(const box of document.querySelectorAll('.prompt')){
+ const b=document.createElement('button');b.type='button';b.textContent='复制这段提示';
+ b.onclick=async()=>{const p=box.querySelector('span');try{await navigator.clipboard.writeText(p.textContent);b.textContent='已复制'}catch{const s=window.getSelection();s.removeAllRanges();s.selectAllChildren(p);b.textContent='已选中，请按 Ctrl+C'}};
+ box.appendChild(b)
+}
+</script></body></html>

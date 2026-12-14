@@ -26,16 +26,19 @@ $stageFull = [System.IO.Path]::GetFullPath($stage)
 if (-not $stageFull.StartsWith($outputDir.TrimEnd('\') + '\', [StringComparison]::OrdinalIgnoreCase)) { throw 'Temporary staging path escaped the output directory.' }
 try {
     if (Test-Path -LiteralPath $zipPath) { throw "OutputPath already exists; choose a new path to avoid replacing existing files: $zipPath" }
-    $requiredDocs = @('team.md','monitor.md','session-acceptance.md')
+    $requiredDocs = @('team.md','monitor.md','session-acceptance.md','claude-code-acceptance.md','depotflow-messages.json')
     foreach ($doc in $requiredDocs) {
         if (-not (Test-Path -LiteralPath (Join-Path $repoRoot "docs\$doc") -PathType Leaf)) { throw "Required package documentation is missing: docs\$doc" }
     }
+    $manualPath = Join-Path $repoRoot '使用手册.html'
+    if (-not (Test-Path -LiteralPath $manualPath -PathType Leaf)) { throw 'Required package documentation is missing: 使用手册.html' }
     $null = New-Item -ItemType Directory -Path (Join-Path $stage 'bin\team') -Force
     $null = New-Item -ItemType Directory -Path (Join-Path $stage 'scripts') -Force
     $null = New-Item -ItemType Directory -Path (Join-Path $stage 'docs') -Force
     Copy-Item -LiteralPath $exePath -Destination (Join-Path $stage 'bin\team\agentlink.exe')
     Copy-Item -LiteralPath (Join-Path $repoRoot 'Start-AgentLink.ps1') -Destination $stage
     Copy-Item -LiteralPath (Join-Path $repoRoot 'Start-AgentLink.cmd') -Destination $stage
+    Copy-Item -LiteralPath $manualPath -Destination $stage
     foreach ($script in @('New-TeamAntigravityHooks.ps1','Manage-TeamAntigravityHooks.ps1','Manage-TeamMonitor.ps1','Install-TeamMonitor.ps1','Install-TeamLogon.ps1','Start-TeamClaude.ps1')) {
         Copy-Item -LiteralPath (Join-Path $PSScriptRoot $script) -Destination (Join-Path $stage 'scripts')
     }

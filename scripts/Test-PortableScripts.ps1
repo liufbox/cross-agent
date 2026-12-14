@@ -10,6 +10,30 @@ $exe = Join-Path $root 'portable agentlink.exe'
 . (Join-Path $PSScriptRoot 'Manage-TeamMonitor.ps1') -Action Stop -Exe $exe
 
 try {
+    $manual = Join-Path (Split-Path -Parent $PSScriptRoot) '使用手册.html'
+    if (-not (Test-Path -LiteralPath $manual -PathType Leaf)) { throw "Portable user manual is missing: $manual" }
+    $launcherSource = [System.IO.File]::ReadAllText((Join-Path $PSScriptRoot '..\Start-AgentLink.ps1'))
+    if ($launcherSource -notlike "*Join-Path `$PSScriptRoot '使用手册.html'*" -or $launcherSource -notlike '*Start-Process -FilePath $manual*') { throw 'Launcher menu does not open the root user manual in its associated browser.' }
+    $menuItems = @{}
+    foreach ($match in [regex]::Matches($launcherSource, "(?m)^\s*Write-Host\s+'(?<id>\d+)\.\s+(?<label>[^']+)'")) {
+        $menuID = [int]$match.Groups['id'].Value
+        if ($menuItems.ContainsKey($menuID)) { throw "Launcher menu repeats item $menuID." }
+        $menuItems[$menuID] = $match.Groups['label'].Value
+    }
+    $manualHtml = [System.IO.File]::ReadAllText($manual)
+    $manualItems = @{}
+    foreach ($match in [regex]::Matches($manualHtml, '<tr\b[^>]*\bdata-menu=["''](?<id>\d+)["''][^>]*>\s*<th>\s*(?<heading>\d+)\s*</th>\s*<td>(?<label>.*?)</td>', [System.Text.RegularExpressions.RegexOptions]::Singleline -bor [System.Text.RegularExpressions.RegexOptions]::IgnoreCase)) {
+        $menuID = [int]$match.Groups['id'].Value
+        if ($manualItems.ContainsKey($menuID)) { throw "User manual repeats menu item $menuID." }
+        if ($match.Groups['heading'].Value -ne $match.Groups['id'].Value) { throw "User manual menu item $menuID has a mismatched heading." }
+        $manualItems[$menuID] = [System.Net.WebUtility]::HtmlDecode($match.Groups['label'].Value).Trim()
+    }
+    foreach ($menuID in 0..17) {
+        if (-not $menuItems.ContainsKey($menuID)) { throw "Launcher menu is missing item $menuID." }
+        if (-not $manualItems.ContainsKey($menuID)) { throw "User manual is missing menu row $menuID." }
+        if ($menuItems[$menuID] -cne $manualItems[$menuID]) { throw "Menu item $menuID differs: launcher='$($menuItems[$menuID])'; manual='$($manualItems[$menuID])'." }
+    }
+    if ($menuItems.Count -ne 18 -or $manualItems.Count -ne 18) { throw 'Launcher and user manual must each contain exactly menu items 0 through 17.' }
     foreach ($scriptFile in @((Join-Path $PSScriptRoot '..\Start-AgentLink.ps1'), (Join-Path $PSScriptRoot 'Build-Portable.ps1'), (Join-Path $PSScriptRoot 'Install-TeamLogon.ps1'), (Join-Path $PSScriptRoot 'Install-TeamMonitor.ps1'), (Join-Path $PSScriptRoot 'Manage-TeamAntigravityHooks.ps1'), (Join-Path $PSScriptRoot 'Manage-TeamMonitor.ps1'), (Join-Path $PSScriptRoot 'New-TeamAntigravityHooks.ps1'), (Join-Path $PSScriptRoot 'Start-TeamClaude.ps1'))) {
         $sourceBytes = [System.IO.File]::ReadAllBytes([System.IO.Path]::GetFullPath($scriptFile))
         if ($sourceBytes.Length -lt 3 -or $sourceBytes[0] -ne 0xEF -or $sourceBytes[1] -ne 0xBB -or $sourceBytes[2] -ne 0xBF) { throw "PowerShell source must use UTF-8 BOM for Windows PowerShell 5.1: $scriptFile" }
@@ -17,6 +41,8 @@ try {
         [System.Management.Automation.Language.Parser]::ParseFile([System.IO.Path]::GetFullPath($scriptFile), [ref]$tokens, [ref]$parseErrors) | Out-Null
         if ($parseErrors.Count -gt 0) { throw "PowerShell 5.1 parse error in $scriptFile`: $($parseErrors[0].Message)" }
     }
+    $eventPrompt = Get-AgentLinkPrompt -Kind Events -Project ''
+    if ($eventPrompt -notlike '*team events --confirm --id*' -or $eventPrompt -like '*team events --id*') { throw 'Event prompt must require explicit confirmation.' }
     $prompt = Get-AgentLinkPrompt -Kind Leave -Project '11111111-2222-4333-8444-555555555555'
     foreach ($required in @('team leave','--state begin','--state cancel','--state finish','--state withdraw','--project','--id <member UUID>','--version N')) {
         if ($prompt -notlike "*$required*") { throw "Exit prompt omitted required workflow item: $required" }

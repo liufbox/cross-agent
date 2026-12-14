@@ -198,7 +198,9 @@ func TestTeamEventsUsesNumericAckIDAndRejectsOtherIDs(t *testing.T) {
 		t.Fatal(err)
 	}
 	var got team.Request
+	var calls int
 	withTeamCLIFakes(t, home, func(_ context.Context, _ string, req team.Request) (team.Response, error) {
+		calls++
 		got = req
 		return team.Response{PendingEvents: 1}, nil
 	})
@@ -208,14 +210,35 @@ func TestTeamEventsUsesNumericAckIDAndRejectsOtherIDs(t *testing.T) {
 		}
 		return ""
 	}}
-	if err := c.run(context.Background(), []string{"team", "events", "--id", "12"}); err != nil {
+	if err := c.run(context.Background(), []string{"team", "events", "--id", "12"}); err == nil || !strings.Contains(err.Error(), "read-only list") {
+		t.Fatalf("legacy event acknowledgement was not rejected: %v", err)
+	}
+	if calls != 0 {
+		t.Fatalf("legacy command performed %d service calls", calls)
+	}
+	if err := c.run(context.Background(), []string{"team", "events", "--confirm", "--id", "12-123e4567-e89b-42d3-a456-426614174074"}); err == nil {
+		t.Fatal("non-numeric event ID was accepted")
+	}
+	if err := c.run(context.Background(), []string{"team", "events", "--confirm"}); err == nil {
+		t.Fatal("confirmation without ID was accepted")
+	}
+	if err := c.run(context.Background(), []string{"team", "whoami", "--confirm"}); err == nil || !strings.Contains(err.Error(), "does not accept --confirm") {
+		t.Fatalf("confirm was accepted for another operation: %v", err)
+	}
+	if err := c.run(context.Background(), []string{"team", "events", "--confirm", "--id", "12", "--limit", "8"}); err == nil || !strings.Contains(err.Error(), "cannot be combined") {
+		t.Fatalf("confirmation accepted paging flags: %v", err)
+	}
+	for _, paging := range [][]string{{"--limit", "0"}, {"--cursor", ""}} {
+		args := append([]string{"team", "events", "--confirm", "--id", "12"}, paging...)
+		if err := c.run(context.Background(), args); err == nil || !strings.Contains(err.Error(), "cannot be combined") {
+			t.Fatalf("confirmation accepted explicitly supplied paging flags %v: %v", paging, err)
+		}
+	}
+	if err := c.run(context.Background(), []string{"team", "events", "--confirm", "--id", "12"}); err != nil {
 		t.Fatal(err)
 	}
-	if got.Op != "events" || got.ID != "12" || got.Secret != "events-secret" {
-		t.Fatalf("event acknowledgement request=%#v", got)
-	}
-	if err := c.run(context.Background(), []string{"team", "events", "--id", "12-123e4567-e89b-42d3-a456-426614174074"}); err == nil {
-		t.Fatal("non-numeric event ID was accepted")
+	if calls != 1 || got.Op != "events" || got.ID != "12" || got.Secret != "events-secret" {
+		t.Fatalf("explicit event acknowledgement request=%#v calls=%d", got, calls)
 	}
 	if err := c.run(context.Background(), []string{"team", "events", "--project", "123e4567-e89b-42d3-a456-426614174080", "--cursor", "4", "--limit", "8"}); err != nil {
 		t.Fatal(err)
@@ -226,8 +249,8 @@ func TestTeamEventsUsesNumericAckIDAndRejectsOtherIDs(t *testing.T) {
 	if err := c.run(context.Background(), []string{"team", "events", "--state", "PENDING"}); err == nil || !strings.Contains(err.Error(), "does not accept --state") {
 		t.Fatalf("unrelated events flag was accepted: %v", err)
 	}
-	if err := c.run(context.Background(), []string{"team", "events", "--id", "12", "--limit", "8"}); err == nil || !strings.Contains(err.Error(), "cannot be combined") {
-		t.Fatalf("acknowledgement accepted list paging flags: %v", err)
+	if err := c.run(context.Background(), []string{"team", "events", "--id", "12", "--limit", "8"}); err == nil || !strings.Contains(err.Error(), "read-only list") {
+		t.Fatalf("legacy acknowledgement accepted list paging flags: %v", err)
 	}
 }
 
