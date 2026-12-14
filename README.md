@@ -12,15 +12,18 @@ AgentLink Team 让同一台 Windows 电脑上的多个 Codex 桌面线程和 Cla
 
 ## 查看项目和故障
 
-运行 `bin\team\agentlink.exe team dashboard` 打开本机项目看板，选择项目和成员查看职责、近期活动、跨平台与原生通讯量。运行 `bin\team\agentlink.exe team health` 检查服务、数据库、派发循环、监控心跳和队列。独立监控及登录启动见[运行指南](docs/monitor.md)。
+**Windows x64 试用**　将便携 ZIP 完整解压到固定目录，双击 [Start-AgentLink.cmd](Start-AgentLink.cmd)。选 1 把创建提示粘贴给主控，选 2 按项目编号生成其他成员共用的加入提示，选 9 看项目。客户端仍由本人登录和授权。操作详见[会话指南](docs/team.md)，实测范围见[单机专项验收](docs/session-acceptance.md)。
+
+运行 `bin\team\agentlink.exe team dashboard` 打开本机项目看板，按会话状态筛选成员，查看最近联系、收信通道、待核实的投递和通讯量。Antigravity 桌面会话可以按项目选择仅展示状态。运行 `bin\team\agentlink.exe team health` 检查服务、数据库、派发循环、监控心跳和队列。状态含义、Antigravity 接入及独立监控见[运行指南](docs/monitor.md)。
 
 ## 开始协作
 
-用 Go 在仓库根目录构建。使用单独的输出路径可保留正在运行的旧版探针。
+开发者可用 Go 在仓库根目录构建。已安装或运行旧服务时使用独立输出路径，避免覆盖正在使用的程序。打包脚本要求指定尚不存在的 ZIP 文件名。
 
 ```powershell
-go build -o bin/team/agentlink.exe ./cmd/agentlink
-$exe = (Resolve-Path ./bin/team/agentlink.exe).Path
+go build -trimpath -o bin/candidate/agentlink.exe ./cmd/agentlink
+$exe = (Resolve-Path ./bin/candidate/agentlink.exe).Path
+./scripts/Build-Portable.ps1 -Exe $exe -OutputPath ./bin/AgentLink-Team-windows-x64.zip
 $exe
 ```
 
@@ -40,4 +43,4 @@ $exe
 - [Stockflow 示例项目](examples/stockflow/README.md)包含库存、订单预占、发货、幂等和并发恢复测试。
 - [协作验收记录](docs/team-report.md)区分真实客户端、Go 存储压力测试和模拟时间的容量试验。
 - [需求规格](docs/spec.md)与[技术方案](docs/design.md)列出正式版目标，交付边界以使用指南和实测记录为准。
-- [第一阶段操作手册](docs/probe.md)和[历史测试结果](docs/probe-report.md)适用于原有独立项目。Antigravity 当前只在探针版本中提供适配，尚未通过真实模型收发验收。
+- [第一阶段操作手册](docs/probe.md)和[历史测试结果](docs/probe-report.md)适用于原有独立项目。Antigravity 的消息适配仍在探针阶段，Team 看板中的观察会话没有消息收发或主控权限。

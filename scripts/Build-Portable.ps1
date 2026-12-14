@@ -1,0 +1,54 @@
+﻿param(
+    [Parameter(Mandatory)][string]$Exe,
+    [Parameter(Mandatory)][string]$OutputPath
+)
+
+$ErrorActionPreference = 'Stop'
+$repoRoot = [System.IO.Path]::GetFullPath((Join-Path $PSScriptRoot '..'))
+$exePath = [System.IO.Path]::GetFullPath($Exe)
+$zipPath = [System.IO.Path]::GetFullPath($OutputPath)
+if (-not (Test-Path -LiteralPath $exePath -PathType Leaf)) { throw "Built executable not found: $exePath" }
+$stream = [System.IO.File]::OpenRead($exePath)
+try {
+    $reader = New-Object System.IO.BinaryReader($stream)
+    if ($reader.ReadUInt16() -ne 0x5a4d) { throw 'The supplied executable is not a Windows PE file.' }
+    $stream.Position = 0x3c
+    $peOffset = $reader.ReadInt32()
+    if ($peOffset -lt 64 -or $peOffset -gt ($stream.Length - 6)) { throw 'The supplied executable has an invalid PE header.' }
+    $stream.Position = $peOffset
+    if ($reader.ReadUInt32() -ne 0x00004550 -or $reader.ReadUInt16() -ne 0x8664) { throw 'The supplied executable must be Windows x64 (AMD64).' }
+} finally { $stream.Dispose() }
+if ([string]::Equals($exePath, $zipPath, [StringComparison]::OrdinalIgnoreCase)) { throw 'OutputPath must not be the executable path.' }
+$outputDir = Split-Path -Parent $zipPath
+if (-not (Test-Path -LiteralPath $outputDir -PathType Container)) { [void][System.IO.Directory]::CreateDirectory($outputDir) }
+$stage = Join-Path $outputDir ('.agentlink-portable-' + [guid]::NewGuid().ToString('N'))
+$stageFull = [System.IO.Path]::GetFullPath($stage)
+if (-not $stageFull.StartsWith($outputDir.TrimEnd('\') + '\', [StringComparison]::OrdinalIgnoreCase)) { throw 'Temporary staging path escaped the output directory.' }
+try {
+    if (Test-Path -LiteralPath $zipPath) { throw "OutputPath already exists; choose a new path to avoid replacing existing files: $zipPath" }
+    $requiredDocs = @('team.md','monitor.md','session-acceptance.md')
+    foreach ($doc in $requiredDocs) {
+        if (-not (Test-Path -LiteralPath (Join-Path $repoRoot "docs\$doc") -PathType Leaf)) { throw "Required package documentation is missing: docs\$doc" }
+    }
+    $null = New-Item -ItemType Directory -Path (Join-Path $stage 'bin\team') -Force
+    $null = New-Item -ItemType Directory -Path (Join-Path $stage 'scripts') -Force
+    $null = New-Item -ItemType Directory -Path (Join-Path $stage 'docs') -Force
+    Copy-Item -LiteralPath $exePath -Destination (Join-Path $stage 'bin\team\agentlink.exe')
+    Copy-Item -LiteralPath (Join-Path $repoRoot 'Start-AgentLink.ps1') -Destination $stage
+    Copy-Item -LiteralPath (Join-Path $repoRoot 'Start-AgentLink.cmd') -Destination $stage
+    foreach ($script in @('New-TeamAntigravityHooks.ps1','Manage-TeamAntigravityHooks.ps1','Manage-TeamMonitor.ps1','Install-TeamMonitor.ps1','Install-TeamLogon.ps1','Start-TeamClaude.ps1')) {
+        Copy-Item -LiteralPath (Join-Path $PSScriptRoot $script) -Destination (Join-Path $stage 'scripts')
+    }
+    foreach ($doc in $requiredDocs) { Copy-Item -LiteralPath (Join-Path $repoRoot "docs\$doc") -Destination (Join-Path $stage 'docs') }
+    $files = @(Get-ChildItem -LiteralPath $stage -Recurse -File | Sort-Object FullName)
+    $lines = foreach ($file in $files) {
+        $relative = $file.FullName.Substring($stage.Length + 1).Replace('\','/')
+        '{0}  {1}' -f (Get-FileHash -LiteralPath $file.FullName -Algorithm SHA256).Hash.ToLowerInvariant(), $relative
+    }
+    [System.IO.File]::WriteAllText((Join-Path $stage 'SHA256SUMS.txt'), (($lines -join [Environment]::NewLine) + [Environment]::NewLine), (New-Object System.Text.UTF8Encoding($true)))
+    Add-Type -AssemblyName System.IO.Compression.FileSystem
+    [System.IO.Compression.ZipFile]::CreateFromDirectory($stage, $zipPath, [System.IO.Compression.CompressionLevel]::Optimal, $false)
+    Write-Output "Portable ZIP created: $zipPath"
+} finally {
+    if (Test-Path -LiteralPath $stage -PathType Container) { Remove-Item -LiteralPath $stage -Recurse -Force }
+}

@@ -1,0 +1,233 @@
+﻿param()
+
+$ErrorActionPreference = 'Stop'
+$script:AgentLinkExe = Join-Path $PSScriptRoot 'bin\team\agentlink.exe'
+$script:AgentLinkHome = if ($env:AGENTLINK_HOME) { [System.IO.Path]::GetFullPath($env:AGENTLINK_HOME) } elseif ($env:APPDATA) { Join-Path $env:APPDATA 'AgentLink\team' } else { '' }
+
+function Get-AgentLinkPrompt([string]$Kind, [string]$Project) {
+    $exe = $script:AgentLinkExe
+    $guide = Join-Path $PSScriptRoot 'docs\team.md'
+    switch ($Kind) {
+        'Create' { return "请按以下本机发布文件操作：AgentLink 可执行文件：$exe；操作指南：$guide。先执行该文件的 team health，只读核对 service_compatible。若显式为 false，停止并提示使用原安装；干净新安装且无服务时允许继续创建。只询问项目名称，执行 team create --project <名称>；创建此项目的当前会话即为主控。按指南完成原生身份核验，逐项说明需要我的平台许可；不得显示一次性挑战值。" }
+        'Join' { return "请使用本机 AgentLink：$exe；操作指南：$guide。所选项目完整 UUID：$Project。先执行 team health，只读核对 service_compatible；显式不兼容时停止。执行 team join --project $Project。地址别名和职责使用 CLI 自动建议；无可靠职责证据时标记为待分配，不要追问我补写。按指南完成原生身份核验，说明需要我的平台许可；不得显示一次性挑战值，也不得在核验完成前报告就绪。" }
+        'Events' { return "请使用本机 AgentLink：$exe；操作指南：$guide。只读执行 team events，列出未确认事件及项目、事件 ID、类型、成员地址和时间。不要自动确认；如我明确指定某事件确认，再核实当前会话为该项目现任主控后执行 team events --id <数字事件 ID>，否则保持未确认。" }
+        'Leave' { return "请使用本机 AgentLink：$exe；操作指南：$guide。先执行 team health，只读核对 service_compatible；显式不兼容时停止。先执行无参数的 team leave 预览本人当前项目、绑定、角色和未结收发；如有多个项目，按项目名称和短 ID 编号让我选择，不要让我抄写 UUID。使用预览返回的完整项目 UUID、成员 UUID 和版本执行 team leave --state begin --project <项目 UUID> --id <member UUID> --version N。展示清单，只有我确认处理完毕后再执行 team leave --state finish --project <项目 UUID> --id <member UUID> --version N。若我取消，执行 team leave --state cancel --project <项目 UUID> --id <member UUID> --version N；若加错项目且尚未验证且 CLI 明确允许撤销，执行 team leave --state withdraw --project <项目 UUID> --id <member UUID> --version N。不得自行决定继任者或代替我批准。" }
+        default { throw 'Unknown prompt kind.' }
+    }
+}
+
+function Copy-AgentLinkPrompt([string]$Text) {
+    try {
+        Set-Clipboard -Value $Text -ErrorAction Stop
+        Write-Host '提示已复制到剪贴板，请粘贴到你选择的原生会话。' -ForegroundColor Green
+    } catch {
+        Write-Host '无法访问剪贴板。请复制下方提示并粘贴到你选择的原生会话。' -ForegroundColor Yellow
+        Write-Host $Text
+    }
+}
+
+function Get-AgentLinkDataState([switch]$CheckCreate) {
+    $dataRoot = $script:AgentLinkHome
+    $canCreate = $false
+    try {
+        if (-not $dataRoot) { throw '无法定位当前用户数据目录。' }
+        if (-not [IO.Directory]::Exists($dataRoot)) {
+            # A broken junction can be visible only when enumerating its parent.
+            $parent = Split-Path -Parent $dataRoot
+            $leaf = Split-Path -Leaf $dataRoot
+            if ((Test-Path -LiteralPath $parent) -and (Get-ChildItem -LiteralPath $parent -Force | Where-Object { $_.Name -eq $leaf })) {
+                throw '数据目录不可安全访问，请核对原目录联接。'
+            }
+            $message = "未发现团队数据目录：$dataRoot`n首次使用可继续；此诊断本身不会创建数据。"
+            $canCreate = $true
+        } else {
+            $db = Join-Path $dataRoot 'team.db'
+            $cred = Join-Path $dataRoot 'main-admin.key'
+            $dbExists = Test-Path -LiteralPath $db
+            $credExists = Test-Path -LiteralPath $cred
+            if (-not $dbExists -and -not $credExists) {
+                $message = "发现空或未初始化目录：$dataRoot`n请核对安装后再继续；诊断不会初始化服务。"
+            } elseif (-not (Test-Path -LiteralPath $db -PathType Leaf) -or -not (Test-Path -LiteralPath $cred -PathType Leaf) -or (Get-Item -LiteralPath $db).Length -eq 0 -or (Get-Item -LiteralPath $cred).Length -eq 0) {
+                throw '数据不完整，请核对原安装，不要覆盖或重建。'
+            } else {
+                $message = "发现已有团队数据：$dataRoot`n先运行只读健康检查；若服务版本不匹配，停止并使用原安装程序。"
+            }
+            $canCreate = $true
+        }
+    } catch { $message = "已停止：$dataRoot`n$($_.Exception.Message)" }
+    if ($CheckCreate) { return $canCreate }
+    return $message
+}
+
+function Get-AgentLinkHealth {
+    $previousErrorAction = $ErrorActionPreference
+    $previousOutputEncoding = [Console]::OutputEncoding
+    try {
+        $ErrorActionPreference = 'Continue'
+        [Console]::OutputEncoding = New-Object System.Text.UTF8Encoding($false)
+        $lines = @(& $script:AgentLinkExe team health 2>$null)
+        $rawJson = $lines -join [Environment]::NewLine
+        try { return ($rawJson | ConvertFrom-Json -ErrorAction Stop) } catch { throw '健康检查没有返回有效 JSON；本入口未启动或更改服务。请使用原安装核对。' }
+    } finally {
+        [Console]::OutputEncoding = $previousOutputEncoding
+        $ErrorActionPreference = $previousErrorAction
+    }
+}
+
+function Assert-AgentLinkCompatible($Health, [switch]$AllowUnavailable) {
+    if ($Health.service_compatible -eq $true) { return }
+    if ($Health.service_compatible -eq $false) { throw '运行中服务版本不兼容；已停止，请使用原安装版本核对。' }
+    if ($AllowUnavailable -and $null -eq $Health.service_compatible) { return }
+    throw '服务兼容性未知；已停止，请核对原安装。'
+}
+
+function Show-AgentLinkHealthSummary($Health) {
+    $projects = @($Health.projects)
+    $issues = @($Health.issues)
+    Write-Host ("项目 {0} 个；问题 {1} 项。" -f $projects.Count, $issues.Count)
+    foreach ($project in $projects) { Write-Host ("项目 {0} [{1}]：就绪 {2}，加入中 {3}，交接中 {4}，排队消息 {5}，投递超时 {6}，结果未知 {7}，待消费 {8}" -f $project.Name, $project.Project.Substring(0,8), $project.Ready, $project.Joining, $project.Handoff, $project.Queued, $project.Stalled, $project.Unknown, $project.awaiting_consumption) }
+    foreach ($issue in $issues) {
+        $code = if ($issue -is [string]) { $issue } else { $issue.Code }
+        $countText = if ($issue -isnot [string] -and $issue.Count -gt 0) { "（数量 $($issue.Count)）" } else { '' }
+        $label = switch ($code) {
+            'SERVICE_UNAVAILABLE' { '服务未运行；已有数据可由用户显式恢复。' }
+            'SERVICE_INCOMPATIBLE' { '服务版本不匹配；请使用原安装。' }
+            'DATABASE_UNAVAILABLE' { '数据文件不可用；停止写操作并检查原安装。' }
+            'QUEUED_OVER_120S' { '消息已排队超过两分钟，请在看板检查收件会话和通道。' }
+            { $_ -in @('UNKNOWN','UNCONFIRMED') } { '投递结果待核实，请收件会话按原消息 ID 查收，先不要重发。' }
+            { $_ -in @('WATCHDOG_STALE','WATCHDOG_MISSING') } { '未检测到最近的独立巡检，主动暂停时属正常现象。' }
+            default { "需要核对：$code" }
+        }
+        Write-Host ("问题 {0}{1}: {2}" -f $code, $countText, $label) -ForegroundColor Yellow
+    }
+    if ($Health.watchdog.state -eq 'stopped') { Write-Host '监控已停止；这不代表模型或会话发生故障。' -ForegroundColor DarkYellow }
+    elseif ($Health.watchdog.state) { Write-Host ("监控状态：{0}" -f $Health.watchdog.state) }
+}
+
+function Assert-AgentLinkDefaultHome {
+    if (-not $env:APPDATA) { throw '无法定位当前用户数据目录。' }
+    if ($env:AGENTLINK_HOME) {
+        if (-not [System.IO.Path]::IsPathRooted($env:AGENTLINK_HOME)) { throw 'AGENTLINK_HOME 必须是绝对路径。' }
+        $expected = [System.IO.Path]::GetFullPath((Join-Path $env:APPDATA 'AgentLink\team'))
+        $actual = [System.IO.Path]::GetFullPath($env:AGENTLINK_HOME)
+        if (-not [string]::Equals($actual.TrimEnd('\','/'), $expected.TrimEnd('\','/'), [StringComparison]::OrdinalIgnoreCase)) { throw '检测到自定义 AGENTLINK_HOME；此便携包不会操作其他数据目录。' }
+    }
+}
+
+function Select-AgentLinkProject($Projects) {
+    $items = @($Projects | Where-Object { $_.Project -and $_.Name })
+    if ($items.Count -eq 0) { throw '健康检查没有发现可选项目。' }
+    for ($i = 0; $i -lt $items.Count; $i++) { Write-Host ("{0}. {1} [{2}]" -f ($i + 1), $items[$i].Name, $items[$i].Project.Substring(0,8)) }
+    $indexText = (Read-Host '选择项目编号').Trim()
+    $index = 0
+    if (-not [int]::TryParse($indexText, [ref]$index) -or $index -lt 1 -or $index -gt $items.Count) { throw '项目编号无效。' }
+    return $items[$index - 1]
+}
+
+function Start-AgentLinkMenu {
+    Assert-AgentLinkDefaultHome
+    if (-not (Test-Path -LiteralPath $script:AgentLinkExe -PathType Leaf)) { throw "缺少程序文件：$script:AgentLinkExe。请重新解压完整 ZIP。" }
+    while ($true) {
+        Clear-Host
+        Write-Host 'AgentLink 便携入口' -ForegroundColor Cyan
+        Write-Host '1. 生成创建项目提示'
+        Write-Host '2. 生成加入项目提示'
+        Write-Host '3. 生成退出项目提示（先预览）'
+        Write-Host '4. 生成主控事件查询提示'
+        Write-Host '5. 只读检查本机数据目录'
+        Write-Host '6. 只读检查正在运行的服务兼容性'
+        Write-Host '7. 在选定目录启动 Claude Code 接收通道'
+        Write-Host '8. 为选定工作区启用/撤销 Antigravity Hook'
+        Write-Host '9. 打开本机看板'
+        Write-Host '10. 显式恢复已有数据服务'
+        Write-Host '11. 显式启动本机监控'
+        Write-Host '12. 停止由此菜单启动的监控'
+        Write-Host '13. 启用当前用户登录时启动服务'
+        Write-Host '14. 移除本工具的服务登录项'
+        Write-Host '15. 启用当前用户登录时启动监控'
+        Write-Host '16. 移除本工具的监控登录项'
+        Write-Host '17. 打开操作说明'
+        Write-Host '0. 退出'
+        $choice = Read-Host '请选择'
+        if ($choice -eq '0') { return }
+        if ($choice -eq '5') { Write-Host (Get-AgentLinkDataState); [void](Read-Host '回车返回'); continue }
+        if ($choice -eq '6') {
+            try {
+                $health = Get-AgentLinkHealth
+                Assert-AgentLinkCompatible $health -AllowUnavailable
+                Show-AgentLinkHealthSummary $health
+                if ($health.service_compatible -eq $true) { Write-Host '正在运行的服务兼容。' -ForegroundColor Green }
+                else { Write-Host '服务不可用。本入口不会自动启动服务；若已有数据，请用恢复已有服务显式操作。' -ForegroundColor Yellow }
+            } catch { Write-Host $_.Exception.Message -ForegroundColor Red }
+            [void](Read-Host '回车返回'); continue
+        }
+        if ($choice -eq '7') {
+            $directory = (Read-Host 'Claude Code 工作目录（已有会话可再输入原 UUID）').Trim('"')
+            if (-not (Test-Path -LiteralPath $directory -PathType Container)) { Write-Host '目录不存在。' -ForegroundColor Yellow; [void](Read-Host '回车返回'); continue }
+            $session = (Read-Host '原生会话 UUID；新会话留空').Trim()
+            $launchArgs = @{ Exe = $script:AgentLinkExe; Directory = [System.IO.Path]::GetFullPath($directory) }
+            if ($session) { $launchArgs.Session = $session }
+            try { & (Join-Path $PSScriptRoot 'scripts\Start-TeamClaude.ps1') @launchArgs } catch { Write-Host $_.Exception.Message -ForegroundColor Red }
+            [void](Read-Host '回车返回'); continue
+        }
+        if ($choice -eq '8') {
+            $workspace = (Read-Host '已存在的工作区目录').Trim('"')
+            try { $health = Get-AgentLinkHealth; Assert-AgentLinkCompatible $health; $project = (Select-AgentLinkProject $health.projects).Project }
+            catch { Write-Host $_.Exception.Message -ForegroundColor Yellow; [void](Read-Host '回车返回'); continue }
+            Write-Host '撤销前请在已登记的会话中单独发送一行：AgentLink 看板移除'
+            $remove = (Read-Host '输入 R 撤销本工具 Hook，其他输入表示启用') -eq 'R'
+            $hookArgs = @{ Workspace = $workspace; Project = $project; Exe = $script:AgentLinkExe }
+            if ($remove) { $hookArgs.Remove = $true }
+            try { & (Join-Path $PSScriptRoot 'scripts\Manage-TeamAntigravityHooks.ps1') @hookArgs
+                if (-not $remove) { Write-Host '在选定会话单独发送 AgentLink 看板登记 <标签>，停止展示时发送 AgentLink 看板移除。仅供展示，不能收发任务。' }
+            } catch { Write-Host $_.Exception.Message -ForegroundColor Red }
+            [void](Read-Host '回车返回'); continue
+        }
+        if ($choice -eq '9') { try { Start-Process -FilePath $script:AgentLinkExe -ArgumentList @('team','dashboard') -WindowStyle Hidden } catch { Write-Host $_.Exception.Message -ForegroundColor Red }; [void](Read-Host '回车返回'); continue }
+        if ($choice -eq '10') {
+            try {
+                $health = Get-AgentLinkHealth
+                if ($health.service_compatible -eq $true) { Write-Host '服务已在运行。' -ForegroundColor Green }
+                elseif ($health.service_compatible -eq $false) { throw '发现版本不匹配的运行中服务；拒绝启动第二个服务。' }
+                else {
+                    $db = Join-Path $script:AgentLinkHome 'team.db'
+                    $key = Join-Path $script:AgentLinkHome 'main-admin.key'
+                    if (-not (Test-Path -LiteralPath $db -PathType Leaf) -or -not (Test-Path -LiteralPath $key -PathType Leaf)) { throw '缺少数据库或主控凭据；此操作只恢复已有数据，不会创建。' }
+                    $codes = @($health.issues | ForEach-Object { if ($_ -is [string]) { $_ } else { $_.Code } })
+                    if ($codes -notcontains 'SERVICE_UNAVAILABLE' -and $null -ne $health.service_compatible) { throw '服务状态不是明确的不可用；拒绝启动。' }
+                    Start-Process -FilePath $script:AgentLinkExe -ArgumentList @('team','serve','--existing') -WorkingDirectory (Split-Path -Parent $script:AgentLinkExe) -WindowStyle Hidden
+                    Write-Host '已按用户选择请求恢复现有服务。' -ForegroundColor Green
+                }
+            } catch { Write-Host $_.Exception.Message -ForegroundColor Red }
+            [void](Read-Host '回车返回'); continue
+        }
+        if ($choice -eq '11' -or $choice -eq '12') {
+            $action = if ($choice -eq '11') { 'Start' } else { 'Stop' }
+            try { & (Join-Path $PSScriptRoot 'scripts\Manage-TeamMonitor.ps1') -Action $action -Exe $script:AgentLinkExe } catch { Write-Host $_.Exception.Message -ForegroundColor Red }
+            [void](Read-Host '回车返回'); continue
+        }
+        if ($choice -in @('13','14')) {
+            $installArgs = @{ Exe = $script:AgentLinkExe; Disable = ($choice -eq '14') }
+            try { & (Join-Path $PSScriptRoot 'scripts\Install-TeamLogon.ps1') @installArgs } catch { Write-Host $_.Exception.Message -ForegroundColor Red }
+            [void](Read-Host '回车返回'); continue
+        }
+        if ($choice -in @('15','16')) {
+            $installArgs = @{ Exe = $script:AgentLinkExe; Disable = ($choice -eq '16') }
+            try { & (Join-Path $PSScriptRoot 'scripts\Install-TeamMonitor.ps1') @installArgs } catch { Write-Host $_.Exception.Message -ForegroundColor Red }
+            [void](Read-Host '回车返回'); continue
+        }
+        if ($choice -eq '17') { Start-Process -FilePath 'notepad.exe' -ArgumentList ('"' + (Join-Path $PSScriptRoot 'docs\team.md') + '"'); continue }
+        if ($choice -notin @('1','2','3','4')) { continue }
+        $project = ''
+        if ($choice -eq '1' -and -not (Get-AgentLinkDataState -CheckCreate)) { Write-Host (Get-AgentLinkDataState) -ForegroundColor Red; [void](Read-Host '回车返回'); continue }
+        if ($choice -eq '2') {
+            try { $health = Get-AgentLinkHealth; Assert-AgentLinkCompatible $health; $project = (Select-AgentLinkProject $health.projects).Project }
+            catch { Write-Host $_.Exception.Message -ForegroundColor Yellow; [void](Read-Host '回车返回'); continue }
+        }
+        $kind = @{ '1'='Create'; '2'='Join'; '3'='Leave'; '4'='Events' }[$choice]
+        Copy-AgentLinkPrompt (Get-AgentLinkPrompt -Kind $kind -Project $project)
+        [void](Read-Host '回车返回')
+    }
+}
+
+if ($MyInvocation.InvocationName -ne '.') { Start-AgentLinkMenu }

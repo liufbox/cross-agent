@@ -1,4 +1,4 @@
-param(
+﻿param(
     [string]$Exe = '',
     [switch]$Disable
 )

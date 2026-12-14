@@ -1,7 +1,8 @@
-param(
+﻿param(
     [string]$Session = '',
     [string]$Exe = '',
-    [string[]]$AllowedTools = @()
+    [string[]]$AllowedTools = @(),
+    [string]$Directory = ''
 )
 
 $ErrorActionPreference = 'Stop'
@@ -56,6 +57,10 @@ if (-not (Test-Path -LiteralPath $agentLinkExe -PathType Leaf)) { throw "AgentLi
 $oldHome = [Environment]::GetEnvironmentVariable('AGENTLINK_HOME', 'Process')
 $oldPeer = [Environment]::GetEnvironmentVariable('AGENTLINK_CLAUDE_PEER', 'Process')
 $claude = Get-Command claude.exe -ErrorAction Stop
+if ($Directory) {
+    $Directory = [System.IO.Path]::GetFullPath($Directory)
+    if (-not (Test-Path -LiteralPath $Directory -PathType Container)) { throw "Claude workspace not found: $Directory" }
+}
 if ($oldHome) {
     if (-not [System.IO.Path]::IsPathRooted($oldHome)) { throw 'AGENTLINK_HOME must be an absolute path.' }
     $teamHome = [System.IO.Path]::GetFullPath($oldHome)
@@ -87,6 +92,7 @@ $encoding = New-Object System.Text.UTF8Encoding($false)
 try {
     [Environment]::SetEnvironmentVariable('AGENTLINK_HOME', $teamHome, 'Process')
     [Environment]::SetEnvironmentVariable('AGENTLINK_CLAUDE_PEER', $peerName, 'Process')
+    if ($Directory) { Push-Location -LiteralPath $Directory }
     $claudeArgs = @()
     if ($PSBoundParameters.ContainsKey('Session') -and $PSBoundParameters['Session'] -ne '') {
         $claudeArgs += @('--resume', $Session)
@@ -101,6 +107,7 @@ try {
     & $claude.Source @claudeArgs
     $result = $LASTEXITCODE
 } finally {
+    if ($Directory) { Pop-Location }
     [Environment]::SetEnvironmentVariable('AGENTLINK_HOME', $oldHome, 'Process')
     [Environment]::SetEnvironmentVariable('AGENTLINK_CLAUDE_PEER', $oldPeer, 'Process')
 }

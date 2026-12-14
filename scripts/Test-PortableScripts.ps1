@@ -1,0 +1,84 @@
+﻿$ErrorActionPreference = 'Stop'
+$root = Join-Path ([System.IO.Path]::GetTempPath()) ('AgentLink 测试 空格-' + [guid]::NewGuid().ToString('N'))
+$workspace = Join-Path $root '工作区 with spaces'
+$agents = Join-Path $workspace '.agents'
+$exe = Join-Path $root 'portable agentlink.exe'
+[void][System.IO.Directory]::CreateDirectory($agents)
+[System.IO.File]::WriteAllText($exe, 'mock executable')
+. (Join-Path $PSScriptRoot '..\Start-AgentLink.ps1')
+. (Join-Path $PSScriptRoot 'Manage-TeamAntigravityHooks.ps1') -Workspace $workspace -Project '11111111-2222-4333-8444-555555555555' -Exe $exe
+. (Join-Path $PSScriptRoot 'Manage-TeamMonitor.ps1') -Action Stop -Exe $exe
+
+try {
+    foreach ($scriptFile in @((Join-Path $PSScriptRoot '..\Start-AgentLink.ps1'), (Join-Path $PSScriptRoot 'Build-Portable.ps1'), (Join-Path $PSScriptRoot 'Install-TeamLogon.ps1'), (Join-Path $PSScriptRoot 'Install-TeamMonitor.ps1'), (Join-Path $PSScriptRoot 'Manage-TeamAntigravityHooks.ps1'), (Join-Path $PSScriptRoot 'Manage-TeamMonitor.ps1'), (Join-Path $PSScriptRoot 'New-TeamAntigravityHooks.ps1'), (Join-Path $PSScriptRoot 'Start-TeamClaude.ps1'))) {
+        $sourceBytes = [System.IO.File]::ReadAllBytes([System.IO.Path]::GetFullPath($scriptFile))
+        if ($sourceBytes.Length -lt 3 -or $sourceBytes[0] -ne 0xEF -or $sourceBytes[1] -ne 0xBB -or $sourceBytes[2] -ne 0xBF) { throw "PowerShell source must use UTF-8 BOM for Windows PowerShell 5.1: $scriptFile" }
+        $tokens = $null; $parseErrors = $null
+        [System.Management.Automation.Language.Parser]::ParseFile([System.IO.Path]::GetFullPath($scriptFile), [ref]$tokens, [ref]$parseErrors) | Out-Null
+        if ($parseErrors.Count -gt 0) { throw "PowerShell 5.1 parse error in $scriptFile`: $($parseErrors[0].Message)" }
+    }
+    $prompt = Get-AgentLinkPrompt -Kind Leave -Project '11111111-2222-4333-8444-555555555555'
+    foreach ($required in @('team leave','--state begin','--state cancel','--state finish','--state withdraw','--project','--id <member UUID>','--version N')) {
+        if ($prompt -notlike "*$required*") { throw "Exit prompt omitted required workflow item: $required" }
+    }
+    $joinPrompt = Get-AgentLinkPrompt -Kind Join -Project '11111111-2222-4333-8444-555555555555'
+    if ($joinPrompt -notlike '*11111111-2222-4333-8444-555555555555*' -or $joinPrompt -notlike '*待分配*' -or $joinPrompt -like '*<challenge>*') { throw 'Join prompt did not preserve the selected UUID/default responsibility/privacy flow.' }
+    $createPrompt = Get-AgentLinkPrompt -Kind Create -Project ''
+    if ($createPrompt -notlike '*当前会话即为主控*' -or $createPrompt -like '*<challenge>*') { throw 'Create prompt did not use the creating session as main or exposed challenge text.' }
+    Assert-AgentLinkCompatible ([pscustomobject]@{ service_compatible = $true })
+    $blockedCompatibility = $false
+    try { Assert-AgentLinkCompatible ([pscustomobject]@{ service_compatible = $false }) } catch { $blockedCompatibility = $true }
+    if (-not $blockedCompatibility) { throw 'An explicitly incompatible service was not blocked.' }
+    Assert-AgentLinkCompatible ([pscustomobject]@{}) -AllowUnavailable
+    function Read-Host { param([string]$Prompt); return '1' }
+    $selected = Select-AgentLinkProject @([pscustomobject]@{ Name = '中文项目'; Project = '11111111-2222-4333-8444-555555555555' })
+    if ($selected.Project -ne '11111111-2222-4333-8444-555555555555') { throw 'Numbered project selection returned the wrong project.' }
+    $sampleTime = [datetime]::SpecifyKind([datetime]'2026-12-14T00:00:00', [DateTimeKind]::Utc)
+    $scope = [pscustomobject]@{ Exe = $exe; SID = 'S-1-test' }
+    $ownedProcess = [pscustomobject]@{ Id = 45; Exe = [System.IO.Path]::GetFullPath($exe); CommandLine = '"' + [System.IO.Path]::GetFullPath($exe) + '" team watch'; SID = 'S-1-test'; CreatedUtc = $sampleTime }
+    if (-not (Test-TeamMonitorIdentity $ownedProcess $scope $sampleTime)) { throw 'Monitor identity rejected a matching isolated process record.' }
+    $ownedProcess.SID = 'S-1-other'
+    if (Test-TeamMonitorIdentity $ownedProcess $scope $sampleTime) { throw 'Monitor identity accepted a different user SID.' }
+    $ownedProcess.SID = 'S-1-test'; $ownedProcess.Exe = Join-Path $root 'other.exe'
+    if (Test-TeamMonitorIdentity $ownedProcess $scope $sampleTime) { throw 'Monitor identity accepted a different executable.' }
+    $path = Join-Path $agents 'hooks.json'
+    $original = '{"other-hook":{"Stop":[{"type":"command","command":"foreign"}]},"metadata":{"keep":true}}'
+    [System.IO.File]::WriteAllText($path, $original)
+    [void](Update-AgentLinkHookFile -Path $path -AgentLinkExe $exe -ProjectID ([guid]'11111111-2222-4333-8444-555555555555'))
+    $added = Get-Content -LiteralPath $path -Encoding UTF8 -Raw | ConvertFrom-Json
+    if (-not $added.'other-hook' -or -not $added.metadata.keep -or -not $added.'agentlink-presence') { throw 'Hook merge did not preserve existing data and add AgentLink.' }
+    $command = $added.'agentlink-presence'.PreInvocation[0].command
+    if ($command.IndexOf('portable agentlink.exe"', [StringComparison]::Ordinal) -lt 0 -or $command[0] -ne '"') { throw "Hook command did not quote the executable path with spaces: $command" }
+    $hookBytes = [System.IO.File]::ReadAllBytes($path)
+    if ($hookBytes.Length -ge 3 -and $hookBytes[0] -eq 0xEF -and $hookBytes[1] -eq 0xBB -and $hookBytes[2] -eq 0xBF) { throw 'hooks.json must be UTF-8 without a BOM.' }
+    [void](Update-AgentLinkHookFile -Path $path -AgentLinkExe $exe -ProjectID ([guid]'11111111-2222-4333-8444-555555555555') -RemoveEntry)
+    $removed = Get-Content -LiteralPath $path -Encoding UTF8 -Raw | ConvertFrom-Json
+    if ($removed.'agentlink-presence' -or -not $removed.'other-hook' -or -not $removed.metadata.keep) { throw 'Hook removal changed foreign data or left the AgentLink entry.' }
+
+    $conflictBefore = '{"agentlink-presence":{"PreInvocation":[],"Stop":[]},"other-hook":{}}'
+    [System.IO.File]::WriteAllText($path, $conflictBefore)
+    $blocked = $false
+    try { [void](Update-AgentLinkHookFile -Path $path -AgentLinkExe $exe -ProjectID ([guid]'11111111-2222-4333-8444-555555555555')) } catch { $blocked = $true }
+    if (-not $blocked -or [System.IO.File]::ReadAllText($path) -ne $conflictBefore) { throw 'Conflicting hook key was not safely preserved.' }
+
+    $validHook = Get-AgentLinkHookConfig $exe ([guid]'11111111-2222-4333-8444-555555555555')
+    [System.IO.File]::WriteAllText($path, (ConvertTo-Json -InputObject $validHook -Depth 10), (New-Object System.Text.UTF8Encoding($false)))
+    $wrongTarget = Get-Content -LiteralPath $path -Encoding UTF8 -Raw | ConvertFrom-Json
+    $wrongTarget.'agentlink-presence'.Stop[0].command = '"C:\other\agentlink.exe" team agy-presence --project 11111111-2222-4333-8444-555555555555'
+    $wrongTargetText = ConvertTo-Json -InputObject $wrongTarget -Depth 20
+    [System.IO.File]::WriteAllText($path, $wrongTargetText, (New-Object System.Text.UTF8Encoding($false)))
+    $beforeWrongRemove = [System.IO.File]::ReadAllText($path)
+    $removedWrong = Update-AgentLinkHookFile -Path $path -AgentLinkExe $exe -ProjectID ([guid]'11111111-2222-4333-8444-555555555555') -RemoveEntry
+    if ($removedWrong -or [System.IO.File]::ReadAllText($path) -cne $beforeWrongRemove) { throw 'Removal changed a same-name hook with a different target.' }
+
+    $emptyHome = Join-Path $root 'empty home'
+    $script:AgentLinkHome = $emptyHome
+    $emptyState = Get-AgentLinkDataState
+    if ($emptyState -notlike '*不会创建数据*') { throw 'Empty data directory diagnostic did not state it is read-only.' }
+    [void][System.IO.Directory]::CreateDirectory($emptyHome)
+    [System.IO.File]::WriteAllText((Join-Path $emptyHome 'team.db'), 'partial')
+    if ((Get-AgentLinkDataState) -notlike '*数据不完整*') { throw 'Partial data diagnostic did not stop safely.' }
+    'Portable script UI and hook tests passed.'
+} finally {
+    Remove-Item -LiteralPath $root -Recurse -Force -ErrorAction SilentlyContinue
+}
