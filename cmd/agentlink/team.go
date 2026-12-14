@@ -29,6 +29,8 @@ const teamHelpExamples = `Examples:
   agentlink team ack --id <UUID>
   agentlink team consume --id <UUID>
     Verify project authorization and sender, then acknowledge. Save the message and follow-up before consuming it.
+  agentlink team status --id <UUID>
+  agentlink team status --state UNKNOWN [--cursor <cursor>] [--limit N]
   agentlink team send --target '@address' --text "..." --ref <UUID>
     Use --ref only when replying to the original sender.
   agentlink team send --target "PM" --text "..."
@@ -152,6 +154,9 @@ func (c *command) teamOperation(ctx context.Context, op string, args []string) e
 	if op == "main" {
 		return c.teamSetMain(ctx, *project, *target, *version)
 	}
+	if op == "status" {
+		return c.teamStatus(ctx, fs, id, state, cursor, limit)
+	}
 	if op == "result" {
 		if !teamRefPattern.MatchString(*id) || (*state != "ATTEMPTED" && *state != "UNKNOWN") {
 			return errors.New("team result requires --id and --state ATTEMPTED|UNKNOWN")
@@ -272,7 +277,7 @@ func (c *command) teamOperation(ctx context.Context, op string, args []string) e
 			return errors.New("team profile requires a nonblank --role")
 		}
 		req.Role = *role
-	case "inbox", "status":
+	case "inbox":
 		req.Cursor, req.Limit = *cursor, *limit
 		if *id != "" {
 			if op != "inbox" || !teamRefPattern.MatchString(*id) {
@@ -867,12 +872,16 @@ func (c *command) teamSend(ctx context.Context, req team.Request, target, target
 		return err
 	}
 	message := nativeTeamContent(response.ID, route.Self.Alias, body)
-	if err := teamRunCodex(ctx, exe, route.Peer, message); err != nil {
-		_, reportErr := teamCallCLI(ctx, home, team.Request{Op: "result", Platform: req.Platform, Native: req.Native, Secret: req.Secret, ID: response.ID, State: "UNKNOWN"})
-		if reportErr != nil {
-			return fmt.Errorf("native delivery outcome unknown: %v (record result: %w)", err, reportErr)
+	if runErr := teamRunCodex(ctx, exe, route.Peer, message); runErr != nil {
+		reason := "CODEX_QUEUE_FAILED"
+		if errors.Is(runErr, errTeamCodexQueueTimeout) {
+			reason = "CODEX_QUEUE_TIMEOUT"
 		}
-		return fmt.Errorf("request_id %s; native delivery outcome unknown: %w", requestID, err)
+		_, reportErr := teamCallCLI(ctx, home, team.Request{Op: "result", Platform: req.Platform, Native: req.Native, Secret: req.Secret, ID: response.ID, State: "UNKNOWN", Reason: reason})
+		if reportErr != nil {
+			return fmt.Errorf("request_id %s; message_id %s; native delivery outcome unknown; result could not be recorded", requestID, response.ID)
+		}
+		return fmt.Errorf("request_id %s; message_id %s; native delivery outcome unknown", requestID, response.ID)
 	}
 	result, err := teamCallCLI(ctx, home, team.Request{Op: "result", Platform: req.Platform, Native: req.Native, Secret: req.Secret, ID: response.ID, State: "ATTEMPTED"})
 	if err != nil {
@@ -906,7 +915,138 @@ func newTeamMessageID() (string, error) {
 func runTeamCodex(ctx context.Context, exe, peer, body string) error {
 	callCtx, cancel := context.WithTimeout(ctx, 120*time.Second)
 	defer cancel()
-	return exec.CommandContext(callCtx, exe, "queue", "--thread", peer, "--message", body).Run()
+	err := exec.CommandContext(callCtx, exe, "queue", "--thread", peer, "--message", body).Run()
+	if err == nil {
+		return nil
+	}
+	if ctx.Err() != nil {
+		return ctx.Err()
+	}
+	if errors.Is(callCtx.Err(), context.DeadlineExceeded) {
+		return errTeamCodexQueueTimeout
+	}
+	return err
+}
+
+var errTeamCodexQueueTimeout = errors.New("Codex queue call timed out")
+
+func (c *command) teamStatus(ctx context.Context, fs *flag.FlagSet, id, state, cursor *string, limit *int) error {
+	var idUsed, stateUsed, cursorUsed, limitUsed bool
+	var confirmUsed bool
+	var unrelated string
+	fs.Visit(func(f *flag.Flag) {
+		switch f.Name {
+		case "id":
+			idUsed = true
+		case "state":
+			stateUsed = true
+		case "cursor":
+			cursorUsed = true
+		case "limit":
+			limitUsed = true
+		case "confirm":
+			confirmUsed = true
+		default:
+			if unrelated == "" {
+				unrelated = f.Name
+			}
+		}
+	})
+	if confirmUsed {
+		return errors.New("team status does not accept --confirm")
+	}
+	if idUsed {
+		if unrelated != "" {
+			return fmt.Errorf("team status --id does not accept --%s", unrelated)
+		}
+		if !teamRefPattern.MatchString(*id) {
+			return errors.New("team status --id requires a message UUID")
+		}
+		if stateUsed || cursorUsed || limitUsed {
+			return errors.New("team status --id cannot be combined with --state, --cursor, or --limit")
+		}
+		req, err := c.teamDiagnosticIdentity()
+		if err != nil {
+			return err
+		}
+		req.Op, req.ID = "status-id", strings.ToLower(*id)
+		return c.teamDiagnosticCallPrint(ctx, req)
+	}
+	if stateUsed {
+		if unrelated != "" {
+			return fmt.Errorf("team status --state does not accept --%s", unrelated)
+		}
+		if *state != "UNKNOWN" {
+			return errors.New("team status --state supports only UNKNOWN")
+		}
+		req, err := c.teamDiagnosticIdentity()
+		if err != nil {
+			return err
+		}
+		req.Op, req.Cursor, req.Limit = "status-unknown", *cursor, *limit
+		return c.teamDiagnosticCallPrint(ctx, req)
+	}
+	// Preserve the existing status pagination and count behavior.
+	req, err := c.teamCurrentIdentity()
+	if err != nil {
+		return err
+	}
+	req.Op, req.Cursor, req.Limit = "status", *cursor, *limit
+	return c.teamCallPrint(ctx, req)
+}
+
+func (c *command) teamDiagnosticCallPrint(ctx context.Context, req team.Request) error {
+	home, err := teamHomePath()
+	if err != nil {
+		return errors.New("could not locate the current Team service")
+	}
+	response, err := teamCallCLI(ctx, home, req)
+	if err != nil {
+		if errors.Is(err, errTeamIncompatible) {
+			return errTeamIncompatible
+		}
+		if strings.Contains(err.Error(), "team service is not running") || strings.Contains(err.Error(), "team service is not responding") {
+			return err
+		}
+		if strings.Contains(err.Error(), "team service returned HTTP 400") {
+			return errors.New("message status is unavailable or not visible; check project, permissions, retention, and R6.3 service version")
+		}
+		return errors.New("team message status query failed; check the current identity and running service")
+	}
+	if req.Op == "status-id" && (len(response.Messages) != 1 || response.Messages[0].ID != req.ID) {
+		return errors.New("team message status query returned an invalid result")
+	}
+	clean := struct {
+		Project  string         `json:"project,omitempty"`
+		Cursor   string         `json:"cursor,omitempty"`
+		Messages []team.Message `json:"messages"`
+	}{Project: response.Project, Cursor: response.Cursor, Messages: make([]team.Message, 0, len(response.Messages))}
+	for _, message := range response.Messages {
+		clean.Messages = append(clean.Messages, team.Message{
+			ID: message.ID, From: message.From, To: message.To, Route: message.Route, State: message.State,
+			CreatedAt: message.CreatedAt, UpdatedAt: message.UpdatedAt, ClaimUntil: message.ClaimUntil,
+			AckedAt: message.AckedAt, ConsumedAt: message.ConsumedAt, UnknownReason: message.UnknownReason,
+			UnknownAt: message.UnknownAt, UnknownFrom: message.UnknownFrom, UnknownWaitSeconds: message.UnknownWaitSeconds,
+			LateAckAt: message.LateAckAt,
+		})
+	}
+	return printTeamValue(c.stdout, clean)
+}
+
+func (c *command) teamDiagnosticIdentity() (team.Request, error) {
+	platform, nativeID, err := c.teamRuntimeIdentity("")
+	if err != nil {
+		return team.Request{}, errors.New("could not read the current Team identity")
+	}
+	home, err := teamHomePath()
+	if err != nil {
+		return team.Request{}, errors.New("could not read the current Team identity")
+	}
+	req, err := teamIdentity(home, platform, nativeID)
+	if err != nil {
+		return team.Request{}, errors.New("could not read the current Team identity")
+	}
+	return req, nil
 }
 
 func (c *command) teamCallPrint(ctx context.Context, req team.Request) error {

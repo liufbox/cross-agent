@@ -32,6 +32,11 @@ CREATE TABLE IF NOT EXISTS mail_messages (
 	created_at INTEGER NOT NULL,
 	updated_at INTEGER NOT NULL,
 	claim_until INTEGER NOT NULL DEFAULT 0,
+	acked_at INTEGER NOT NULL DEFAULT 0,
+	unknown_reason TEXT NOT NULL DEFAULT '',
+	unknown_at INTEGER NOT NULL DEFAULT 0,
+	unknown_from TEXT NOT NULL DEFAULT '',
+	unknown_wait_seconds INTEGER NOT NULL DEFAULT 0,
 	consumed_at INTEGER NOT NULL DEFAULT 0,
 	expires_at INTEGER NOT NULL DEFAULT 0,
 	UNIQUE(project,sender_id,request_id),
@@ -69,7 +74,30 @@ CREATE TABLE IF NOT EXISTS mail_late_acks (
 	if err != nil {
 		return err
 	}
-	_, err = db.Exec(`UPDATE mail_messages SET state='UNKNOWN',claim_until=0,updated_at=unixepoch() WHERE state IN ('CLAIMED','ATTEMPTED') AND claim_until>0`)
+	for _, column := range []struct{ name, definition string }{
+		{"acked_at", `INTEGER NOT NULL DEFAULT 0`},
+		{"unknown_reason", `TEXT NOT NULL DEFAULT ''`},
+		{"unknown_at", `INTEGER NOT NULL DEFAULT 0`},
+		{"unknown_from", `TEXT NOT NULL DEFAULT ''`},
+		{"unknown_wait_seconds", `INTEGER NOT NULL DEFAULT 0`},
+	} {
+		if err := ensureMailColumn(db, column.name, column.definition); err != nil {
+			return err
+		}
+	}
+	_, err = db.Exec(`UPDATE mail_messages SET state='UNKNOWN',claim_until=0,updated_at=unixepoch(),unknown_reason='SERVICE_RESTART',unknown_at=unixepoch(),unknown_from=state,unknown_wait_seconds=MAX(0,unixepoch()-updated_at) WHERE state IN ('CLAIMED','ATTEMPTED') AND claim_until>0`)
+	return err
+}
+
+func ensureMailColumn(db *sql.DB, name, definition string) error {
+	var found bool
+	if err := db.QueryRow(`SELECT EXISTS(SELECT 1 FROM pragma_table_info('mail_messages') WHERE name=?)`, name).Scan(&found); err != nil {
+		return err
+	}
+	if found {
+		return nil
+	}
+	_, err := db.Exec(`ALTER TABLE mail_messages ADD COLUMN ` + name + ` ` + definition)
 	return err
 }
 
@@ -77,7 +105,7 @@ func (s *Store) mail(r Request, me Member) (Response, error) {
 	if me.ID == "" || me.Project == "" || (me.State != "READY" && me.State != "HANDOFF") {
 		return Response{}, errors.New("mail requires an authenticated READY member")
 	}
-	if me.State == "HANDOFF" && r.Op != "inbox" && r.Op != "next" && r.Op != "send" && r.Op != "resolve" && r.Op != "result" && r.Op != "ack" && r.Op != "consume" && r.Op != "close-unknown" && r.Op != "status" {
+	if me.State == "HANDOFF" && r.Op != "inbox" && r.Op != "next" && r.Op != "send" && r.Op != "resolve" && r.Op != "result" && r.Op != "ack" && r.Op != "consume" && r.Op != "close-unknown" && r.Op != "status" && r.Op != "status-id" && r.Op != "status-unknown" {
 		return Response{}, errors.New("member is in handoff; new mail operations are blocked")
 	}
 	var platform, state string
@@ -91,10 +119,16 @@ func (s *Store) mail(r Request, me Member) (Response, error) {
 		return Response{}, errors.New("unrecognized sender platform")
 	}
 	if r.Project != "" && r.Project != me.Project {
+		if r.Op == "status-id" || r.Op == "status-unknown" {
+			return Response{}, errors.New("no visible record")
+		}
 		return Response{}, errors.New("project mismatch")
 	}
 	if r.Op == "resolve" {
 		return s.mailResolve(r, me)
+	}
+	if r.Op == "status-id" || r.Op == "status-unknown" {
+		return s.mailDiagnostic(r, me)
 	}
 	now := time.Now().Unix()
 	tx, err := s.db.Begin()
@@ -147,8 +181,124 @@ func (s *Store) mail(r Request, me Member) (Response, error) {
 	return out, nil
 }
 
+func (s *Store) mailDiagnostic(r Request, me Member) (Response, error) {
+	if r.Text != "" || r.Ref != "" || r.Target != "" || r.Query != "" || r.Route != "" || r.Digest != "" || r.Reason != "" {
+		return Response{}, errors.New("diagnostic status does not accept message content or routing fields")
+	}
+	switch r.Op {
+	case "status-id":
+		if !uuidNative.MatchString(r.ID) || r.Cursor != "" || r.Limit != 0 || r.State != "" {
+			return Response{}, errors.New("status-id requires a message UUID and does not accept filters or pagination")
+		}
+	case "status-unknown":
+		if r.ID != "" || r.State != "" {
+			return Response{}, errors.New("status-unknown does not accept an ID or state filter")
+		}
+	default:
+		return Response{}, errors.New("unsupported diagnostic status operation")
+	}
+
+	limit := r.Limit
+	if limit <= 0 || limit > 50 {
+		limit = 50
+	}
+	cursor := int64(0)
+	if r.Cursor != "" {
+		v, err := strconv.ParseInt(r.Cursor, 10, 64)
+		if err != nil || v < 0 {
+			return Response{}, errors.New("invalid sequence cursor")
+		}
+		cursor = v
+	}
+	tx, err := s.db.Begin()
+	if err != nil {
+		return Response{}, err
+	}
+	defer tx.Rollback()
+	var platform, memberState, mainID string
+	if err := tx.QueryRow(`SELECT m.platform,m.state,p.main_id FROM members m JOIN projects p ON p.id=m.project WHERE m.id=? AND m.project=?`, me.ID, me.Project).Scan(&platform, &memberState, &mainID); err != nil {
+		if errors.Is(err, sql.ErrNoRows) {
+			return Response{}, errors.New("no visible record")
+		}
+		return Response{}, err
+	}
+	if platform != me.Platform || (memberState != "READY" && memberState != "HANDOFF") {
+		return Response{}, errors.New("no visible record")
+	}
+	query := mailDiagnosticQuery(r.Op, me.ID == mainID)
+	args := []any{me.Project}
+	if me.ID != mainID {
+		args = append(args, me.ID, me.ID)
+	}
+	if r.Op == "status-id" {
+		args = append(args, r.ID)
+	} else {
+		args = append(args, cursor, limit)
+	}
+	rows, err := tx.Query(query, args...)
+	if err != nil {
+		return Response{}, err
+	}
+	defer rows.Close()
+	out := Response{Project: me.Project}
+	for rows.Next() {
+		var m Message
+		var unknownWaitSeconds int64
+		if err := rows.Scan(&m.ID, &m.Seq, &m.From, &m.To, &m.Route, &m.State,
+			&m.CreatedAt, &m.UpdatedAt, &m.ClaimUntil, &m.AckedAt, &m.ConsumedAt,
+			&m.UnknownReason, &m.UnknownAt, &m.UnknownFrom, &unknownWaitSeconds, &m.LateAckAt); err != nil {
+			return Response{}, err
+		}
+		if m.UnknownAt > 0 {
+			m.UnknownWaitSeconds = &unknownWaitSeconds
+		}
+		out.Messages = append(out.Messages, m)
+		if r.Op == "status-unknown" {
+			out.Cursor = strconv.FormatInt(m.Seq, 10)
+		}
+	}
+	if err := rows.Err(); err != nil {
+		return Response{}, err
+	}
+	if r.Op == "status-id" && len(out.Messages) == 0 {
+		_ = rows.Close()
+		return Response{}, errors.New("no visible record")
+	}
+	if err := rows.Close(); err != nil {
+		return Response{}, err
+	}
+	if err := tx.Commit(); err != nil {
+		return Response{}, err
+	}
+	return out, nil
+}
+
+func mailDiagnosticQuery(op string, isMain bool) string {
+	from := `FROM mail_messages x`
+	if op == "status-unknown" {
+		from += ` INDEXED BY mail_status_active`
+	}
+	query := `SELECT x.id,x.seq,a.alias,b.alias,x.route,
+CASE WHEN x.consumed_at>0 THEN 'CONSUMED' ELSE x.state END,
+x.created_at,x.updated_at,x.claim_until,x.acked_at,x.consumed_at,
+x.unknown_reason,x.unknown_at,x.unknown_from,x.unknown_wait_seconds,
+COALESCE(l.acked_at,0)
+` + from + `
+JOIN members a ON a.id=x.sender_id AND a.project=x.project
+JOIN members b ON b.id=x.target_id AND b.project=x.project
+LEFT JOIN mail_late_acks l ON l.message_id=x.id AND l.project=x.project AND l.receiver_id=x.target_id
+WHERE x.project=?`
+	if !isMain {
+		query += ` AND (x.sender_id=? OR x.target_id=?)`
+	}
+	if op == "status-id" {
+		return query + ` AND x.id=? LIMIT 1`
+	}
+	return query + ` AND x.state='UNKNOWN' AND x.state<>'CLOSED_UNKNOWN' AND x.consumed_at=0 AND x.seq>? ORDER BY x.seq LIMIT ?`
+}
+
 func mailHousekeeping(tx *sql.Tx, now int64) error {
-	if _, err := tx.Exec(`UPDATE mail_messages SET state='UNKNOWN',claim_until=0,updated_at=? WHERE id IN (SELECT id FROM mail_messages WHERE claim_until>0 AND claim_until<=? AND state IN ('CLAIMED','ATTEMPTED') ORDER BY claim_until LIMIT 100)`, now, now); err != nil {
+	if _, err := tx.Exec(`UPDATE mail_messages SET state='UNKNOWN',claim_until=0,updated_at=?,unknown_at=?,unknown_reason=CASE WHEN state='ATTEMPTED' THEN 'ACK_TIMEOUT' ELSE 'CLAIM_TIMEOUT' END,unknown_from=state,unknown_wait_seconds=MAX(0,?-updated_at) WHERE id IN (SELECT id FROM mail_messages WHERE claim_until>0 AND claim_until<=? AND state IN ('CLAIMED','ATTEMPTED') ORDER BY claim_until LIMIT 100)`, now, now, now, now); err != nil {
 		return err
 	}
 	if _, err := tx.Exec(`DELETE FROM mail_late_acks WHERE message_id IN (SELECT id FROM mail_messages WHERE expires_at>0 AND expires_at<=? AND (consumed_at>0 OR state='CLOSED_UNKNOWN') ORDER BY expires_at LIMIT 100)`, now); err != nil {
@@ -512,12 +662,46 @@ func mailResult(tx *sql.Tx, r Request, me Member, now int64) error {
 	if r.State != "ATTEMPTED" && r.State != "UNKNOWN" {
 		return errors.New("result state must be ATTEMPTED or UNKNOWN")
 	}
+	if r.State == "ATTEMPTED" && r.Reason != "" {
+		return errors.New("ATTEMPTED result cannot include an unknown reason")
+	}
 	var project, sender, target, route, state string
 	if err := tx.QueryRow(`SELECT project,sender_id,target_id,route,state FROM mail_messages WHERE id=?`, r.ID).Scan(&project, &sender, &target, &route, &state); err != nil {
 		return err
 	}
 	if project != me.Project || (route == "native" && sender != me.ID) || (route == "center" && target != me.ID) {
 		return errors.New("member is not authorized to report this delivery")
+	}
+	reason, unknownFrom := "", state
+	if r.State == "UNKNOWN" {
+		reason = r.Reason
+		if reason == "" {
+			if route == "native" {
+				reason = "SENDER_REPORTED_UNKNOWN"
+			} else {
+				reason = "CENTER_REPORTED_UNKNOWN"
+			}
+		}
+		switch reason {
+		case "SENDER_REPORTED_UNKNOWN":
+			if route != "native" || sender != me.ID {
+				return errors.New("unknown reason is not valid for this reporter and route")
+			}
+		case "CENTER_REPORTED_UNKNOWN":
+			if route != "center" || target != me.ID {
+				return errors.New("unknown reason is not valid for this reporter and route")
+			}
+		case "CODEX_QUEUE_TIMEOUT", "CODEX_QUEUE_FAILED":
+			if me.Platform != "codex" || !((route == "native" && sender == me.ID) || (route == "center" && target == me.ID)) {
+				return errors.New("unknown reason is not valid for this reporter and route")
+			}
+		case "CLAUDE_CHANNEL_FAILED":
+			if route != "center" || target != me.ID || me.Platform != "claude" {
+				return errors.New("unknown reason is not valid for this reporter and route")
+			}
+		default:
+			return errors.New("unknown reason is not supported")
+		}
 	}
 	if state == "ACKED" || state == "CONSUMED" || state == "CLOSED_UNKNOWN" {
 		return nil
@@ -529,7 +713,13 @@ func mailResult(tx *sql.Tx, r Request, me Member, now int64) error {
 	if r.State == "ATTEMPTED" {
 		claimUntil = now + 300
 	}
-	result, err := tx.Exec(`UPDATE mail_messages SET state=?,claim_until=?,updated_at=? WHERE id=? AND state='CLAIMED' AND consumed_at=0`, r.State, claimUntil, now, r.ID)
+	var result sql.Result
+	var err error
+	if r.State == "ATTEMPTED" {
+		result, err = tx.Exec(`UPDATE mail_messages SET state=?,claim_until=?,updated_at=? WHERE id=? AND state='CLAIMED' AND consumed_at=0`, r.State, claimUntil, now, r.ID)
+	} else {
+		result, err = tx.Exec(`UPDATE mail_messages SET state='UNKNOWN',claim_until=0,updated_at=?,unknown_reason=?,unknown_at=?,unknown_from=?,unknown_wait_seconds=MAX(0,?-updated_at) WHERE id=? AND state='CLAIMED' AND consumed_at=0`, now, reason, now, unknownFrom, now, r.ID)
+	}
 	if err != nil {
 		return err
 	}
@@ -574,7 +764,7 @@ func mailReceipt(tx *sql.Tx, r Request, me Member, now int64) (Response, error) 
 		return Response{Project: project, ID: r.ID, State: "CONSUMED"}, nil
 	}
 	if r.Op == "ack" && consumedAt == 0 && state != "CONSUMED" {
-		if _, err := tx.Exec(`UPDATE mail_messages SET state='ACKED',claim_until=0,updated_at=? WHERE id=? AND consumed_at=0`, now, r.ID); err != nil {
+		if _, err := tx.Exec(`UPDATE mail_messages SET state='ACKED',claim_until=0,acked_at=CASE WHEN state='ACKED' OR acked_at>0 THEN acked_at ELSE ? END,updated_at=? WHERE id=? AND consumed_at=0`, now, now, r.ID); err != nil {
 			return Response{}, err
 		}
 		state = "ACKED"

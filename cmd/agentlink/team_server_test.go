@@ -154,6 +154,33 @@ func TestTeamCallDoesNotSendMemberCredentialToForgedService(t *testing.T) {
 	}
 }
 
+func TestTeamDiagnosticCallDoesNotStartServiceWhenDiscoveryIsMissing(t *testing.T) {
+	home := t.TempDir()
+	for _, op := range []string{"status-id", "status-unknown"} {
+		_, err := teamCall(context.Background(), home, team.Request{Op: op, ID: "123e4567-e89b-42d3-a456-426614174132"})
+		if err == nil || !strings.Contains(err.Error(), "team service is not running") || strings.Contains(err.Error(), home) {
+			t.Fatalf("%s missing-service error not safe/actionable: %v", op, err)
+		}
+		if _, statErr := os.Lstat(filepath.Join(home, teamDiscoveryName)); !os.IsNotExist(statErr) {
+			t.Fatalf("%s query created service discovery: %v", op, statErr)
+		}
+		if _, statErr := os.Lstat(filepath.Join(home, "team.db")); !os.IsNotExist(statErr) {
+			t.Fatalf("%s query created database: %v", op, statErr)
+		}
+	}
+	home = t.TempDir()
+	if err := writeTeamDiscovery(filepath.Join(home, teamDiscoveryName), teamDiscovery{Address: "127.0.0.1:1", Secret: "test-secret"}); err != nil {
+		t.Fatal(err)
+	}
+	_, staleErr := teamCall(context.Background(), home, team.Request{Op: "status-unknown"})
+	if staleErr == nil || !strings.Contains(staleErr.Error(), "team service is not responding") || strings.Contains(staleErr.Error(), home) {
+		t.Fatalf("stale discovery error not safe/actionable: %v", staleErr)
+	}
+	if _, statErr := os.Lstat(filepath.Join(home, "team.db")); !os.IsNotExist(statErr) {
+		t.Fatalf("diagnostic query with stale discovery created database: %v", statErr)
+	}
+}
+
 func TestAwaitChangedTeamDiscoveryAfterRestart(t *testing.T) {
 	path := filepath.Join(t.TempDir(), teamDiscoveryName)
 	if err := writeTeamDiscovery(path, teamDiscovery{Address: "127.0.0.1:10001", Secret: "old"}); err != nil {

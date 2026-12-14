@@ -26,32 +26,36 @@ type DashboardProject struct {
 }
 
 type DashboardMember struct {
-	Alias         string `json:"alias"`
-	Platform      string `json:"platform"`
-	SessionName   string `json:"session_name,omitempty"`
-	NameSource    string `json:"name_source,omitempty"`
-	Role          string `json:"role"`
-	RoleSource    string `json:"role_source"`
-	RoleUpdatedAt int64  `json:"role_updated_at"`
-	RoleReminder  bool   `json:"role_reminder"`
-	State         string `json:"state"`
-	Main          bool   `json:"main"`
-	Handoff       bool   `json:"handoff,omitempty"`
-	Sent          int64  `json:"sent"`
-	Consumed      int64  `json:"consumed"`
-	Center        int64  `json:"center"`
-	Native        int64  `json:"native"`
-	Pending       int64  `json:"pending"`
-	Unknown       int64  `json:"unknown"`
-	Queued        int64  `json:"queued"`
-	Stalled       int64  `json:"stalled"`
-	Unconfirmed   int64  `json:"unconfirmed"`
-	LastActivity  int64  `json:"last_activity"`
-	SessionStatus string `json:"session_status"`
-	LastContact   int64  `json:"last_contact"`
-	LastChannel   int64  `json:"last_channel"`
-	nativeID      string
-	peerID        string
+	Alias                            string `json:"alias"`
+	Platform                         string `json:"platform"`
+	SessionName                      string `json:"session_name,omitempty"`
+	NameSource                       string `json:"name_source,omitempty"`
+	Role                             string `json:"role"`
+	RoleSource                       string `json:"role_source"`
+	RoleUpdatedAt                    int64  `json:"role_updated_at"`
+	RoleReminder                     bool   `json:"role_reminder"`
+	State                            string `json:"state"`
+	Main                             bool   `json:"main"`
+	Handoff                          bool   `json:"handoff,omitempty"`
+	Sent                             int64  `json:"sent"`
+	Consumed                         int64  `json:"consumed"`
+	Center                           int64  `json:"center"`
+	Native                           int64  `json:"native"`
+	Pending                          int64  `json:"pending"`
+	Unknown                          int64  `json:"unknown"`
+	Queued                           int64  `json:"queued"`
+	Stalled                          int64  `json:"stalled"`
+	Unconfirmed                      int64  `json:"unconfirmed"`
+	AwaitingConsumption              int64  `json:"awaiting_consumption"`
+	OldestAwaitingConsumptionSeconds *int64 `json:"oldest_awaiting_consumption_seconds"`
+	OldestAwaitingConsumptionUnknown bool   `json:"oldest_awaiting_consumption_unknown"`
+	OldestUnackedSeconds             *int64 `json:"oldest_unacked_seconds"`
+	LastActivity                     int64  `json:"last_activity"`
+	SessionStatus                    string `json:"session_status"`
+	LastContact                      int64  `json:"last_contact"`
+	LastChannel                      int64  `json:"last_channel"`
+	nativeID                         string
+	peerID                           string
 }
 
 const dashboardProjectActiveSQL = `
@@ -70,7 +74,28 @@ SELECT target_id,
        SUM(CASE WHEN state='UNKNOWN' THEN 1 ELSE 0 END) unknown,
        SUM(CASE WHEN state='QUEUED' AND route='center' THEN 1 ELSE 0 END) queued,
        SUM(CASE WHEN state='QUEUED' AND route='center' AND created_at<? THEN 1 ELSE 0 END) stalled,
-       SUM(CASE WHEN state IN ('CLAIMED','ATTEMPTED') AND claim_until>0 AND claim_until<=? THEN 1 ELSE 0 END) unconfirmed
+       SUM(CASE WHEN state IN ('CLAIMED','ATTEMPTED') AND claim_until>0 AND claim_until<=? THEN 1 ELSE 0 END) unconfirmed,
+       SUM(CASE WHEN state='ACKED' THEN 1 ELSE 0 END) awaiting_consumption,
+       MIN(CASE WHEN state='ACKED' AND acked_at>0 THEN acked_at END) oldest_awaiting_ack,
+       SUM(CASE WHEN state='ACKED' AND acked_at<=0 THEN 1 ELSE 0 END) awaiting_age_unknown,
+       MIN(CASE WHEN state IN ('CLAIMED','ATTEMPTED') THEN created_at END) oldest_unacked_created_at
+FROM mail_messages INDEXED BY mail_status_active
+WHERE project=? AND consumed_at=0 AND state<>'CLOSED_UNKNOWN'
+GROUP BY target_id`
+
+// Older databases can still be read without acked_at. They retain exact
+// waiting counts, while the age of every ACKED row is explicitly unknown.
+const dashboardMemberActiveLegacySQL = `
+SELECT target_id,
+       COUNT(*) pending,
+       SUM(CASE WHEN state='UNKNOWN' THEN 1 ELSE 0 END) unknown,
+       SUM(CASE WHEN state='QUEUED' AND route='center' THEN 1 ELSE 0 END) queued,
+       SUM(CASE WHEN state='QUEUED' AND route='center' AND created_at<? THEN 1 ELSE 0 END) stalled,
+       SUM(CASE WHEN state IN ('CLAIMED','ATTEMPTED') AND claim_until>0 AND claim_until<=? THEN 1 ELSE 0 END) unconfirmed,
+       SUM(CASE WHEN state='ACKED' THEN 1 ELSE 0 END) awaiting_consumption,
+       NULL oldest_awaiting_ack,
+       SUM(CASE WHEN state='ACKED' THEN 1 ELSE 0 END) awaiting_age_unknown,
+       MIN(CASE WHEN state IN ('CLAIMED','ATTEMPTED') THEN created_at END) oldest_unacked_created_at
 FROM mail_messages INDEXED BY mail_status_active
 WHERE project=? AND consumed_at=0 AND state<>'CLOSED_UNKNOWN'
 GROUP BY target_id`
@@ -139,6 +164,10 @@ func ReadDashboardWithNames(ctx context.Context, path string, resolve func([]Das
 	if err != nil {
 		return nil, err
 	}
+	ackedAtAvailable, err := dashboardHasAckedAt(ctx, conn)
+	if err != nil {
+		return nil, err
+	}
 	// Directory version, event badges and recipient counts must be one snapshot.
 	db, err := conn.BeginTx(ctx, &sql.TxOptions{ReadOnly: true})
 	if err != nil {
@@ -196,7 +225,7 @@ ORDER BY p.id`)
 		); err != nil {
 			return nil, err
 		}
-		members, err := dashboardMembers(ctx, db, p.Project, exitSource, roleUpdatedAt, now-120, now, activity, targetList)
+		members, err := dashboardMembers(ctx, db, p.Project, exitSource, roleUpdatedAt, now-120, now, activity, targetList, ackedAtAvailable)
 		if err != nil {
 			return nil, err
 		}
@@ -274,16 +303,21 @@ func dashboardActivity(ctx context.Context, db *sql.Tx, cutoff, now, receiptMin,
 	return activity, nil
 }
 
-func dashboardMembers(ctx context.Context, db *sql.Tx, project, exitSource, roleUpdatedAt string, stalledCutoff, now int64, activity map[dashboardMemberKey]int64, targets *[]DashboardNameTarget) ([]DashboardMember, error) {
+func dashboardMembers(ctx context.Context, db *sql.Tx, project, exitSource, roleUpdatedAt string, stalledCutoff, now int64, activity map[dashboardMemberKey]int64, targets *[]DashboardNameTarget, ackedAtAvailable bool) ([]DashboardMember, error) {
+	activeSQL := dashboardMemberActiveSQL
+	if !ackedAtAvailable {
+		activeSQL = dashboardMemberActiveLegacySQL
+	}
 	rows, err := db.QueryContext(ctx, `
 SELECT m.id,m.alias,m.platform,m.role,`+roleUpdatedAt+`,m.state,(m.id=p.main_id),(x.state IS NOT NULL),m.native,m.peer,
        COALESCE(st.sent,0),COALESCE(st.consumed,0),COALESCE(st.center,0),COALESCE(st.native,0),
-       COALESCE(a.pending,0),COALESCE(a.unknown,0),COALESCE(a.queued,0),COALESCE(a.stalled,0),COALESCE(a.unconfirmed,0)
+       COALESCE(a.pending,0),COALESCE(a.unknown,0),COALESCE(a.queued,0),COALESCE(a.stalled,0),COALESCE(a.unconfirmed,0),
+       COALESCE(a.awaiting_consumption,0),a.oldest_awaiting_ack,COALESCE(a.awaiting_age_unknown,0),a.oldest_unacked_created_at
 FROM members m
 JOIN projects p ON p.id=m.project
 LEFT JOIN `+exitSource+` x ON x.member_id=m.id
 LEFT JOIN member_mail_stats st ON st.project=m.project AND st.member_id=m.id
-LEFT JOIN (`+dashboardMemberActiveSQL+`) a ON a.target_id=m.id
+LEFT JOIN (`+activeSQL+`) a ON a.target_id=m.id
 WHERE m.project=? AND (x.state IS NULL OR x.state='HANDOFF')
 ORDER BY m.alias,m.id`,
 		stalledCutoff, now, project, project,
@@ -299,9 +333,27 @@ ORDER BY m.alias,m.id`,
 		var native, peer string
 		var rawRole string
 		var main bool
+		var oldestAwaiting, oldestUnacked sql.NullInt64
+		var awaitingAgeUnknown int64
 		if err := rows.Scan(&memberID, &m.Alias, &m.Platform, &rawRole, &m.RoleUpdatedAt, &m.State, &main, &m.Handoff, &native, &peer,
-			&m.Sent, &m.Consumed, &m.Center, &m.Native, &m.Pending, &m.Unknown, &m.Queued, &m.Stalled, &m.Unconfirmed); err != nil {
+			&m.Sent, &m.Consumed, &m.Center, &m.Native, &m.Pending, &m.Unknown, &m.Queued, &m.Stalled, &m.Unconfirmed,
+			&m.AwaitingConsumption, &oldestAwaiting, &awaitingAgeUnknown, &oldestUnacked); err != nil {
 			return nil, err
+		}
+		m.OldestAwaitingConsumptionUnknown = m.AwaitingConsumption > 0 && awaitingAgeUnknown > 0
+		if m.AwaitingConsumption > 0 && !m.OldestAwaitingConsumptionUnknown && oldestAwaiting.Valid {
+			age := now - oldestAwaiting.Int64
+			if age < 0 {
+				age = 0
+			}
+			m.OldestAwaitingConsumptionSeconds = &age
+		}
+		if oldestUnacked.Valid {
+			age := now - oldestUnacked.Int64
+			if age < 0 {
+				age = 0
+			}
+			m.OldestUnackedSeconds = &age
 		}
 		m.Main = main
 		m.Role, m.RoleSource = projectRole(rawRole, main)
@@ -320,4 +372,24 @@ ORDER BY m.alias,m.id`,
 		return nil, err
 	}
 	return members, nil
+}
+
+func dashboardHasAckedAt(ctx context.Context, db *sql.DB) (bool, error) {
+	rows, err := db.QueryContext(ctx, `PRAGMA table_info(mail_messages)`)
+	if err != nil {
+		return false, err
+	}
+	defer rows.Close()
+	for rows.Next() {
+		var cid, notnull, pk int
+		var name, columnType string
+		var defaultValue any
+		if err := rows.Scan(&cid, &name, &columnType, &notnull, &defaultValue, &pk); err != nil {
+			return false, err
+		}
+		if name == "acked_at" {
+			return true, nil
+		}
+	}
+	return false, rows.Err()
 }

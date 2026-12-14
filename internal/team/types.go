@@ -17,6 +17,7 @@ type Request struct {
 	Route     string `json:"route,omitempty"`
 	Digest    string `json:"digest,omitempty"`
 	State     string `json:"state,omitempty"`
+	Reason    string `json:"reason,omitempty"`
 	Challenge string `json:"challenge,omitempty"`
 	Cursor    string `json:"cursor,omitempty"`
 	Limit     int    `json:"limit,omitempty"`
@@ -73,12 +74,22 @@ type Presence struct {
 }
 
 type Message struct {
-	ID    string `json:"id,omitempty"`
-	From  string `json:"from,omitempty"`
-	To    string `json:"to,omitempty"`
-	Route string `json:"route,omitempty"`
-	Text  string `json:"text,omitempty"`
-	State string `json:"state,omitempty"`
-	Ref   string `json:"ref,omitempty"`
-	Seq   int64  `json:"seq,omitempty"`
+	ID                 string `json:"id,omitempty"`
+	From               string `json:"from,omitempty"`
+	To                 string `json:"to,omitempty"`
+	Route              string `json:"route,omitempty"`
+	Text               string `json:"text,omitempty"`
+	State              string `json:"state,omitempty"`
+	Ref                string `json:"ref,omitempty"`
+	Seq                int64  `json:"seq,omitempty"`
+	CreatedAt          int64  `json:"created_at,omitempty"`
+	UpdatedAt          int64  `json:"updated_at,omitempty"`
+	ClaimUntil         int64  `json:"claim_until,omitempty"`
+	AckedAt            int64  `json:"acked_at,omitempty"`
+	ConsumedAt         int64  `json:"consumed_at,omitempty"`
+	UnknownReason      string `json:"unknown_reason,omitempty"`
+	UnknownAt          int64  `json:"unknown_at,omitempty"`
+	UnknownFrom        string `json:"unknown_from,omitempty"`
+	UnknownWaitSeconds *int64 `json:"unknown_wait_seconds,omitempty"`
+	LateAckAt          int64  `json:"late_ack_at,omitempty"`
 }

@@ -419,7 +419,7 @@ func (d *teamDispatch) dispatchCodex(ctx context.Context, nativeID string) bool 
 		if !d.claimCodexChallenge(req, challenge) {
 			return false
 		}
-		if runTeamCodex(ctx, exe, nativeID, teamChallengePrompt("codex", challenge)) != nil {
+		if teamRunCodex(ctx, exe, nativeID, teamChallengePrompt("codex", challenge)) != nil {
 			// A failed invocation has an ambiguous outcome; never replay the one-time challenge.
 		}
 		return true
@@ -436,11 +436,15 @@ func (d *teamDispatch) dispatchCodex(ctx context.Context, nativeID string) bool 
 	}
 	msg := response.Messages[0]
 	state := "UNKNOWN"
-	if err = runTeamCodex(ctx, exe, nativeID, nativeTeamContent(msg.ID, msg.From, msg.Text)); err == nil {
+	reason := "CODEX_QUEUE_FAILED"
+	if err = teamRunCodex(ctx, exe, nativeID, nativeTeamContent(msg.ID, msg.From, msg.Text)); err == nil {
 		state = "ATTEMPTED"
+		reason = ""
+	} else if errors.Is(err, errTeamCodexQueueTimeout) {
+		reason = "CODEX_QUEUE_TIMEOUT"
 	}
 	result := req
-	result.Op, result.ID, result.State = "result", msg.ID, state
+	result.Op, result.ID, result.State, result.Reason = "result", msg.ID, state, reason
 	_, _ = d.s.Do(result)
 	return true
 }
@@ -650,6 +654,9 @@ func (c *command) pollTeamChannel(ctx context.Context, home, platform, native st
 		}
 		result := identity
 		result.Op, result.ID, result.State = "result", msg.ID, state
+		if state == "UNKNOWN" {
+			result.Reason = "CLAUDE_CHANNEL_FAILED"
+		}
 		_, _ = teamCallCLI(ctx, home, result)
 		if err != nil {
 			return

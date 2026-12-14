@@ -337,3 +337,64 @@ func TestDashboardAggregateQueryPlansUseMailIndexes(t *testing.T) {
 		})
 	}
 }
+
+func TestDashboardMemberWaitingMetricsAndLegacyAckTimestamp(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "dashboard-waiting.db")
+	s := healthTestStore(t, path)
+	defer s.Close()
+	healthAddProject(t, s, "p", "Project", "lead")
+	for _, alias := range []string{"lead", "zero", "unknown", "idle", "active"} {
+		healthAddMember(t, s, alias, "p", "READY")
+	}
+	now := time.Now().Unix()
+	healthAddMessage(t, s, "p", "ack-zero", "lead", "zero", "center", "ACKED", now-5, 0, 0)
+	healthAddMessage(t, s, "p", "ack-old", "lead", "active", "center", "ACKED", now-1000, 0, 0)
+	healthAddMessage(t, s, "p", "ack-unknown", "lead", "unknown", "center", "ACKED", now-50, 0, 0)
+	healthAddMessage(t, s, "p", "claim-young", "lead", "active", "center", "CLAIMED", now-20, now+60, 0)
+	healthAddMessage(t, s, "p", "attempt-old", "lead", "active", "center", "ATTEMPTED", now-90, now+60, 0)
+	if _, err := s.db.Exec(`UPDATE mail_messages SET acked_at=? WHERE id='ack-zero'`, now+60); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := s.db.Exec(`UPDATE mail_messages SET acked_at=? WHERE id='ack-old'`, now-900); err != nil {
+		t.Fatal(err)
+	}
+	projects, err := ReadDashboard(context.Background(), path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	got := make(map[string]DashboardMember)
+	for _, member := range projects[0].Members {
+		got[member.Alias] = member
+	}
+	zero := got["zero"]
+	if zero.AwaitingConsumption != 1 || zero.OldestAwaitingConsumptionSeconds == nil || *zero.OldestAwaitingConsumptionSeconds != 0 || zero.OldestAwaitingConsumptionUnknown {
+		t.Fatalf("zero-second ACK age was not preserved: %+v", zero)
+	}
+	unknown := got["unknown"]
+	if unknown.AwaitingConsumption != 1 || unknown.OldestAwaitingConsumptionSeconds != nil || !unknown.OldestAwaitingConsumptionUnknown {
+		t.Fatalf("missing ACK history was not marked unknown: %+v", unknown)
+	}
+	active := got["active"]
+	if active.AwaitingConsumption != 1 || active.OldestAwaitingConsumptionSeconds == nil || *active.OldestAwaitingConsumptionSeconds < 900 || active.OldestUnackedSeconds == nil || *active.OldestUnackedSeconds < 90 {
+		t.Fatalf("oldest waits were not aggregated from ACK and message creation: %+v", active)
+	}
+	if idle := got["idle"]; idle.AwaitingConsumption != 0 || idle.OldestAwaitingConsumptionSeconds != nil || idle.OldestAwaitingConsumptionUnknown || idle.OldestUnackedSeconds != nil {
+		t.Fatalf("no-sample metrics should remain distinguishable: %+v", idle)
+	}
+	// Older databases have no ACK timestamp. Counts stay exact and the age is
+	// explicitly unknown without making the read-only dashboard unavailable.
+	if _, err := s.db.Exec(`ALTER TABLE mail_messages DROP COLUMN acked_at`); err != nil {
+		t.Fatal(err)
+	}
+	projects, err = ReadDashboard(context.Background(), path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	got = make(map[string]DashboardMember)
+	for _, member := range projects[0].Members {
+		got[member.Alias] = member
+	}
+	if got["active"].AwaitingConsumption != 1 || got["active"].OldestAwaitingConsumptionSeconds != nil || !got["active"].OldestAwaitingConsumptionUnknown || got["active"].OldestUnackedSeconds == nil {
+		t.Fatalf("legacy dashboard did not keep exact count and available wait age: %+v", got["active"])
+	}
+}

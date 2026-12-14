@@ -92,8 +92,15 @@ func teamCall(ctx context.Context, home string, r team.Request) (team.Response, 
 		return team.Response{}, errors.New("team home must be absolute")
 	}
 	file := filepath.Join(home, teamDiscoveryName)
+	readOnlyDiagnostic := r.Op == "status-id" || r.Op == "status-unknown"
 	discovery, err := readTeamDiscovery(file)
 	if err != nil {
+		if readOnlyDiagnostic {
+			if os.IsNotExist(err) {
+				return team.Response{}, errors.New("team service is not running; start it explicitly before querying message status")
+			}
+			return team.Response{}, errors.New("team service discovery is invalid; repair it explicitly before querying message status")
+		}
 		if !os.IsNotExist(err) {
 			return team.Response{}, err
 		}
@@ -113,6 +120,9 @@ func teamCall(ctx context.Context, home string, r team.Request) (team.Response, 
 	if err := verifyTeamService(ctx, client, discovery); err != nil {
 		if !isConnectionFailure(err) {
 			return team.Response{}, err
+		}
+		if readOnlyDiagnostic {
+			return team.Response{}, errors.New("team service is not responding; restart it explicitly before querying message status")
 		}
 		old := discovery
 		existing, err := teamStartupMode(home, false)

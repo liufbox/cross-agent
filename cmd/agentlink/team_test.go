@@ -60,6 +60,96 @@ func TestTeamHelpAliasesWorkWithoutIdentityOrService(t *testing.T) {
 	}
 }
 
+func TestTeamStatusDiagnosticsUseExactReadOnlyOperations(t *testing.T) {
+	const nativeID = "123e4567-e89b-42d3-a456-426614174111"
+	const messageID = "123e4567-e89b-42d3-a456-426614174112"
+	home := t.TempDir()
+	t.Setenv("AGENTLINK_HOME", home)
+	writeClaudeTeamIdentity(t, home, nativeID, "secret")
+	var calls []team.Request
+	withTeamCLIFakes(t, home, func(_ context.Context, _ string, req team.Request) (team.Response, error) {
+		calls = append(calls, req)
+		if req.Op == "status-id" {
+			return team.Response{RoleHint: "do-not-print", Peer: "private-native-id", Self: team.Member{ID: "private-member-id"}, Messages: []team.Message{{ID: req.ID, Text: "private body", Ref: messageID, Seq: 99}}}, nil
+		}
+		return team.Response{RoleHint: "do-not-print", Messages: []team.Message{{ID: messageID, Text: "private body"}}, Cursor: "12"}, nil
+	})
+	c := command{stdout: &strings.Builder{}, stderr: &strings.Builder{}, getenv: func(key string) string {
+		if key == "CLAUDE_CODE_SESSION_ID" {
+			return nativeID
+		}
+		return ""
+	}}
+	if err := c.run(context.Background(), []string{"team", "status", "--id", strings.ToUpper(messageID)}); err != nil {
+		t.Fatal(err)
+	}
+	if len(calls) != 1 || calls[0].Op != "status-id" || calls[0].ID != messageID || calls[0].State != "" || calls[0].Cursor != "" || calls[0].Limit != 0 {
+		t.Fatalf("exact diagnostic request = %#v", calls)
+	}
+	printed := c.stdout.(*strings.Builder).String()
+	if strings.Contains(printed, "private body") || strings.Contains(printed, "do-not-print") || strings.Contains(printed, "private-native-id") || strings.Contains(printed, "private-member-id") || strings.Contains(printed, `"ref"`) || strings.Contains(printed, `"seq"`) || strings.Contains(printed, `"pending_events"`) || strings.Contains(printed, `"self"`) || strings.Contains(printed, `"role_hint"`) {
+		t.Fatalf("diagnostic output leaked non-status data: %s", printed)
+	}
+	c.stdout = &strings.Builder{}
+	if err := c.run(context.Background(), []string{"team", "status", "--state", "UNKNOWN", "--cursor", "7", "--limit", "9"}); err != nil {
+		t.Fatal(err)
+	}
+	if len(calls) != 2 || calls[1].Op != "status-unknown" || calls[1].ID != "" || calls[1].State != "" || calls[1].Cursor != "7" || calls[1].Limit != 9 {
+		t.Fatalf("unknown diagnostic request = %#v", calls)
+	}
+}
+
+func TestTeamStatusDiagnosticsRejectInvalidOrUnrelatedArguments(t *testing.T) {
+	const nativeID = "123e4567-e89b-42d3-a456-426614174121"
+	home := t.TempDir()
+	t.Setenv("AGENTLINK_HOME", home)
+	writeClaudeTeamIdentity(t, home, nativeID, "secret")
+	calls := 0
+	withTeamCLIFakes(t, home, func(context.Context, string, team.Request) (team.Response, error) {
+		calls++
+		return team.Response{}, nil
+	})
+	c := command{stdout: &strings.Builder{}, stderr: &strings.Builder{}, getenv: func(key string) string {
+		if key == "CLAUDE_CODE_SESSION_ID" {
+			return nativeID
+		}
+		return ""
+	}}
+	for _, args := range [][]string{
+		{"team", "status", "--id", ""},
+		{"team", "status", "--id", "123456789-123e4567-e89b-42d3-a456-426614174122"},
+		{"team", "status", "--id", "123e4567-e89b-42d3-a456-426614174122", "--cursor", "1"},
+		{"team", "status", "--id", "123e4567-e89b-42d3-a456-426614174122", "--project", "123e4567-e89b-42d3-a456-426614174122"},
+		{"team", "status", "--state", "ATTEMPTED"},
+		{"team", "status", "--state", "UNKNOWN", "--project", "123e4567-e89b-42d3-a456-426614174122"},
+		{"team", "status", "--state", "UNKNOWN", "--text", "secret body"},
+		{"team", "status", "--state", "UNKNOWN", "--confirm"},
+		{"team", "status", "--state", "UNKNOWN", "--confirm=false"},
+		{"team", "status", "--confirm"},
+		{"team", "status", "--confirm=false"},
+	} {
+		if err := c.run(context.Background(), args); err == nil {
+			t.Fatalf("accepted invalid diagnostic arguments: %#v", args)
+		}
+	}
+	if calls != 0 {
+		t.Fatalf("invalid diagnostic arguments reached service %d times", calls)
+	}
+}
+
+func TestTeamStatusDiagnosticIdentityErrorsAreSanitized(t *testing.T) {
+	c := command{stdout: &strings.Builder{}, stderr: &strings.Builder{}, getenv: func(key string) string {
+		if key == "CLAUDE_CODE_SESSION_ID" {
+			return "123e4567-e89b-42d3-a456-426614174131"
+		}
+		return ""
+	}}
+	err := c.run(context.Background(), []string{"team", "status", "--state", "UNKNOWN"})
+	if err == nil || err.Error() != "could not read the current Team identity" || strings.Contains(err.Error(), "123e4567") || strings.Contains(err.Error(), "secret") {
+		t.Fatalf("identity error was not sanitized: %v", err)
+	}
+}
+
 func TestTeamProfileBoundRequiresEveryExplicitScopeFlag(t *testing.T) {
 	const nativeID = "123e4567-e89b-42d3-a456-426614174111"
 	const projectID = "123e4567-e89b-42d3-a456-426614174112"
@@ -1024,6 +1114,7 @@ func TestTeamSendNativeResolvesWithoutBodyAndSendsDigestOnly(t *testing.T) {
 	body := "private message body"
 	var calls []team.Request
 	var directPeer, directBody string
+	var resultErr error
 	withTeamCLIFakes(t, home, func(_ context.Context, _ string, req team.Request) (team.Response, error) {
 		calls = append(calls, req)
 		switch req.Op {
@@ -1032,6 +1123,9 @@ func TestTeamSendNativeResolvesWithoutBodyAndSendsDigestOnly(t *testing.T) {
 		case "send":
 			return team.Response{ID: "server-message-id", Peer: "123e4567-e89b-42d3-a456-426614174003", State: "CLAIMED"}, nil
 		case "result":
+			if resultErr != nil {
+				return team.Response{}, resultErr
+			}
 			return team.Response{ID: req.ID, State: req.State}, nil
 		default:
 			t.Fatalf("unexpected op %q", req.Op)
@@ -1069,6 +1163,26 @@ func TestTeamSendNativeResolvesWithoutBodyAndSendsDigestOnly(t *testing.T) {
 	var output map[string]any
 	if err := json.Unmarshal([]byte(stdout.String()), &output); err != nil || output["state"] != "ATTEMPTED" {
 		t.Fatalf("result output = %q, err=%v", stdout.String(), err)
+	}
+	for _, tc := range []struct {
+		err       error
+		reason    string
+		reportErr error
+	}{{errTeamCodexQueueTimeout, "CODEX_QUEUE_TIMEOUT", nil}, {errors.New(`exec: "C:\\private\\codex.exe": failed`), "CODEX_QUEUE_FAILED", nil}, {errors.New("queue failed"), "CODEX_QUEUE_FAILED", errors.New(`private result path`)}} {
+		calls = nil
+		resultErr = tc.reportErr
+		teamRunCodex = func(context.Context, string, string, string) error { return tc.err }
+		stdout.Reset()
+		err := c.run(context.Background(), []string{"team", "send", "--target", "@peer", "--text", body, "--native-tool=false"})
+		if err == nil || strings.Contains(err.Error(), `C:\\private`) || strings.Contains(err.Error(), "codex.exe") || strings.Contains(err.Error(), "private result path") {
+			t.Fatalf("queue failure error leaked implementation detail: %v", err)
+		}
+		if len(calls) != 3 || calls[2].Op != "result" || calls[2].State != "UNKNOWN" || calls[2].Reason != tc.reason {
+			t.Fatalf("unknown result for %s = %#v", tc.reason, calls)
+		}
+		if !strings.Contains(err.Error(), "request_id "+calls[0].ID) || !strings.Contains(err.Error(), "message_id server-message-id") {
+			t.Fatalf("queue failure omitted correlatable IDs: %v", err)
+		}
 	}
 }
 

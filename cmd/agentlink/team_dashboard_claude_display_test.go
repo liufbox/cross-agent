@@ -39,3 +39,24 @@ func TestTeamDashboardClaudeTitleDisplayContract(t *testing.T) {
 		t.Fatal("Claude launch-name suppression must remain restricted to Claude members")
 	}
 }
+
+func TestTeamDashboardWaitingMetricsDisplayContract(t *testing.T) {
+	html, err := os.ReadFile("dashboard.html")
+	if err != nil {
+		t.Fatal(err)
+	}
+	source := string(html)
+	for _, fragment := range []string{
+		"m.awaiting_consumption",
+		"m.oldest_awaiting_consumption_seconds",
+		"m.oldest_awaiting_consumption_unknown",
+		"m.oldest_unacked_seconds",
+		"无样本显示横线",
+		"旧库或缺少首次 ACK 时间时显示“未知”",
+		"data-label=\"待处理\"] .pending-detail",
+	} {
+		if !strings.Contains(source, fragment) {
+			t.Errorf("dashboard waiting metric display is missing %q", fragment)
+		}
+	}
+}
