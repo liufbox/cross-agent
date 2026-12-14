@@ -2,5 +2,5 @@
 
 - 用户操作的权威手册是 Git 跟踪的根目录 `使用手册.html`。凡安装条件、入口、菜单、客户端支持、会话加入与退出、恢复、主控授权、职责寻址、消息收发、交付验收、看板、排障、监控、升级或停用方式有变化，在同一变更中同步修订手册、相关示例和受影响的操作指南。新能力未交付前只列入规划，不能写成可执行步骤。
 - 面向使用者写清人要做的操作、可交给会话的内容、成功标志和失败恢复。菜单编号及文案与启动器保持一致。发布包从仓库直接取同一份手册，禁止手工维护另一份包内副本。
-- 用户操作发生变化时用 Windows PowerShell 5.1 跑 `scripts/Test-PortableScripts.ps1` 和 `scripts/Test-BuildPortable.ps1`，从实际解压包复验受影响的入口和手册。检查复制示例、相对路径及窄屏和打印版。若发布 PDF，从同版 HTML 生成。提交前核对手册与代码差异，验收记录注明软件版本和未验证项。
+- 用户操作发生变化时用 Windows PowerShell 5.1 跑 `scripts/Test-PortableScripts.ps1`、`scripts/Test-Install-TeamStartMenu.ps1` 和 `scripts/Test-BuildPortable.ps1`，从实际解压包复验受影响的入口和手册。检查复制示例、相对路径及窄屏和打印版。若发布 PDF，从同版 HTML 生成。提交前核对手册与代码差异，验收记录注明软件版本和未验证项。
 - 通讯回归分别记录 Codex 内部、Claude Code 内部、Codex 到 Claude Code、Claude Code 到 Codex。记录消息 ID、路由、原生工具证据、实际收件与消费、失败重试及必要人工操作。模拟和实机会话分栏，禁止提交真实凭据、私密聊天或原生身份文件。
