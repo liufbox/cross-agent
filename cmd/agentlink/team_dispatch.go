@@ -216,7 +216,7 @@ func (d *teamDispatch) handle(ctx context.Context, r team.Request) (team.Respons
 
 func clientPresenceOperation(op string) bool {
 	switch op {
-	case "whoami", "members", "find", "profile":
+	case "whoami", "members", "find", "profile", "profile-bound", "inbox", "status":
 		return true
 	default:
 		return false
@@ -594,6 +594,16 @@ func (c *command) teamChannel(ctx context.Context, home string, args []string) e
 }
 
 func (c *command) pollTeamChannel(ctx context.Context, home, platform, native string, writeMu *sync.Mutex) {
+	if ctx.Err() != nil {
+		return
+	}
+	resumeAttempted := false
+	if identity, err := teamIdentity(home, "claude", native); err == nil {
+		if err := resumePendingClaude(ctx, home, identity); err != nil {
+			c.reportClaudeResumeFailure()
+		}
+		resumeAttempted = true
+	}
 	for ctx.Err() == nil {
 		identity, err := teamIdentity(home, platform, native)
 		if err != nil {
@@ -601,6 +611,12 @@ func (c *command) pollTeamChannel(ctx context.Context, home, platform, native st
 				return
 			}
 			continue
+		}
+		if !resumeAttempted {
+			if err := resumePendingClaude(ctx, home, identity); err != nil {
+				c.reportClaudeResumeFailure()
+			}
+			resumeAttempted = true
 		}
 		req := identity
 		req.Op = "wait"
@@ -638,6 +654,34 @@ func (c *command) pollTeamChannel(ctx context.Context, home, platform, native st
 		if err != nil {
 			return
 		}
+	}
+}
+
+func resumePendingClaude(ctx context.Context, home string, identity team.Request) error {
+	whoami := identity
+	whoami.Op = "whoami"
+	response, err := teamCallCLI(ctx, home, whoami)
+	if err != nil {
+		// A missing member is normal before a Claude session has joined a project.
+		if err.Error() == "team service returned HTTP 400" {
+			return nil
+		}
+		return err
+	}
+	if response.Self.Platform != "claude" || response.Self.State != "PENDING" ||
+		response.Self.Project != response.Project || !uuidPattern.MatchString(response.Project) {
+		return nil
+	}
+	join := identity
+	join.Op = "join"
+	join.Project = response.Project
+	_, err = teamCallCLI(ctx, home, join)
+	return err
+}
+
+func (c *command) reportClaudeResumeFailure() {
+	if c.stderr != nil {
+		_, _ = fmt.Fprintln(c.stderr, "AgentLink could not resume this Claude Team registration. Check the session with `agentlink team whoami`.")
 	}
 }
 

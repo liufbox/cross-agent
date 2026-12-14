@@ -228,6 +228,69 @@ INSERT INTO member_events(project,member_id,kind,alias,at,version,confirmed_at) 
 	}
 }
 
+func TestDashboardRoleProjectionAndLegacyTimestampColumn(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "roles.db")
+	s := healthTestStore(t, path)
+	healthAddProject(t, s, "alpha", "A", "lead")
+	for _, member := range []struct{ id, state string }{
+		{"lead", "READY"}, {"explicit", "READY"}, {"old", "READY"}, {"recent", "READY"}, {"handoff", "READY"}, {"pending", "PENDING"},
+	} {
+		healthAddMember(t, s, member.id, "alpha", member.state)
+	}
+	now := time.Now().Unix()
+	if _, err := s.db.Exec(`UPDATE members SET role='',role_updated_at=? WHERE id='lead'`, now-120); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := s.db.Exec(`UPDATE members SET role='writer' WHERE id='explicit';
+UPDATE members SET role='待分配',role_updated_at=0 WHERE id='old';
+UPDATE members SET role='待分配',role_updated_at=? WHERE id='recent';
+	UPDATE members SET role='待分配',role_updated_at=0 WHERE id='handoff';`, now-60); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := s.db.Exec(`INSERT INTO member_exits(member_id,project,state,started_at) VALUES('handoff','alpha','HANDOFF',1)`); err != nil {
+		t.Fatal(err)
+	}
+	projects, err := ReadDashboard(context.Background(), path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	got := map[string]DashboardMember{}
+	for _, member := range projects[0].Members {
+		got[member.Alias] = member
+	}
+	if got["lead"].Role != mainDefaultRole || got["lead"].RoleSource != "main_default" || got["lead"].RoleReminder || got["lead"].RoleUpdatedAt != 0 {
+		t.Fatalf("main role projection: %+v", got["lead"])
+	}
+	var retainedMainRoleAt int64
+	if err := s.db.QueryRow(`SELECT role_updated_at FROM members WHERE id='lead'`).Scan(&retainedMainRoleAt); err != nil || retainedMainRoleAt != now-120 {
+		t.Fatalf("dashboard modified main role timer: %d, %v", retainedMainRoleAt, err)
+	}
+	if got["explicit"].Role != "writer" || got["explicit"].RoleSource != "explicit" || got["explicit"].RoleReminder {
+		t.Fatalf("explicit role projection: %+v", got["explicit"])
+	}
+	if got["old"].Role != unassignedRole || got["old"].RoleSource != "unassigned" || !got["old"].RoleReminder || got["old"].RoleUpdatedAt != 0 {
+		t.Fatalf("old unassigned projection: %+v", got["old"])
+	}
+	if got["recent"].RoleReminder || got["recent"].RoleUpdatedAt != now-60 || got["handoff"].RoleReminder {
+		t.Fatalf("recent or handoff reminder: expected=%d recent=%+v handoff=%+v", now-60, got["recent"], got["handoff"])
+	}
+	health, err := ReadHealth(context.Background(), path, time.Unix(now, 0))
+	if err != nil || health[0].RoleReminders != 1 {
+		t.Fatalf("health role reminders: %+v err=%v", health, err)
+	}
+	if _, err := s.db.Exec(`ALTER TABLE members DROP COLUMN role_updated_at`); err != nil {
+		t.Fatal(err)
+	}
+	projects, err = ReadDashboard(context.Background(), path)
+	if err != nil || projects[0].Members[0].RoleUpdatedAt != 0 {
+		t.Fatalf("legacy dashboard role timestamp: %+v err=%v", projects, err)
+	}
+	health, err = ReadHealth(context.Background(), path, time.Unix(now, 0))
+	if err != nil || health[0].RoleReminders != 2 {
+		t.Fatalf("legacy health role reminders: %+v err=%v", health, err)
+	}
+}
+
 func TestDashboardAggregateQueryPlansUseMailIndexes(t *testing.T) {
 	s := healthTestStore(t, filepath.Join(t.TempDir(), "dashboard-plans.db"))
 	now := time.Now().Unix()

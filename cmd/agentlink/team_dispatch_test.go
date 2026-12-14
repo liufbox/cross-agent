@@ -1,11 +1,16 @@
 package main
 
 import (
+	"bytes"
 	"context"
+	"encoding/json"
+	"errors"
 	"os"
 	"path/filepath"
 	"strings"
+	"sync"
 	"testing"
+	"time"
 
 	"agentlink/internal/team"
 )
@@ -32,6 +37,172 @@ func TestTeamDispatchKeepsChallengePrivateAndSessionScoped(t *testing.T) {
 	if d.takeChallenge("codex", "codex-session") != "" {
 		t.Fatal("challenge was not one-time")
 	}
+}
+
+func TestResumePendingClaudeJoinsOnceWithExistingIdentity(t *testing.T) {
+	home := t.TempDir()
+	native := "123e4567-e89b-42d3-a456-426614174060"
+	identity := writeClaudeTeamIdentity(t, home, native, "existing-secret")
+	before, err := os.ReadFile(filepath.Join(home, "team", "claude", native+".json"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	oldCall := teamCallCLI
+	calls := make([]team.Request, 0, 2)
+	teamCallCLI = func(_ context.Context, _ string, req team.Request) (team.Response, error) {
+		calls = append(calls, req)
+		if req.Op == "whoami" {
+			return team.Response{Project: "123e4567-e89b-42d3-a456-426614174061", Self: team.Member{Platform: "claude", State: "PENDING", Project: "123e4567-e89b-42d3-a456-426614174061"}}, nil
+		}
+		if req.Op == "join" {
+			return team.Response{Challenge: "never-print-this"}, nil
+		}
+		return team.Response{}, nil
+	}
+	t.Cleanup(func() { teamCallCLI = oldCall })
+	if err := resumePendingClaude(context.Background(), home, identity); err != nil {
+		t.Fatal(err)
+	}
+	if len(calls) != 2 || calls[0].Op != "whoami" || calls[1].Op != "join" {
+		t.Fatalf("expected one whoami and one join, got %#v", calls)
+	}
+	join := calls[1]
+	if join.Project != "123e4567-e89b-42d3-a456-426614174061" || join.Platform != "claude" || join.Native != native || join.Secret != "existing-secret" || join.Alias != "" || join.Role != "" || join.Peer != "" {
+		t.Fatalf("join did not reuse only the existing identity and project: %#v", join)
+	}
+	after, err := os.ReadFile(filepath.Join(home, "team", "claude", native+".json"))
+	if err != nil || !bytes.Equal(before, after) {
+		t.Fatalf("recovery changed credentials: err=%v", err)
+	}
+}
+
+func TestResumePendingClaudeRejectsUnregisteredAndMismatchedIdentity(t *testing.T) {
+	home := t.TempDir()
+	native := "123e4567-e89b-42d3-a456-426614174062"
+	identity := writeClaudeTeamIdentity(t, home, native, "secret")
+	tests := []struct {
+		name     string
+		response team.Response
+		callErr  error
+	}{
+		{"wrong platform", team.Response{Project: "123e4567-e89b-42d3-a456-426614174061", Self: team.Member{Platform: "codex", State: "PENDING", Project: "123e4567-e89b-42d3-a456-426614174061"}}, nil},
+		{"wrong state", team.Response{Project: "123e4567-e89b-42d3-a456-426614174061", Self: team.Member{Platform: "claude", State: "READY", Project: "123e4567-e89b-42d3-a456-426614174061"}}, nil},
+		{"wrong project", team.Response{Project: "123e4567-e89b-42d3-a456-426614174061", Self: team.Member{Platform: "claude", State: "PENDING", Project: "123e4567-e89b-42d3-a456-426614174062"}}, nil},
+		{"invalid project", team.Response{Project: "not-a-uuid", Self: team.Member{Platform: "claude", State: "PENDING", Project: "not-a-uuid"}}, nil},
+		{"retired credential", team.Response{}, team.ErrRetiredCredential},
+		{"unregistered identity", team.Response{}, errors.New("team service returned HTTP 400")},
+	}
+	oldCall := teamCallCLI
+	t.Cleanup(func() { teamCallCLI = oldCall })
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			calls := 0
+			teamCallCLI = func(_ context.Context, _ string, req team.Request) (team.Response, error) {
+				calls++
+				if req.Op != "whoami" {
+					t.Errorf("unexpected operation %q", req.Op)
+				}
+				return tc.response, tc.callErr
+			}
+			resumeErr := resumePendingClaude(context.Background(), home, identity)
+			wantErr := tc.callErr != nil && tc.name != "unregistered identity"
+			if wantErr != (resumeErr != nil) {
+				t.Errorf("resume error = %v, whoami error = %v", resumeErr, tc.callErr)
+			}
+			if calls != 1 {
+				t.Fatalf("got %d calls, want only whoami", calls)
+			}
+		})
+	}
+}
+
+func TestPollTeamChannelKeepsUnregisteredClaudeQuiet(t *testing.T) {
+	c := &command{stdout: &bytes.Buffer{}, stderr: &bytes.Buffer{}}
+	home := t.TempDir()
+	ctx, cancel := context.WithCancel(context.Background())
+	oldCall := teamCallCLI
+	calls := 0
+	teamCallCLI = func(context.Context, string, team.Request) (team.Response, error) {
+		calls++
+		return team.Response{}, nil
+	}
+	t.Cleanup(func() { teamCallCLI = oldCall; cancel() })
+	done := make(chan struct{})
+	go func() {
+		c.pollTeamChannel(ctx, home, "claude", "123e4567-e89b-42d3-a456-426614174063", &sync.Mutex{})
+		close(done)
+	}()
+	time.Sleep(20 * time.Millisecond)
+	cancel()
+	select {
+	case <-done:
+	case <-time.After(time.Second):
+		t.Fatal("unregistered poll did not stop on cancellation")
+	}
+	if calls != 0 || c.stderr.(*bytes.Buffer).Len() != 0 {
+		t.Fatalf("unregistered startup was not quiet: calls=%d stderr=%q", calls, c.stderr.(*bytes.Buffer).String())
+	}
+}
+
+func TestPollTeamChannelResumesIdentityRegisteredAfterStartup(t *testing.T) {
+	home := t.TempDir()
+	native := "123e4567-e89b-42d3-a456-426614174064"
+	c := &command{stdout: &bytes.Buffer{}, stderr: &bytes.Buffer{}}
+	ctx, cancel := context.WithCancel(context.Background())
+	oldCall := teamCallCLI
+	var calls []team.Request
+	teamCallCLI = func(_ context.Context, _ string, req team.Request) (team.Response, error) {
+		calls = append(calls, req)
+		switch req.Op {
+		case "whoami":
+			return team.Response{Project: "123e4567-e89b-42d3-a456-426614174065", Self: team.Member{Platform: "claude", State: "PENDING", Project: "123e4567-e89b-42d3-a456-426614174065"}}, nil
+		case "join":
+			return team.Response{Challenge: "do-not-leak"}, nil
+		case "wait":
+			cancel()
+			return team.Response{}, context.Canceled
+		default:
+			return team.Response{}, nil
+		}
+	}
+	t.Cleanup(func() { teamCallCLI = oldCall; cancel() })
+	done := make(chan struct{})
+	go func() { c.pollTeamChannel(ctx, home, "claude", native, &sync.Mutex{}); close(done) }()
+	time.Sleep(25 * time.Millisecond)
+	identity := writeClaudeTeamIdentity(t, home, native, "registered-secret")
+	select {
+	case <-done:
+	case <-time.After(3 * time.Second):
+		cancel()
+		t.Fatal("poll did not pick up a newly registered identity")
+	}
+	if len(calls) != 3 || calls[0].Op != "whoami" || calls[1].Op != "join" || calls[2].Op != "wait" {
+		t.Fatalf("unexpected startup/recovery operations: %#v", calls)
+	}
+	for _, req := range calls {
+		if req.Secret != identity.Secret {
+			t.Fatalf("poll changed identity credential: %#v", req)
+		}
+	}
+	if c.stderr.(*bytes.Buffer).Len() != 0 || strings.Contains(c.stdout.(*bytes.Buffer).String(), "do-not-leak") {
+		t.Fatalf("poll leaked recovery details or challenge: stderr=%q stdout=%q", c.stderr.(*bytes.Buffer).String(), c.stdout.(*bytes.Buffer).String())
+	}
+}
+
+func writeClaudeTeamIdentity(t *testing.T, home, native, secret string) team.Request {
+	t.Helper()
+	dir := filepath.Join(home, "team", "claude")
+	if err := os.MkdirAll(dir, 0700); err != nil {
+		t.Fatal(err)
+	}
+	data, err := json.Marshal(teamCredential{Secret: secret})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(dir, native+".json"), data, 0600); err != nil {
+		t.Fatal(err)
+	}
+	return team.Request{Platform: "claude", Native: native, Secret: secret}
 }
 
 func TestTeamDispatchChallengeIsBoundToCredentialAndOldVerifyCannotClearNewOne(t *testing.T) {

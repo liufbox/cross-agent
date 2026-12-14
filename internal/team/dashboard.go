@@ -31,6 +31,9 @@ type DashboardMember struct {
 	SessionName   string `json:"session_name,omitempty"`
 	NameSource    string `json:"name_source,omitempty"`
 	Role          string `json:"role"`
+	RoleSource    string `json:"role_source"`
+	RoleUpdatedAt int64  `json:"role_updated_at"`
+	RoleReminder  bool   `json:"role_reminder"`
 	State         string `json:"state"`
 	Main          bool   `json:"main"`
 	Handoff       bool   `json:"handoff,omitempty"`
@@ -132,6 +135,10 @@ func ReadDashboardWithNames(ctx context.Context, path string, resolve func([]Das
 	if err != nil {
 		return nil, err
 	}
+	roleUpdatedAt, err := memberRoleUpdatedAtColumn(ctx, conn)
+	if err != nil {
+		return nil, err
+	}
 	// Directory version, event badges and recipient counts must be one snapshot.
 	db, err := conn.BeginTx(ctx, &sql.TxOptions{ReadOnly: true})
 	if err != nil {
@@ -189,7 +196,7 @@ ORDER BY p.id`)
 		); err != nil {
 			return nil, err
 		}
-		members, err := dashboardMembers(ctx, db, p.Project, exitSource, now-120, now, activity, targetList)
+		members, err := dashboardMembers(ctx, db, p.Project, exitSource, roleUpdatedAt, now-120, now, activity, targetList)
 		if err != nil {
 			return nil, err
 		}
@@ -267,9 +274,9 @@ func dashboardActivity(ctx context.Context, db *sql.Tx, cutoff, now, receiptMin,
 	return activity, nil
 }
 
-func dashboardMembers(ctx context.Context, db *sql.Tx, project, exitSource string, stalledCutoff, now int64, activity map[dashboardMemberKey]int64, targets *[]DashboardNameTarget) ([]DashboardMember, error) {
+func dashboardMembers(ctx context.Context, db *sql.Tx, project, exitSource, roleUpdatedAt string, stalledCutoff, now int64, activity map[dashboardMemberKey]int64, targets *[]DashboardNameTarget) ([]DashboardMember, error) {
 	rows, err := db.QueryContext(ctx, `
-SELECT m.id,m.alias,m.platform,m.role,m.state,(m.id=p.main_id),(x.state IS NOT NULL),m.native,m.peer,
+SELECT m.id,m.alias,m.platform,m.role,`+roleUpdatedAt+`,m.state,(m.id=p.main_id),(x.state IS NOT NULL),m.native,m.peer,
        COALESCE(st.sent,0),COALESCE(st.consumed,0),COALESCE(st.center,0),COALESCE(st.native,0),
        COALESCE(a.pending,0),COALESCE(a.unknown,0),COALESCE(a.queued,0),COALESCE(a.stalled,0),COALESCE(a.unconfirmed,0)
 FROM members m
@@ -290,12 +297,18 @@ ORDER BY m.alias,m.id`,
 		var m DashboardMember
 		var memberID string
 		var native, peer string
+		var rawRole string
 		var main bool
-		if err := rows.Scan(&memberID, &m.Alias, &m.Platform, &m.Role, &m.State, &main, &m.Handoff, &native, &peer,
+		if err := rows.Scan(&memberID, &m.Alias, &m.Platform, &rawRole, &m.RoleUpdatedAt, &m.State, &main, &m.Handoff, &native, &peer,
 			&m.Sent, &m.Consumed, &m.Center, &m.Native, &m.Pending, &m.Unknown, &m.Queued, &m.Stalled, &m.Unconfirmed); err != nil {
 			return nil, err
 		}
 		m.Main = main
+		m.Role, m.RoleSource = projectRole(rawRole, main)
+		m.RoleReminder = m.State == "READY" && !m.Handoff && m.Platform != "antigravity" && roleNeedsAttention(rawRole, main, m.RoleUpdatedAt, now)
+		if m.RoleSource == "main_default" {
+			m.RoleUpdatedAt = 0
+		}
 		m.LastActivity = activity[dashboardMemberKey{project: project, member: memberID}]
 		if targets != nil && m.State == "READY" && uuidNative.MatchString(native) {
 			m.nativeID, m.peerID = native, peer

@@ -236,7 +236,7 @@ func TestRegistryRejectsUnsupportedPlatformsAndBoundsProfiles(t *testing.T) {
 	if _, err := s.Do(Request{Op: "verify", Project: project, Platform: "claude", Native: "claude-profile", Secret: "worker", Challenge: worker.Challenge}); err != nil {
 		t.Fatal(err)
 	}
-	profile := Request{Op: "profile", Project: project, Platform: "claude", Native: "claude-profile", Secret: "worker", Role: "  Lead\tEngineer\x00  "}
+	profile := Request{Op: "profile", Project: project, Alias: "member", Platform: "claude", Native: "claude-profile", Secret: "worker", Role: "  Lead\tEngineer\x00  "}
 	updated, err := s.Do(profile)
 	if err != nil || updated.Self.Role != "Lead Engineer" {
 		t.Fatalf("profile cleanup: %#v, %v", updated.Self, err)
@@ -247,6 +247,80 @@ func TestRegistryRejectsUnsupportedPlatformsAndBoundsProfiles(t *testing.T) {
 	}
 	if _, err := s.Do(Request{Op: "create", Project: strings.Repeat("n", 129), Platform: "codex", Native: "master-long", Secret: "secret"}); err == nil {
 		t.Fatal("oversized project name was accepted")
+	}
+}
+
+func TestRegistryRoleProjectionAndBoundProfileIdempotency(t *testing.T) {
+	s, err := Open(filepath.Join(t.TempDir(), "agentlink.db"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer s.Close()
+	created := registryCreate(t, s, "Roles", "codex", "role-master", "master-secret")
+	if got := created.Self.RoleSource; got != "main_default" || created.Self.Role != mainDefaultRole || created.Self.RoleUpdatedAt != 0 {
+		t.Fatalf("main role projection = %#v", created.Self)
+	}
+	var masterRoleAt int64
+	if err := s.db.QueryRow(`SELECT role_updated_at FROM members WHERE id=?`, created.Self.ID).Scan(&masterRoleAt); err != nil || masterRoleAt == 0 {
+		t.Fatalf("main verification did not store role timer: %d, %v", masterRoleAt, err)
+	}
+	joined, err := s.Do(Request{Op: "join", Project: created.Project, Platform: "claude", Native: "role-worker", Secret: "worker-secret", Alias: "worker"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	ready, err := s.Do(Request{Op: "verify", Project: created.Project, Platform: "claude", Native: "role-worker", Secret: "worker-secret", Challenge: joined.Challenge})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if ready.Self.Role != unassignedRole || ready.Self.RoleSource != "unassigned" || ready.Self.RoleUpdatedAt == 0 {
+		t.Fatalf("verified unassigned role = %#v", ready.Self)
+	}
+	base := Request{Op: "profile-bound", Project: created.Project, Alias: "worker", Platform: "claude", Native: "role-worker", Secret: "worker-secret", Role: "Lead Engineer"}
+	base.Role = unassignedRole
+	beforeBlankRetry, err := s.Do(base)
+	if err != nil || beforeBlankRetry.Version != ready.Version || beforeBlankRetry.Self.RoleUpdatedAt != ready.Self.RoleUpdatedAt {
+		t.Fatalf("blank to待分配 retry changed metadata: %#v, %v", beforeBlankRetry, err)
+	}
+	base.Role = "Lead Engineer"
+	updated, err := s.Do(base)
+	if err != nil || updated.Self.Role != "Lead Engineer" || updated.Self.RoleSource != "explicit" {
+		t.Fatalf("bound profile: %#v, %v", updated.Self, err)
+	}
+	firstAt := updated.Self.RoleUpdatedAt
+	firstVersion := updated.Version
+	updated, err = s.Do(base)
+	if err != nil || updated.Version != firstVersion || updated.Self.RoleUpdatedAt != firstAt {
+		t.Fatalf("duplicate profile changed version/time: %#v, %v", updated, err)
+	}
+	for _, tc := range []Request{
+		{Op: "profile-bound", Project: created.Project, Alias: "@worker", Role: "Other"},
+		{Op: "profile-bound", Project: created.Project, Alias: "wrong", Role: "Other"},
+		{Op: "profile-bound", Project: "wrong-project", Alias: "worker", Role: "Other"},
+		{Op: "profile-bound", Project: created.Project, Alias: " ", Role: "Other"},
+		{Op: "profile-bound", Project: created.Project, Role: "Other"},
+	} {
+		tc.Platform, tc.Native, tc.Secret = "claude", "role-worker", "worker-secret"
+		if _, err := s.Do(tc); err == nil {
+			t.Errorf("invalid bound profile accepted: %#v", tc)
+		}
+	}
+	base.Role = unassignedRole
+	reset, err := s.Do(base)
+	if err != nil || reset.Self.RoleSource != "unassigned" || reset.Self.RoleUpdatedAt == 0 {
+		t.Fatalf("reset to unassigned: %#v, %v", reset, err)
+	}
+	resetAt, resetVersion := reset.Self.RoleUpdatedAt, reset.Version
+	reset, err = s.Do(base)
+	if err != nil || reset.Self.RoleUpdatedAt != resetAt || reset.Version != resetVersion {
+		t.Fatalf("repeated unassigned reset changed metadata: %#v, %v", reset, err)
+	}
+	mainChanged, err := s.SetMain(created.Project, "@worker", reset.Version)
+	if err != nil || mainChanged.Self.RoleSource != "main_default" || mainChanged.Self.RoleUpdatedAt != 0 {
+		t.Fatalf("transfer to new default main projection: %#v, %v", mainChanged.Self, err)
+	}
+	oldMain, err := s.Do(Request{Op: "whoami", Project: created.Project, Platform: "codex", Native: "role-master", Secret: "master-secret"})
+	if err != nil || oldMain.Self.RoleSource != "unassigned" || oldMain.Self.RoleUpdatedAt != masterRoleAt {
+		t.Fatalf("former main lost its original role timestamp: %#v, %v", oldMain.Self, err)
 	}
 }
 

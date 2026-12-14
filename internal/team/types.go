@@ -23,14 +23,16 @@ type Request struct {
 }
 
 type Member struct {
-	ID       string `json:"id,omitempty"`
-	Project  string `json:"project,omitempty"`
-	Platform string `json:"platform,omitempty"`
-	Alias    string `json:"alias,omitempty"`
-	Role     string `json:"role,omitempty"`
-	Peer     string `json:"peer,omitempty"`
-	State    string `json:"state,omitempty"`
-	Main     bool   `json:"main,omitempty"`
+	ID            string `json:"id,omitempty"`
+	Project       string `json:"project,omitempty"`
+	Platform      string `json:"platform,omitempty"`
+	Alias         string `json:"alias,omitempty"`
+	Role          string `json:"role,omitempty"`
+	RoleSource    string `json:"role_source,omitempty"`
+	RoleUpdatedAt int64  `json:"role_updated_at"`
+	Peer          string `json:"peer,omitempty"`
+	State         string `json:"state,omitempty"`
+	Main          bool   `json:"main,omitempty"`
 }
 
 type Response struct {
@@ -45,6 +47,7 @@ type Response struct {
 	Cursor        string           `json:"cursor,omitempty"`
 	Version       int64            `json:"version,omitempty"`
 	Warning       string           `json:"warning,omitempty"`
+	RoleHint      string           `json:"role_hint,omitempty"`
 	Self          Member           `json:"self,omitempty"`
 	Members       []Member         `json:"members,omitempty"`
 	Messages      []Message        `json:"messages,omitempty"`

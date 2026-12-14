@@ -23,6 +23,7 @@ type HealthProject struct {
 	Unknown             int64  `json:"unknown"`
 	AwaitingConsumption int64  `json:"awaiting_consumption"`
 	OldestQueuedSeconds int64  `json:"oldest_queued_seconds"`
+	RoleReminders       int64  `json:"role_reminders"`
 }
 
 const healthActiveCountsSQL = `
@@ -56,6 +57,10 @@ func ReadHealth(ctx context.Context, path string, now time.Time) ([]HealthProjec
 		return nil, err
 	}
 	if _, err := db.ExecContext(ctx, `PRAGMA query_only=ON`); err != nil {
+		return nil, err
+	}
+	roleUpdatedAt, err := memberRoleUpdatedAtColumn(ctx, db)
+	if err != nil {
 		return nil, err
 	}
 
@@ -98,6 +103,33 @@ SELECT
 FROM members m LEFT JOIN `+exitSource+` x ON x.member_id=m.id WHERE m.project=?`, project.Project).Scan(&project.Ready, &project.Joining, &project.Handoff); err != nil {
 			return nil, err
 		}
+		roleRows, err := db.QueryContext(ctx, `
+SELECT m.role,(m.id=p.main_id),`+roleUpdatedAt+`
+FROM members m JOIN projects p ON p.id=m.project
+LEFT JOIN `+exitSource+` x ON x.member_id=m.id
+			WHERE m.project=? AND m.state='READY' AND x.state IS NULL AND m.platform<>'antigravity'`, project.Project)
+		if err != nil {
+			return nil, err
+		}
+		for roleRows.Next() {
+			var rawRole string
+			var main bool
+			var updatedAt int64
+			if err := roleRows.Scan(&rawRole, &main, &updatedAt); err != nil {
+				roleRows.Close()
+				return nil, err
+			}
+			if roleNeedsAttention(rawRole, main, updatedAt, nowUnix) {
+				project.RoleReminders++
+			}
+		}
+		if err := roleRows.Err(); err != nil {
+			roleRows.Close()
+			return nil, err
+		}
+		if err := roleRows.Close(); err != nil {
+			return nil, err
+		}
 		var oldestCreated int64
 		if err := db.QueryRowContext(ctx, healthActiveCountsSQL, nowUnix-120, nowUnix, project.Project).Scan(
 			&project.Queued,
@@ -114,6 +146,19 @@ FROM members m LEFT JOIN `+exitSource+` x ON x.member_id=m.id WHERE m.project=?`
 		}
 	}
 	return projects, nil
+}
+
+// memberRoleUpdatedAtColumn detects the optional R6 column without changing an
+// older database. The returned SQL fragment is a fixed identifier or literal.
+func memberRoleUpdatedAtColumn(ctx context.Context, db *sql.DB) (string, error) {
+	var found bool
+	if err := db.QueryRowContext(ctx, `SELECT EXISTS(SELECT 1 FROM pragma_table_info('members') WHERE name='role_updated_at')`).Scan(&found); err != nil {
+		return "", err
+	}
+	if found {
+		return "m.role_updated_at", nil
+	}
+	return "0", nil
 }
 
 // The startup check runs before Open upgrades an existing database.

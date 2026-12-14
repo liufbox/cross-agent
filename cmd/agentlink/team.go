@@ -123,6 +123,7 @@ func (c *command) teamOperation(ctx context.Context, op string, args []string) e
 	project := fs.String("project", "", "project display name for create or join; use UUID when names collide")
 	alias := fs.String("alias", "", "member address without @")
 	role := fs.String("role", "", "short role description")
+	selfOnly := fs.Bool("self-only", false, "update only this verified session's role")
 	peer := fs.String("peer", "", "native session name")
 	query := fs.String("query", "", "member search query")
 	target := fs.String("target", "", "member address")
@@ -191,6 +192,42 @@ func (c *command) teamOperation(ctx context.Context, op string, args []string) e
 		}
 		return c.teamEvents(ctx, *project, *cursor, *limit, *id)
 	}
+	if op == "profile" {
+		var selfOnlyUsed, projectUsed, aliasUsed bool
+		var unrelated string
+		fs.Visit(func(f *flag.Flag) {
+			switch f.Name {
+			case "self-only":
+				selfOnlyUsed = true
+			case "project":
+				projectUsed = true
+			case "alias":
+				aliasUsed = true
+			case "role":
+			default:
+				if unrelated == "" {
+					unrelated = f.Name
+				}
+			}
+		})
+		if unrelated != "" {
+			return fmt.Errorf("team profile does not accept --%s", unrelated)
+		}
+		if selfOnlyUsed || projectUsed || aliasUsed {
+			if !selfOnlyUsed || !*selfOnly || !projectUsed || !aliasUsed || !uuidPattern.MatchString(*project) || strings.TrimSpace(*project) != *project || !teamProfileAliasPattern.MatchString(*alias) || *alias == "master" {
+				return errors.New("scoped team profile requires --self-only --project <UUID> --alias <exact personal alias>; dynamic master aliases are not allowed")
+			}
+			if strings.TrimSpace(*role) == "" {
+				return errors.New("team profile requires a nonblank --role")
+			}
+			req, err := c.teamCurrentIdentity()
+			if err != nil {
+				return err
+			}
+			req.Op, req.Project, req.Alias, req.Role = "profile-bound", strings.ToLower(*project), *alias, *role
+			return c.teamCallPrint(ctx, req)
+		}
+	}
 	confirmUsed := false
 	fs.Visit(func(f *flag.Flag) {
 		if f.Name == "confirm" {
@@ -226,8 +263,8 @@ func (c *command) teamOperation(ctx context.Context, op string, args []string) e
 		}
 		req.Query = *query
 	case "profile":
-		if *role == "" {
-			return errors.New("team profile requires --role")
+		if strings.TrimSpace(*role) == "" {
+			return errors.New("team profile requires a nonblank --role")
 		}
 		req.Role = *role
 	case "inbox", "status":
@@ -491,6 +528,10 @@ func (c *command) teamSetMain(ctx context.Context, project, target string, versi
 }
 
 func printTeamJoinResponse(out io.Writer, response team.Response, requestedProject, resumeCommand, resumeNote string) error {
+	return printTeamResponseWithRecovery(out, response, requestedProject, resumeCommand, resumeNote, true)
+}
+
+func printTeamResponseWithRecovery(out io.Writer, response team.Response, requestedProject, resumeCommand, resumeNote string, includeJoinHint bool) error {
 	name := strings.TrimSpace(response.Name)
 	if name == "" {
 		name = strings.TrimSpace(requestedProject)
@@ -500,6 +541,12 @@ func printTeamJoinResponse(out io.Writer, response team.Response, requestedProje
 		projectID = requestedProject
 	}
 	response.Challenge = ""
+	pending := strings.EqualFold(response.State, "PENDING") || strings.EqualFold(response.Self.State, "PENDING")
+	if pending {
+		response.RoleHint = pendingRoleHint(resumeCommand != "" || resumeNote != "")
+	} else if response.RoleHint == "" {
+		response.RoleHint = teamRoleSyncHint(response)
+	}
 	data, err := json.Marshal(response)
 	if err != nil {
 		return err
@@ -508,7 +555,7 @@ func printTeamJoinResponse(out io.Writer, response team.Response, requestedProje
 	if err := json.Unmarshal(data, &value); err != nil {
 		return err
 	}
-	if name != "" && projectID != "" {
+	if includeJoinHint && name != "" && projectID != "" {
 		value["join_hint"] = fmt.Sprintf("agentlink team join --project %q (同名项目无法唯一定位时，使用 UUID %q)", name, projectID)
 	}
 	if resumeCommand != "" {
@@ -551,7 +598,7 @@ func teamClaudeRecoveryHintFrom(nativeID, workingDir, exe string) (string, strin
 		if exe != "" {
 			command += " -Exe " + quotePowerShellLiteral(exe)
 		}
-		return command, "到安全点后正常退出当前 Claude 会话，再在同一工作目录运行此命令；不会自动终止客户端。"
+		return command, "先保存工作；到安全点后在原工作目录安全退出当前 Claude 终端，然后原样运行此 PowerShell 命令。不要新开其他会话、不要复制挑战值。命令完成后确认 AgentLink 本地开发 Channel 已加载并获准；不会自动终止客户端。若执行策略阻止脚本，可回到 AgentLink 启动菜单使用第 7 项，在原工作目录启动 Claude 通道，并填写当前原会话 UUID，不要留空。"
 	}
 	return "", "找不到启动脚本。请到安全点后正常退出本会话，手工确认 AgentLink 仓库中 scripts\\Start-TeamClaude.ps1 的位置，再使用当前会话 UUID 和 AgentLink 可执行文件路径启动；不会自动终止客户端。"
 }
@@ -806,13 +853,54 @@ func (c *command) teamCallPrint(ctx context.Context, req team.Request) error {
 	if err != nil {
 		return err
 	}
+	pending := strings.EqualFold(response.State, "PENDING") || strings.EqualFold(response.Self.State, "PENDING")
+	if pending && req.Op == "whoami" && req.Platform == "claude" && strings.TrimSpace(c.getenv("AGENTLINK_CLAUDE_PEER")) == "" {
+		resumeCommand, resumeNote := teamClaudeRecoveryHint(req.Native)
+		return printTeamResponseWithRecovery(c.stdout, response, "", resumeCommand, resumeNote, false)
+	}
+	if pending {
+		response.RoleHint = pendingRoleHint(false)
+	} else if response.RoleHint == "" && roleHintOperation(req.Op) {
+		response.RoleHint = teamRoleSyncHint(response)
+	}
 	return printTeamResponse(c.stdout, response)
+}
+
+func roleHintOperation(op string) bool {
+	switch op {
+	case "whoami", "members", "verify", "inbox", "status":
+		return true
+	default:
+		return false
+	}
+}
+
+func teamRoleSyncHint(response team.Response) string {
+	project := response.Self.Project
+	if project == "" {
+		project = response.Project
+	}
+	alias := strings.TrimPrefix(response.Self.Alias, "@")
+	hint := "职责同步：接受新任务，或职责、工作范围发生变化时，请本会话在下一次协作操作前更新自己职责并再次 team whoami 核对；任务暂未变化时保留现值。旧职责空白但能从用户明确分工和当前上下文确定时，请补登记，否则保留空白。重连不会覆盖分工。若状态为 PENDING，先完成验证，不要提交职责。"
+	if project == "" || alias == "" || !teamProfileAliasPattern.MatchString(alias) || !uuidPattern.MatchString(project) {
+		return hint + " 请先用新版 team whoami 核实项目 UUID、个人地址与 role_source；信息缺失或不符时停止。"
+	}
+	return hint + fmt.Sprintf(" 已核实后使用原安装 AgentLink 可执行文件执行 team profile --self-only --project %s --alias %s --role \"<职责>\"，随后再次 team whoami 读回确认。", strings.ToLower(project), alias)
+}
+
+func pendingRoleHint(hasRecovery bool) string {
+	if hasRecovery {
+		return "PENDING：优先按 resume_command 和 resume_note 在原会话恢复，并原样向用户交付恢复命令；只有没有恢复要求时才等待原生挑战。不要执行职责登记或复制挑战值。"
+	}
+	return "PENDING：当前没有通道恢复要求，仅等待原生挑战并完成验证。不要执行职责登记或复制挑战值。"
 }
 
 func printTeamResponse(out io.Writer, response team.Response) error {
 	response.Challenge = ""
 	return printTeamValue(out, response)
 }
+
+var teamProfileAliasPattern = regexp.MustCompile(`^[a-z0-9]+(?:-[a-z0-9]+)*$`)
 
 func printTeamValue(out io.Writer, value any) error {
 	data, err := json.Marshal(value)

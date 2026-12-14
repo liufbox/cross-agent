@@ -50,6 +50,51 @@ func TestTeamMonitorFreezesUnobservableIssues(t *testing.T) {
 	}
 }
 
+func TestTeamMonitorRoleReminderPersistenceDedupAndRecovery(t *testing.T) {
+	project := "8e449f93-864f-47c0-bcf5-4fcfd0d9c593"
+	issue := teamMonitorIssue{Code: "ROLE_REMINDER", Project: project, Count: 3}
+	report := teamMonitorReport{Projects: []team.HealthProject{{Project: project, RoleReminders: 3}}}
+	issues := teamMonitorWatchIssues(report)
+	if len(issues) != 1 || issues[0] != issue {
+		t.Fatalf("watch role issue = %#v", issues)
+	}
+	state := newTeamMonitorAlertState()
+	transitions := state.Update(issues)
+	if len(transitions) != 1 || transitions[0].Event != "ALERT" || transitions[0].Issue != issue {
+		t.Fatalf("role alert = %#v", transitions)
+	}
+	if got := state.Update(issues); len(got) != 0 {
+		t.Fatalf("duplicate reminder alert = %#v", got)
+	}
+	text := teamMonitorNoticeText(transitions)
+	if !strings.Contains(text, "3 人") || strings.Contains(text, "ROLE_REMINDER") || strings.Contains(text, "正文") {
+		t.Fatalf("role notice should contain only project count: %q", text)
+	}
+	if got := state.Update([]teamMonitorIssue{{Code: "DATABASE_UNAVAILABLE", Count: 1}}); len(got) != 0 {
+		t.Fatalf("database outage caused recovery: %#v", got)
+	}
+	if _, ok := state.active[teamMonitorIssueKey(issue)]; !ok {
+		t.Fatal("role reminder recovered while the database was unavailable")
+	}
+
+	logPath := filepath.Join(t.TempDir(), "monitor.jsonl")
+	if err := appendTeamMonitorEvent(logPath, time.Now(), transitions[0]); err != nil {
+		t.Fatal(err)
+	}
+	restarted := newTeamMonitorAlertState()
+	if err := loadTeamMonitorState(logPath, restarted); err != nil {
+		t.Fatal(err)
+	}
+	recovery := restarted.Update(nil)
+	if len(recovery) != 1 || recovery[0].Event != "RECOVERY" || recovery[0].Issue != issue {
+		t.Fatalf("persisted role recovery = %#v", recovery)
+	}
+	recoveryText := teamMonitorNoticeText(recovery)
+	if !strings.Contains(recoveryText, "职责提醒已解除") || strings.Contains(recoveryText, "3 人") {
+		t.Fatalf("role recovery should not repeat the old count: %q", recoveryText)
+	}
+}
+
 func TestTeamMonitorReportKeepsSafeCountsAndWatchdog(t *testing.T) {
 	oldDisk, oldProbe, oldRead, oldNow := teamMonitorDiskAvailable, teamMonitorProbeService, teamMonitorReadHealth, teamMonitorNow
 	t.Cleanup(func() {
@@ -58,7 +103,7 @@ func TestTeamMonitorReportKeepsSafeCountsAndWatchdog(t *testing.T) {
 	teamMonitorDiskAvailable = func(string) (uint64, error) { return teamRecommendedFree + 1, nil }
 	teamMonitorProbeService = func(context.Context, string) error { return nil }
 	teamMonitorReadHealth = func(context.Context, string, time.Time) ([]team.HealthProject, error) {
-		return []team.HealthProject{{Project: "project-id", Name: "private-name", Ready: 2, Joining: 3, Queued: 1, Stalled: 1, Unconfirmed: 4, Unknown: 5, AwaitingConsumption: 6}}, nil
+		return []team.HealthProject{{Project: "project-id", Name: "private-name", Ready: 2, Joining: 3, Queued: 1, Stalled: 1, Unconfirmed: 4, Unknown: 5, AwaitingConsumption: 6, RoleReminders: 7}}, nil
 	}
 	teamMonitorNow = time.Now
 	report := collectTeamMonitorReport(context.Background(), t.TempDir(), time.Now())
@@ -79,6 +124,9 @@ func TestTeamMonitorReportKeepsSafeCountsAndWatchdog(t *testing.T) {
 	}
 	if codes["READY"] || codes["JOINING"] || codes["AWAITING_CONSUMPTION"] {
 		t.Fatalf("non-alert counts became issues: %#v", report.Issues)
+	}
+	if codes["ROLE_REMINDER"] || report.Projects[0].RoleReminders != 7 {
+		t.Fatalf("role reminder affected health issues or count was omitted: %#v", report)
 	}
 }
 

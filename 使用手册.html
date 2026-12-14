@@ -18,13 +18,13 @@ blockquote,.note{margin:12px 0;padding:13px 17px;background:#eaf5f2;border-left:
 @page{size:A4;margin:14mm 15mm}
 @media print{html{scroll-behavior:auto}body{background:white;font-size:10.8pt;line-height:1.62;print-color-adjust:exact;-webkit-print-color-adjust:exact}aside,button,.prompt button{display:none}main{display:block;width:100%;margin:0}section{padding:0;box-shadow:none;border-radius:0;margin:0;break-before:page}section:first-child{break-before:auto}header{font-size:10pt}h1{font-size:23pt}h2{font-size:19pt}h3{font-size:13pt;margin-top:13px}p{margin:5px 0 8px}li{margin:3px 0}th,td{padding:6px}table{font-size:10.2pt;line-height:1.45}tr,blockquote,.note{break-inside:avoid}blockquote,.note{padding:9px 12px}a{color:inherit;text-decoration:none}.index{font-size:10pt}}
 </style></head><body><main>
-<aside><strong>AgentLink Team</strong><br><small>Windows x64 · 单机版<br>2026-12-14 · R5</small>
+<aside><strong>AgentLink Team</strong><br><small>Windows x64 · 单机版<br>2026-12-14 · R6</small>
 <nav aria-label="章节"><a href="#start">01　安装与准备</a><a href="#join">02　建项与多会话加入</a><a href="#roles">03　分工与联系同事</a><a href="#change">04　派工与规格变更</a><a href="#finish">05　交付验收与收尾</a><a href="#recover">06　换人及恢复</a><a href="#status">07　看板与排障</a><a href="#menu">08　菜单速查与维护</a></nav>
 <button type="button" onclick="window.print()">打印或另存 PDF</button></aside>
 <article>
 <section id="start"><header><span>AgentLink Team　/　使用手册</span><span>01　准备</span></header>
 <h1>让多个原生会话一起做项目</h1>
-<p>适用 Windows x64 单机版 R5，2026-12-14。一个人使用同一 Windows 账户，在多个 Codex 桌面线程和 Claude Code 终端中分工。你决定谁参与、目标是什么、什么结果可以接受。会话负责查名册、发送消息和执行任务。</p>
+<p>适用 Windows x64 单机版 R6，2026-12-14。一个人使用同一 Windows 账户，在多个 Codex 桌面线程和 Claude Code 终端中分工。你决定谁参与、目标是什么、什么结果可以接受。会话负责查名册、发送消息和执行任务。</p>
 <blockquote><b>第一次使用只记三个数字</b><br><kbd>1</kbd> 给主控建项目　 <kbd>2</kbd> 给其他会话生成加入提示　 <kbd>9</kbd> 打开看板核对</blockquote>
 <h3>准备原生客户端</h3>
 <table><thead><tr><th>客户端</th><th>你要准备什么</th><th>本版可做什么</th></tr></thead><tbody>
@@ -33,7 +33,7 @@ blockquote,.note{margin:12px 0;padding:13px 17px;background:#eaf5f2;border-left:
 <tr><th>Antigravity</th><td>使用支持 Hook 的原生桌面客户端，按第 2 页选择工作区。</td><td>仅登记和查看状态。不能收发 Team 任务、验收或担任主控。真实客户端触发尚待验证。</td></tr>
 </tbody></table>
 <h3>新机器安装</h3>
-<ol><li>取得可信的 <code>AgentLink-Team-windows-x64-…-r5.zip</code>。在资源管理器选择“全部解压”，放到当前用户可长期使用的固定目录。不要从压缩包内直接启动或只复制 exe。</li>
+<ol><li>取得可信的 <code>AgentLink-Team-windows-x64-…-r6.zip</code>。在资源管理器选择“全部解压”，放到当前用户可长期使用的固定目录。不要从压缩包内直接启动或只复制 exe。</li>
 <li>双击 <code>安装到开始菜单.cmd</code>，安装当前账户的两个入口。<b>AgentLink</b> 打开中文菜单，<b>AgentLink 项目看板</b> 直接看项目。若 Windows 不允许自动固定，在“开始”搜索 AgentLink，分别右键选“固定到开始”。看到“取消固定”表示已经固定。只需安装一次。</li>
 <li>从“开始”打开 <b>AgentLink</b>，也可双击解压目录中的 <code>Start-AgentLink.cmd</code>。看到中文菜单后输入编号并按回车。选 <kbd>17</kbd> 可随时打开本手册。客户端协作无需安装 Go、Python 或单独的数据库。</li>
 <li>选 <kbd>5</kbd> 检查数据位置。首次使用未发现团队数据属于正常情况。已有数据时再选 <kbd>6</kbd>，若显示版本不兼容、凭据缺失或数据库不完整，先按第 7、8 页处理。</li>
@@ -52,13 +52,18 @@ blockquote,.note{margin:12px 0;padding:13px 17px;background:#eaf5f2;border-left:
 <li>同一平台允许多个会话。每个原生会话同时只绑定一个项目。若同一人另做一个项目，可新建其他会话。不可用其他成员的身份、密钥或验证消息代办。</li>
 <li>选 <kbd>9</kbd>，确认项目下有四个不同地址、一个主控标识，四人均已验证。再让两位成员互发一条带编号的测试通知，检查对方答复。登记成功不保证模型当前有额度或能立即收件。</li></ol>
 <h3>Claude Code 的新旧会话</h3>
-<p>菜单选 <kbd>7</kbd>，输入实际工作目录。新会话在 UUID 一栏留空回车。旧会话先保存工作、记下原生会话 UUID 并正常退出，再输入原目录和原 UUID。不同终端分别启动，不要同时恢复同一 UUID。按原生提示确认可信工作区和本地开发 Channel。命令行被占用时再开一个菜单窗口。原终端没有 Channel 时可先加入，再按它给出的恢复指引操作。</p>
+<p><b>加入提示通用。</b>新终端建议先选 <kbd>7</kbd>，输入实际工作目录，原生会话 UUID 留空。另开菜单选 <kbd>2</kbd>。老终端直接粘贴同一条加入提示。已有接收通道时等待本人的验证即可。</p>
+<p><b>老终端卡在 PENDING</b>　如果返回 <code>resume_command</code>，先保存工作并正常退出原会话，再在 PowerShell 运行这条命令。也可选 <kbd>7</kbd> 输入原目录和原 Claude 会话 UUID，勿填项目 UUID。确认可信工作区和本地开发 Channel。不要同时打开同一会话两次。恢复后由原会话完成验证，未收到验证时可再贴一次加入提示。以看板显示“已验证”为准。</p>
 <h3>Antigravity 只观察</h3>
 <p>菜单选 <kbd>8</kbd>，选工作区和项目，按提示启用。让客户端加载 Hook 后，在目标会话单独发送 <code>AgentLink 看板登记 接口评审</code>。标签说明职责。登记后可另发 <code>AgentLink 看板名称 接口审查窗口</code> 设置手工对照名，用 <code>AgentLink 看板清除名称</code> 清除。移除前先在原会话单独发送 <code>AgentLink 看板移除</code>，再用同一菜单输入 <code>R</code> 撤销配置。配置冲突时保持原文件。</p>
 </section>
 <section id="roles"><header><span>AgentLink Team　/　日常协作</span><span>03　职责</span></header>
 <h2>让会话知道该找谁</h2>
-<p>把职责和任务号放在名片里。职责明确时在加入提示后附一句即可。没有上下文的会话可先以“待分配”加入，再由主控安排分工。下表是示例，实际地址以看板和名册为准。</p>
+<p>建项或加入时说一句分工即可。会话根据项目上下文登记职责。未填业务职责的主控默认负责“项目协调与任务分配”，随主控身份变化。其他无明确分工的会话显示“待分配”。已填写的个人职责保留。</p>
+<h3>老会话怎样补登记或换分工</h3>
+<ol><li>打开 <kbd>9</kbd>，选项目和成员，按原生名称和个人地址核对窗口。在详情点<b>复制职责同步提示</b>，粘贴给原会话。可补一句“改为负责接口验收，订单模块，DF-02”。无需退组或重建。</li>
+<li>会话核对身份、更新自己的职责并读回。刷新看板，核对职责、来源和时间。旧记录时间未知会保留，重复提交相同职责不会刷新时间。若身份不符，请回到原窗口；旧版不支持时按第 8 页升级。</li></ol>
+<p>以后接手任务、范围变化或完工时，让会话主动同步名片。仅在聊天里讨论不会自动改名册。明确回到“待分配”可清除原分工。主控移交和任务交接仍需分别办理。</p>
 <table><thead><tr><th>地址</th><th>客户端</th><th>职责示例</th></tr></thead><tbody>
 <tr><th>@plan</th><td>Codex</td><td>主控，同时负责规格确认，库存接口，任务 DF-02</td></tr>
 <tr><th>@report</th><td>Codex</td><td>任务开发，流水筛选，DF-02</td></tr>
@@ -122,7 +127,7 @@ blockquote,.note{margin:12px 0;padding:13px 17px;background:#eaf5f2;border-left:
 <h2>怎样知道系统运行正常</h2>
 <p>先选 <kbd>6</kbd> 查看服务兼容性、项目和异常，再选 <kbd>9</kbd> 选中项目，按成员筛选，查看地址、职责、登记状态、最近活动、收信通道、消息量和告警。只读看板不替人收信，也不会清除主控事件。</p>
 <p><b>怎样对应原窗口</b>　成员行和详情会标明名称及来源。Codex 取本地线程标题，改名后等索引更新再刷新。Claude Code 显示启动名，用菜单 <kbd>7</kbd> 启动或恢复后，优先显示最近上报的自定义标题。Antigravity 区分客户端标题和手工对照名。未取得名称时仍可按地址核对。</p>
-<p><b>同名也能区分</b>　名称只供人看。联系时用项目内的 <code>@地址</code>，系统核验平台和唯一会话身份。职责变化请让本人按第 3 页更新，刷新看板即可，无需重新加入。改名和改职责都不转交任务或主控权。</p>
+<p><b>职责提醒</b>　普通成员待分配满 24 小时会提示，旧库缺少起始时间时立即提示。请按第 3 页让本人更新。提醒不影响收发。名称只供人看，通讯使用项目内的 <code>@地址</code> 和已核验的会话身份。</p>
 <ul><li><b>已验证</b>　表示身份曾通过验证。近期活动、通道在线、通道待核实、在线未知是另一组证据。通道在线也不能证明模型有额度或已完成工作。</li>
 <li><b>通道待核实</b>　Claude 最近一次通道信号已超过约 60 秒。先恢复原终端或授权。活动证据一般看最近 15 分钟；服务重启后需重新积累。没有消息不等于离线。</li>
 <li><b>有待处理</b>　看具体阶段和收件人。处理中、尚未消费可能正常。重要通知应让对方回报业务编号和结果。</li></ul>

@@ -161,7 +161,7 @@ func (c *command) teamWatch(ctx context.Context, args []string) error {
 	check := func() (teamMonitorReport, error) {
 		now := teamMonitorNow()
 		report := collectTeamMonitorReport(ctx, home, now)
-		transitions := state.Update(report.Issues)
+		transitions := state.Update(teamMonitorWatchIssues(report))
 		channelState.enqueue(transitions)
 		channelState.flush(logPath, now, teamMonitorNotify)
 		if channelState.persistFailed {
@@ -267,6 +267,16 @@ func collectTeamMonitorReport(ctx context.Context, home string, now time.Time) t
 	sortTeamMonitorReport(&report)
 	report.Healthy = len(report.Issues) == 0
 	return report
+}
+
+func teamMonitorWatchIssues(report teamMonitorReport) []teamMonitorIssue {
+	issues := append([]teamMonitorIssue(nil), report.Issues...)
+	for _, project := range report.Projects {
+		if project.RoleReminders > 0 {
+			issues = append(issues, teamMonitorIssue{Code: "ROLE_REMINDER", Project: project.Project, Count: project.RoleReminders})
+		}
+	}
+	return issues
 }
 
 func probeTeamMonitorService(ctx context.Context, home string) error {
@@ -488,7 +498,7 @@ func validTeamMonitorTransition(transition teamMonitorTransition) bool {
 	switch transition.Issue.Code {
 	case "STORAGE_CHECK_FAILED", "SERVICE_UNAVAILABLE", "SERVICE_INCOMPATIBLE", "DATABASE_UNAVAILABLE", "DISK_LOW":
 		return transition.Issue.Project == ""
-	case "UNKNOWN", "UNCONFIRMED", "QUEUED_OVER_120S":
+	case "UNKNOWN", "UNCONFIRMED", "QUEUED_OVER_120S", "ROLE_REMINDER":
 		return uuidPattern.MatchString(transition.Issue.Project)
 	default:
 		return false
@@ -720,7 +730,7 @@ func (s *teamMonitorAlertState) Update(issues []teamMonitorIssue) []teamMonitorT
 
 func isTeamMonitorObservationBlocked(issue teamMonitorIssue, raw map[string]teamMonitorIssue) bool {
 	switch issue.Code {
-	case "UNKNOWN", "UNCONFIRMED", "QUEUED_OVER_120S":
+	case "UNKNOWN", "UNCONFIRMED", "QUEUED_OVER_120S", "ROLE_REMINDER":
 		_, unavailable := raw[teamMonitorIssueKey(teamMonitorIssue{Code: "DATABASE_UNAVAILABLE"})]
 		return unavailable
 	case "DISK_LOW":
@@ -847,6 +857,14 @@ func teamMonitorNoticeText(transitions []teamMonitorTransition) string {
 			prefix = "告警"
 		}
 		item := prefix + " " + transition.Issue.Code
+		if transition.Issue.Code == "ROLE_REMINDER" {
+			item = "告警 职责提醒 项目 " + teamMonitorShortProjectID(transition.Issue.Project) + " " + fmt.Sprintf("%d", transition.Issue.Count) + " 人"
+			if transition.Event == "RECOVERY" {
+				item = "职责提醒已解除 项目 " + teamMonitorShortProjectID(transition.Issue.Project)
+			}
+			parts = append(parts, item)
+			continue
+		}
 		if transition.Issue.Project != "" {
 			item += " 项目 " + teamMonitorShortProjectID(transition.Issue.Project)
 		}

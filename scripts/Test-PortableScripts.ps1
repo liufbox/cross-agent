@@ -48,14 +48,26 @@ try {
         if ($prompt -notlike "*$required*") { throw "Exit prompt omitted required workflow item: $required" }
     }
     $joinPrompt = Get-AgentLinkPrompt -Kind Join -Project '11111111-2222-4333-8444-555555555555'
-    if ($joinPrompt -notlike '*11111111-2222-4333-8444-555555555555*' -or $joinPrompt -notlike '*待分配*' -or $joinPrompt -like '*<challenge>*') { throw 'Join prompt did not preserve the selected UUID/default responsibility/privacy flow.' }
+    if ($joinPrompt -notlike '*11111111-2222-4333-8444-555555555555*' -or $joinPrompt -notlike '*否则省略 --role*' -or $joinPrompt -like '*<challenge>*') { throw 'Join prompt did not preserve the selected UUID/optional responsibility/privacy flow.' }
+    foreach ($required in @('根据用户明确分工和当前项目上下文提炼简短职责','有可靠职责时执行 team join','接受新任务','READY','更新自己的职责','读回确认')) {
+        if ($joinPrompt -notlike "*$required*") { throw "Join prompt omitted role synchronization instruction: $required" }
+    }
     foreach ($required in @('PENDING','立即结束当前轮','等待原生挑战','禁止忙等','先做长任务','挑战过期','核对本人身份','原项目 UUID','team join --project','不得重复创建项目','泄露挑战')) {
         if ($joinPrompt -notlike "*$required*") { throw "Join prompt omitted pending/expiry recovery instruction: $required" }
     }
+    foreach ($required in @('resume_command','resume_note','原样交付 PowerShell 命令','保存工作','安全点','原工作目录','本地开发 Channel','不要新开其他会话','交付说明后立即结束当前轮','若无恢复要求，立即结束当前轮并等待原生挑战','PowerShell 执行策略','菜单 7')) {
+        if ($joinPrompt -notlike "*$required*") { throw "Join prompt omitted old-Claude recovery instruction: $required" }
+    }
     $createPrompt = Get-AgentLinkPrompt -Kind Create -Project ''
     if ($createPrompt -notlike '*当前会话即为主控*' -or $createPrompt -like '*<challenge>*') { throw 'Create prompt did not use the creating session as main or exposed challenge text.' }
+    foreach ($required in @('根据用户明确分工和当前项目上下文提炼简短职责','有可靠职责时执行 team create','省略 --role','接受新任务','READY','更新自己的职责','读回确认')) {
+        if ($createPrompt -notlike "*$required*") { throw "Create prompt omitted role synchronization instruction: $required" }
+    }
     foreach ($required in @('PENDING','立即结束当前轮','等待原生挑战','禁止忙等','先做长任务','挑战过期','核对本人身份','原项目 UUID','team join --project','不得重复创建项目','泄露挑战')) {
         if ($createPrompt -notlike "*$required*") { throw "Create prompt omitted pending/expiry recovery instruction: $required" }
+    }
+    foreach ($required in @('resume_command','resume_note','原样交付 PowerShell 命令','保存工作','安全点','原工作目录','本地开发 Channel','不要新开其他会话','交付说明后立即结束当前轮','若无恢复要求，立即结束当前轮并等待原生挑战','PowerShell 执行策略','菜单 7')) {
+        if ($createPrompt -notlike "*$required*") { throw "Create prompt omitted old-Claude recovery instruction: $required" }
     }
     Assert-AgentLinkCompatible ([pscustomobject]@{ service_compatible = $true })
     $blockedCompatibility = $false

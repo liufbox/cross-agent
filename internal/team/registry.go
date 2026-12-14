@@ -1,6 +1,7 @@
 package team
 
 import (
+	"context"
 	"crypto/rand"
 	"crypto/sha256"
 	"database/sql"
@@ -76,6 +77,9 @@ func Open(path string) (*Store, error) {
 	if err = initMemberLifecycle(db); err != nil {
 		return closeOnError(err)
 	}
+	if err = ensureRoleTimestamp(db); err != nil {
+		return closeOnError(err)
+	}
 	if err = initMail(db); err != nil {
 		return closeOnError(err)
 	}
@@ -83,6 +87,18 @@ func Open(path string) (*Store, error) {
 		return closeOnError(err)
 	}
 	return &Store{db: db}, nil
+}
+
+func ensureRoleTimestamp(db *sql.DB) error {
+	column, err := memberRoleUpdatedAtColumn(context.Background(), db)
+	if err != nil {
+		return err
+	}
+	if column != "0" {
+		return nil
+	}
+	_, err = db.Exec(`ALTER TABLE members ADD COLUMN role_updated_at INTEGER NOT NULL DEFAULT 0`)
+	return err
 }
 
 func (s *Store) Close() error { return s.db.Close() }
@@ -127,9 +143,12 @@ func (s *Store) Do(r Request) (Response, error) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	out, err := s.do(r)
+	if err == nil && out.Self.ID != "" {
+		out.Self = publicMember(out.Self)
+	}
 	if err == nil && r.Op != "events" && r.Op != "leave" && r.Platform != "" && r.Native != "" {
 		switch r.Op {
-		case "whoami", "members", "find", "profile", "status", "inbox":
+		case "whoami", "members", "find", "profile", "profile-bound", "status", "inbox":
 			var pending int64
 			e := s.db.QueryRow(`SELECT COUNT(*) FROM member_events WHERE project=(SELECT project FROM members m JOIN projects p ON p.id=m.project WHERE m.platform=? AND ((m.native=?) OR (?=1 AND lower(m.native)=?)) AND p.main_id=m.id) AND confirmed_at=0`, r.Platform, r.Native, boolInt(uuidNative.MatchString(r.Native)), strings.ToLower(r.Native)).Scan(&pending)
 			if e != nil {
@@ -165,7 +184,7 @@ func (s *Store) do(r Request) (Response, error) {
 			return Response{}, err
 		}
 		return s.events(r, me)
-	case "whoami", "members", "find", "profile":
+	case "whoami", "members", "find", "profile", "profile-bound":
 		me, err := s.authenticate(r)
 		if err != nil {
 			return Response{}, err
@@ -249,6 +268,7 @@ func (s *Store) create(r Request) (Response, error) {
 		return Response{}, err
 	}
 	member := Member{ID: memberID, Project: projectID, Platform: r.Platform, Alias: alias, Role: r.Role, Peer: peer, State: "PENDING", Main: true}
+	member = applyRoleProjection(member)
 	return s.pendingResponse(member, r.Project)
 }
 
@@ -322,6 +342,7 @@ func (s *Store) join(r Request) (Response, error) {
 		return Response{}, err
 	}
 	member := Member{ID: memberID, Project: projectID, Platform: r.Platform, Alias: alias, Role: r.Role, Peer: peer, State: "PENDING"}
+	member = applyRoleProjection(member)
 	return s.pendingResponse(member, projectName)
 }
 
@@ -356,8 +377,8 @@ func (s *Store) SetMain(project, target string, expected int64) (Response, error
 		return Response{}, errors.New("stale project version")
 	}
 	var member Member
-	err = tx.QueryRow(`SELECT id,project,platform,alias,role,peer,state FROM members WHERE project=? AND alias=? AND state='READY' AND native NOT LIKE 'retired:%' AND NOT EXISTS (SELECT 1 FROM member_exits x WHERE x.member_id=members.id AND x.state='HANDOFF')`, project, alias).
-		Scan(&member.ID, &member.Project, &member.Platform, &member.Alias, &member.Role, &member.Peer, &member.State)
+	err = tx.QueryRow(`SELECT id,project,platform,alias,role,peer,state,role_updated_at FROM members WHERE project=? AND alias=? AND state='READY' AND native NOT LIKE 'retired:%' AND NOT EXISTS (SELECT 1 FROM member_exits x WHERE x.member_id=members.id AND x.state='HANDOFF')`, project, alias).
+		Scan(&member.ID, &member.Project, &member.Platform, &member.Alias, &member.Role, &member.Peer, &member.State, &member.RoleUpdatedAt)
 	if errors.Is(err, sql.ErrNoRows) {
 		return Response{}, errors.New("target not found or not READY")
 	}
@@ -505,8 +526,8 @@ func resolveProject(tx *sql.Tx, value string) (id, name string, err error) {
 
 func memberByNativeTx(tx *sql.Tx, platform, native string) (Member, error) {
 	var m Member
-	err := tx.QueryRow(`SELECT id,project,platform,alias,role,peer,state FROM members WHERE platform=? AND native=?`, platform, native).
-		Scan(&m.ID, &m.Project, &m.Platform, &m.Alias, &m.Role, &m.Peer, &m.State)
+	err := tx.QueryRow(`SELECT id,project,platform,alias,role,peer,state,role_updated_at FROM members WHERE platform=? AND native=?`, platform, native).
+		Scan(&m.ID, &m.Project, &m.Platform, &m.Alias, &m.Role, &m.Peer, &m.State, &m.RoleUpdatedAt)
 	if err == nil && uuidNative.MatchString(native) {
 		var matches int
 		if countErr := tx.QueryRow(`SELECT COUNT(*) FROM members WHERE platform=? AND lower(native)=? AND native NOT LIKE 'retired:%'`, platform, strings.ToLower(native)).Scan(&matches); countErr != nil {
@@ -517,7 +538,7 @@ func memberByNativeTx(tx *sql.Tx, platform, native string) (Member, error) {
 		}
 	}
 	if errors.Is(err, sql.ErrNoRows) && uuidNative.MatchString(native) {
-		rows, queryErr := tx.Query(`SELECT id,project,platform,alias,role,peer,state FROM members WHERE platform=? AND lower(native)=? AND native NOT LIKE 'retired:%' ORDER BY id LIMIT 2`, platform, strings.ToLower(native))
+		rows, queryErr := tx.Query(`SELECT id,project,platform,alias,role,peer,state,role_updated_at FROM members WHERE platform=? AND lower(native)=? AND native NOT LIKE 'retired:%' ORDER BY id LIMIT 2`, platform, strings.ToLower(native))
 		if queryErr != nil {
 			return Member{}, queryErr
 		}
@@ -528,7 +549,7 @@ func memberByNativeTx(tx *sql.Tx, platform, native string) (Member, error) {
 			}
 			return Member{}, sql.ErrNoRows
 		}
-		if err := rows.Scan(&m.ID, &m.Project, &m.Platform, &m.Alias, &m.Role, &m.Peer, &m.State); err != nil {
+		if err := rows.Scan(&m.ID, &m.Project, &m.Platform, &m.Alias, &m.Role, &m.Peer, &m.State, &m.RoleUpdatedAt); err != nil {
 			return Member{}, err
 		}
 		if rows.Next() {
@@ -547,6 +568,7 @@ func memberByNativeTx(tx *sql.Tx, platform, native string) (Member, error) {
 		return Member{}, err
 	}
 	m.Main = main == m.ID
+	m = applyRoleProjection(m)
 	return m, nil
 }
 
@@ -681,7 +703,8 @@ func (s *Store) verify(r Request, me Member) (Response, error) {
 			return Response{}, err
 		}
 	}
-	if _, err := tx.Exec(`UPDATE members SET state='READY' WHERE id=? AND state='PENDING'`, me.ID); err != nil {
+	var updatedAt int64
+	if err := tx.QueryRow(`UPDATE members SET state='READY', role_updated_at=CASE WHEN role_updated_at=0 THEN unixepoch() ELSE role_updated_at END WHERE id=? AND state='PENDING' RETURNING role_updated_at`, me.ID).Scan(&updatedAt); err != nil {
 		return Response{}, err
 	}
 	if _, err := tx.Exec(`UPDATE projects SET version=version+1 WHERE id=?`, me.Project); err != nil {
@@ -701,6 +724,8 @@ func (s *Store) verify(r Request, me Member) (Response, error) {
 		return Response{}, err
 	}
 	me.State = "READY"
+	me.RoleUpdatedAt = updatedAt
+	me = applyRoleProjection(me)
 	version, err := s.version(me.Project)
 	if err != nil {
 		return Response{}, err
@@ -719,13 +744,23 @@ func (s *Store) directory(r Request, me Member) (Response, error) {
 		return Response{}, err
 	}
 	out.Name = name
-	if r.Op == "whoami" || r.Op == "profile" {
-		if r.Op == "profile" {
+	if r.Op == "whoami" || r.Op == "profile" || r.Op == "profile-bound" {
+		out.Self = applyRoleProjection(out.Self)
+		if r.Op == "profile" || r.Op == "profile-bound" {
 			if me.State != "READY" {
 				return Response{}, errors.New("member is not READY")
 			}
+			if r.Op == "profile-bound" && (r.Project == "" || r.Alias == "") {
+				return Response{}, errors.New("profile project and alias are required")
+			}
+			if r.Op == "profile-bound" && (r.Project != me.Project || strings.TrimSpace(r.Alias) != r.Alias || strings.Contains(r.Alias, "@") || r.Alias != me.Alias) {
+				return Response{}, errors.New("profile scope does not match authenticated member")
+			}
+			if r.Op == "profile" && r.Alias != "" && (strings.TrimSpace(r.Alias) != r.Alias || strings.Contains(r.Alias, "@") || r.Alias != me.Alias) {
+				return Response{}, errors.New("profile scope does not match authenticated member")
+			}
 			role, err := cleanField(r.Role, maxRoleRunes, false)
-			if err != nil {
+			if err != nil || role == "" {
 				return Response{}, errors.New("profile is too long or empty")
 			}
 			tx, err := s.db.Begin()
@@ -733,7 +768,19 @@ func (s *Store) directory(r Request, me Member) (Response, error) {
 				return Response{}, err
 			}
 			defer tx.Rollback()
-			if _, err := tx.Exec(`UPDATE members SET role=? WHERE id=?`, role, me.ID); err != nil {
+			var raw string
+			if err := tx.QueryRow(`SELECT role FROM members WHERE id=?`, me.ID).Scan(&raw); err != nil {
+				return Response{}, err
+			}
+			old, _ := cleanField(raw, maxRoleRunes, false)
+			if equivalentRoleInput(old, role) {
+				if err := tx.Commit(); err != nil {
+					return Response{}, err
+				}
+				return out, nil
+			}
+			var roleAt int64
+			if err := tx.QueryRow(`UPDATE members SET role=?,role_updated_at=unixepoch() WHERE id=? RETURNING role_updated_at`, role, me.ID).Scan(&roleAt); err != nil {
 				return Response{}, err
 			}
 			if _, err := tx.Exec(`UPDATE projects SET version=version+1 WHERE id=?`, me.Project); err != nil {
@@ -743,6 +790,9 @@ func (s *Store) directory(r Request, me Member) (Response, error) {
 				return Response{}, err
 			}
 			out.Self.Role = role
+			out.Self.RoleSource = ""
+			out.Self.RoleUpdatedAt = roleAt
+			out.Self = applyRoleProjection(out.Self)
 			out.Version++
 		}
 		return out, nil
@@ -754,17 +804,18 @@ func (s *Store) directory(r Request, me Member) (Response, error) {
 	if err != nil {
 		return Response{}, err
 	}
-	rows, err := s.db.Query(`SELECT id,project,platform,alias,role,peer,state FROM members WHERE project=? AND state='READY' AND native NOT LIKE 'retired:%' AND NOT EXISTS (SELECT 1 FROM member_exits x WHERE x.member_id=members.id AND x.state='HANDOFF') ORDER BY alias`, me.Project)
+	rows, err := s.db.Query(`SELECT id,project,platform,alias,role,peer,state,role_updated_at FROM members WHERE project=? AND state='READY' AND native NOT LIKE 'retired:%' AND NOT EXISTS (SELECT 1 FROM member_exits x WHERE x.member_id=members.id AND x.state='HANDOFF') ORDER BY alias`, me.Project)
 	if err != nil {
 		return Response{}, err
 	}
 	defer rows.Close()
 	for rows.Next() {
 		var m Member
-		if err := rows.Scan(&m.ID, &m.Project, &m.Platform, &m.Alias, &m.Role, &m.Peer, &m.State); err != nil {
+		if err := rows.Scan(&m.ID, &m.Project, &m.Platform, &m.Alias, &m.Role, &m.Peer, &m.State, &m.RoleUpdatedAt); err != nil {
 			return Response{}, err
 		}
 		m.Main = m.ID == main
+		m = applyRoleProjection(m)
 		if r.Op == "find" && !matchesQuery(m, r.Query) {
 			continue
 		}
@@ -780,7 +831,7 @@ func (s *Store) authenticate(r Request) (Member, error) {
 	}
 	var m Member
 	var digest string
-	rows, err := s.db.Query(`SELECT id,project,platform,alias,role,peer,state,secret FROM members WHERE platform=? AND ((native=?) OR (?=1 AND lower(native)=?)) AND native NOT LIKE 'retired:%' ORDER BY CASE WHEN native=? THEN 0 ELSE 1 END LIMIT 2`, r.Platform, r.Native, boolInt(uuidNative.MatchString(r.Native)), strings.ToLower(r.Native), r.Native)
+	rows, err := s.db.Query(`SELECT id,project,platform,alias,role,peer,state,secret,role_updated_at FROM members WHERE platform=? AND ((native=?) OR (?=1 AND lower(native)=?)) AND native NOT LIKE 'retired:%' ORDER BY CASE WHEN native=? THEN 0 ELSE 1 END LIMIT 2`, r.Platform, r.Native, boolInt(uuidNative.MatchString(r.Native)), strings.ToLower(r.Native), r.Native)
 	if err != nil {
 		return Member{}, err
 	}
@@ -788,7 +839,7 @@ func (s *Store) authenticate(r Request) (Member, error) {
 		rows.Close()
 		return Member{}, errors.New("authentication failed")
 	}
-	err = rows.Scan(&m.ID, &m.Project, &m.Platform, &m.Alias, &m.Role, &m.Peer, &m.State, &digest)
+	err = rows.Scan(&m.ID, &m.Project, &m.Platform, &m.Alias, &m.Role, &m.Peer, &m.State, &digest, &m.RoleUpdatedAt)
 	if err != nil {
 		rows.Close()
 		return Member{}, err
@@ -922,7 +973,27 @@ func matchesQuery(m Member, query string) bool {
 	return strings.Contains(strings.ToLower(m.Alias+" "+m.Role+" "+m.Platform), query)
 }
 
-func publicMember(m Member) Member { m.Peer = ""; return m }
+func applyRoleProjection(m Member) Member {
+	if m.RoleSource != "" {
+		return m
+	}
+	m.Role, m.RoleSource = projectRole(m.Role, m.Main)
+	if m.RoleSource == "main_default" {
+		m.RoleUpdatedAt = 0
+	}
+	return m
+}
+
+func equivalentRoleInput(old, next string) bool {
+	if old == next {
+		return true
+	}
+	_, oldSource := projectRole(old, false)
+	_, nextSource := projectRole(next, false)
+	return oldSource == "unassigned" && nextSource == "unassigned"
+}
+
+func publicMember(m Member) Member { m = applyRoleProjection(m); m.Peer = ""; return m }
 
 func (s *Store) version(project string) (int64, error) {
 	var v int64

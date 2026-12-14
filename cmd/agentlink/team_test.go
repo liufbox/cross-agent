@@ -60,6 +60,79 @@ func TestTeamHelpAliasesWorkWithoutIdentityOrService(t *testing.T) {
 	}
 }
 
+func TestTeamProfileBoundRequiresEveryExplicitScopeFlag(t *testing.T) {
+	const nativeID = "123e4567-e89b-42d3-a456-426614174111"
+	const projectID = "123e4567-e89b-42d3-a456-426614174112"
+	home := t.TempDir()
+	path, _ := teamCredentialPath(home, "claude", nativeID)
+	if err := writePrivateFile(path, []byte(`{"secret":"profile-secret"}`)); err != nil {
+		t.Fatal(err)
+	}
+	calls := 0
+	withTeamCLIFakes(t, home, func(_ context.Context, _ string, req team.Request) (team.Response, error) {
+		calls++
+		if req.Op != "profile-bound" || req.Project != projectID || req.Alias != "my-alias" || req.Role != "做服务端接口" {
+			t.Fatalf("bound request = %#v", req)
+		}
+		return team.Response{State: "READY", RoleHint: "keep-hint"}, nil
+	})
+	c := command{stdout: &strings.Builder{}, stderr: &strings.Builder{}, getenv: func(key string) string {
+		if key == "CLAUDE_CODE_SESSION_ID" {
+			return nativeID
+		}
+		return ""
+	}}
+	good := []string{"team", "profile", "--self-only", "--project", projectID, "--alias", "my-alias", "--role", "做服务端接口"}
+	if err := c.run(context.Background(), good); err != nil {
+		t.Fatal(err)
+	}
+	if calls != 1 {
+		t.Fatalf("service calls = %d", calls)
+	}
+	for _, args := range [][]string{
+		{"team", "profile", "--self-only=false", "--project", projectID, "--alias", "my-alias", "--role", "x"},
+		{"team", "profile", "--self-only", "--project", projectID, "--role", "x"},
+		{"team", "profile", "--alias", "my-alias", "--role", "x"},
+		{"team", "profile", "--self-only", "--project", projectID, "--alias", "master", "--role", "x"},
+		{"team", "profile", "--self-only", "--project", "dynamic", "--alias", "my-alias", "--role", "x"},
+		{"team", "profile", "--self-only", "--project", projectID, "--alias", "my-alias", "--role", "   "},
+		{"team", "profile", "--self-only", "--project", projectID, "--alias", "my-alias", "--role", "x", "--target", "someone-else"},
+	} {
+		if err := c.run(context.Background(), args); err == nil {
+			t.Fatalf("accepted invalid scoped profile: %#v", args)
+		}
+	}
+	if calls != 1 {
+		t.Fatalf("invalid scope reached service: calls=%d", calls)
+	}
+}
+
+func TestTeamProfileWithoutScopeKeepsLegacyOperation(t *testing.T) {
+	const nativeID = "123e4567-e89b-42d3-a456-426614174113"
+	home := t.TempDir()
+	path, _ := teamCredentialPath(home, "claude", nativeID)
+	if err := writePrivateFile(path, []byte(`{"secret":"profile-secret"}`)); err != nil {
+		t.Fatal(err)
+	}
+	var got team.Request
+	withTeamCLIFakes(t, home, func(_ context.Context, _ string, req team.Request) (team.Response, error) {
+		got = req
+		return team.Response{}, nil
+	})
+	c := command{stdout: &strings.Builder{}, stderr: &strings.Builder{}, getenv: func(key string) string {
+		if key == "CLAUDE_CODE_SESSION_ID" {
+			return nativeID
+		}
+		return ""
+	}}
+	if err := c.run(context.Background(), []string{"team", "profile", "--role", "legacy role"}); err != nil {
+		t.Fatal(err)
+	}
+	if got.Op != "profile" || got.Role != "legacy role" || got.Project != "" || got.Alias != "" {
+		t.Fatalf("legacy request = %#v", got)
+	}
+}
+
 func TestTeamCreatePersistsCredentialBeforeCallAndHidesChallenge(t *testing.T) {
 	home := t.TempDir()
 	nativeID := "123e4567-e89b-42d3-a456-426614174001"
@@ -473,11 +546,87 @@ func TestPendingClaudeJoinProvidesExactSafeResumeCommand(t *testing.T) {
 	}
 	command, _ := output["resume_command"].(string)
 	note, _ := output["resume_note"].(string)
+	roleHint, _ := output["role_hint"].(string)
 	if !strings.Contains(command, "Start-TeamClaude.ps1") || !strings.Contains(command, "-Session '"+nativeID+"'") || !strings.Contains(command, "-Exe '") {
 		t.Fatalf("pending Claude response did not include exact resume invocation: %q", command)
 	}
-	if !strings.Contains(note, "安全点") || !strings.Contains(note, "不会自动终止") || strings.Contains(stdout.String(), "private-challenge") {
+	if !strings.Contains(note, "保存工作") || !strings.Contains(note, "安全点") || !strings.Contains(note, "原工作目录") || !strings.Contains(note, "本地开发 Channel") || !strings.Contains(note, "不会自动终止") || !strings.Contains(note, "填写当前原会话 UUID，不要留空") || !strings.Contains(roleHint, "优先按 resume_command") || strings.Count(roleHint, "PENDING") != 1 || strings.Contains(roleHint, "team profile") || strings.Contains(stdout.String(), "private-challenge") {
 		t.Fatalf("resume note/challenge handling is wrong: note=%q output=%q", note, stdout.String())
+	}
+}
+
+func TestWhoamiPendingClaudeWithoutChannelProvidesRecovery(t *testing.T) {
+	type scenario struct {
+		name, platform, peer, state string
+		wantRecovery                bool
+		wantProfile                 bool
+	}
+	for _, tc := range []scenario{
+		{name: "unloaded Claude channel", platform: "claude", state: "PENDING", wantRecovery: true},
+		{name: "Claude channel present", platform: "claude", peer: "al-1234567890ab", state: "PENDING"},
+		{name: "Codex pending", platform: "codex", state: "PENDING"},
+		{name: "Claude ready", platform: "claude", state: "READY", wantProfile: true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			home := t.TempDir()
+			nativeID := "123e4567-e89b-42d3-a456-426614174090"
+			path, err := teamCredentialPath(home, tc.platform, nativeID)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if err := writePrivateFile(path, []byte(`{"secret":"whoami-secret"}`)); err != nil {
+				t.Fatal(err)
+			}
+			withTeamCLIFakes(t, home, func(_ context.Context, _ string, req team.Request) (team.Response, error) {
+				if req.Op != "whoami" {
+					t.Fatalf("request op = %q", req.Op)
+				}
+				return team.Response{Project: "123e4567-e89b-42d3-a456-426614174091", Name: "Orders", State: tc.state, Self: team.Member{Project: "123e4567-e89b-42d3-a456-426614174091", Alias: "alice", State: tc.state}, Challenge: "private-challenge"}, nil
+			})
+			var stdout strings.Builder
+			c := command{stdout: &stdout, stderr: &strings.Builder{}, getenv: func(key string) string {
+				switch key {
+				case "CLAUDE_CODE_SESSION_ID":
+					if tc.platform == "claude" {
+						return nativeID
+					}
+				case "CODEX_THREAD_ID":
+					if tc.platform == "codex" {
+						return nativeID
+					}
+				case "AGENTLINK_CLAUDE_PEER":
+					return tc.peer
+				}
+				return ""
+			}}
+			if err := c.run(context.Background(), []string{"team", "whoami"}); err != nil {
+				t.Fatal(err)
+			}
+			var output map[string]any
+			if err := json.Unmarshal([]byte(stdout.String()), &output); err != nil {
+				t.Fatalf("whoami output is invalid JSON: %v", err)
+			}
+			resume, hasResume := output["resume_command"]
+			note, _ := output["resume_note"].(string)
+			roleHint, _ := output["role_hint"].(string)
+			if tc.wantRecovery {
+				command, _ := resume.(string)
+				if !hasResume || !strings.Contains(command, "Start-TeamClaude.ps1") || !strings.Contains(command, "-Session '"+nativeID+"'") || !strings.Contains(note, "填写当前原会话 UUID，不要留空") {
+					t.Fatalf("missing safe Claude recovery fields: command=%q note=%q output=%s", command, note, stdout.String())
+				}
+				if _, hasJoinHint := output["join_hint"]; hasJoinHint {
+					t.Fatalf("whoami unexpectedly added join_hint: %s", stdout.String())
+				}
+			} else if hasResume || output["resume_note"] != nil {
+				t.Fatalf("unexpected recovery fields for %s: %s", tc.name, stdout.String())
+			}
+			if strings.Count(roleHint, "PENDING") > 1 || tc.state == "PENDING" && (strings.Contains(roleHint, "team profile") || tc.wantRecovery && !strings.Contains(roleHint, "优先按 resume_command") || !tc.wantRecovery && !strings.Contains(roleHint, "仅等待原生挑战")) || tc.wantProfile && !strings.Contains(roleHint, "team profile --self-only") {
+				t.Fatalf("unexpected role hint for %s: %q", tc.name, roleHint)
+			}
+			if strings.Contains(stdout.String(), "private-challenge") {
+				t.Fatalf("whoami leaked challenge: %s", stdout.String())
+			}
+		})
 	}
 }
 
