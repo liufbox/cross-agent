@@ -1,0 +1,41 @@
+package main
+
+import (
+	"os"
+	"strings"
+	"testing"
+)
+
+func TestTeamDashboardClaudeTitleDisplayContract(t *testing.T) {
+	html, err := os.ReadFile("dashboard.html")
+	if err != nil {
+		t.Fatal(err)
+	}
+	source := string(html)
+
+	const helper = "function sessionNameDisplay(m){const sessionName=String(m.session_name||'');const launchName=m.platform==='claude'&&m.name_source==='claude_launch'&&/^al-[0-9a-f]{12}$/i.test(sessionName)?sessionName:'';const missingClaudeTitle=m.platform==='claude'&&(!sessionName||m.name_source==='claude_launch'||/^al-[0-9a-f]{12}$/i.test(sessionName));"
+	if !strings.Contains(source, helper) {
+		t.Fatal("shared Claude title classifier is missing or its launch/title rules changed")
+	}
+	if got := strings.Count(source, "sessionNameDisplay(m)"); got != 3 {
+		t.Fatalf("sessionNameDisplay(m) appears %d times, want helper plus member row and detail", got)
+	}
+	for _, fragment := range []string{
+		"'未取得 Claude 标题'",
+		"'通信启动名'",
+		"'请在原 Claude Code 会话核对自定义标题，再刷新看板。仍可按个人地址联系。'",
+		"if(display.title){nativeSession.title=display.title",
+		"if(display.title){native.append(nativeValue);if(display.source)",
+		"display.missingClaudeTitle?'未取得 Claude 标题':'未取得原生会话名'",
+	} {
+		if !strings.Contains(source, fragment) {
+			t.Errorf("dashboard display contract is missing %q", fragment)
+		}
+	}
+	if strings.Contains(source, "innerHTML") {
+		t.Fatal("dashboard must keep rendering untrusted names as text, not HTML")
+	}
+	if !strings.Contains(source, "m.platform==='claude'&&m.name_source==='claude_launch'") || !strings.Contains(source, "m.platform==='claude'&&(!sessionName||m.name_source==='claude_launch'") {
+		t.Fatal("Claude launch-name suppression must remain restricted to Claude members")
+	}
+}

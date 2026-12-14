@@ -27,13 +27,18 @@ var teamTitleUUIDInText = regexp.MustCompile(`(?i)[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-
 func teamDashboardReadWithNames(ctx context.Context, dbPath string) ([]team.DashboardProject, error) {
 	home := filepath.Dir(dbPath)
 	return team.ReadDashboardWithNames(ctx, dbPath, func(targets []team.DashboardNameTarget) map[team.DashboardNameTarget]team.DashboardSessionName {
-		wanted := make(map[string]struct{})
+		codexWanted := make(map[string]struct{})
+		claudeWanted := make(map[string]struct{})
 		for _, target := range targets {
+			if target.Platform == "claude" && teamTitleUUID.MatchString(target.Native) {
+				claudeWanted[strings.ToLower(target.Native)] = struct{}{}
+			}
 			if target.Platform == "codex" && teamTitleUUID.MatchString(target.Native) {
-				wanted[strings.ToLower(target.Native)] = struct{}{}
+				codexWanted[strings.ToLower(target.Native)] = struct{}{}
 			}
 		}
-		codexTitles := readTeamCodexTitles(wanted)
+		codexTitles := readTeamCodexTitles(codexWanted)
+		claudeCustomTitles := readTeamClaudeCustomTitles(claudeWanted)
 		names := make(map[team.DashboardNameTarget]team.DashboardSessionName, len(targets))
 		for _, target := range targets {
 			var name, source string
@@ -43,15 +48,8 @@ func teamDashboardReadWithNames(ctx context.Context, dbPath string) ([]team.Dash
 					source = "codex"
 				}
 			case "claude":
-				if name = cleanTeamSessionName(readTeamClaudeTitle(home, target.Native)); name != "" {
-					if name == cleanTeamSessionName(target.Peer) {
-						source = "claude_launch"
-					} else {
-						source = "claude"
-					}
-				} else if teamTitleUUID.MatchString(target.Native) && target.Peer == "al-"+strings.ToLower(strings.ReplaceAll(target.Native, "-", ""))[:12] {
-					name, source = cleanTeamSessionName(target.Peer), "claude_launch"
-				}
+				resolved := resolveClaudeSessionName(home, target.Native, target.Peer, claudeCustomTitles[strings.ToLower(target.Native)])
+				name, source = resolved.Name, resolved.Source
 			}
 			names[target] = team.DashboardSessionName{Name: name, Source: source}
 		}

@@ -56,6 +56,12 @@ func TestTeamDashboardNamesDoNotChangeTeamIdentityOrRouting(t *testing.T) {
 		t.Fatal(err)
 	}
 	t.Setenv("CODEX_HOME", codexHome)
+	claudeConfig := filepath.Join(root, "claude-config")
+	t.Setenv("CLAUDE_CONFIG_DIR", claudeConfig)
+	customDir := filepath.Join(claudeConfig, "projects", "isolated", crossNative)
+	if err := os.MkdirAll(customDir, 0700); err != nil {
+		t.Fatal(err)
+	}
 	indexPath := filepath.Join(codexHome, "session_index.jsonl")
 	claudeTitleDir := filepath.Join(filepath.Dir(dbPath), "claude-sessions", crossNative)
 	if err := os.MkdirAll(claudeTitleDir, 0700); err != nil {
@@ -79,6 +85,13 @@ func TestTeamDashboardNamesDoNotChangeTeamIdentityOrRouting(t *testing.T) {
 		if err := saveTeamClaudeTitle(filepath.Dir(dbPath), crossNative, crossName); err != nil {
 			t.Fatal(err)
 		}
+		customTitle, err := json.Marshal(map[string]string{"customTitle": "Custom " + crossName, "by": "user"})
+		if err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(filepath.Join(customDir, "custom-title.json"), customTitle, 0600); err != nil {
+			t.Fatal(err)
+		}
 	}
 	writeNames("Duplicate", "Duplicate", "Duplicate")
 	projects, err := teamDashboardReadWithNames(context.Background(), dbPath)
@@ -92,9 +105,9 @@ func TestTeamDashboardNamesDoNotChangeTeamIdentityOrRouting(t *testing.T) {
 	for _, member := range projects[0].Members {
 		initial[member.Alias] = member
 	}
-	for alias, source := range map[string]string{"sender": "codex", "native-target": "codex", "cross-target": "claude"} {
-		if initial[alias].SessionName != "Duplicate" || initial[alias].NameSource != source {
-			t.Errorf("same-name title for %q = %q from %q, want Duplicate from %s", alias, initial[alias].SessionName, initial[alias].NameSource, source)
+	for alias, want := range map[string]struct{ name, source string }{"sender": {"Duplicate", "codex"}, "native-target": {"Duplicate", "codex"}, "cross-target": {"Custom Duplicate", "claude"}} {
+		if initial[alias].SessionName != want.name || initial[alias].NameSource != want.source {
+			t.Errorf("same-name title for %q = %q from %q, want %q from %s", alias, initial[alias].SessionName, initial[alias].NameSource, want.name, want.source)
 		}
 	}
 
@@ -132,7 +145,7 @@ func TestTeamDashboardNamesDoNotChangeTeamIdentityOrRouting(t *testing.T) {
 		seen[member.Alias] = member
 	}
 	for alias, want := range map[string]struct{ name, source string }{
-		"sender": {"Renamed sender", "codex"}, "native-target": {"Renamed native target", "codex"}, "cross-target": {"Renamed cross target", "claude"},
+		"sender": {"Renamed sender", "codex"}, "native-target": {"Renamed native target", "codex"}, "cross-target": {"Custom Renamed cross target", "claude"},
 	} {
 		if seen[alias].SessionName != want.name || seen[alias].NameSource != want.source {
 			t.Errorf("renamed title for %q = %q from %q, want %q from %s", alias, seen[alias].SessionName, seen[alias].NameSource, want.name, want.source)

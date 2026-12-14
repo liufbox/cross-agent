@@ -14,6 +14,7 @@ import (
 )
 
 func TestLocalTeamNamedMembersUsesOnlyCurrentRosterAndExactness(t *testing.T) {
+	t.Setenv("CLAUDE_CONFIG_DIR", t.TempDir())
 	home := t.TempDir()
 	dbPath := filepath.Join(home, "team.db")
 	s, err := team.Open(dbPath)
@@ -136,6 +137,8 @@ func TestLocalTeamNamedMembersUsesOnlyCurrentRosterAndExactness(t *testing.T) {
 }
 
 func TestLocalTeamNamedMembersUsesVerifiedClaudeLaunchNameAndLegacyTitleIsQueryOnly(t *testing.T) {
+	t.Setenv("CLAUDE_CONFIG_DIR", t.TempDir())
+	t.Setenv("CODEX_HOME", t.TempDir())
 	home := t.TempDir()
 	s, err := team.Open(filepath.Join(home, "team.db"))
 	if err != nil {

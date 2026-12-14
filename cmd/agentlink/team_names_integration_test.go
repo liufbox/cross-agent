@@ -18,6 +18,8 @@ import (
 // come only from a temporary Codex index. Native sends stop at the CLI's tool
 // instruction; no platform tool or real session is contacted.
 func TestTeamNamedSessionFindAndSendIntegration(t *testing.T) {
+	t.Setenv("CLAUDE_CONFIG_DIR", t.TempDir())
+	t.Setenv("CODEX_HOME", t.TempDir())
 	root := t.TempDir()
 	teamHome := filepath.Join(root, "team-home")
 	if err := os.MkdirAll(teamHome, 0700); err != nil {

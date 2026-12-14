@@ -16,6 +16,39 @@ type teamNamedMember struct {
 	ExactName   string `json:"-"`
 }
 
+type claudeResolvedSessionName struct {
+	Name      string
+	Source    string
+	ExactName string
+}
+
+func resolveClaudeSessionName(home, native, peer, customTitle string) claudeResolvedSessionName {
+	launchName := verifiedClaudeLaunchName(native, peer)
+	if name := cleanTeamSessionName(customTitle); name != "" && !teamClaudeMetadataLaunchName.MatchString(name) {
+		return claudeResolvedSessionName{Name: name, Source: "claude", ExactName: exactTeamSessionName(customTitle)}
+	}
+	title, exact := readTeamClaudeTitleWithExactness(home, native)
+	if teamClaudeMetadataLaunchName.MatchString(title) {
+		if launchName && strings.EqualFold(title, peer) {
+			return claudeResolvedSessionName{Name: peer, Source: "claude_launch", ExactName: peer}
+		}
+		title, exact = "", false
+	}
+	if title != "" {
+		resolved := claudeResolvedSessionName{Name: title, Source: "claude"}
+		if exact {
+			resolved.ExactName = title
+		} else if launchName {
+			resolved.ExactName = peer
+		}
+		return resolved
+	}
+	if launchName {
+		return claudeResolvedSessionName{Name: peer, Source: "claude_launch", ExactName: peer}
+	}
+	return claudeResolvedSessionName{}
+}
+
 // localTeamNamedMembers resolves titles only for the authenticated service
 // roster and rejects the result if the local directory changed during lookup.
 func localTeamNamedMembers(ctx context.Context, home string, roster team.Response) ([]teamNamedMember, error) {
@@ -28,12 +61,17 @@ func localTeamNamedMembers(ctx context.Context, home string, roster team.Respons
 		return nil, err
 	}
 	wantedCodex := make(map[string]struct{})
+	wantedClaude := make(map[string]struct{})
 	for _, item := range identities {
 		if item.Member.Platform == "codex" && teamTitleUUID.MatchString(item.Native) {
 			wantedCodex[strings.ToLower(item.Native)] = struct{}{}
 		}
+		if item.Member.Platform == "claude" && teamTitleUUID.MatchString(item.Native) {
+			wantedClaude[strings.ToLower(item.Native)] = struct{}{}
+		}
 	}
 	codexTitles := readTeamCodexTitles(wantedCodex)
+	claudeCustomTitles := readTeamClaudeCustomTitles(wantedClaude)
 	result := make([]teamNamedMember, 0, len(identities))
 	for _, item := range identities {
 		member := item.Member
@@ -50,25 +88,8 @@ func localTeamNamedMembers(ctx context.Context, home string, roster team.Respons
 				named.ExactName = exactTeamSessionName(raw)
 			}
 		case "claude":
-			title, exact := readTeamClaudeTitleWithExactness(home, item.Native)
-			launchName := verifiedClaudeLaunchName(item.Native, item.Peer)
-			if title != "" {
-				named.SessionName = title
-				named.NameSource = "claude"
-				if launchName && title == item.Peer {
-					named.NameSource = "claude_launch"
-					exact = true
-				}
-				if exact {
-					named.ExactName = title
-				} else if launchName {
-					named.ExactName = item.Peer
-				}
-			} else if launchName {
-				named.SessionName = item.Peer
-				named.NameSource = "claude_launch"
-				named.ExactName = item.Peer
-			}
+			resolved := resolveClaudeSessionName(home, item.Native, item.Peer, claudeCustomTitles[strings.ToLower(item.Native)])
+			named.SessionName, named.NameSource, named.ExactName = resolved.Name, resolved.Source, resolved.ExactName
 		}
 		result = append(result, named)
 	}
