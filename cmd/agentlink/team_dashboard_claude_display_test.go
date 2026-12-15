@@ -89,3 +89,40 @@ func TestTeamDashboardCommunicationsDisplayContract(t *testing.T) {
 		t.Fatal("communications rows must use textContent rendering")
 	}
 }
+
+func TestTeamDashboardClaudeChannelNoticeDisplayContract(t *testing.T) {
+	html, err := os.ReadFile("dashboard.html")
+	if err != nil {
+		t.Fatal(err)
+	}
+	source := string(html)
+	for _, fragment := range []string{
+		"function claudeChannelNotice(m){",
+		"registration(m)!=='READY'||m.platform!=='claude'||m.handoff",
+		"state.error||state.snapshot?.presence_ok!==true",
+		"通道信息暂不可用",
+		"code==='STALE'",
+		"(code==='ACTIVE'||code==='UNKNOWN')&&!(Number(m.last_channel)>0)",
+		"未见通道信号",
+		"notice.kind==='stale'||notice.kind==='missing'",
+		"跨平台排队超时 ${safeCount(m.stalled)} 条",
+		"channelStatusUnavailable?'unknown':meta[2]",
+		"刷新失败或通道状态查询不可用，无法判断当前通道状态。",
+		"notice?.kind==='unavailable'&&(state.error||code==='CHANNEL'||code==='STALE')",
+		"if(queueTimeout)sessionCell.append(el('span','channel-notice channel-alert',queueTimeout))",
+		"if(channelNotice?.text&&!channelStatusUnavailable)",
+		"el('span','channel-notice channel-'+channelNotice.kind",
+		"el('div','detail-channel-alert')",
+		"保存工作并退出原终端，再通过菜单 7 输入原工作目录和原会话 UUID",
+		"不要重复开会话、退组或重发。",
+		"服务刚重启或最近两小时未收到通道信号时也会如此，不能据此判定离线。",
+		"white-space:normal;overflow-wrap:anywhere",
+	} {
+		if !strings.Contains(source, fragment) {
+			t.Errorf("Claude channel notice display contract is missing %q", fragment)
+		}
+	}
+	if strings.Contains(source, "innerHTML") {
+		t.Fatal("Claude channel notices must keep rendering text through textContent")
+	}
+}
