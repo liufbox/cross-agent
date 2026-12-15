@@ -8,8 +8,8 @@ function Get-AgentLinkPrompt([string]$Kind, [string]$Project) {
     $exe = $script:AgentLinkExe
     $guide = Join-Path $PSScriptRoot 'docs\team.md'
     switch ($Kind) {
-        'Create' { return "请按以下本机发布文件操作：AgentLink 可执行文件：$exe；操作指南：$guide。先执行该文件的 team health，只读核对 service_compatible。若显式为 false，停止并提示使用原安装；干净新安装且无服务时允许继续创建。只询问项目名称。根据用户明确分工和当前项目上下文提炼简短职责；有可靠职责时执行 team create --project <名称> --role `"<职责>`"，否则省略 --role，不要猜测。创建此项目的当前会话即为主控。职责非空也须核对是否反映当前明确分工；默认投影不代表已登记业务职责。完成 READY 验证后，接受新任务以及开始、交付或移交任务前，若职责变化，本会话更新自己的职责并读回确认。按指南完成原生身份核验，逐项说明需要我的平台许可；不得显示一次性挑战值。若 CLI 返回 PENDING，先检查输出中的 resume_command 和 resume_note。若有恢复要求，原样交付 PowerShell 命令并说明先保存工作、在安全点正常退出原 Claude 终端，再回到原工作目录执行并确认本地开发 Channel 已加载及授权；不要新开其他会话，也不要复制或显示挑战值；交付说明后立即结束当前轮。若无恢复要求，立即结束当前轮并等待原生挑战。禁止忙等或先做长任务。若 PowerShell 执行策略阻止启动脚本，可用本菜单 7 在原工作目录启动 Claude 通道。若挑战过期，先核对本人身份和原项目 UUID，再用 team join --project <原项目 UUID> 恢复；不得重复创建项目或泄露挑战。" }
-        'Join' { return "请使用本机 AgentLink：$exe；操作指南：$guide。所选项目完整 UUID：$Project。先执行 team health，只读核对 service_compatible；显式不兼容时停止。根据用户明确分工和当前项目上下文提炼简短职责；有可靠职责时执行 team join --project $Project --role `"<职责>`"，否则省略 --role；不要猜测。地址别名使用 CLI 自动建议。职责非空也须核对是否反映当前明确分工；默认投影不代表已登记业务职责。完成 READY 验证后，接受新任务以及开始、交付或移交任务前，若职责变化，本会话更新自己的职责并读回确认。按指南完成原生身份核验，说明需要我的平台许可；不得显示一次性挑战值，也不得在核验完成前报告就绪。若 CLI 返回 PENDING，先检查输出中的 resume_command 和 resume_note。若有恢复要求，原样交付 PowerShell 命令并说明先保存工作、在安全点正常退出原 Claude 终端，再回到原工作目录执行并确认本地开发 Channel 已加载及授权；不要新开其他会话，也不要复制或显示挑战值；交付说明后立即结束当前轮。若无恢复要求，立即结束当前轮并等待原生挑战。禁止忙等或先做长任务。若 PowerShell 执行策略阻止启动脚本，可用本菜单 7 在原工作目录启动 Claude 通道。若挑战过期，先核对本人身份及原项目 UUID $Project，再执行 team join --project $Project 恢复；不得重复创建项目或泄露挑战。" }
+        'Create' { return "请按以下本机发布文件操作：AgentLink 可执行文件：$exe；操作指南：$guide。先执行该文件的 team health，只读核对 service_compatible。若显式为 false，停止并提示使用原安装；干净新安装且无服务时允许继续创建。只询问项目名称。根据用户明确分工和当前项目上下文提炼简短职责；有可靠职责时执行 team create --project <名称> --role `"<职责>`"，否则省略 --role，不要猜测。创建此项目的当前会话即为主控。职责非空也须核对是否反映当前明确分工；默认投影不代表已登记业务职责。完成 READY 验证后，接受新任务以及开始、交付或移交任务前，若职责变化，本会话更新自己的职责并读回确认。按指南完成原生身份核验，逐项说明需要我的平台许可；不得显示一次性挑战值。若 CLI 返回 PENDING，先检查输出中的 resume_command 和 resume_note。若有恢复要求，原样交付 PowerShell 命令并说明先保存工作、在安全点正常退出原 Claude 终端，再回到原工作目录执行并确认本地开发 Channel 已加载及授权；不要新开其他会话，也不要复制或显示挑战值；交付说明后立即结束当前轮。若无恢复要求，立即结束当前轮并等待原生挑战。禁止忙等或先做长任务。若 PowerShell 执行策略阻止启动脚本，可用菜单 7 选择恢复及原项目会话。若挑战过期，先核对本人身份和原项目 UUID，再用 team join --project <原项目 UUID> 恢复；不得重复创建项目或泄露挑战。" }
+        'Join' { return "请使用本机 AgentLink：$exe；操作指南：$guide。所选项目完整 UUID：$Project。先执行 team health，只读核对 service_compatible；显式不兼容时停止。根据用户明确分工和当前项目上下文提炼简短职责；有可靠职责时执行 team join --project $Project --role `"<职责>`"，否则省略 --role；不要猜测。地址别名使用 CLI 自动建议。职责非空也须核对是否反映当前明确分工；默认投影不代表已登记业务职责。完成 READY 验证后，接受新任务以及开始、交付或移交任务前，若职责变化，本会话更新自己的职责并读回确认。按指南完成原生身份核验，说明需要我的平台许可；不得显示一次性挑战值，也不得在核验完成前报告就绪。若 CLI 返回 PENDING，先检查输出中的 resume_command 和 resume_note。若有恢复要求，原样交付 PowerShell 命令并说明先保存工作、在安全点正常退出原 Claude 终端，再回到原工作目录执行并确认本地开发 Channel 已加载及授权；不要新开其他会话，也不要复制或显示挑战值；交付说明后立即结束当前轮。若无恢复要求，立即结束当前轮并等待原生挑战。禁止忙等或先做长任务。若 PowerShell 执行策略阻止启动脚本，可用菜单 7 选择恢复及原项目会话。若挑战过期，先核对本人身份及原项目 UUID $Project，再执行 team join --project $Project 恢复；不得重复创建项目或泄露挑战。" }
         'Events' { return "请使用本机 AgentLink：$exe；操作指南：$guide。只读执行 team events，列出未确认事件及项目、事件 ID、类型、成员地址和时间。查指定编号只从列表中筛选，严禁把 --id 当成只读查询。不要自动确认。如我明确指定某事件确认，再核实当前会话为该项目现任主控后执行 team events --confirm --id <数字事件 ID>，只确认我指定的编号。" }
         'Leave' { return "请使用本机 AgentLink：$exe；操作指南：$guide。先执行 team health，只读核对 service_compatible；显式不兼容时停止。先执行无参数的 team leave 预览本人当前项目、绑定、角色和未结收发；如有多个项目，按项目名称和短 ID 编号让我选择，不要让我抄写 UUID。使用预览返回的完整项目 UUID、成员 UUID 和版本执行 team leave --state begin --project <项目 UUID> --id <member UUID> --version N。展示清单，只有我确认处理完毕后再执行 team leave --state finish --project <项目 UUID> --id <member UUID> --version N。若我取消，执行 team leave --state cancel --project <项目 UUID> --id <member UUID> --version N；若加错项目且尚未验证且 CLI 明确允许撤销，执行 team leave --state withdraw --project <项目 UUID> --id <member UUID> --version N。不得自行决定继任者或代替我批准。" }
         default { throw 'Unknown prompt kind.' }
@@ -137,6 +137,178 @@ function Select-AgentLinkProject($Projects) {
     return $items[$index - 1]
 }
 
+function Get-AgentLinkSafeDisplay([string]$Value) {
+    if ($null -eq $Value) { return '' }
+    return [regex]::Replace($Value, '[\x00-\x1f\x7f]', '')
+}
+
+function Select-AgentLinkDirectory([string]$Description) {
+    try {
+        Add-Type -AssemblyName System.Windows.Forms -ErrorAction Stop
+        $dialog = New-Object System.Windows.Forms.FolderBrowserDialog
+        $dialog.Description = $Description
+        $dialog.ShowNewFolderButton = $false
+        if ($dialog.ShowDialog() -ne [System.Windows.Forms.DialogResult]::OK) { return '' }
+        if ([string]::IsNullOrWhiteSpace($dialog.SelectedPath)) { return '' }
+        $path = [System.IO.Path]::GetFullPath($dialog.SelectedPath)
+        if (-not (Test-Path -LiteralPath $path -PathType Container)) { return '' }
+        return $path
+    } catch {
+        Write-Host '文件夹选择器不可用。请使用有桌面的 Windows PowerShell 选择目录。' -ForegroundColor Yellow
+        return ''
+    } finally {
+        if ($dialog) { $dialog.Dispose() }
+    }
+}
+
+function Get-AgentLinkClaudeChoices {
+    $previousErrorAction = $ErrorActionPreference
+    $previousOutputEncoding = [Console]::OutputEncoding
+    try {
+        $ErrorActionPreference = 'Continue'
+        [Console]::OutputEncoding = New-Object System.Text.UTF8Encoding($false)
+        $lines = @(& $script:AgentLinkExe team claude-choices 2>$null)
+        if ($LASTEXITCODE -ne 0) { throw '无法读取本机 Claude 会话登记。' }
+        $rawJson = $lines -join [Environment]::NewLine
+        try { $result = $rawJson | ConvertFrom-Json -ErrorAction Stop } catch { throw '本机 Claude 会话登记没有返回有效 JSON。' }
+        if ($null -eq $result.choices) { throw '本机 Claude 会话登记格式无效。' }
+        return @($result.choices)
+    } finally {
+        [Console]::OutputEncoding = $previousOutputEncoding
+        $ErrorActionPreference = $previousErrorAction
+    }
+}
+
+function Assert-AgentLinkSameClaudeChoice($Choice) {
+    $current = @(Get-AgentLinkClaudeChoices | Where-Object {
+        $_.project -ceq $Choice.project -and $_.alias -ceq $Choice.alias -and
+        $_.member -ceq $Choice.member -and $_.session_key -ceq $Choice.session_key
+    })
+    if ($current.Count -ne 1) { throw '所选 Claude 会话登记已变化或不再唯一；请重新打开菜单选择。' }
+    return $current[0]
+}
+
+function Select-AgentLinkClaudeChoice($Choices) {
+    $valid = @($Choices | Where-Object {
+        $_.project -match '^[0-9a-fA-F-]{36}$' -and $_.name -and $_.alias -and
+        $_.member -and $_.session_key -match '^[0-9a-fA-F]{64}$' -and
+        $_.state -in @('READY','PENDING','HANDOFF')
+    })
+    if ($valid.Count -eq 0) { throw '没有可恢复的 Claude 会话。仅本机已登记且具有对应身份文件的成员会显示；新建通道请重新打开菜单选择“2”。' }
+    $projects = @($valid | Group-Object project | ForEach-Object {
+        [pscustomobject]@{ Project = $_.Name; Name = (Get-AgentLinkSafeDisplay ([string]$_.Group[0].name)) }
+    })
+    $project = Select-AgentLinkProject $projects
+    $members = @($valid | Where-Object { $_.project -ceq $project.Project } | Sort-Object alias, member)
+    for ($i = 0; $i -lt $members.Count; $i++) {
+        $item = $members[$i]
+        $title = Get-AgentLinkSafeDisplay ([string]$item.title)
+        if (-not $title) { $title = Get-AgentLinkSafeDisplay ([string]$item.alias) }
+        $address = Get-AgentLinkSafeDisplay ([string]$item.alias)
+        $state = Get-AgentLinkSafeDisplay ([string]$item.state)
+        Write-Host ("{0}. {1}  @{2}  {3}" -f ($i + 1), $title, $address, $state)
+    }
+    $indexText = (Read-Host '选择成员编号').Trim()
+    $index = 0
+    if (-not [int]::TryParse($indexText, [ref]$index) -or $index -lt 1 -or $index -gt $members.Count) { throw '成员编号无效。' }
+    return $members[$index - 1]
+}
+
+function Get-AgentLinkClaudeLocal($Choice) {
+    if (-not (Get-Command Get-TeamClaudeLocal -ErrorAction SilentlyContinue)) {
+        $helper = Join-Path $PSScriptRoot 'scripts\Get-TeamClaudeLocal.ps1'
+        if (-not (Test-Path -LiteralPath $helper -PathType Leaf)) { throw '缺少本机 Claude 会话检测脚本。请重新解压完整 ZIP。' }
+        . $helper
+    }
+    return Get-TeamClaudeLocal -Home $script:AgentLinkHome -SessionKey $Choice.session_key
+}
+
+function Invoke-AgentLinkClaudeStart($Arguments) {
+    & (Join-Path $PSScriptRoot 'scripts\Start-TeamClaude.ps1') @Arguments
+}
+
+function Invoke-AgentLinkMenuHookAction($Arguments) {
+    & (Join-Path $PSScriptRoot 'scripts\Manage-TeamAntigravityHooks.ps1') @Arguments
+}
+
+function Start-AgentLinkClaudeMenu {
+    $mode = (Read-Host '1. 恢复已有项目会话  2. 新建会话  0. 返回').Trim()
+    if ($mode -eq '0') { return }
+    if ($mode -eq '2') {
+        $directory = Select-AgentLinkDirectory '选择 Claude Code 工作目录'
+        if (-not $directory) { return }
+        try { Invoke-AgentLinkClaudeStart @{ Exe = $script:AgentLinkExe; Directory = $directory } }
+        catch { Write-Host $_.Exception.Message -ForegroundColor Yellow }
+        return
+    }
+    if ($mode -ne '1') { Write-Host '选择无效。' -ForegroundColor Yellow; return }
+    try {
+        $choice = Select-AgentLinkClaudeChoice (Get-AgentLinkClaudeChoices)
+        $null = Assert-AgentLinkSameClaudeChoice $choice
+        $local = Get-AgentLinkClaudeLocal $choice
+        if ($local.Session -notmatch '^[0-9a-fA-F-]{36}$') { throw '本机 Claude 会话映射无效；已停止恢复。' }
+        $session = ([guid]$local.Session).ToString().ToLowerInvariant()
+        $directory = [string]$local.Directory
+        $runningProcess = $null
+        if ($local.Running) {
+            $runningProcess = $local.RunningProcess
+            Write-Host '请先在原终端保存工作并正常退出 Claude Code，然后按回车复查；仍在运行时不会重复启动。' -ForegroundColor Yellow
+            [void](Read-Host '原终端退出后按回车复查')
+            if ($null -eq $runningProcess -or $runningProcess.HasExited -ne $true) { throw '无法确认原 Claude Code 进程已退出；已停止恢复。' }
+            $local = Get-AgentLinkClaudeLocal $choice
+            if ($local.Running) { throw '原 Claude Code 会话仍在运行；已停止恢复。' }
+            if ([guid]$local.Session -ne [guid]$session) { throw '本机 Claude 会话映射已变化；已停止恢复。' }
+            if ($local.Directory) { $directory = [string]$local.Directory }
+        }
+        if (-not $directory) {
+            $directory = Select-AgentLinkDirectory '选择 Claude Code 工作目录'
+            if (-not $directory) { return }
+        }
+        while ($true) {
+            $safeName = Get-AgentLinkSafeDisplay ([string]$choice.name)
+            $safeAlias = Get-AgentLinkSafeDisplay ([string]$choice.alias)
+            if ($directory) { Write-Host ("项目：{0}；成员：{1} (@{2})`n目录：{3}" -f $safeName, (Get-AgentLinkSafeDisplay ([string]$choice.title)), $safeAlias, (Get-AgentLinkSafeDisplay $directory)) }
+            else { Write-Host ("项目：{0}；成员：{1} (@{2})`n尚无已记录目录。" -f $safeName, (Get-AgentLinkSafeDisplay ([string]$choice.title)), $safeAlias) }
+            $confirm = (Read-Host '1. 确认原终端已退出并恢复  2. 重新选择目录  0. 返回；回车取消').Trim()
+            if ($confirm -in @('', '0')) { return }
+            if ($confirm -eq '2') {
+                $selectedDirectory = Select-AgentLinkDirectory '选择 Claude Code 工作目录'
+                if (-not $selectedDirectory) { return }
+                $directory = $selectedDirectory
+                continue
+            }
+            if ($confirm -ne '1') { Write-Host '选择无效。' -ForegroundColor Yellow; continue }
+            $null = Assert-AgentLinkSameClaudeChoice $choice
+            $latestLocal = Get-AgentLinkClaudeLocal $choice
+            if ([guid]$latestLocal.Session -ne [guid]$session) { throw '本机 Claude 会话映射已变化；已停止恢复。' }
+            if ($latestLocal.Running) { throw '原 Claude Code 会话仍在运行；已停止恢复。' }
+            $launchArgs = @{ Exe = $script:AgentLinkExe; Directory = $directory; Session = $session }
+            Invoke-AgentLinkClaudeStart $launchArgs
+            return
+        }
+    } catch { Write-Host $_.Exception.Message -ForegroundColor Yellow }
+}
+
+function Start-AgentLinkHookMenu {
+    $workspace = Select-AgentLinkDirectory '选择 Antigravity 工作区目录'
+    if (-not $workspace) { return }
+    try {
+        $health = Get-AgentLinkHealth
+        Assert-AgentLinkCompatible $health
+        $project = (Select-AgentLinkProject $health.projects).Project
+    } catch { Write-Host $_.Exception.Message -ForegroundColor Yellow; return }
+    Write-Host '撤销 Hook 前，请先在已登记的会话中单独发送一行：AgentLink 看板移除'
+    $action = (Read-Host '1. 启用 Hook  2. 撤销 Hook  0. 返回').Trim()
+    if ($action -eq '0' -or $action -notin @('1','2')) { return }
+    $remove = $action -eq '2'
+    $hookArgs = @{ Workspace = $workspace; Project = $project; Exe = $script:AgentLinkExe }
+    if ($remove) { $hookArgs.Remove = $true }
+    try {
+        Invoke-AgentLinkMenuHookAction $hookArgs
+        if (-not $remove) { Write-Host '在选定会话单独发送 AgentLink 看板登记 <标签>，停止展示时发送 AgentLink 看板移除。仅供展示，不能收发任务。' }
+    } catch { Write-Host $_.Exception.Message -ForegroundColor Red }
+}
+
 function Start-AgentLinkMenu {
     Assert-AgentLinkDefaultHome
     if (-not (Test-Path -LiteralPath $script:AgentLinkExe -PathType Leaf)) { throw "缺少程序文件：$script:AgentLinkExe。请重新解压完整 ZIP。" }
@@ -149,7 +321,7 @@ function Start-AgentLinkMenu {
         Write-Host '4. 生成主控事件查询提示'
         Write-Host '5. 只读检查本机数据目录'
         Write-Host '6. 只读检查正在运行的服务兼容性'
-        Write-Host '7. 在选定目录启动 Claude Code 接收通道'
+        Write-Host '7. 启动或恢复 Claude Code 接收通道'
         Write-Host '8. 为选定工作区启用/撤销 Antigravity Hook'
         Write-Host '9. 打开本机看板'
         Write-Host '10. 显式恢复已有数据服务'
@@ -175,25 +347,11 @@ function Start-AgentLinkMenu {
             [void](Read-Host '回车返回'); continue
         }
         if ($choice -eq '7') {
-            $directory = (Read-Host 'Claude Code 工作目录（已有会话可再输入原 UUID）').Trim('"')
-            if (-not (Test-Path -LiteralPath $directory -PathType Container)) { Write-Host '目录不存在。' -ForegroundColor Yellow; [void](Read-Host '回车返回'); continue }
-            $session = (Read-Host '原生会话 UUID；新会话留空').Trim()
-            $launchArgs = @{ Exe = $script:AgentLinkExe; Directory = [System.IO.Path]::GetFullPath($directory) }
-            if ($session) { $launchArgs.Session = $session }
-            try { & (Join-Path $PSScriptRoot 'scripts\Start-TeamClaude.ps1') @launchArgs } catch { Write-Host $_.Exception.Message -ForegroundColor Red }
+            Start-AgentLinkClaudeMenu
             [void](Read-Host '回车返回'); continue
         }
         if ($choice -eq '8') {
-            $workspace = (Read-Host '已存在的工作区目录').Trim('"')
-            try { $health = Get-AgentLinkHealth; Assert-AgentLinkCompatible $health; $project = (Select-AgentLinkProject $health.projects).Project }
-            catch { Write-Host $_.Exception.Message -ForegroundColor Yellow; [void](Read-Host '回车返回'); continue }
-            Write-Host '撤销前请在已登记的会话中单独发送一行：AgentLink 看板移除'
-            $remove = (Read-Host '输入 R 撤销本工具 Hook，其他输入表示启用') -eq 'R'
-            $hookArgs = @{ Workspace = $workspace; Project = $project; Exe = $script:AgentLinkExe }
-            if ($remove) { $hookArgs.Remove = $true }
-            try { & (Join-Path $PSScriptRoot 'scripts\Manage-TeamAntigravityHooks.ps1') @hookArgs
-                if (-not $remove) { Write-Host '在选定会话单独发送 AgentLink 看板登记 <标签>，停止展示时发送 AgentLink 看板移除。仅供展示，不能收发任务。' }
-            } catch { Write-Host $_.Exception.Message -ForegroundColor Red }
+            Start-AgentLinkHookMenu
             [void](Read-Host '回车返回'); continue
         }
         if ($choice -eq '9') { try { Start-Process -FilePath $script:AgentLinkExe -ArgumentList @('team','dashboard') -WindowStyle Hidden } catch { Write-Host $_.Exception.Message -ForegroundColor Red }; [void](Read-Host '回车返回'); continue }

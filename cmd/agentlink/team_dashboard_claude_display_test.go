@@ -113,7 +113,7 @@ func TestTeamDashboardClaudeChannelNoticeDisplayContract(t *testing.T) {
 		"if(channelNotice?.text&&!channelStatusUnavailable)",
 		"el('span','channel-notice channel-'+channelNotice.kind",
 		"el('div','detail-channel-alert')",
-		"保存工作并退出原终端，再通过菜单 7 输入原工作目录和原会话 UUID",
+		"先在菜单 7 选恢复、项目和原会话，再按提示保存工作并退出原终端",
 		"不要重复开会话、退组或重发。",
 		"服务刚重启或最近两小时未收到通道信号时也会如此，不能据此判定离线。",
 		"white-space:normal;overflow-wrap:anywhere",

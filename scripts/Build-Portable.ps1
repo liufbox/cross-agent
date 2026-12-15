@@ -40,7 +40,7 @@ try {
     Copy-Item -LiteralPath (Join-Path $repoRoot 'Start-AgentLink.cmd') -Destination $stage
     Copy-Item -LiteralPath $manualPath -Destination $stage
     Copy-Item -LiteralPath (Join-Path $repoRoot '安装到开始菜单.cmd') -Destination $stage
-    foreach ($script in @('Install-TeamStartMenu.ps1','New-TeamAntigravityHooks.ps1','Manage-TeamAntigravityHooks.ps1','Manage-TeamMonitor.ps1','Install-TeamMonitor.ps1','Install-TeamLogon.ps1','Start-TeamClaude.ps1')) {
+    foreach ($script in @('Install-TeamStartMenu.ps1','New-TeamAntigravityHooks.ps1','Manage-TeamAntigravityHooks.ps1','Manage-TeamMonitor.ps1','Install-TeamMonitor.ps1','Install-TeamLogon.ps1','Start-TeamClaude.ps1','Get-TeamClaudeLocal.ps1')) {
         Copy-Item -LiteralPath (Join-Path $PSScriptRoot $script) -Destination (Join-Path $stage 'scripts')
     }
     foreach ($doc in $requiredDocs) { Copy-Item -LiteralPath (Join-Path $repoRoot "docs\$doc") -Destination (Join-Path $stage 'docs') }

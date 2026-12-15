@@ -53,10 +53,10 @@ blockquote,.note{margin:12px 0;padding:13px 17px;background:#eaf5f2;border-left:
 <li>选 <kbd>9</kbd>，确认项目下有四个不同地址、一个主控标识，四人均已验证。再让两位成员互发一条带编号的测试通知，检查对方答复。登记成功不保证模型当前有额度或能立即收件。</li></ol>
 <h3>Claude Code 的新旧会话</h3>
 <p><b>可选启动参数</b>　直接用 PowerShell 运行 <code>scripts\Start-TeamClaude.ps1</code> 时，可追加 <code>-ExtraClaudeArgs @('--verbose')</code>。只传自己核对过的参数，启动失败时去掉该选项再试。菜单 <kbd>7</kbd> 无需配置。</p>
-<p><b>加入提示通用。</b>新终端建议先选 <kbd>7</kbd>，输入实际工作目录，原生会话 UUID 留空。另开菜单选 <kbd>2</kbd>。老终端直接粘贴同一条加入提示。已有接收通道时等待本人的验证即可。</p>
-<p><b>老终端卡在 PENDING</b>　如果返回 <code>resume_command</code>，先保存工作并正常退出原会话，再在 PowerShell 运行这条命令。也可选 <kbd>7</kbd> 输入原目录和原 Claude 会话 UUID，勿填项目 UUID。确认可信工作区和本地开发 Channel。不要同时打开同一会话两次。恢复后由原会话完成验证，未收到验证时可再贴一次加入提示。以看板显示“已验证”为准。</p>
+<p><b>新建 Claude</b>　选 <kbd>7</kbd> → <kbd>2</kbd>，在弹窗选工作文件夹。另开菜单选 <kbd>2</kbd> 生成加入提示。已有终端直接粘贴同一条加入提示。</p>
+<p><b>恢复或卡在 PENDING</b>　先选 <kbd>7</kbd> → <kbd>1</kbd>，按编号选项目和原会话，核对标题与 @地址。按提示保存工作并正常退出原终端。核对自动找到的目录，缺失或有误时用弹窗选原文件夹。确认原终端已退出后恢复，按需授权可信 Channel。勿重复开启。看板应显示“已验证”和“通道在线”。找不到成员时先核对原安装与项目，不要新建替代。</p>
 <h3>Antigravity 只观察</h3>
-<p>菜单选 <kbd>8</kbd>，选工作区和项目，按提示启用。让客户端加载 Hook 后，在目标会话单独发送 <code>AgentLink 看板登记 接口评审</code>。标签说明职责。登记后可另发 <code>AgentLink 看板名称 接口审查窗口</code> 设置手工对照名，用 <code>AgentLink 看板清除名称</code> 清除。移除前先在原会话单独发送 <code>AgentLink 看板移除</code>，再用同一菜单输入 <code>R</code> 撤销配置。配置冲突时保持原文件。</p>
+<p>菜单选 <kbd>8</kbd>，选工作区和项目，选 <kbd>1</kbd> 启用。让客户端加载 Hook 后，在目标会话单独发送 <code>AgentLink 看板登记 接口评审</code>。标签说明职责。登记后可另发 <code>AgentLink 看板名称 接口审查窗口</code> 设置手工对照名，用 <code>AgentLink 看板清除名称</code> 清除。移除前先在原会话单独发送 <code>AgentLink 看板移除</code>，再用同一菜单选 <kbd>2</kbd> 撤销配置。配置冲突时保持原文件。</p>
 </section>
 <section id="roles"><header><span>AgentLink Team　/　日常协作</span><span>03　职责</span></header>
 <h2>让会话知道该找谁</h2>
@@ -123,7 +123,7 @@ blockquote,.note{margin:12px 0;padding:13px 17px;background:#eaf5f2;border-left:
 <h2>临时关闭、转交、正式退出</h2>
 <h3>临时关闭或机器重启</h3>
 <ol><li>先保存手头工作和未完成任务。临时关闭无需退组。启用服务自启后，Windows 登录时会尝试恢复已有数据；没有自启时可用 <kbd>6</kbd> 检查，已有完整数据且服务未运行时选 <kbd>10</kbd>。</li>
-<li>重新打开原 Codex 线程，或用 <kbd>7</kbd> 从原工作区和原 UUID 恢复 Claude。原生登录、模型额度、Channel 与工具权限仍由各平台决定。新开窗口不会自动继承另一会话的身份。</li>
+<li>重新打开原 Codex 线程，或用 <kbd>7</kbd> 选项目和原会话恢复 Claude。原生登录、模型额度、Channel 与工具权限仍由各平台决定。新开窗口不会自动继承另一会话的身份。</li>
 <li>让每个恢复的会话检查自己的项目、地址和收件箱，再看 <kbd>9</kbd> 中的状态。积压时按原消息编号处理。只有身份缺失或确需新成员时才重新加入，不要另建同名项目。</li></ol>
 <blockquote class="prompt"><span>请用原程序 team whoami 和 team members 核对项目、地址与职责，不符就停止。查看 recovery，缺失或失败时用 team recover，按项目和原编号核对记录。仅实际收件且有授权才确认，只有 disposition=first 开始新工作，已确认的按记录继续。交付或空闲前检查未结项。普通汇报合并，阻塞直报责任人，不回复礼貌消息。</span></blockquote>
 <p><b>老会话无需退组。</b> 打开窗口可能不会执行命令。R6.5 验证就绪、核实身份或消费后自动补查首页，最多 8 条。缺少结果或失败时用 <code>team recover</code> 补查，用 <code>team recover --cursor 返回的序号</code> 翻页。服务异常先选 <kbd>6</kbd> 检查。</p>
@@ -146,7 +146,7 @@ blockquote,.note{margin:12px 0;padding:13px 17px;background:#eaf5f2;border-left:
 <p>建项后选 <kbd>11</kbd> 启动监控，<kbd>12</kbd> 停止菜单管理的监控。<kbd>15</kbd> 开启监控登录自启，<kbd>16</kbd> 移除该登录项，不影响服务自启。升级后重启监控才生效。每 30 秒检查一次，仅服务不可用、版本不兼容或数据库不可用连续出现两次才弹窗，同次故障不重复提示。恢复只记日志。投递、职责及存储异常可查看板或交给已有监控会话跟进。不会自动重发、代确认或唤醒会话。</p>
 <table><thead><tr><th>看到什么</th><th>你可以采取的下一步</th></tr></thead><tbody>
 <tr><th>一直待验证</th><td>确认是原线程或原终端，已放行通道。不要让模型忙等。超过五分钟先核实原项目和本人身份，再在同一会话用原项目 UUID 重新加入。不要重复创建。</td></tr>
-<tr><th>跨平台排队超时</th><td>本人有消息超过 120 秒未领取。若 Claude 同时缺少新信号，检查原终端和 Channel 授权。需恢复时保存工作、退出原终端，用 <kbd>7</kbd> 填原目录和原会话 UUID。核对“通道在线”和积压。勿重发。</td></tr>
+<tr><th>跨平台排队超时</th><td>本人有消息超过 120 秒未领取。若 Claude 同时缺少新信号，检查原终端和 Channel 授权。用 <kbd>7</kbd> 选恢复、项目和原会话，再按提示保存并退出原终端。核对“通道在线”和积压。勿重发。</td></tr>
 <tr><th>未确认或 UNKNOWN</th><td>请主控用 <code>team status --id 消息UUID</code> 查阶段、原因和回执。<code>team status --state UNKNOWN</code> 只列当前 UNKNOWN。旧客户端可能忽略筛选。勿直接重发或代收。</td></tr>
 <tr><th>监控心跳缺失或过期</th><td>主动暂停时属预期。若需要告警，检查独立监控状态及登录项。只看这一项不能判断消息服务中断。</td></tr>
 <tr><th>服务不可用</th><td>稍后再查。持续异常时用 5 核对数据盘和文件，完整且确实未运行才选 10。不要并行启动第二套程序。版本冲突按第 8 页处理。</td></tr>
@@ -163,7 +163,7 @@ blockquote,.note{margin:12px 0;padding:13px 17px;background:#eaf5f2;border-left:
 <tr data-menu="4"><th>4</th><td>生成主控事件查询提示</td><td>查看加入、交接、退出、主控变更</td></tr>
 <tr data-menu="5"><th>5</th><td>只读检查本机数据目录</td><td>首次使用、升级和故障时</td></tr>
 <tr data-menu="6"><th>6</th><td>只读检查正在运行的服务兼容性</td><td>核对健康状态和版本</td></tr>
-<tr data-menu="7"><th>7</th><td>在选定目录启动 Claude Code 接收通道</td><td>每个新终端或原 UUID 恢复</td></tr>
+<tr data-menu="7"><th>7</th><td>启动或恢复 Claude Code 接收通道</td><td>按编号恢复或选文件夹新建</td></tr>
 <tr data-menu="8"><th>8</th><td>为选定工作区启用/撤销 Antigravity Hook</td><td>授权工作区的观察配置</td></tr>
 <tr data-menu="9"><th>9</th><td>打开本机看板</td><td>查成员、收件人和异常</td></tr>
 <tr data-menu="10"><th>10</th><td>显式恢复已有数据服务</td><td>已有库和管理凭据都完整时恢复</td></tr>

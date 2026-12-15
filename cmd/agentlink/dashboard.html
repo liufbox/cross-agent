@@ -146,7 +146,7 @@
     }
     function claudeQueueTimeout(m,notice){return notice&&(notice.kind==='stale'||notice.kind==='missing')&&Number(m.stalled)>0?`跨平台排队超时 ${safeCount(m.stalled)} 条`:''}
     function claudeChannelStatusUnavailable(notice,code){return notice?.kind==='unavailable'&&(state.error||code==='CHANNEL'||code==='STALE')}
-    function claudeRecoveryHint(){return '先检查原 Claude Code 终端授权；需要恢复时，保存工作并退出原终端，再通过菜单 7 输入原工作目录和原会话 UUID。不要重复开会话、退组或重发。'}
+    function claudeRecoveryHint(){return '先检查原 Claude Code 终端授权；需要恢复时，先在菜单 7 选恢复、项目和原会话，再按提示保存工作并退出原终端。不要重复开会话、退组或重发。'}
     function localTime(ts){const n=Number(ts)||0;return n>0?new Date(n*1000).toLocaleString('zh-CN',{year:'numeric',month:'2-digit',day:'2-digit',hour:'2-digit',minute:'2-digit',second:'2-digit'}):'暂无记录'}
     function renderChanges(p){
       const changes=$('#changes'),list=$('#change-list');

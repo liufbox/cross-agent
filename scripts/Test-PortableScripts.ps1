@@ -83,9 +83,107 @@ try {
     try { Assert-AgentLinkCompatible ([pscustomobject]@{ service_compatible = $false }) } catch { $blockedCompatibility = $true }
     if (-not $blockedCompatibility) { throw 'An explicitly incompatible service was not blocked.' }
     Assert-AgentLinkCompatible ([pscustomobject]@{}) -AllowUnavailable
-    function Read-Host { param([string]$Prompt); return '1' }
+    $script:PortableReadQueue = @()
+    function Read-Host {
+        param([string]$Prompt)
+        if ($script:PortableReadQueue.Count -gt 0) {
+            $value = $script:PortableReadQueue[0]
+            if ($script:PortableReadQueue.Count -eq 1) { $script:PortableReadQueue = @() }
+            else { $script:PortableReadQueue = @($script:PortableReadQueue | Select-Object -Skip 1) }
+            return $value
+        }
+        return '1'
+    }
     $selected = Select-AgentLinkProject @([pscustomobject]@{ Name = '中文项目'; Project = '11111111-2222-4333-8444-555555555555' })
     if ($selected.Project -ne '11111111-2222-4333-8444-555555555555') { throw 'Numbered project selection returned the wrong project.' }
+
+    $choiceFixture = [pscustomobject]@{ project = '11111111-2222-4333-8444-555555555555'; name = '测试项目'; alias = 'member'; title = 'Claude 标题'; state = 'READY'; member = 'member-id'; session_key = ('a' * 64) }
+    $script:PortableClaudeChoices = @($choiceFixture)
+    $script:PortableClaudeChoiceCalls = 0
+    $script:PortableClaudeLocal = [pscustomobject]@{ Session = 'aaaaaaaa-bbbb-4ccc-8ddd-eeeeeeeeeeee'; Directory = $workspace; Running = $false; RunningProcess = $null }
+    $script:PortableClaudeLaunches = @()
+    $script:PortableHookCalls = @()
+    function Get-AgentLinkClaudeChoices {
+        $script:PortableClaudeChoiceCalls++
+        return @($script:PortableClaudeChoices)
+    }
+    function Get-AgentLinkClaudeLocal($Choice) { return $script:PortableClaudeLocal }
+    function Select-AgentLinkDirectory([string]$Description) { return $script:PortableSelectedDirectory }
+    function Invoke-AgentLinkClaudeStart($Arguments) { $script:PortableClaudeLaunches += ,$Arguments }
+    function Invoke-AgentLinkMenuHookAction($Arguments) { $script:PortableHookCalls += ,$Arguments }
+    function Get-AgentLinkHealth { return [pscustomobject]@{ service_compatible = $true; projects = @([pscustomobject]@{ Name = '测试项目'; Project = '11111111-2222-4333-8444-555555555555' }) } }
+
+    $script:PortableSelectedDirectory = $workspace
+    $script:PortableReadQueue = @('1','1','1','1')
+    Start-AgentLinkClaudeMenu
+    if ($script:PortableClaudeLaunches.Count -ne 1 -or $script:PortableClaudeLaunches[0].Session -ne 'aaaaaaaa-bbbb-4ccc-8ddd-eeeeeeeeeeee' -or $script:PortableClaudeChoiceCalls -lt 3) { throw 'Claude restore did not recheck the selected registration before launch.' }
+
+    $script:PortableClaudeLaunches = @()
+    $script:PortableReadQueue = @('2')
+    Start-AgentLinkClaudeMenu
+    if ($script:PortableClaudeLaunches.Count -ne 1 -or $script:PortableClaudeLaunches[0].ContainsKey('Session')) { throw 'Claude new-session launch passed an old Session value.' }
+
+    $script:PortableClaudeLaunches = @()
+    $script:PortableSelectedDirectory = ''
+    $script:PortableReadQueue = @('2')
+    Start-AgentLinkClaudeMenu
+    if ($script:PortableClaudeLaunches.Count -ne 0) { throw 'Cancelled Claude folder selection launched a client.' }
+
+    $script:PortableClaudeLocal = [pscustomobject]@{ Session = 'aaaaaaaa-bbbb-4ccc-8ddd-eeeeeeeeeeee'; Directory = ''; Running = $false; RunningProcess = $null }
+    $script:PortableSelectedDirectory = ''
+    $script:PortableReadQueue = @('1','1','1')
+    Start-AgentLinkClaudeMenu
+    if ($script:PortableClaudeLaunches.Count -ne 0) { throw 'Cancelled restore folder selection launched a client.' }
+    $script:PortableClaudeLocal = [pscustomobject]@{ Session = 'aaaaaaaa-bbbb-4ccc-8ddd-eeeeeeeeeeee'; Directory = $workspace; Running = $false; RunningProcess = $null }
+
+    $script:PortableClaudeChoiceCalls = 0
+    $script:PortableClaudeChoices = @($choiceFixture)
+    function Get-AgentLinkClaudeChoices {
+        $script:PortableClaudeChoiceCalls++
+        if ($script:PortableClaudeChoiceCalls -gt 1) { return @([pscustomobject]@{ project = $choiceFixture.project; name = $choiceFixture.name; alias = $choiceFixture.alias; title = $choiceFixture.title; state = 'READY'; member = 'changed-member'; session_key = $choiceFixture.session_key }) }
+        return @($script:PortableClaudeChoices)
+    }
+    $script:PortableClaudeLaunches = @()
+    $script:PortableSelectedDirectory = $workspace
+    $script:PortableReadQueue = @('1','1','1')
+    Start-AgentLinkClaudeMenu
+    if ($script:PortableClaudeLaunches.Count -ne 0) { throw 'Changed Claude registration launched a client.' }
+
+    function Get-AgentLinkClaudeChoices {
+        $script:PortableClaudeChoiceCalls++
+        return @($script:PortableClaudeChoices)
+    }
+    $script:PortableClaudeLocal = [pscustomobject]@{ Session = 'aaaaaaaa-bbbb-4ccc-8ddd-eeeeeeeeeeee'; Directory = $workspace; Running = $true; RunningProcess = [pscustomobject]@{ HasExited = $false } }
+    $script:PortableClaudeLaunches = @()
+    $script:PortableReadQueue = @('1','1','1','')
+    Start-AgentLinkClaudeMenu
+    if ($script:PortableClaudeLaunches.Count -ne 0) { throw 'Running Claude session launched a duplicate client.' }
+    $script:PortableClaudeLocal = [pscustomobject]@{ Session = 'aaaaaaaa-bbbb-4ccc-8ddd-eeeeeeeeeeee'; Directory = $workspace; Running = $true; RunningProcess = [pscustomobject]@{ HasExited = $true } }
+    $script:PortableClaudeLaunches = @()
+    $script:PortableReadQueue = @('1','1','1','')
+    Start-AgentLinkClaudeMenu
+    if ($script:PortableClaudeLaunches.Count -ne 0) { throw 'Still-running Claude mapping launched a duplicate client.' }
+    $script:PortableClaudeLocal = [pscustomobject]@{ Session = 'aaaaaaaa-bbbb-4ccc-8ddd-eeeeeeeeeeee'; Directory = $workspace; Running = $false; RunningProcess = $null }
+
+    $script:PortableHookCalls = @()
+    $script:PortableSelectedDirectory = $workspace
+    $script:PortableReadQueue = @('1','9')
+    Start-AgentLinkHookMenu
+    if ($script:PortableHookCalls.Count -ne 0) { throw 'Invalid Hook action invoked configuration management.' }
+    $script:PortableReadQueue = @('1','0')
+    Start-AgentLinkHookMenu
+    if ($script:PortableHookCalls.Count -ne 0) { throw 'Cancelled Hook action invoked configuration management.' }
+    $script:PortableSelectedDirectory = ''
+    $script:PortableReadQueue = @('1')
+    Start-AgentLinkHookMenu
+    if ($script:PortableHookCalls.Count -ne 0) { throw 'Cancelled Hook folder selection invoked configuration management.' }
+    $script:PortableSelectedDirectory = $workspace
+    $script:PortableReadQueue = @('1','1')
+    Start-AgentLinkHookMenu
+    if ($script:PortableHookCalls.Count -ne 1 -or $script:PortableHookCalls[0].ContainsKey('Remove')) { throw 'Explicit Hook enable did not invoke management as enable.' }
+    $script:PortableReadQueue = @('1','2')
+    Start-AgentLinkHookMenu
+    if ($script:PortableHookCalls.Count -ne 2 -or !$script:PortableHookCalls[1].Remove) { throw 'Explicit Hook remove did not request disable.' }
     $sampleTime = [datetime]::SpecifyKind([datetime]'2026-12-14T00:00:00', [DateTimeKind]::Utc)
     $scope = [pscustomobject]@{ Exe = $exe; SID = 'S-1-test' }
     $ownedProcess = [pscustomobject]@{ Id = 45; Exe = [System.IO.Path]::GetFullPath($exe); CommandLine = '"' + [System.IO.Path]::GetFullPath($exe) + '" team watch'; SID = 'S-1-test'; CreatedUtc = $sampleTime }

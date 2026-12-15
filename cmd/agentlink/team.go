@@ -21,7 +21,7 @@ import (
 	"agentlink/internal/team"
 )
 
-const teamUsage = "usage: agentlink team <create|join|verify|whoami|members|find|profile|inbox|status|recover|ack|consume|close-unknown|send|result|main|leave|events|health|watch|dashboard|serve|channel|agy-presence>"
+const teamUsage = "usage: agentlink team <create|join|verify|whoami|members|find|profile|inbox|status|recover|ack|consume|close-unknown|send|result|main|leave|events|health|watch|dashboard|claude-choices|serve|channel|agy-presence>"
 
 const teamHelpExamples = `Examples:
   agentlink team create --project "Orders"
@@ -76,6 +76,12 @@ func (c *command) team(ctx context.Context, args []string) error {
 	}
 	if op == "dashboard" {
 		return c.teamDashboard(ctx, args[1:])
+	}
+	if op == "claude-choices" {
+		if len(args) != 1 {
+			return errors.New("usage: agentlink team claude-choices")
+		}
+		return c.teamClaudeChoices(ctx)
 	}
 	if op == "agy-presence" {
 		return c.teamAGYPresence(ctx, args[1:])
