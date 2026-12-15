@@ -41,7 +41,7 @@
     .communications-direction{border:1px solid #e8e9e2;border-radius:8px;padding:9px 11px;background:#fff;min-width:0;max-width:100%}
     .communications-direction summary{font-size:12px}
     .communications-grid{overflow:auto;margin-top:9px;min-width:0;max-width:100%}
-    .communications-table{width:100%;max-width:100%;border-collapse:collapse;min-width:980px;font-size:11px}
+    .communications-table{width:100%;max-width:100%;border-collapse:collapse;min-width:1260px;font-size:11px}
     .communications-table th,.communications-table td{padding:7px 8px;border-bottom:1px solid #ecece6;text-align:left;vertical-align:top}
     .communications-table th{color:#65736d;font-weight:600;white-space:nowrap}
     .communications-table td.num{text-align:right;font-variant-numeric:tabular-nums;white-space:nowrap}
@@ -164,21 +164,22 @@
       list.replaceChildren();
       if(!p){$('#communications-note').textContent='选择项目后查看通讯方向、方式和可测耗时。';section.open=false;return}
       if(!stats?.available)$('#communications-note').textContent='此数据库缺少新统计所需列或 mail_project_created 索引；通讯统计暂不可用。';
-      else $('#communications-note').textContent='窗口按消息创建时间计算。均值按可测样本统计。领取、ACK 与确认时间受数据库秒级时间精度限制。方式表示登记的选择通道，不能证明实际调用成功。ACK 只表示收件确认，不代表任务已完成。';
+      else $('#communications-note').textContent=`近 24 小时共发出 ${safeCount(stats.sent)} 条，重复 ACK ${stats.duplicate_acks_available?safeCount(stats.duplicate_acks):'—'} 次。以满 5 分钟消息为分母，创建后 0–300 秒首次 ACK 为及时确认；无样本显示“—”。ACK 表示收件，直接消费和迟到 ACK 不计及时确认。重复 ACK 从启用后统计，旧库缺列时保留其他统计。`;
       const directions=Array.isArray(stats?.directions)?stats.directions:[];
       for(const d of directions){
         const group=el('details','communications-direction');group.setAttribute('data-comm-direction',d.key);
         group.open=sameProject&&openDirections.has(d.key);
-        const summary=el('summary','',`${directionLabels[d.key]||`${platformName(d.from)} → ${platformName(d.to)}`} · ${safeCount(d.sent)} 发出 · UNKNOWN ${safeCount(d.unknown)}（${(Number(d.unknown_rate||0)*100).toLocaleString('zh-CN',{maximumFractionDigits:1})}%） · 当前待核对 ${safeCount(d.open_unknown)}`);group.append(summary);
+        const timelyRate=Number(d.mature_ack_samples)>0?`${safeCount(d.timely_acks)}/${safeCount(d.mature_ack_samples)}（${(Number(d.timely_ack_rate||0)*100).toLocaleString('zh-CN',{maximumFractionDigits:1})}%）`:'—';
+        const summary=el('summary','',`${directionLabels[d.key]||`${platformName(d.from)} → ${platformName(d.to)}`} · ${safeCount(d.sent)} 发出 · 首 300 秒 ACK ${timelyRate} · UNKNOWN ${safeCount(d.unknown)}（${(Number(d.unknown_rate||0)*100).toLocaleString('zh-CN',{maximumFractionDigits:1})}%） · 当前待核对 ${safeCount(d.open_unknown)}`);group.append(summary);
         const rows=Array.isArray(d.methods)?d.methods:[];
         if(!rows.length){group.append(el('p','communications-note',stats?.available?'近 24 小时无样本。':'统计不可用。'));list.append(group);continue}
         const wrap=el('div','communications-grid');const table=el('table','communications-table');table.setAttribute('data-communications-table','true');table.setAttribute('aria-label',`${directionLabels[d.key]||'通讯方向'} 按投递方式统计`);
         const caption=el('caption','','按投递方式聚合。样本按消息 ID 计一次。');table.append(caption);
-        const labels=['方式','发出','曾 UNKNOWN','UNKNOWN 率','当前待核对','恢复','补登记','领取等待均值 / 样本','调用耗时均值 / 样本','创建至 ACK 均值 / 样本','UNKNOWN 至确认均值 / 样本'];
+        const labels=['方式','发出','满 300 秒样本','0–300 秒首 ACK','及时 ACK 率','重复 ACK','曾 UNKNOWN','UNKNOWN 率','当前待核对','恢复','补登记','领取等待均值 / 样本','调用耗时均值 / 样本','创建至 ACK 均值 / 样本','UNKNOWN 至确认均值 / 样本'];
         const thead=el('thead');const head=el('tr');
         for(let i=0;i<labels.length;i++){const th=el('th','',labels[i]);th.scope='col';th.id=`${d.key}-comm-head-${i}`;head.append(th)}thead.append(head);table.append(thead);
         const body=el('tbody');for(const m of rows){const tr=el('tr');const cells=[
-          [methodLabels[m.method]||'方式未知',''],[safeCount(m.sent),'num'],[safeCount(m.unknown),'num'],[`${(Number(m.unknown_rate||0)*100).toLocaleString('zh-CN',{maximumFractionDigits:1})}%`,'num'],[safeCount(m.open_unknown),'num'],[safeCount(m.recovered),'num'],[safeCount(m.result_retried),'num'],[avgLabel(m.claim_wait_ms,'ms'),'num'],[avgLabel(m.call_ms,'ms'),'num'],[avgLabel(m.created_to_ack_seconds,'秒'),'num'],[avgLabel(m.unknown_to_confirm_seconds,'秒'),'num']
+          [methodLabels[m.method]||'方式未知',''],[safeCount(m.sent),'num'],[safeCount(m.mature_ack_samples),'num'],[safeCount(m.timely_acks),'num'],[Number(m.mature_ack_samples)>0?`${(Number(m.timely_ack_rate||0)*100).toLocaleString('zh-CN',{maximumFractionDigits:1})}%`:'—','num'],[stats.duplicate_acks_available?safeCount(m.duplicate_acks):'—','num'],[safeCount(m.unknown),'num'],[`${(Number(m.unknown_rate||0)*100).toLocaleString('zh-CN',{maximumFractionDigits:1})}%`,'num'],[safeCount(m.open_unknown),'num'],[safeCount(m.recovered),'num'],[safeCount(m.result_retried),'num'],[avgLabel(m.claim_wait_ms,'ms'),'num'],[avgLabel(m.call_ms,'ms'),'num'],[avgLabel(m.created_to_ack_seconds,'秒'),'num'],[avgLabel(m.unknown_to_confirm_seconds,'秒'),'num']
         ];for(let i=0;i<cells.length;i++){const [value,cls]=cells[i];const td=el('td',cls,value);td.dataset.label=labels[i];td.setAttribute('headers',`${d.key}-comm-head-${i}`);tr.append(td)}body.append(tr)}table.append(body);wrap.append(table);group.append(wrap);list.append(group);
       }
       if(!directions.length)list.append(el('p','communications-note','当前版本没有方向统计数据。'));

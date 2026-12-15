@@ -439,6 +439,46 @@ func TestHandoffBlocksNewRoutesButKeepsQueuedDelivery(t *testing.T) {
 	}
 }
 
+func TestMemberExitIgnoresLegacyConsumedStateWithoutTimestamp(t *testing.T) {
+	s, err := Open(filepath.Join(t.TempDir(), "legacy-consumed-exit.db"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer s.Close()
+	main, err := s.Do(Request{Op: "create", Project: "Legacy consumed exit", Platform: "codex", Native: "main", Secret: "main-secret"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err = s.Do(Request{Op: "verify", Project: main.Project, Platform: "codex", Native: "main", Secret: "main-secret", Challenge: main.Challenge}); err != nil {
+		t.Fatal(err)
+	}
+	worker, err := s.Do(Request{Op: "join", Project: main.Project, Platform: "claude", Native: "worker", Secret: "worker-secret", Alias: "worker"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err = s.Do(Request{Op: "verify", Project: main.Project, Platform: "claude", Native: "worker", Secret: "worker-secret", Challenge: worker.Challenge}); err != nil {
+		t.Fatal(err)
+	}
+	sent, err := s.Do(Request{Op: "send", Project: main.Project, Platform: "codex", Native: "main", Secret: "main-secret", ID: strconv.FormatInt(time.Now().Unix(), 10) + "-legacy-consumed", Target: "@worker", Route: "center", Text: "old terminal row"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := s.db.Exec(`UPDATE mail_messages SET state='CONSUMED',consumed_at=0 WHERE id=?`, sent.ID); err != nil {
+		t.Fatal(err)
+	}
+	version, err := s.version(main.Project)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := s.Do(Request{Op: "leave", Project: main.Project, ID: worker.Self.ID, Platform: "claude", Native: "worker", Secret: "worker-secret", State: "begin", Limit: int(version)}); err != nil {
+		t.Fatal(err)
+	}
+	finished, err := s.Do(Request{Op: "leave", Project: main.Project, ID: worker.Self.ID, Platform: "claude", Native: "worker", Secret: "worker-secret", State: "finish", Limit: int(mustVersion(t, s, main.Project))})
+	if err != nil || finished.State != "LEFT" || finished.Counts["incoming"] != 0 || finished.Counts["outgoing"] != 0 {
+		t.Fatalf("legacy consumed row blocked exit or counted unsettled: response=%+v err=%v", finished, err)
+	}
+}
+
 func TestHandoffAllowsOnlyOldMailReplaysAndQueue(t *testing.T) {
 	s, err := Open(filepath.Join(t.TempDir(), "handoff-replay.db"))
 	if err != nil {

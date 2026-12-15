@@ -32,6 +32,7 @@ func TestReadDashboardAggregatesWithoutPrivateFields(t *testing.T) {
 	healthAddMessage(t, s, "p1", "delivered", "a", "b", "center", "CLAIMED", now-30, now+100, 0)
 	healthAddMessage(t, s, "p1", "unconfirmed", "a", "b", "center", "ATTEMPTED", now-125, now-1, 0)
 	healthAddMessage(t, s, "p1", "acked", "a", "b", "center", "ACKED", now-15, 0, 0)
+	healthAddMessage(t, s, "p1", "legacy-consumed", "a", "b", "center", "CONSUMED", now-5, 0, 0)
 	healthAddMessage(t, s, "p1", "consumed", "b", "a", "center", "ACKED", now-200, 0, now-10)
 	if _, err := s.db.Exec(`UPDATE mail_messages SET expires_at=? WHERE id='consumed'`, now+int64(mailRequestTTL.Seconds())+300-10); err != nil {
 		t.Fatal(err)
@@ -307,7 +308,7 @@ func TestDashboardAggregateQueryPlansUseMailIndexes(t *testing.T) {
 		{"member active aggregate", dashboardMemberActiveSQL, []any{now - 120, now, "p"}, "mail_status_active"},
 		{"health active aggregate", healthActiveCountsSQL, []any{now - 120, now, "p"}, "mail_status_active"},
 		{"bounded activity aggregate", dashboardActivitySQL, []any{cutoff, now, receiptMin, receiptMax, cutoff, now, cutoff, now, receiptMin, receiptMax, cutoff, now}, "mail_status_active"},
-		{"bounded communications aggregate", dashboardCommunicationsSQL, []any{"p", now - int64((24 * time.Hour).Seconds()), now}, "mail_project_created"},
+		{"bounded communications aggregate", strings.ReplaceAll(dashboardCommunicationsSQL, "{{duplicate_acks}}", "0"), []any{now - 300, now - 300, "p", now - int64((24 * time.Hour).Seconds()), now}, "mail_project_created"},
 	}
 	for _, check := range checks {
 		t.Run(check.name, func(t *testing.T) {
@@ -475,6 +476,68 @@ func TestDashboardCommunicationsDirectionMetricsAndLegacySchema(t *testing.T) {
 	}
 	if err != nil || byProject["p"].Communications.Available {
 		t.Fatalf("legacy database should keep dashboard readable and mark stats unavailable: %+v err=%v", projects, err)
+	}
+}
+
+func TestDashboardMatureTimelyAckAndDuplicateAckMetrics(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "dashboard-timely-acks.db")
+	s := healthTestStore(t, path)
+	defer s.Close()
+	healthAddProject(t, s, "p", "Project", "a")
+	for _, id := range []string{"a", "b", "c", "d"} {
+		healthAddMember(t, s, id, "p", "READY")
+	}
+	if _, err := s.db.Exec(`UPDATE members SET platform='claude' WHERE id IN ('c','d')`); err != nil {
+		t.Fatal(err)
+	}
+	now := time.Now().Unix()
+	healthAddMessage(t, s, "p", "ack-at-300", "a", "b", "native", "ACKED", now-300, 0, 0)
+	healthAddMessage(t, s, "p", "ack-at-301", "c", "d", "native", "ACKED", now-301, 0, 0)
+	healthAddMessage(t, s, "p", "ack-at-299", "a", "c", "native", "ACKED", now-299, 0, 0)
+	healthAddMessage(t, s, "p", "direct-consume", "c", "a", "native", "CONSUMED", now-310, 0, now-1)
+	healthAddMessage(t, s, "p", "late-ack", "d", "a", "native", "CLOSED_UNKNOWN", now-320, 0, 0)
+	if _, err := s.db.Exec(`UPDATE mail_messages SET acked_at=created_at+300 WHERE id='ack-at-300'`); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := s.db.Exec(`UPDATE mail_messages SET acked_at=created_at+301,duplicate_acks=4 WHERE id='ack-at-301'`); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := s.db.Exec(`UPDATE mail_messages SET acked_at=created_at+299,duplicate_acks=2 WHERE id='ack-at-299'`); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := s.db.Exec(`INSERT INTO mail_late_acks(message_id,project,receiver_id,acked_at) VALUES('late-ack','p','a',?)`, now-1); err != nil {
+		t.Fatal(err)
+	}
+	projects, err := ReadDashboard(context.Background(), path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	p := projects[0]
+	if !p.Communications.Available || !p.Communications.DuplicateAcksAvailable || p.Communications.DuplicateAcks != 6 || p.Communications.Sent != 5 {
+		t.Fatalf("project duplicate ACK total or availability incorrect: %+v", p.Communications)
+	}
+	byKey := map[string]DashboardDirection{}
+	for _, direction := range p.Communications.Directions {
+		byKey[direction.Key] = direction
+	}
+	if d := byKey["codex_to_codex"]; d.MatureAckSamples != 1 || d.TimelyAcks != 1 || d.TimelyAckRate != 1 {
+		t.Fatalf("300-second boundary should count as timely: %+v", d)
+	}
+	if d := byKey["codex_to_claude"]; d.MatureAckSamples != 0 || d.TimelyAcks != 0 || d.TimelyAckRate != 0 || d.DuplicateAcks != 2 {
+		t.Fatalf("299-second message should not enter mature denominator: %+v", d)
+	}
+	if d := byKey["claude_to_claude"]; d.MatureAckSamples != 1 || d.TimelyAcks != 0 || d.DuplicateAcks != 4 {
+		t.Fatalf("301-second ACK should be late and duplicate count retained: %+v", d)
+	}
+	if d := byKey["claude_to_codex"]; d.MatureAckSamples != 2 || d.TimelyAcks != 0 {
+		t.Fatalf("direct consumption or late ACK counted as timely: %+v", d)
+	}
+	if _, err := s.db.Exec(`ALTER TABLE mail_messages DROP COLUMN duplicate_acks`); err != nil {
+		t.Fatal(err)
+	}
+	projects, err = ReadDashboard(context.Background(), path)
+	if err != nil || !projects[0].Communications.Available || projects[0].Communications.DuplicateAcksAvailable || projects[0].Communications.Directions[0].MatureAckSamples != 1 {
+		t.Fatalf("legacy duplicate ACK column should not hide existing metrics: %+v err=%v", projects, err)
 	}
 }
 

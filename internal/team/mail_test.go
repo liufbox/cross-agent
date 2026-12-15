@@ -7,6 +7,7 @@ import (
 	"fmt"
 	"path/filepath"
 	"strings"
+	"sync"
 	"testing"
 	"time"
 )
@@ -40,6 +41,9 @@ func TestMailNativeOnlyAndReplay(t *testing.T) {
 	if err != nil || resolved.Route != "native" || resolved.Target != "m" || resolved.Peer != "peer-m" || resolved.Self.Alias != "alice" || resolved.Self.Peer != "" {
 		t.Fatalf("bad same-platform resolution: response=%+v err=%v", resolved, err)
 	}
+	if !resolved.NativeBody {
+		t.Fatal("new native resolution did not advertise body support")
+	}
 	text := "must never enter central storage"
 	d := sha256.Sum256([]byte(text))
 	r := mailRequest("send", fmt.Sprintf("%d-uuid", time.Now().Unix()))
@@ -53,18 +57,183 @@ func TestMailNativeOnlyAndReplay(t *testing.T) {
 	}
 	var body string
 	if err := s.db.QueryRow(`SELECT COALESCE(text,'') FROM mail_messages WHERE id=?`, got.ID).Scan(&body); err != nil || body != "" {
-		t.Fatalf("native body stored: body=%q err=%v", body, err)
+		t.Fatalf("legacy native request unexpectedly gained a body: body=%q err=%v", body, err)
+	}
+	r.Text = text
+	if _, err := s.mail(r, alice); err != nil {
+		t.Fatal(err)
+	}
+	if err := s.db.QueryRow(`SELECT COALESCE(text,'') FROM mail_messages WHERE id=?`, got.ID).Scan(&body); err != nil || body != "" {
+		t.Fatalf("legacy replay backfilled the native body: body=%q err=%v", body, err)
 	}
 	replay, err := s.mail(r, alice)
 	if err != nil {
 		t.Fatal(err)
 	}
-	if replay.ID != got.ID || replay.State != "REPLAY" || replay.Peer != "" {
+	if replay.ID != got.ID || replay.State != "REPLAY" || replay.Peer != "" || replay.NativeBody {
 		t.Fatalf("native replay could be called again: %+v", replay)
 	}
 	r.Route = "center"
 	if _, err := s.mail(r, alice); err == nil {
 		t.Fatal("same-platform send must reject center fallback")
+	}
+}
+
+func TestMailNativeBodyRoundTripAndDigestValidation(t *testing.T) {
+	s, alice, _ := mailTestStore(t)
+	text := "恢复后可以读取的原生正文"
+	digest := sha256.Sum256([]byte(text))
+	r := mailRequest("send", fmt.Sprintf("%d-native-body", time.Now().Unix()))
+	r.Target, r.Route, r.Text, r.Digest = "@master", "native", text, hex.EncodeToString(digest[:])
+	if _, err := s.mail(r, alice); err != nil {
+		t.Fatal(err)
+	}
+	if err := initMail(s.db); err != nil {
+		t.Fatalf("simulate service restart: %v", err)
+	}
+	var id string
+	if err := s.db.QueryRow(`SELECT id FROM mail_messages WHERE sender_id='a' AND request_id=?`, r.ID).Scan(&id); err != nil {
+		t.Fatal(err)
+	}
+	master := Member{ID: "m", Project: "p", Platform: "codex", Alias: "master", State: "READY"}
+	batch, err := s.mail(Request{Op: "inbox", Limit: 16}, master)
+	if err != nil || len(batch.Messages) != 1 || batch.Messages[0].Text != "" {
+		t.Fatalf("native batch exposed body: response=%+v err=%v", batch, err)
+	}
+	byID, err := s.mail(Request{Op: "inbox", ID: id}, master)
+	if err != nil || len(byID.Messages) != 1 || byID.Messages[0].Text != text {
+		t.Fatalf("authorized native inbox did not return body: response=%+v err=%v", byID, err)
+	}
+	wrongMember := Member{ID: "c", Project: "p", Platform: "claude", Alias: "carol", State: "READY"}
+	if denied, err := s.mail(Request{Op: "inbox", ID: id}, wrongMember); err != nil || len(denied.Messages) != 0 {
+		t.Fatalf("another member read native body: response=%+v err=%v", denied, err)
+	}
+	bad := r
+	bad.ID = fmt.Sprintf("%d-bad-native-body", time.Now().Unix())
+	bad.Text = "tampered"
+	if _, err := s.mail(bad, alice); err == nil {
+		t.Fatal("native send accepted text with a mismatched digest")
+	}
+	if _, err := s.mail(Request{Op: "consume", ID: id}, master); err != nil {
+		t.Fatal(err)
+	}
+	var storedBody string
+	if err := s.db.QueryRow(`SELECT text FROM mail_messages WHERE id=?`, id).Scan(&storedBody); err != nil || storedBody != "" {
+		t.Fatalf("consume did not clear native body: text=%q err=%v", storedBody, err)
+	}
+	if byID, err = s.mail(Request{Op: "inbox", ID: id}, master); err != nil || len(byID.Messages) != 0 {
+		t.Fatalf("consumed native body remained readable: response=%+v err=%v", byID, err)
+	}
+}
+
+func TestMailAckDispositionDuplicateCountAndConsumption(t *testing.T) {
+	s, alice, carol := mailTestStore(t)
+	r := mailRequest("send", fmt.Sprintf("%d-disposition", time.Now().Unix()))
+	r.Target, r.Route, r.Text = "@carol", "center", "body"
+	sent, err := s.mail(r, alice)
+	if err != nil {
+		t.Fatal(err)
+	}
+	const concurrentAcks = 8
+	type ackResult struct {
+		response Response
+		err      error
+	}
+	results := make(chan ackResult, concurrentAcks)
+	var wg sync.WaitGroup
+	for i := 0; i < concurrentAcks; i++ {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			response, err := s.mail(Request{Op: "ack", ID: sent.ID}, carol)
+			results <- ackResult{response: response, err: err}
+		}()
+	}
+	wg.Wait()
+	close(results)
+	firstCount, duplicateCount := 0, 0
+	for result := range results {
+		if result.err != nil {
+			t.Fatalf("concurrent ack failed: %v", result.err)
+		}
+		switch result.response.Disposition {
+		case "first":
+			firstCount++
+		case "already_acked":
+			duplicateCount++
+		default:
+			t.Fatalf("unexpected concurrent ack disposition: %+v", result.response)
+		}
+	}
+	if firstCount != 1 || duplicateCount != concurrentAcks-1 {
+		t.Fatalf("concurrent ack dispositions: first=%d duplicates=%d", firstCount, duplicateCount)
+	}
+	ackedAt := int64(0)
+	if err := s.db.QueryRow(`SELECT acked_at FROM mail_messages WHERE id=?`, sent.ID).Scan(&ackedAt); err != nil {
+		t.Fatal(err)
+	}
+	var duplicates int
+	var ackedAtAfter int64
+	if err := s.db.QueryRow(`SELECT duplicate_acks,acked_at FROM mail_messages WHERE id=?`, sent.ID).Scan(&duplicates, &ackedAtAfter); err != nil || duplicates != concurrentAcks-1 || ackedAtAfter != ackedAt {
+		t.Fatalf("duplicate ack changed first receipt: duplicates=%d acked_at=%d want=%d err=%v", duplicates, ackedAtAfter, ackedAt, err)
+	}
+	consumed, err := s.mail(Request{Op: "consume", ID: sent.ID}, carol)
+	if err != nil || consumed.Disposition != "consumed" {
+		t.Fatalf("consume disposition: %+v err=%v", consumed, err)
+	}
+	late, err := s.mail(Request{Op: "ack", ID: sent.ID}, carol)
+	if err != nil || late.Disposition != "consumed" {
+		t.Fatalf("late ack disposition: %+v err=%v", late, err)
+	}
+	closedReq := mailRequest("send", fmt.Sprintf("%d-closed-disposition", time.Now().Unix()))
+	closedReq.Target, closedReq.Route, closedReq.Text = "@carol", "center", "closed body"
+	closed, err := s.mail(closedReq, alice)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := s.db.Exec(`UPDATE mail_messages SET state='UNKNOWN' WHERE id=?`, closed.ID); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := s.mail(Request{Op: "close-unknown", ID: closed.ID}, alice); err != nil {
+		t.Fatal(err)
+	}
+	closedAck, err := s.mail(Request{Op: "ack", ID: closed.ID}, carol)
+	if err != nil || closedAck.Disposition != "closed" {
+		t.Fatalf("closed ack disposition: %+v err=%v", closedAck, err)
+	}
+}
+
+func TestMailLegacyConsumedStateIsTerminalAndHidden(t *testing.T) {
+	s, alice, carol := mailTestStore(t)
+	r := mailRequest("send", fmt.Sprintf("%d-legacy-consumed", time.Now().Unix()))
+	r.Target, r.Route, r.Text = "@carol", "center", "legacy consumed body"
+	sent, err := s.mail(r, alice)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := s.db.Exec(`UPDATE mail_messages SET state='CONSUMED',consumed_at=0 WHERE id=?`, sent.ID); err != nil {
+		t.Fatal(err)
+	}
+	ack, err := s.mail(Request{Op: "ack", ID: sent.ID}, carol)
+	if err != nil || ack.Disposition != "consumed" || ack.State != "CONSUMED" {
+		t.Fatalf("legacy consumed ack changed terminal state: response=%+v err=%v", ack, err)
+	}
+	var state string
+	var consumedAt int64
+	if err := s.db.QueryRow(`SELECT state,consumed_at FROM mail_messages WHERE id=?`, sent.ID).Scan(&state, &consumedAt); err != nil || state != "CONSUMED" || consumedAt != 0 {
+		t.Fatalf("legacy consumed state was mutated: state=%q consumed_at=%d err=%v", state, consumedAt, err)
+	}
+	status, err := s.mail(Request{Op: "status"}, carol)
+	if err != nil || status.Counts["pending"] != 0 {
+		t.Fatalf("legacy consumed state counted as pending: response=%+v err=%v", status, err)
+	}
+	inbox, err := s.mail(Request{Op: "inbox", ID: sent.ID}, carol)
+	if err != nil || len(inbox.Messages) != 0 {
+		t.Fatalf("legacy consumed message remained in inbox: response=%+v err=%v", inbox, err)
+	}
+	recovered, err := s.mail(Request{Op: "recover"}, carol)
+	if err != nil || len(recovered.Messages) != 0 {
+		t.Fatalf("legacy consumed message remained recoverable: response=%+v err=%v", recovered, err)
 	}
 }
 

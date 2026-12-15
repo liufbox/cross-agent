@@ -182,7 +182,7 @@ func unsettledCounts(tx *sql.Tx, project, member string) (map[string]int64, erro
 	err := tx.QueryRow(`SELECT
 	COALESCE(SUM(CASE WHEN target_id=? THEN 1 ELSE 0 END),0),
 	COALESCE(SUM(CASE WHEN sender_id=? THEN 1 ELSE 0 END),0)
-	FROM mail_messages WHERE project=? AND consumed_at=0 AND state<>'CLOSED_UNKNOWN' AND (target_id=? OR sender_id=?)`, member, member, project, member, member).Scan(&incoming, &outgoing)
+	FROM mail_messages WHERE project=? AND consumed_at=0 AND state<>'CLOSED_UNKNOWN' AND state<>'CONSUMED' AND (target_id=? OR sender_id=?)`, member, member, project, member, member).Scan(&incoming, &outgoing)
 	counts["incoming"], counts["outgoing"] = incoming, outgoing
 	return counts, err
 }

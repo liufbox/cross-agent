@@ -16,7 +16,7 @@ code,kbd{font-family:Consolas,"Microsoft YaHei",monospace;font-size:.94em;overfl
 blockquote,.note{margin:12px 0;padding:13px 17px;background:#eaf5f2;border-left:3px solid #007463;border-radius:2px}.note{background:#fff4df;border-color:#c38025;color:#624110}small{color:#516972}button{background:#fff;color:#006957;padding:6px 12px;border:1px solid #8eaca6;border-radius:6px;cursor:pointer;margin:6px 0}button:hover{background:#eaf5f2}.prompt button{display:block}.prompt span{display:block}.index tbody th{min-width:0}.index td:nth-child(2){width:43%}
 @media(max-width:800px){main{display:block;width:calc(100% - 18px);margin:10px auto}aside{position:static;padding:10px}nav{display:grid;grid-template-columns:1fr 1fr;margin-top:6px;font-size:14px}section{padding:20px 16px}h1{font-size:26px}h2{font-size:23px}table{font-size:14px}th,td{padding:6px 4px}tbody th{min-width:4.4em}}
 @page{size:A4;margin:14mm 15mm}
-@media print{html{scroll-behavior:auto}body{background:white;font-size:10.8pt;line-height:1.62;print-color-adjust:exact;-webkit-print-color-adjust:exact}aside,button,.prompt button{display:none}main{display:block;width:100%;margin:0}section{padding:0;box-shadow:none;border-radius:0;margin:0;break-before:page}section:first-child{break-before:auto}header{font-size:10pt}h1{font-size:23pt}h2{font-size:19pt}h3{font-size:13pt;margin-top:13px}p{margin:5px 0 8px}li{margin:3px 0}th,td{padding:6px}table{font-size:10.2pt;line-height:1.45}tr,blockquote,.note{break-inside:avoid}blockquote,.note{padding:9px 12px}a{color:inherit;text-decoration:none}.index{font-size:10pt}}
+@media print{html{scroll-behavior:auto}body{background:white;font-size:10.8pt;line-height:1.46;print-color-adjust:exact;-webkit-print-color-adjust:exact}aside,button,.prompt button{display:none}main{display:block;width:100%;margin:0}section{padding:0;box-shadow:none;border-radius:0;margin:0;break-before:page}section:first-child{break-before:auto}header{font-size:10pt}h1{font-size:23pt}h2{font-size:19pt}h3{font-size:13pt;margin-top:13px}p{margin:5px 0 8px}li{margin:3px 0}th,td{padding:4px}table{font-size:10.2pt;line-height:1.38}tr,blockquote,.note{break-inside:avoid}blockquote,.note{padding:9px 12px}a{color:inherit;text-decoration:none}.index{font-size:10pt}}
 </style></head><body><main>
 <aside><strong>AgentLink Team</strong><br><small>Windows x64 · 单机版<br>2026-12-14 · R6</small>
 <nav aria-label="章节"><a href="#start">01　安装与准备</a><a href="#join">02　建项与多会话加入</a><a href="#roles">03　分工与联系同事</a><a href="#change">04　派工与规格变更</a><a href="#finish">05　交付验收与收尾</a><a href="#recover">06　换人及恢复</a><a href="#status">07　看板与排障</a><a href="#menu">08　菜单速查与维护</a></nav>
@@ -46,7 +46,7 @@ blockquote,.note{margin:12px 0;padding:13px 17px;background:#eaf5f2;border-left:
 <h3>第一步　建项一次</h3>
 <ol><li>选好主控会话。若选 Claude Code，先按下文用 <kbd>7</kbd> 打开它。</li>
 <li>菜单选 <kbd>1</kbd>，把提示粘贴到该会话，补一句“项目名为仓库调拨，你负责总控和接口协调”。允许它执行本机程序。首次创建会启动共享服务。剪贴板不可用时复制菜单显示的文字。</li>
-<li>会话会收到仅发给本人的一次性验证挑战。成功后应报告项目名、项目编号、地址和 <code>READY</code>，再用 <code>team recover</code> 检查本人来信。不要复制挑战给其他会话。若仍为 <code>PENDING</code>，先结束当前轮等原生挑战，暂不派工。</li></ol>
+<li>会话会收到仅发给本人的一次性验证挑战。成功后应报告项目名、项目编号、地址和 <code>READY</code>，查看 <code>recovery</code> 或用 <code>team recover</code> 检查本人来信。不要复制挑战给其他会话。若仍为 <code>PENDING</code>，先结束当前轮等原生挑战，暂不派工。</li></ol>
 <h3>第二步　其他每个会话各加入一次</h3>
 <ol><li>菜单选 <kbd>2</kbd>，按项目编号选择。重名时核对短 ID。把生成的同一份提示分别粘贴到其余三个目标会话，可各补一句职责。已在工作的旧线程同样适用。</li>
 <li>同一平台允许多个会话。每个原生会话同时只绑定一个项目。若同一人另做一个项目，可新建其他会话。不可用其他成员的身份、密钥或验证消息代办。</li>
@@ -96,7 +96,8 @@ blockquote,.note{margin:12px 0;padding:13px 17px;background:#eaf5f2;border-left:
 <tr><th>Claude 内部</th><td>发件会话核对唯一原生目标，通过 SendMessage 传递原信封一次并登记结果。</td></tr>
 <tr><th>两个平台之间</th><td>中心持久排队，向收件端发送通知，收件会话查原消息并确认。普通成员可直发，主控无需中转。</td></tr>
 </tbody></table>
-<p>统一由会话使用 <code>team send</code>。返回 <code>native_tool</code> 时仍需原生调用。返回 <code>QUEUED</code> 时不要另发一份。原生工具不通时不得私自切换通道。</p>
+<p>统一由会话使用 <code>team send</code>。返回 <code>native_tool</code> 时仍需原生调用。返回 <code>QUEUED</code> 时不要另发一份。原生通知首行有发件人和编号。提示中的 ID 用该编号替换，空行后是业务原文。原生通道不通时不要改道。无需回复“收到”。合并普通进展，阻塞直报责任人，交付只汇报一次。</p>
+<p><b>大段内容</b>　超过 5 KiB 建议引用 Git 提交和路径。共用同一目录时可让发件会话执行 <code>team send --target @review --file docs/report.md --text 核对交付</code>，换成实际地址和相对路径。仅传引用，收件人先核对文件权限、长度与 SHA-256，文件变化或缺失时联系发送方。摘要和引用合计最多 8 KiB。</p>
 </section>
 <section id="finish"><header><span>AgentLink Team　/　交付</span><span>05　验收与收尾</span></header>
 <h2>怎样判断一项工作真正完成</h2>
@@ -124,9 +125,9 @@ blockquote,.note{margin:12px 0;padding:13px 17px;background:#eaf5f2;border-left:
 <ol><li>先保存手头工作和未完成任务。临时关闭无需退组。启用服务自启后，Windows 登录时会尝试恢复已有数据；没有自启时可用 <kbd>6</kbd> 检查，已有完整数据且服务未运行时选 <kbd>10</kbd>。</li>
 <li>重新打开原 Codex 线程，或用 <kbd>7</kbd> 从原工作区和原 UUID 恢复 Claude。原生登录、模型额度、Channel 与工具权限仍由各平台决定。新开窗口不会自动继承另一会话的身份。</li>
 <li>让每个恢复的会话检查自己的项目、地址和收件箱，再看 <kbd>9</kbd> 中的状态。积压时按原消息编号处理。只有身份缺失或确需新成员时才重新加入，不要另建同名项目。</li></ol>
-<blockquote class="prompt"><span>请在原会话用 team whoami 和 team members 核对项目、本人地址与职责。确认无误后运行 team recover，按项目和原消息 ID 对照处理记录，已办的不要再做。只确认实际收到的原文，完成或可靠保存后再消费。每次恢复、阶段交付或转入空闲时检查一次，无消息即停止。身份或项目不符时停止并报告。</span></blockquote>
-<p><b>老会话也可复制上方提示。</b> 单纯打开窗口可能不会触发检查。R6.4 默认每次列 8 条本人未结来信，可用 <code>team recover --cursor 返回的序号</code> 翻页。服务未运行时先选 <kbd>6</kbd> 检查。旧程序不支持时升级，或用 <code>team status</code> 和本人 <code>team inbox</code> 核对。</p>
-<p>收到通知或补查时，先用 <code>team status --id 消息UUID</code> 核对当前状态。中心 UNKNOWN 由本人用 <code>team inbox --id 消息UUID</code> 取原文。原生信封没有正文，须查原生来信，找不到就向原发件人核实。只有在途记录时等待，不重发。已收待办继续原工作，已消费或已核销停止。</p>
+<blockquote class="prompt"><span>请用原程序 team whoami 和 team members 核对项目、地址与职责，不符就停止。查看 recovery，缺失或失败时用 team recover，按项目和原编号核对记录。仅实际收件且有授权才确认，只有 disposition=first 开始新工作，已确认的按记录继续。交付或空闲前检查未结项。普通汇报合并，阻塞直报责任人，不回复礼貌消息。</span></blockquote>
+<p><b>老会话无需退组。</b> 打开窗口可能不会执行命令。R6.5 验证就绪、核实身份或消费后自动补查首页，最多 8 条。缺少结果或失败时用 <code>team recover</code> 补查，用 <code>team recover --cursor 返回的序号</code> 翻页。服务异常先选 <kbd>6</kbd> 检查。</p>
+<p>用 <code>team status --id 消息UUID</code> 核对状态。在途等待。UNKNOWN 有正文时，原收件会话用 <code>team inbox --id 消息UUID</code> 精确取回。旧原生信封没有正文，查原生来信或找发件人核实。核对原文、授权和工作记录后才 ack。仅返回 <code>disposition=first</code> 可开始新工作。already_acked 先核对记录，缺记录或缺判定时暂停核实。consumed、closed 停止。完成或可靠保存后才 consume。</p>
 <h3>更换主控</h3>
 <p>让当前会话核对名册、项目 UUID、继任者地址及最新版本。告诉它“将这个项目的主控移交给已验证的 @ledger，请先核实项目和目标，再发起本机授权”。会话执行 <code>team main --project 项目UUID --target '@ledger' --version 当前版本</code>。本人在 Windows 弹窗核对项目、目标和版本后点“是”。不匹配则取消。版本已变化时重新查询，不能沿用旧确认。</p>
 <p>让新旧主控分别检查身份和看板的主控标识。移交不会自动转移原主控个人任务。新主控用 <kbd>4</kbd> 查看未确认变更。仅查看用 <code>team events</code>。本版明确确认某一条用 <code>team events --confirm --id 事件编号</code>。旧客户端仅传编号就可能确认，勿混用。</p>
@@ -135,7 +136,7 @@ blockquote,.note{margin:12px 0;padding:13px 17px;background:#eaf5f2;border-left:
 <div class="note">单独测过服务重启和原生会话恢复。未验证整台电脑重启后所有客户端无人值守恢复。服务自启不会替人启动或登录原生客户端。</div>
 </section><section id="status"><header><span>AgentLink Team　/　日常巡检</span><span>07　看板与排障</span></header>
 <h2>怎样知道系统运行正常</h2>
-<p>先选 <kbd>6</kbd> 查看服务兼容性、项目和异常，再选 <kbd>9</kbd> 选中项目，按成员筛选，查看地址、职责、登记状态、最近活动、收信通道、消息量和告警。只读看板不替人收信，也不会清除主控事件。</p>
+<p>先选 <kbd>6</kbd> 查看服务兼容性、项目和异常，再选 <kbd>9</kbd> 选中项目，按成员筛选，查看地址、职责、登记状态、最近活动、收信通道、消息量和告警。展开近 24 小时通讯，五分钟确认率仅统计已满五分钟的消息。重复 ACK 只代表再次确认，无法证明重复执行。</p>
 <p><b>怎样对应原窗口</b>　成员行和详情标明名称来源。Codex 改名后等本地索引更新再刷新。Claude Code 优先显示原生自定义标题。老会话已有标题文件时刷新新版看板即可，无需退组。看到“未取得 Claude 标题”时按个人地址联系，详情可核对通信启动名。Antigravity 区分客户端标题和手工对照名。</p>
 <p><b>职责提醒</b>　普通成员待分配满 24 小时会记录，旧库缺少起始时间时也计入。请按第 3 页让本人更新。提醒不影响收发。名称用于找人，投递使用项目内的 <code>@地址</code> 和已核验的会话身份。</p>
 <ul><li><b>已验证</b>　表示身份曾通过验证。近期活动、通道在线、通道待核实、在线未知是另一组证据。通道在线也不能证明模型有额度或已完成工作。</li>
@@ -146,7 +147,7 @@ blockquote,.note{margin:12px 0;padding:13px 17px;background:#eaf5f2;border-left:
 <table><thead><tr><th>看到什么</th><th>你可以采取的下一步</th></tr></thead><tbody>
 <tr><th>一直待验证</th><td>确认是原线程或原终端，已放行通道。不要让模型忙等。超过五分钟先核实原项目和本人身份，再在同一会话用原项目 UUID 重新加入。不要重复创建。</td></tr>
 <tr><th>排队超过 120 秒</th><td>看板和日志保留状态。让目标会话恢复原生通道并查收。核对项目和原消息 ID，不要改发给另一个同名人。</td></tr>
-<tr><th>未确认或 UNKNOWN</th><td>请主控用 R6.3 的 <code>team status --id 消息UUID</code> 查阶段、原因和回执。<code>team status --state UNKNOWN</code> 只列当前 UNKNOWN。旧客户端可能忽略筛选。勿直接重发或代收。</td></tr>
+<tr><th>未确认或 UNKNOWN</th><td>请主控用 <code>team status --id 消息UUID</code> 查阶段、原因和回执。<code>team status --state UNKNOWN</code> 只列当前 UNKNOWN。旧客户端可能忽略筛选。勿直接重发或代收。</td></tr>
 <tr><th>监控心跳缺失或过期</th><td>主动暂停时属预期。若需要告警，检查独立监控状态及登录项。只看这一项不能判断消息服务中断。</td></tr>
 <tr><th>服务不可用</th><td>稍后再查。持续异常时用 5 核对数据盘和文件，完整且确实未运行才选 10。不要并行启动第二套程序。版本冲突按第 8 页处理。</td></tr>
 <tr><th>磁盘或数据库异常</th><td>先停止新派工，检查原磁盘、空闲空间、目录联接和权限。禁止新建同名空库覆盖，也不要清理未消费消息。</td></tr>
@@ -176,8 +177,8 @@ blockquote,.note{margin:12px 0;padding:13px 17px;background:#eaf5f2;border-left:
 <tr data-menu="0"><th>0</th><td>退出</td><td>只关闭菜单，不退组</td></tr>
 </tbody></table>
 <h3>升级、迁移或停用前</h3>
-<p>先暂停新任务，结清在途工作，用旧菜单取消不再需要的自启项和工作区 Hook，关闭客户端。先核对所有项目均已暂停，再由维护人员停止对应的本机监控和服务，完整备份 <code>%APPDATA%\AgentLink\team</code> 指向的实际目录，保留原访问权限。程序与项目数据分开保存。不得仅复制运行中的 team.db、删除 WAL 或共享凭据。</p>
-<p>统一升级到同一可信版本，重新核对 5、6、9，按需要恢复 10、13、15 和原生接收通道。迁移前先从开始首页取消固定，在旧目录打开 PowerShell 执行 <code>powershell.exe -NoProfile -ExecutionPolicy Bypass -File .&#92;scripts&#92;Install-TeamStartMenu.ps1 -Disable</code>。到新目录重新安装入口并更新登录项、Hook 和程序路径。停用时保留数据，直到确认所有项目归档。包内 <code>docs</code> 提供命令、故障和验收说明。</p>
+<p>先暂停新任务，结清在途工作，用旧菜单取消不再需要的自启项和工作区 Hook，关闭客户端。先核对所有项目均已暂停，再由维护人员停止对应的本机监控和服务，完整备份 <code>%APPDATA%\AgentLink\team</code> 指向的实际目录，保留原访问权限。R6.5 两条路由均在本机保存新正文，消费或核销后逻辑清空。数据库和备份需保密。不得仅复制运行中的 team.db、删除 WAL 或共享凭据。</p>
+<p>原生发送提示版本不支持时，先核对原编号，切勿改道重发。统一升级到同一可信版本，重新核对 5、6、9，按需要恢复 10、13、15 和原生接收通道。13 和 15 在当前用户登录 Windows 后生效，原生会话仍需恢复。迁移前先从开始首页取消固定，在旧目录打开 PowerShell 执行 <code>powershell.exe -NoProfile -ExecutionPolicy Bypass -File .&#92;scripts&#92;Install-TeamStartMenu.ps1 -Disable</code>。到新目录重新安装入口并更新登录项、Hook 和程序路径。停用时保留数据，直到确认所有项目归档。包内 <code>docs</code> 提供命令、故障和验收说明。</p>
 </section></article></main>
 <script>
 for(const box of document.querySelectorAll('.prompt')){

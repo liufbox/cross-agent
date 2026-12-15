@@ -10,6 +10,7 @@ import (
 	"strconv"
 	"strings"
 	"time"
+	"unicode/utf8"
 )
 
 const mailRequestTTL = 48 * time.Hour
@@ -43,6 +44,7 @@ CREATE TABLE IF NOT EXISTS mail_messages (
 	claimed_at INTEGER NOT NULL DEFAULT 0,
 	call_ms INTEGER NOT NULL DEFAULT -1,
 	result_retried INTEGER NOT NULL DEFAULT 0,
+	duplicate_acks INTEGER NOT NULL DEFAULT 0,
 	UNIQUE(project,sender_id,request_id),
 	UNIQUE(project,seq)
 );
@@ -89,6 +91,7 @@ CREATE TABLE IF NOT EXISTS mail_late_acks (
 		{"claimed_at", `INTEGER NOT NULL DEFAULT 0`},
 		{"call_ms", `INTEGER NOT NULL DEFAULT -1`},
 		{"result_retried", `INTEGER NOT NULL DEFAULT 0`},
+		{"duplicate_acks", `INTEGER NOT NULL DEFAULT 0`},
 	} {
 		if err := ensureMailColumn(db, column.name, column.definition); err != nil {
 			return err
@@ -321,9 +324,9 @@ func (s *Store) mailRecover(r Request, me Member) (Response, error) {
 	if registeredPlatform != me.Platform || (memberState != "READY" && memberState != "HANDOFF") {
 		return Response{}, errors.New("member is not eligible to recover messages")
 	}
-	rows, err := s.db.Query(`SELECT x.id,x.seq,a.alias,b.alias,x.route,x.state,x.created_at,x.updated_at,x.claim_until,x.acked_at,x.consumed_at,x.unknown_reason,x.unknown_at
+	rows, err := s.db.Query(`SELECT x.id,x.seq,a.alias,b.alias,x.route,x.state,x.created_at,x.updated_at,x.claim_until,x.acked_at,x.consumed_at,x.unknown_reason,x.unknown_at,(x.text<>'')
 	FROM mail_messages x JOIN members a ON a.id=x.sender_id AND a.project=x.project JOIN members b ON b.id=x.target_id AND b.project=x.project
-	WHERE x.project=? AND x.target_id=? AND x.consumed_at=0 AND x.state<>'CLOSED_UNKNOWN' AND x.seq>? ORDER BY x.seq LIMIT ?`, me.Project, me.ID, cursor, limit)
+	WHERE x.project=? AND x.target_id=? AND x.consumed_at=0 AND x.state<>'CLOSED_UNKNOWN' AND x.state<>'CONSUMED' AND x.seq>? ORDER BY x.seq LIMIT ?`, me.Project, me.ID, cursor, limit)
 	if err != nil {
 		return Response{}, err
 	}
@@ -331,9 +334,11 @@ func (s *Store) mailRecover(r Request, me Member) (Response, error) {
 	out := Response{Project: me.Project}
 	for rows.Next() {
 		var m Message
-		if err := rows.Scan(&m.ID, &m.Seq, &m.From, &m.To, &m.Route, &m.State, &m.CreatedAt, &m.UpdatedAt, &m.ClaimUntil, &m.AckedAt, &m.ConsumedAt, &m.UnknownReason, &m.UnknownAt); err != nil {
+		var bodyAvailable bool
+		if err := rows.Scan(&m.ID, &m.Seq, &m.From, &m.To, &m.Route, &m.State, &m.CreatedAt, &m.UpdatedAt, &m.ClaimUntil, &m.AckedAt, &m.ConsumedAt, &m.UnknownReason, &m.UnknownAt, &bodyAvailable); err != nil {
 			return Response{}, err
 		}
+		m.BodyAvailable = &bodyAvailable
 		out.Messages = append(out.Messages, m)
 		out.Cursor = strconv.FormatInt(m.Seq, 10)
 	}
@@ -435,7 +440,7 @@ func (s *Store) mailResolve(r Request, me Member) (Response, error) {
 			return Response{}, errors.New("native target has no verified peer address")
 		}
 	}
-	return Response{Project: me.Project, Target: target.ID, Route: route, Peer: peer, Self: self}, nil
+	return Response{Project: me.Project, Target: target.ID, Route: route, Peer: peer, NativeBody: route == "native", Self: self}, nil
 }
 
 func knownMailPlatform(platform string) bool {
@@ -465,8 +470,14 @@ func mailSend(tx *sql.Tx, r Request, me Member, now int64) (Response, error) {
 	}
 	wantDigest := r.Digest
 	if r.Route == "native" {
-		if r.Text != "" || !validDigest(r.Digest) {
-			return Response{}, errors.New("native messages require SHA-256 digest and empty text")
+		if !validDigest(r.Digest) || (r.Text != "" && (len([]byte(r.Text)) > 8192 || !utf8.ValidString(r.Text))) {
+			return Response{}, errors.New("native messages require SHA-256 digest and valid UTF-8 text up to 8192 bytes")
+		}
+		if r.Text != "" {
+			h := sha256.Sum256([]byte(r.Text))
+			if !strings.EqualFold(hex.EncodeToString(h[:]), r.Digest) {
+				return Response{}, errors.New("native text does not match SHA-256 digest")
+			}
 		}
 	} else {
 		if len([]byte(r.Text)) == 0 || len([]byte(r.Text)) > 8192 || r.Digest != "" {
@@ -553,7 +564,7 @@ func mailSend(tx *sql.Tx, r Request, me Member, now int64) (Response, error) {
 	state, body := "QUEUED", r.Text
 	peer := ""
 	if route == "native" {
-		state, body, peer = "CLAIMED", "", target.Peer
+		state, peer = "CLAIMED", target.Peer
 	}
 	digest := wantDigest
 	claimUntil := int64(0)
@@ -698,7 +709,7 @@ func mailInbox(tx *sql.Tx, r Request, me Member) (Response, error) {
 		}
 		cursor = v
 	}
-	query := `SELECT x.id,x.seq,a.alias,b.alias,x.route,COALESCE(x.text,''),x.state,x.ref FROM mail_messages x JOIN members a ON a.id=x.sender_id AND a.project=x.project JOIN members b ON b.id=x.target_id AND b.project=x.project WHERE x.project=? AND x.target_id=? AND x.consumed_at=0 AND x.state<>'CLOSED_UNKNOWN'`
+	query := `SELECT x.id,x.seq,a.alias,b.alias,x.route,COALESCE(x.text,''),x.state,x.ref FROM mail_messages x JOIN members a ON a.id=x.sender_id AND a.project=x.project JOIN members b ON b.id=x.target_id AND b.project=x.project WHERE x.project=? AND x.target_id=? AND x.consumed_at=0 AND x.state<>'CLOSED_UNKNOWN' AND x.state<>'CONSUMED'`
 	args := []any{me.Project, me.ID}
 	if r.ID != "" {
 		query += ` AND x.id=?`
@@ -720,7 +731,7 @@ func mailInbox(tx *sql.Tx, r Request, me Member) (Response, error) {
 		if err := rows.Scan(&m.ID, &m.Seq, &m.From, &m.To, &m.Route, &m.Text, &m.State, &m.Ref); err != nil {
 			return Response{}, err
 		}
-		if m.Route == "native" {
+		if m.Route == "native" && r.ID == "" {
 			m.Text = ""
 		}
 		out.Messages = append(out.Messages, m)
@@ -954,9 +965,12 @@ func mailReceipt(tx *sql.Tx, r Request, me Member, now int64) (Response, error) 
 		if _, err := tx.Exec(`INSERT INTO mail_late_acks(message_id,project,receiver_id,acked_at) VALUES(?,?,?,?) ON CONFLICT(message_id) DO NOTHING`, r.ID, project, me.ID, now); err != nil {
 			return Response{}, err
 		}
-		return Response{Project: project, ID: r.ID, State: "CLOSED_UNKNOWN"}, nil
+		return Response{Project: project, ID: r.ID, State: "CLOSED_UNKNOWN", Disposition: "closed"}, nil
 	}
-	if r.Op == "consume" && consumedAt == 0 {
+	if consumedAt > 0 || state == "CONSUMED" {
+		return Response{Project: project, ID: r.ID, State: "CONSUMED", Disposition: "consumed"}, nil
+	}
+	if r.Op == "consume" {
 		if _, err := tx.Exec(`UPDATE mail_messages SET state=CASE WHEN state='ACKED' THEN state ELSE 'ACKED' END,text='',consumed_at=?,expires_at=?,claim_until=0,updated_at=? WHERE id=? AND consumed_at=0`, now, now+int64(mailRequestTTL.Seconds())+300, now, r.ID); err != nil {
 			return Response{}, err
 		}
@@ -966,18 +980,21 @@ func mailReceipt(tx *sql.Tx, r Request, me Member, now int64) (Response, error) 
 		if _, err := tx.Exec(`INSERT INTO member_mail_stats(project,member_id,consumed) VALUES(?,?,1) ON CONFLICT(project,member_id) DO UPDATE SET consumed=consumed+1`, project, me.ID); err != nil {
 			return Response{}, err
 		}
-		return Response{Project: project, ID: r.ID, State: "CONSUMED"}, nil
+		return Response{Project: project, ID: r.ID, State: "CONSUMED", Disposition: "consumed"}, nil
 	}
-	if r.Op == "ack" && consumedAt == 0 && state != "CONSUMED" {
+	if r.Op == "ack" && state == "ACKED" {
+		if _, err := tx.Exec(`UPDATE mail_messages SET duplicate_acks=duplicate_acks+1 WHERE id=? AND consumed_at=0 AND state='ACKED'`, r.ID); err != nil {
+			return Response{}, err
+		}
+		return Response{Project: project, ID: r.ID, State: "ACKED", Disposition: "already_acked"}, nil
+	}
+	if r.Op == "ack" {
 		if _, err := tx.Exec(`UPDATE mail_messages SET state='ACKED',claim_until=0,acked_at=CASE WHEN state='ACKED' OR acked_at>0 THEN acked_at ELSE ? END,updated_at=? WHERE id=? AND consumed_at=0`, now, now, r.ID); err != nil {
 			return Response{}, err
 		}
 		state = "ACKED"
 	}
-	if consumedAt > 0 {
-		state = "CONSUMED"
-	}
-	return Response{Project: project, ID: r.ID, State: state}, nil
+	return Response{Project: project, ID: r.ID, State: state, Disposition: "first"}, nil
 }
 
 func mailCloseUnknown(tx *sql.Tx, r Request, me Member, now int64) (Response, error) {
@@ -1023,8 +1040,8 @@ func mailStatus(tx *sql.Tx, r Request, me Member) (Response, error) {
 	}
 	out := Response{Project: me.Project, Counts: map[string]int64{"sent": sent, "consumed": consumed, "center": center, "native": native}}
 	for _, pair := range []struct{ key, where string }{
-		{"pending", `consumed_at=0 AND state<>'CLOSED_UNKNOWN'`},
-		{"unknown", `state='UNKNOWN' AND consumed_at=0 AND state<>'CLOSED_UNKNOWN'`},
+		{"pending", `consumed_at=0 AND state<>'CLOSED_UNKNOWN' AND state<>'CONSUMED'`},
+		{"unknown", `state='UNKNOWN' AND consumed_at=0 AND state<>'CLOSED_UNKNOWN' AND state<>'CONSUMED'`},
 		{"closed_unknown", `state='CLOSED_UNKNOWN'`},
 	} {
 		q := `SELECT COUNT(*) FROM mail_messages WHERE project=? AND ` + pair.where

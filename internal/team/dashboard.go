@@ -4,6 +4,7 @@ import (
 	"context"
 	"database/sql"
 	"errors"
+	"strings"
 	"time"
 )
 
@@ -28,8 +29,11 @@ type DashboardProject struct {
 
 // DashboardCommunications contains aggregate delivery evidence for the last 24 hours.
 type DashboardCommunications struct {
-	Available  bool                 `json:"available"`
-	Directions []DashboardDirection `json:"directions"`
+	Available              bool                 `json:"available"`
+	DuplicateAcksAvailable bool                 `json:"duplicate_acks_available"`
+	Sent                   int64                `json:"sent"`
+	DuplicateAcks          int64                `json:"duplicate_acks"`
+	Directions             []DashboardDirection `json:"directions"`
 }
 
 type DashboardDirection struct {
@@ -37,6 +41,10 @@ type DashboardDirection struct {
 	From                    string                    `json:"from"`
 	To                      string                    `json:"to"`
 	Sent                    int64                     `json:"sent"`
+	MatureAckSamples        int64                     `json:"mature_ack_samples"`
+	TimelyAcks              int64                     `json:"timely_acks"`
+	TimelyAckRate           float64                   `json:"timely_ack_rate"`
+	DuplicateAcks           int64                     `json:"duplicate_acks"`
 	Unknown                 int64                     `json:"unknown"`
 	UnknownRate             float64                   `json:"unknown_rate"`
 	OpenUnknown             int64                     `json:"open_unknown"`
@@ -56,6 +64,10 @@ type DashboardDirection struct {
 type DashboardDeliveryMethod struct {
 	Method                  string           `json:"method"`
 	Sent                    int64            `json:"sent"`
+	MatureAckSamples        int64            `json:"mature_ack_samples"`
+	TimelyAcks              int64            `json:"timely_acks"`
+	TimelyAckRate           float64          `json:"timely_ack_rate"`
+	DuplicateAcks           int64            `json:"duplicate_acks"`
 	Unknown                 int64            `json:"unknown"`
 	UnknownRate             float64          `json:"unknown_rate"`
 	OpenUnknown             int64            `json:"open_unknown"`
@@ -100,6 +112,9 @@ SELECT a.platform,b.platform,CASE WHEN x.delivery_method IN ('codex_thread','cod
        SUM(CASE WHEN x.state<>'CLOSED_UNKNOWN' AND x.unknown_at>0 AND
            (CASE WHEN x.acked_at>=x.unknown_at AND x.acked_at>0 THEN x.acked_at
                  WHEN x.consumed_at>=x.unknown_at AND x.consumed_at>0 THEN x.consumed_at END) IS NOT NULL THEN 1 ELSE 0 END)
+       ,SUM(CASE WHEN x.created_at<=? THEN 1 ELSE 0 END)
+       ,SUM(CASE WHEN x.created_at<=? AND x.acked_at>=x.created_at AND x.acked_at<=x.created_at+300 AND x.acked_at>0 THEN 1 ELSE 0 END)
+       ,SUM({{duplicate_acks}})
 FROM mail_messages x INDEXED BY mail_project_created
 JOIN members a ON a.id=x.sender_id AND a.project=x.project
 JOIN members b ON b.id=x.target_id AND b.project=x.project
@@ -148,7 +163,7 @@ SELECT
   COALESCE(SUM(CASE WHEN state='QUEUED' AND route='center' AND created_at<? THEN 1 ELSE 0 END),0),
   COALESCE(SUM(CASE WHEN state IN ('CLAIMED','ATTEMPTED') AND claim_until>0 AND claim_until<=? THEN 1 ELSE 0 END),0)
 FROM mail_messages INDEXED BY mail_status_active
-WHERE project=? AND consumed_at=0 AND state<>'CLOSED_UNKNOWN'`
+WHERE project=? AND consumed_at=0 AND state<>'CLOSED_UNKNOWN' AND state<>'CONSUMED'`
 
 const dashboardMemberActiveSQL = `
 SELECT target_id,
@@ -162,7 +177,7 @@ SELECT target_id,
        SUM(CASE WHEN state='ACKED' AND acked_at<=0 THEN 1 ELSE 0 END) awaiting_age_unknown,
        MIN(CASE WHEN state IN ('CLAIMED','ATTEMPTED') THEN created_at END) oldest_unacked_created_at
 FROM mail_messages INDEXED BY mail_status_active
-WHERE project=? AND consumed_at=0 AND state<>'CLOSED_UNKNOWN'
+WHERE project=? AND consumed_at=0 AND state<>'CLOSED_UNKNOWN' AND state<>'CONSUMED'
 GROUP BY target_id`
 
 // Older databases can still be read without acked_at. They retain exact
@@ -179,14 +194,14 @@ SELECT target_id,
        SUM(CASE WHEN state='ACKED' THEN 1 ELSE 0 END) awaiting_age_unknown,
        MIN(CASE WHEN state IN ('CLAIMED','ATTEMPTED') THEN created_at END) oldest_unacked_created_at
 FROM mail_messages INDEXED BY mail_status_active
-WHERE project=? AND consumed_at=0 AND state<>'CLOSED_UNKNOWN'
+WHERE project=? AND consumed_at=0 AND state<>'CLOSED_UNKNOWN' AND state<>'CONSUMED'
 GROUP BY target_id`
 
 const dashboardActivitySQL = `
 SELECT project,member_id,MAX(activity_at) last_activity FROM (
   SELECT project,sender_id member_id,created_at activity_at
   FROM mail_messages INDEXED BY mail_status_active
-  WHERE consumed_at=0 AND state<>'CLOSED_UNKNOWN' AND created_at BETWEEN ? AND ?
+  WHERE consumed_at=0 AND state<>'CLOSED_UNKNOWN' AND state<>'CONSUMED' AND created_at BETWEEN ? AND ?
   UNION ALL
   SELECT project,sender_id,created_at
   FROM mail_messages INDEXED BY mail_expiry
@@ -254,6 +269,10 @@ func ReadDashboardWithNames(ctx context.Context, path string, resolve func([]Das
 	if err != nil {
 		return nil, err
 	}
+	duplicateAcksAvailable, err := dashboardHasDuplicateAcksColumn(ctx, conn)
+	if err != nil {
+		return nil, err
+	}
 	// Directory version, event badges and recipient counts must be one snapshot.
 	db, err := conn.BeginTx(ctx, &sql.TxOptions{ReadOnly: true})
 	if err != nil {
@@ -306,9 +325,9 @@ ORDER BY p.id`)
 			return nil, err
 		}
 		p := &projects[i]
-		p.Communications = DashboardCommunications{Available: communicationsAvailable, Directions: emptyDashboardDirections()}
+		p.Communications = DashboardCommunications{Available: communicationsAvailable, DuplicateAcksAvailable: duplicateAcksAvailable, Directions: emptyDashboardDirections()}
 		if communicationsAvailable {
-			if err := dashboardCommunications(ctx, db, p, now-int64((24*time.Hour).Seconds()), now); err != nil {
+			if err := dashboardCommunications(ctx, db, p, now-int64((24*time.Hour).Seconds()), now, duplicateAcksAvailable); err != nil {
 				return nil, err
 			}
 		}
@@ -343,6 +362,26 @@ ORDER BY p.id`)
 		}
 	}
 	return projects, nil
+}
+
+func dashboardHasDuplicateAcksColumn(ctx context.Context, db *sql.DB) (bool, error) {
+	rows, err := db.QueryContext(ctx, `PRAGMA table_info(mail_messages)`)
+	if err != nil {
+		return false, err
+	}
+	defer rows.Close()
+	for rows.Next() {
+		var cid, notnull, pk int
+		var name, columnType string
+		var defaultValue any
+		if err := rows.Scan(&cid, &name, &columnType, &notnull, &defaultValue, &pk); err != nil {
+			return false, err
+		}
+		if name == "duplicate_acks" {
+			return true, nil
+		}
+	}
+	return false, rows.Err()
 }
 
 func emptyDashboardDirections() []DashboardDirection {
@@ -400,8 +439,13 @@ func dashboardHasCommunicationsSchema(ctx context.Context, db *sql.DB) (bool, er
 	return false, indexes.Err()
 }
 
-func dashboardCommunications(ctx context.Context, db *sql.Tx, p *DashboardProject, cutoff, now int64) error {
-	rows, err := db.QueryContext(ctx, dashboardCommunicationsSQL, p.Project, cutoff, now)
+func dashboardCommunications(ctx context.Context, db *sql.Tx, p *DashboardProject, cutoff, now int64, duplicateAcksAvailable bool) error {
+	duplicateExpression := "0"
+	if duplicateAcksAvailable {
+		duplicateExpression = "CASE WHEN x.duplicate_acks>0 THEN x.duplicate_acks ELSE 0 END"
+	}
+	query := strings.ReplaceAll(dashboardCommunicationsSQL, "{{duplicate_acks}}", duplicateExpression)
+	rows, err := db.QueryContext(ctx, query, now-300, now-300, p.Project, cutoff, now)
 	if err != nil {
 		return err
 	}
@@ -416,7 +460,7 @@ func dashboardCommunications(ctx context.Context, db *sql.Tx, p *DashboardProjec
 		var claimMean, callMean, ackMean, confirmMean sql.NullFloat64
 		if err := rows.Scan(&from, &to, &method, &m.Sent, &m.Unknown, &m.OpenUnknown, &m.Recovered, &m.ResultRetried,
 			&claimMean, &m.ClaimWaitMs.Samples, &callMean, &m.CallMs.Samples, &ackMean, &m.CreatedToAckSeconds.Samples,
-			&confirmMean, &m.UnknownToConfirmSeconds.Samples); err != nil {
+			&confirmMean, &m.UnknownToConfirmSeconds.Samples, &m.MatureAckSamples, &m.TimelyAcks, &m.DuplicateAcks); err != nil {
 			return err
 		}
 		direction, ok := index[from+"/"+to]
@@ -424,6 +468,9 @@ func dashboardCommunications(ctx context.Context, db *sql.Tx, p *DashboardProjec
 			continue
 		}
 		m.Method = method
+		if m.MatureAckSamples > 0 {
+			m.TimelyAckRate = float64(m.TimelyAcks) / float64(m.MatureAckSamples)
+		}
 		if m.Sent > 0 {
 			m.UnknownRate = float64(m.Unknown) / float64(m.Sent)
 		}
@@ -442,6 +489,9 @@ func dashboardCommunications(ctx context.Context, db *sql.Tx, p *DashboardProjec
 		p.Communications.Directions[direction].Methods = append(p.Communications.Directions[direction].Methods, m)
 		d := &p.Communications.Directions[direction]
 		d.Sent += m.Sent
+		d.MatureAckSamples += m.MatureAckSamples
+		d.TimelyAcks += m.TimelyAcks
+		d.DuplicateAcks += m.DuplicateAcks
 		d.Unknown += m.Unknown
 		d.OpenUnknown += m.OpenUnknown
 		d.Recovered += m.Recovered
@@ -463,6 +513,11 @@ func dashboardCommunications(ctx context.Context, db *sql.Tx, p *DashboardProjec
 		if d.Sent > 0 {
 			d.UnknownRate = float64(d.Unknown) / float64(d.Sent)
 		}
+		if d.MatureAckSamples > 0 {
+			d.TimelyAckRate = float64(d.TimelyAcks) / float64(d.MatureAckSamples)
+		}
+		p.Communications.DuplicateAcks += d.DuplicateAcks
+		p.Communications.Sent += d.Sent
 		if d.ClaimWaitMs.Samples > 0 {
 			d.ClaimWaitMs.Mean = d.claimWaitTotal / float64(d.ClaimWaitMs.Samples)
 		}

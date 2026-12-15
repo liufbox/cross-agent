@@ -51,6 +51,8 @@ type Response struct {
 	Cursor        string           `json:"cursor,omitempty"`
 	Version       int64            `json:"version,omitempty"`
 	Warning       string           `json:"warning,omitempty"`
+	NativeBody    bool             `json:"native_body,omitempty"`
+	Disposition   string           `json:"disposition,omitempty"`
 	RoleHint      string           `json:"role_hint,omitempty"`
 	Self          Member           `json:"self,omitempty"`
 	Members       []Member         `json:"members,omitempty"`
@@ -82,6 +84,7 @@ type Message struct {
 	To                 string `json:"to,omitempty"`
 	Route              string `json:"route,omitempty"`
 	Text               string `json:"text,omitempty"`
+	BodyAvailable      *bool  `json:"body_available,omitempty"`
 	State              string `json:"state,omitempty"`
 	Ref                string `json:"ref,omitempty"`
 	Seq                int64  `json:"seq,omitempty"`

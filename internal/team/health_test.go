@@ -145,6 +145,7 @@ func TestReadHealthCountsAndLeavesStateUnchangedAcrossProjects(t *testing.T) {
 	healthAddMessage(t, s, "p1", "unknown-open", "a", "c", "center", "UNKNOWN", now-400, 0, 0)
 	healthAddMessage(t, s, "p1", "unknown-closed", "a", "b", "center", "CLOSED_UNKNOWN", now-500, 0, 0)
 	healthAddMessage(t, s, "p1", "awaiting", "a", "b", "center", "ACKED", now-90, 0, 0)
+	healthAddMessage(t, s, "p1", "legacy-consumed", "a", "b", "center", "CONSUMED", now-80, 0, 0)
 	healthAddMessage(t, s, "p1", "consumed", "a", "c", "center", "ACKED", now-200, 0, now-10)
 
 	var statesBefore, statesAfter string

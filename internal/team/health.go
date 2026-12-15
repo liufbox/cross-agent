@@ -35,7 +35,7 @@ SELECT
 	COALESCE(SUM(CASE WHEN state='ACKED' THEN 1 ELSE 0 END),0),
 	COALESCE(MIN(CASE WHEN route='center' AND state='QUEUED' THEN created_at END),0)
 FROM mail_messages INDEXED BY mail_status_active
-WHERE project=? AND consumed_at=0 AND state<>'CLOSED_UNKNOWN'`
+WHERE project=? AND consumed_at=0 AND state<>'CLOSED_UNKNOWN' AND state<>'CONSUMED'`
 
 // ReadHealth reads only counts and timestamps from a project database. It does
 // not use Store.Open because the monitor must never initialize or mutate state.

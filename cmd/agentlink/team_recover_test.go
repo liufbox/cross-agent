@@ -270,6 +270,94 @@ func TestTeamRecoverOldServiceFailsWithoutStartingService(t *testing.T) {
 	}
 }
 
+func TestTeamVerifyRunsSafeRecoverySupplement(t *testing.T) {
+	const projectID = "123e4567-e89b-42d3-a456-426614174181"
+	const messageID = "123e4567-e89b-42d3-a456-426614174182"
+	home := t.TempDir()
+	var calls []team.Request
+	bodyAvailable := true
+	withTeamCLIFakes(t, home, func(_ context.Context, _ string, req team.Request) (team.Response, error) {
+		calls = append(calls, req)
+		switch req.Op {
+		case "verify":
+			return team.Response{Project: projectID, State: "READY", Self: team.Member{Project: projectID, State: "READY"}, Challenge: "private-challenge", Peer: "private-peer"}, nil
+		case "recover":
+			if req.Project != projectID || req.Cursor != "0" || req.Limit != 8 || req.Target != "" || req.ID != "" || req.Text != "" || req.Digest != "" || req.Route != "" || req.Query != "" || req.Ref != "" {
+				t.Fatalf("recovery request retained unrelated fields: %#v", req)
+			}
+			return team.Response{Project: projectID, Messages: []team.Message{{ID: messageID, Route: "center", State: "UNKNOWN", BodyAvailable: &bodyAvailable, Text: "private body"}}}, nil
+		default:
+			t.Fatalf("unexpected operation %q", req.Op)
+			return team.Response{}, nil
+		}
+	})
+	c := command{stdout: &strings.Builder{}, stderr: &strings.Builder{}, getenv: func(string) string { return "" }}
+	req := team.Request{Op: "verify", Project: projectID, Platform: "codex", Native: "123e4567-e89b-42d3-a456-426614174183", Secret: "secret", Text: "must not carry over", Target: "must not carry over"}
+	if err := c.teamCallPrint(context.Background(), req); err != nil {
+		t.Fatal(err)
+	}
+	if len(calls) != 2 || calls[1].Op != "recover" {
+		t.Fatalf("verify recovery calls = %#v", calls)
+	}
+	output := c.stdout.(*strings.Builder).String()
+	if strings.Contains(output, "private-challenge") || strings.Contains(output, "private-peer") || strings.Contains(output, "private body") || strings.Contains(output, "must not carry over") {
+		t.Fatalf("recovery supplement leaked private or unrelated data: %s", output)
+	}
+	if !strings.Contains(output, messageID) || !strings.Contains(output, "UNKNOWN") || !strings.Contains(output, "body_available") || !strings.Contains(output, "inbox --id "+messageID) {
+		t.Fatalf("recovery supplement omitted safe message guidance: %s", output)
+	}
+}
+
+func TestTeamAutomaticRecoveryTriggersByOperationAndDoesNotBlock(t *testing.T) {
+	const projectID = "123e4567-e89b-42d3-a456-426614174191"
+	for _, tc := range []struct {
+		name       string
+		op         string
+		state      string
+		wantCalls  int
+		recoverErr bool
+	}{
+		{name: "whoami ready", op: "whoami", state: "READY", wantCalls: 2},
+		{name: "whoami pending", op: "whoami", state: "PENDING", wantCalls: 1},
+		{name: "consume", op: "consume", state: "CONSUMED", wantCalls: 2},
+		{name: "verify recovery failure", op: "verify", state: "READY", wantCalls: 2, recoverErr: true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			home := t.TempDir()
+			var calls []team.Request
+			withTeamCLIFakes(t, home, func(_ context.Context, _ string, req team.Request) (team.Response, error) {
+				calls = append(calls, req)
+				if req.Op == "recover" {
+					if req.Project != projectID || req.ID != "" || req.Challenge != "" || req.Peer != "" || req.Target != "" || req.Text != "" || req.Digest != "" || req.Route != "" || req.Query != "" || req.Ref != "" {
+						t.Fatalf("recover got private or stale request fields: %#v", req)
+					}
+					if tc.recoverErr {
+						return team.Response{}, errors.New("private recover failure")
+					}
+					return team.Response{Project: projectID, Messages: []team.Message{}}, nil
+				}
+				return team.Response{Project: projectID, State: tc.state, Self: team.Member{Project: projectID, State: tc.state}, ID: req.ID, Challenge: "private-challenge", Peer: "private-peer"}, nil
+			})
+			var stdout strings.Builder
+			c := command{stdout: &stdout, stderr: &strings.Builder{}, getenv: func(string) string { return "" }}
+			req := team.Request{Op: tc.op, Project: projectID, Platform: "codex", Native: "123e4567-e89b-42d3-a456-426614174192", Secret: "secret", ID: "123e4567-e89b-42d3-a456-426614174193", Challenge: "stale-challenge", Peer: "stale-peer", Text: "stale-text"}
+			if err := c.teamCallPrint(context.Background(), req); err != nil {
+				t.Fatalf("main operation failed because of recovery: %v", err)
+			}
+			if len(calls) != tc.wantCalls {
+				t.Fatalf("service calls=%#v, want %d", calls, tc.wantCalls)
+			}
+			output := stdout.String()
+			if strings.Contains(output, "private-challenge") || strings.Contains(output, "private-peer") {
+				t.Fatalf("response exposed private challenge or peer: %s", output)
+			}
+			if tc.recoverErr && !strings.Contains(output, "Automatic recovery check failed") {
+				t.Fatalf("missing manual recovery guidance after failure: %s", output)
+			}
+		})
+	}
+}
+
 func TestTeamCodexNativeRouteSelectsMethodAndMeasuredResult(t *testing.T) {
 	const nativeID = "123e4567-e89b-42d3-a456-426614174161"
 	const targetPeer = "123e4567-e89b-42d3-a456-426614174162"
@@ -287,7 +375,7 @@ func TestTeamCodexNativeRouteSelectsMethodAndMeasuredResult(t *testing.T) {
 				requests = append(requests, req)
 				switch req.Op {
 				case "resolve":
-					return team.Response{Target: "member-id", Peer: targetPeer, Route: "native", Self: team.Member{Alias: "sender"}}, nil
+					return team.Response{Target: "member-id", Peer: targetPeer, Route: "native", NativeBody: true, Self: team.Member{Alias: "sender"}}, nil
 				case "send":
 					return team.Response{ID: messageID, Peer: targetPeer, State: "CLAIMED"}, nil
 				case "result":

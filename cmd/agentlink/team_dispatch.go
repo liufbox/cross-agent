@@ -573,7 +573,7 @@ func teamChannelMessagePrompt(messageID string) (string, error) {
 		}
 	}
 	command := shellQuote(filepath.ToSlash(exe)) + " team inbox --id " + shellQuote(messageID)
-	return fmt.Sprintf("AgentLink message ID: %s. Immediately run %s using this session's native identity. Continue only if the returned message ID exactly matches %s; if it is missing or mismatched, stop. Verify sender and project authorization and this exact ID. Run `agentlink team status --id %s`; if status cannot be checked, stop and verify. If consumed or closed, stop. If ACKED, continue only from its saved work record; if that record is missing, stop and verify with the sender, without repeating completed side effects. For an unprocessed message, acknowledge with `agentlink team ack --id %s` only after actually receiving this exact original body and verifying authorization. Then save the work record and save the required follow-up, handle unfinished work, and consume with `team consume --id %s` after it is reliably saved. If the original body is missing or status shows prior processing without a work record, stop and verify with the sender. Do not consume it just because it arrived.", messageID, command, messageID, messageID, messageID, messageID), nil
+	return command + "\n仅当返回编号与命令中的 ID 完全一致后继续。\n" + teamReceiveRules(), nil
 }
 
 func shellQuote(value string) string { return "'" + strings.ReplaceAll(value, "'", "'\\''") + "'" }

@@ -23,7 +23,7 @@ function Get-AgentLinkNamedSendHint {
 function Get-AgentLinkPromptForKind([string]$Kind, [string]$Project) {
     $text = Get-AgentLinkPrompt -Kind $Kind -Project $Project
     if ($Kind -eq 'Create' -or $Kind -eq 'Join') {
-        $text += ' READY 后、原会话恢复后、阶段交付时以及转入空闲前，使用当前已验证身份对本项目执行一次 team recover；若有下一页再按需继续，无消息即停止。按项目和原消息 ID 核对当前状态及已有处理记录：中心未结 UNKNOWN 由本人用 team inbox --id 精确取回并先核对记录，原生消息只核对原生实收及已有工作记录；不代回执，不重复执行，不盲目重发。不得把 PENDING 核验流程改成恢复流程。'
+        $text += ' READY 后、原会话恢复后、阶段交付时以及转入空闲前，按项目和原消息 ID 核对本人来信及工作记录。verify、team whoami 或消费已返回 recovery 时先看该页，缺失或失败时执行 team recover，按需翻页，无消息即停止。UNKNOWN 有正文由本人 team inbox --id 精确取回，旧原生信封查原生记录。核对原文和授权后才 ack，仅 disposition=first 开始新工作。不代回执，不重复执行，不盲目重发。无需礼貌回复，合并普通进展，阻塞和决策直达责任人，变更只通知受影响者，交付一次汇报。保留 PENDING 核验流程。'
         $text += ' ' + (Get-AgentLinkNamedSendHint)
     }
     return $text

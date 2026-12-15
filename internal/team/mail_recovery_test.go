@@ -49,6 +49,9 @@ func TestMailRecoverIsBodyFreeReadOnlyAndRecipientScoped(t *testing.T) {
 		if m.Text != "" {
 			t.Fatalf("recover exposed message body: %+v", m)
 		}
+		if m.BodyAvailable == nil || !*m.BodyAvailable {
+			t.Fatalf("recover did not report stored body availability: %+v", m)
+		}
 	}
 	encoded, err := jsonMarshalForTest(page)
 	if err != nil || strings.Contains(encoded, "private-recover-body") {
@@ -89,7 +92,7 @@ func TestMailRecoverIsBodyFreeReadOnlyAndRecipientScoped(t *testing.T) {
 
 func TestMailSchemaUpgradeAddsMeasuredColumnsIdempotently(t *testing.T) {
 	s, _, _ := mailTestStore(t)
-	for _, name := range []string{"delivery_method", "claimed_at", "call_ms", "result_retried"} {
+	for _, name := range []string{"delivery_method", "claimed_at", "call_ms", "result_retried", "duplicate_acks"} {
 		if _, err := s.db.Exec(`ALTER TABLE mail_messages DROP COLUMN ` + name); err != nil {
 			t.Fatalf("prepare old schema without %s: %v", name, err)
 		}
@@ -105,6 +108,7 @@ func TestMailSchemaUpgradeAddsMeasuredColumnsIdempotently(t *testing.T) {
 		{"claimed_at", `0`},
 		{"call_ms", `-1`},
 		{"result_retried", `0`},
+		{"duplicate_acks", `0`},
 	} {
 		var found bool
 		var defaultValue string

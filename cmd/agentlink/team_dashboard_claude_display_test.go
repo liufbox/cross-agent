@@ -72,10 +72,14 @@ func TestTeamDashboardCommunicationsDisplayContract(t *testing.T) {
 		`data-comm-direction`, `data-communications-table`,
 		`codex_to_codex:'Codex → Codex'`, `claude_to_claude:'Claude Code → Claude Code'`,
 		`codex_to_claude:'Codex → Claude Code'`, `claude_to_codex:'Claude Code → Codex'`,
-		`stats?.available`, `近 24 小时无样本。`, `方式表示登记的选择通道`,
-		`ACK 只表示收件确认`, `openDirections`, `scope='col'`,
+		`stats?.available`, `近 24 小时无样本。`,
+		`ACK 表示收件`, `openDirections`, `scope='col'`,
 		`mail_project_created 索引`, `@media(max-width:560px){.communications`,
 		`section.open=sameProject?expanded:false`,
+		`mature_ack_samples`, `timely_acks`, `timely_ack_rate`, `duplicate_acks_available`, `stats.sent`,
+		`近 24 小时共发出`, `满 5 分钟消息为分母`, `旧库缺列时保留其他统计`, `直接消费和迟到 ACK 不计及时确认`,
+		`重复 ACK 从启用后统计`,
+		`min-width:1260px`,
 	} {
 		if !strings.Contains(source, fragment) {
 			t.Errorf("communications dashboard is missing %q", fragment)

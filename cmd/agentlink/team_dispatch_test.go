@@ -248,10 +248,13 @@ func TestTeamChannelMessagePromptCarriesOnlyMessageIDAndSafeLookupSteps(t *testi
 	if err != nil {
 		t.Fatal(err)
 	}
-	if !filepath.IsAbs(exe) || !strings.Contains(got, shellQuote(filepath.ToSlash(exe))+" team inbox --id "+shellQuote(messageID)) {
+	if !filepath.IsAbs(exe) || !strings.HasPrefix(got, shellQuote(filepath.ToSlash(exe))+" team inbox --id "+shellQuote(messageID)+"\n") {
 		t.Fatalf("channel prompt does not use the absolute CLI path and exact message ID: %q", got)
 	}
-	for _, phrase := range []string{"this session's native identity", "returned message ID exactly matches", "if it is missing or mismatched, stop", "team ack --id " + messageID, "save the required follow-up", "team consume --id " + messageID, "Do not consume it just because it arrived"} {
+	if strings.Count(got, messageID) != 1 {
+		t.Fatalf("channel prompt repeated the UUID: %q", got)
+	}
+	for _, phrase := range []string{"仅当返回编号与命令中的 ID 完全一致", "agentlink team status --id <ID>", "agentlink team ack --id <ID>", "仅 disposition=`first` 可开始新工作", "agentlink team consume --id <ID>", "勿重投或重复执行"} {
 		if !strings.Contains(got, phrase) {
 			t.Fatalf("channel prompt omitted %q: %q", phrase, got)
 		}

@@ -8,7 +8,7 @@ AgentLink Team 让同一台 Windows 电脑上的多个 Codex 桌面线程和 Cla
 | Claude Code → Claude Code | 发件会话使用 Claude Code 内置 `SendMessage` |
 | Codex ↔ Claude Code | AgentLink 通过本地 SQLite 排队，由目标平台的原生入口接收 |
 
-同平台的中心记录只含地址、消息标识、哈希和状态。原生发送异常时不把正文改投中心。接收方 `consume` 后中心清除正文，保留短期回执。原生客户端自行管理其聊天历史。
+[R6.5](docs/r6.5.md) 两条路由都在本机暂存新版消息正文。同平台仍由原生工具直达，异常时不改道。原收件人可按编号恢复正文，消费或核销后逻辑清空，保留短期回执。旧版原生摘要无法还原。文件引用功能要求 Go 1.24 及以上构建。
 
 ## 使用手册与验收
 

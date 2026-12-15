@@ -961,6 +961,9 @@ func TestWhoamiPendingClaudeWithoutChannelProvidesRecovery(t *testing.T) {
 				t.Fatal(err)
 			}
 			withTeamCLIFakes(t, home, func(_ context.Context, _ string, req team.Request) (team.Response, error) {
+				if req.Op == "recover" {
+					return team.Response{Project: "123e4567-e89b-42d3-a456-426614174091", Messages: []team.Message{}}, nil
+				}
 				if req.Op != "whoami" {
 					t.Fatalf("request op = %q", req.Op)
 				}
@@ -1119,7 +1122,7 @@ func TestTeamSendNativeResolvesWithoutBodyAndSendsDigestOnly(t *testing.T) {
 		calls = append(calls, req)
 		switch req.Op {
 		case "resolve":
-			return team.Response{Target: "member-id", Peer: "123e4567-e89b-42d3-a456-426614174003", Route: "native", Self: team.Member{Alias: "@sender"}}, nil
+			return team.Response{Target: "member-id", Peer: "123e4567-e89b-42d3-a456-426614174003", Route: "native", NativeBody: true, Self: team.Member{Alias: "@sender"}}, nil
 		case "send":
 			return team.Response{ID: "server-message-id", Peer: "123e4567-e89b-42d3-a456-426614174003", State: "CLAIMED"}, nil
 		case "result":
@@ -1151,8 +1154,8 @@ func TestTeamSendNativeResolvesWithoutBodyAndSendsDigestOnly(t *testing.T) {
 		t.Fatalf("calls = %#v", calls)
 	}
 	digest := sha256.Sum256([]byte(body))
-	if calls[0].Text != "" || calls[0].Digest != hex.EncodeToString(digest[:]) || calls[1].Text != "" || calls[1].Digest != hex.EncodeToString(digest[:]) {
-		t.Fatalf("native route leaked body or omitted digest: resolve=%#v send=%#v", calls[0], calls[1])
+	if calls[0].Text != "" || calls[0].Digest != hex.EncodeToString(digest[:]) || calls[1].Text != body || calls[1].Digest != hex.EncodeToString(digest[:]) {
+		t.Fatalf("native route must resolve with a digest and submit the original text with that digest: resolve=%#v send=%#v", calls[0], calls[1])
 	}
 	if calls[1].Target != "@peer" || calls[1].Query != "member-id" {
 		t.Fatalf("native send lost the requested alias or expected target ID: %#v", calls[1])
@@ -1201,7 +1204,7 @@ func TestTeamSendCodexNativeToolEmitsOneDirectToolRequest(t *testing.T) {
 		calls = append(calls, req)
 		switch req.Op {
 		case "resolve":
-			return team.Response{Target: "member-id", Peer: targetPeer, Route: "native", Self: team.Member{Alias: "@sender"}}, nil
+			return team.Response{Target: "member-id", Peer: targetPeer, Route: "native", NativeBody: true, Self: team.Member{Alias: "@sender"}}, nil
 		case "send":
 			return team.Response{ID: messageID, Peer: targetPeer, State: "CLAIMED"}, nil
 		default:
@@ -1228,7 +1231,7 @@ func TestTeamSendCodexNativeToolEmitsOneDirectToolRequest(t *testing.T) {
 		t.Fatalf("service calls = %#v", calls)
 	}
 	digest := sha256.Sum256([]byte("do not queue this"))
-	if calls[1].Text != "" || calls[1].Digest != hex.EncodeToString(digest[:]) || calls[1].Target != "@peer" || calls[1].Query != "member-id" {
+	if calls[1].Text != "do not queue this" || calls[1].Digest != hex.EncodeToString(digest[:]) || calls[1].Target != "@peer" || calls[1].Query != "member-id" {
 		t.Fatalf("native envelope request = %#v", calls[1])
 	}
 	if queueCalls != 0 || desktopLookups != 0 {
@@ -1238,16 +1241,144 @@ func TestTeamSendCodexNativeToolEmitsOneDirectToolRequest(t *testing.T) {
 	if err := json.Unmarshal([]byte(stdout.String()), &output); err != nil {
 		t.Fatalf("native tool output is invalid JSON: %s: %v", stdout.String(), err)
 	}
-	if output["native_tool"] != "mcp__codex_app__send_message_to_thread" || output["threadId"] != targetPeer || output["hostId"] != "local" || output["id"] != messageID || output["request_id"] == "" || !strings.Contains(output["prompt"], "do not queue this") {
+	if output["native_tool"] != "mcp__codex_app__send_message_to_thread" || output["threadId"] != targetPeer || output["hostId"] != "local" || output["id"] != messageID || output["request_id"] == "" || !strings.HasSuffix(output["prompt"], "\n\ndo not queue this") {
 		t.Fatalf("unexpected native tool request: %#v", output)
 	}
-	if !strings.Contains(output["instructions"], "once") || !strings.Contains(output["instructions"], "Do not claim recipient receipt") || !strings.Contains(output["instructions"], "team result --id "+messageID) {
+	if !strings.HasPrefix(output["prompt"], "[AgentLink peer message "+messageID+" from @sender]\n") || strings.Count(output["prompt"], messageID) != 1 {
+		t.Fatalf("native prompt must preserve its exact header and include the ID once: %q", output["prompt"])
+	}
+	if !strings.Contains(output["instructions"], "exactly once") || !strings.Contains(output["instructions"], "勿推断实收") || !strings.Contains(output["instructions"], "agentlink team result --id "+messageID+" --state ATTEMPTED") || !strings.Contains(output["instructions"], "agentlink team result --id "+messageID+" --state UNKNOWN") || !strings.Contains(output["instructions"], "claim_until 未到期") {
 		t.Fatalf("instructions do not require a single attempt and explicit result: %q", output["instructions"])
 	}
-	for _, required := range []string{"team ack --id " + messageID, "Do not consume it just because it arrived", "team consume --id " + messageID} {
+	for _, required := range []string{"team status --id <ID>", "team ack --id <ID>", "disposition=`first`", "team consume --id <ID>", "勿重投或重复执行"} {
 		if !strings.Contains(output["prompt"], required) {
 			t.Fatalf("data handling policy omitted %q: %q", required, output["prompt"])
 		}
+	}
+}
+
+func TestTeamSendNativeRequiresBodyCapableServiceBeforeDispatch(t *testing.T) {
+	home := t.TempDir()
+	nativeID := "123e4567-e89b-42d3-a456-426614174031"
+	path, _ := teamCredentialPath(home, "codex", nativeID)
+	if err := writePrivateFile(path, []byte(`{"secret":"local-secret"}`)); err != nil {
+		t.Fatal(err)
+	}
+	var ops []string
+	withTeamCLIFakes(t, home, func(_ context.Context, _ string, req team.Request) (team.Response, error) {
+		ops = append(ops, req.Op)
+		if req.Op == "resolve" {
+			return team.Response{Target: "member-id", Peer: "123e4567-e89b-42d3-a456-426614174032", Route: "native"}, nil
+		}
+		t.Fatalf("old service unexpectedly received %q", req.Op)
+		return team.Response{}, nil
+	})
+	var stdout strings.Builder
+	c := command{stdout: &stdout, stderr: &strings.Builder{}, getenv: func(key string) string {
+		if key == "CODEX_THREAD_ID" {
+			return nativeID
+		}
+		return ""
+	}}
+	err := c.run(context.Background(), []string{"team", "send", "--target", "@peer", "--text", "body"})
+	if err == nil || !strings.Contains(err.Error(), "newer Team service") || !strings.Contains(err.Error(), "request_id ") {
+		t.Fatalf("old service was not explicitly rejected: %v", err)
+	}
+	if strings.Join(ops, ",") != "resolve" || stdout.Len() != 0 {
+		t.Fatalf("old-service refusal attempted a native send: ops=%v output=%q", ops, stdout.String())
+	}
+}
+
+func TestTeamSendRegistersUnknownWhenCodexQueueIsUnavailable(t *testing.T) {
+	const nativeID = "123e4567-e89b-42d3-a456-426614174051"
+	const peer = "123e4567-e89b-42d3-a456-426614174052"
+	const messageID = "123e4567-e89b-42d3-a456-426614174053"
+	home := t.TempDir()
+	path, _ := teamCredentialPath(home, "codex", nativeID)
+	if err := writePrivateFile(path, []byte(`{"secret":"local-secret"}`)); err != nil {
+		t.Fatal(err)
+	}
+	var calls []team.Request
+	withTeamCLIFakes(t, home, func(_ context.Context, _ string, req team.Request) (team.Response, error) {
+		calls = append(calls, req)
+		switch req.Op {
+		case "resolve":
+			return team.Response{Target: "member-id", Peer: peer, Route: "native", NativeBody: true, Self: team.Member{Alias: "sender"}}, nil
+		case "send":
+			return team.Response{ID: messageID, Peer: peer, State: "CLAIMED"}, nil
+		case "result":
+			return team.Response{ID: messageID, State: "UNKNOWN"}, nil
+		default:
+			t.Fatalf("unexpected operation %q", req.Op)
+			return team.Response{}, nil
+		}
+	})
+	oldLookup := teamDesktopCodexCLI
+	teamDesktopCodexCLI = func(context.Context) (string, error) { return "", errors.New("private executable path") }
+	t.Cleanup(func() { teamDesktopCodexCLI = oldLookup })
+	var stdout strings.Builder
+	c := command{stdout: &stdout, stderr: &strings.Builder{}, getenv: func(key string) string {
+		if key == "CODEX_THREAD_ID" {
+			return nativeID
+		}
+		return ""
+	}}
+	err := c.run(context.Background(), []string{"team", "send", "--target", "@peer", "--text", "body", "--native-tool=false"})
+	if err == nil || strings.Contains(err.Error(), "private executable path") || !strings.Contains(err.Error(), "request_id "+calls[0].ID) || !strings.Contains(err.Error(), "message_id "+messageID) {
+		t.Fatalf("queue lookup failure did not return safe correlation: %v", err)
+	}
+	if len(calls) != 3 || calls[2].Op != "result" || calls[2].State != "UNKNOWN" || calls[2].Reason != "CODEX_QUEUE_FAILED" || calls[2].CallMS != nil || stdout.Len() != 0 {
+		t.Fatalf("queue lookup failure was not recorded without dispatch: calls=%#v output=%q", calls, stdout.String())
+	}
+}
+
+func TestTeamAckRequiresMatchingDispositionAndState(t *testing.T) {
+	const nativeID = "123e4567-e89b-42d3-a456-426614174041"
+	const messageID = "123e4567-e89b-42d3-a456-426614174042"
+	for _, tc := range []struct {
+		name         string
+		response     team.Response
+		wantErr      bool
+		wantGuidance string
+	}{
+		{name: "first", response: team.Response{ID: messageID, State: "ACKED", Disposition: "first"}, wantGuidance: "First ACK only records receipt"},
+		{name: "already acked", response: team.Response{ID: messageID, State: "ACKED", Disposition: "already_acked"}, wantGuidance: "already acknowledged"},
+		{name: "consumed", response: team.Response{ID: messageID, State: "CONSUMED", Disposition: "consumed"}, wantGuidance: "already consumed"},
+		{name: "closed", response: team.Response{ID: messageID, State: "CLOSED_UNKNOWN", Disposition: "closed"}, wantGuidance: "closed"},
+		{name: "missing disposition", response: team.Response{ID: messageID, State: "ACKED"}, wantErr: true},
+		{name: "state mismatch", response: team.Response{ID: messageID, State: "CONSUMED", Disposition: "first"}, wantErr: true},
+		{name: "ID mismatch", response: team.Response{ID: "123e4567-e89b-42d3-a456-426614174043", State: "ACKED", Disposition: "first"}, wantErr: true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			home := t.TempDir()
+			path, _ := teamCredentialPath(home, "codex", nativeID)
+			if err := writePrivateFile(path, []byte(`{"secret":"local-secret"}`)); err != nil {
+				t.Fatal(err)
+			}
+			withTeamCLIFakes(t, home, func(_ context.Context, _ string, req team.Request) (team.Response, error) {
+				if req.Op != "ack" {
+					t.Fatalf("unexpected operation %q", req.Op)
+				}
+				return tc.response, nil
+			})
+			var stdout strings.Builder
+			c := command{stdout: &stdout, stderr: &strings.Builder{}, getenv: func(key string) string {
+				if key == "CODEX_THREAD_ID" {
+					return nativeID
+				}
+				return ""
+			}}
+			err := c.run(context.Background(), []string{"team", "ack", "--id", messageID})
+			if tc.wantErr {
+				if err == nil || stdout.Len() != 0 {
+					t.Fatalf("invalid ACK result was accepted: err=%v output=%s", err, stdout.String())
+				}
+				return
+			}
+			if err != nil || !strings.Contains(stdout.String(), tc.wantGuidance) {
+				t.Fatalf("ACK result did not include safe guidance: err=%v output=%s", err, stdout.String())
+			}
+		})
 	}
 }
 
@@ -1268,7 +1399,7 @@ func TestTeamSendCodexNativeToolReplayNeverDispatches(t *testing.T) {
 					return team.Response{State: "REPLAY", ID: "123e4567-e89b-42d3-a456-426614174021"}, nil
 				}
 				if req.Op == "resolve" {
-					return team.Response{Target: "member-id", Peer: "123e4567-e89b-42d3-a456-426614174022", Route: "native"}, nil
+					return team.Response{Target: "member-id", Peer: "123e4567-e89b-42d3-a456-426614174022", Route: "native", NativeBody: true}, nil
 				}
 				return team.Response{ID: "123e4567-e89b-42d3-a456-426614174021", Peer: "123e4567-e89b-42d3-a456-426614174022", State: "CLAIMED"}, nil
 			})

@@ -61,7 +61,7 @@ try {
     foreach ($required in @('team send --target','--target-name','完整且唯一','询问用户选择','不要发送探针','明确 @地址')) {
         if ($joinPrompt -notlike "*$required*") { throw "Join prompt omitted exact native-name send guidance: $required" }
     }
-    foreach ($required in @('READY 后','原会话恢复后','阶段交付时','转入空闲前','team recover','team inbox --id','按项目和原消息 ID','不代回执','不重复执行','不盲目重发','PENDING 核验流程')) {
+    foreach ($required in @('READY 后','原会话恢复后','阶段交付时','转入空闲前','team recover','team inbox --id','按项目和原消息 ID','不代回执','不重复执行','不盲目重发','PENDING 核验流程','recovery','disposition=first','无需礼貌回复','阻塞和决策直达责任人')) {
         if ($joinPrompt -notlike "*$required*") { throw "Join prompt omitted safe recovery guidance: $required" }
     }
     $createPrompt = Get-AgentLinkPromptForKind -Kind Create -Project ''
@@ -75,7 +75,7 @@ try {
     foreach ($required in @('resume_command','resume_note','原样交付 PowerShell 命令','保存工作','安全点','原工作目录','本地开发 Channel','不要新开其他会话','交付说明后立即结束当前轮','若无恢复要求，立即结束当前轮并等待原生挑战','PowerShell 执行策略','菜单 7')) {
         if ($createPrompt -notlike "*$required*") { throw "Create prompt omitted old-Claude recovery instruction: $required" }
     }
-    foreach ($required in @('READY 后','原会话恢复后','阶段交付时','转入空闲前','team recover','team inbox --id','按项目和原消息 ID','不代回执','不重复执行','不盲目重发','PENDING 核验流程')) {
+    foreach ($required in @('READY 后','原会话恢复后','阶段交付时','转入空闲前','team recover','team inbox --id','按项目和原消息 ID','不代回执','不重复执行','不盲目重发','PENDING 核验流程','recovery','disposition=first','无需礼貌回复','阻塞和决策直达责任人')) {
         if ($createPrompt -notlike "*$required*") { throw "Create prompt omitted safe recovery guidance: $required" }
     }
     Assert-AgentLinkCompatible ([pscustomobject]@{ service_compatible = $true })
