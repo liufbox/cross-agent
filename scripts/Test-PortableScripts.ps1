@@ -41,6 +41,7 @@ try {
         [System.Management.Automation.Language.Parser]::ParseFile([System.IO.Path]::GetFullPath($scriptFile), [ref]$tokens, [ref]$parseErrors) | Out-Null
         if ($parseErrors.Count -gt 0) { throw "PowerShell 5.1 parse error in $scriptFile`: $($parseErrors[0].Message)" }
     }
+    & (Join-Path $PSScriptRoot 'Test-ClaudeLaunchPermissions.ps1')
     $eventPrompt = Get-AgentLinkPrompt -Kind Events -Project ''
     if ($eventPrompt -notlike '*team events --confirm --id*' -or $eventPrompt -like '*team events --id*') { throw 'Event prompt must require explicit confirmation.' }
     $prompt = Get-AgentLinkPrompt -Kind Leave -Project '11111111-2222-4333-8444-555555555555'

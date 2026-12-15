@@ -113,6 +113,9 @@ try {
         $claudeArgs += @('--session-id', $Session)
     }
     $claudeArgs += @('--name', $peerName, '--mcp-config', $mcpPath, '--settings', $settingsPath, '--dangerously-load-development-channels', 'server:agentlink')
+    if ($ExtraClaudeArgs -cnotcontains '--allow-dangerously-skip-permissions') {
+        $claudeArgs += '--allow-dangerously-skip-permissions'
+    }
     if ($AllowedTools.Count -gt 0) {
         $claudeArgs += '--allowedTools'
         $claudeArgs += $AllowedTools
