@@ -8,22 +8,104 @@ import (
 )
 
 type DashboardProject struct {
-	Project       string            `json:"project"`
-	Name          string            `json:"name"`
-	Version       int64             `json:"version"`
-	Sent          int64             `json:"sent"`
-	Consumed      int64             `json:"consumed"`
-	Center        int64             `json:"center"`
-	Native        int64             `json:"native"`
-	Queued        int64             `json:"queued"`
-	Unknown       int64             `json:"unknown"`
-	Pending       int64             `json:"pending"`
-	Stalled       int64             `json:"stalled"`
-	Unconfirmed   int64             `json:"unconfirmed"`
-	Members       []DashboardMember `json:"members"`
-	PendingEvents int64             `json:"pending_events"`
-	Events        []MemberEvent     `json:"events,omitempty"`
+	Project        string                  `json:"project"`
+	Name           string                  `json:"name"`
+	Version        int64                   `json:"version"`
+	Sent           int64                   `json:"sent"`
+	Consumed       int64                   `json:"consumed"`
+	Center         int64                   `json:"center"`
+	Native         int64                   `json:"native"`
+	Queued         int64                   `json:"queued"`
+	Unknown        int64                   `json:"unknown"`
+	Pending        int64                   `json:"pending"`
+	Stalled        int64                   `json:"stalled"`
+	Unconfirmed    int64                   `json:"unconfirmed"`
+	Members        []DashboardMember       `json:"members"`
+	PendingEvents  int64                   `json:"pending_events"`
+	Events         []MemberEvent           `json:"events,omitempty"`
+	Communications DashboardCommunications `json:"communications"`
 }
+
+// DashboardCommunications contains aggregate delivery evidence for the last 24 hours.
+type DashboardCommunications struct {
+	Available  bool                 `json:"available"`
+	Directions []DashboardDirection `json:"directions"`
+}
+
+type DashboardDirection struct {
+	Key                     string                    `json:"key"`
+	From                    string                    `json:"from"`
+	To                      string                    `json:"to"`
+	Sent                    int64                     `json:"sent"`
+	Unknown                 int64                     `json:"unknown"`
+	UnknownRate             float64                   `json:"unknown_rate"`
+	OpenUnknown             int64                     `json:"open_unknown"`
+	Recovered               int64                     `json:"recovered"`
+	ResultRetried           int64                     `json:"result_retried"`
+	ClaimWaitMs             DashboardAverage          `json:"claim_wait_ms"`
+	CallMs                  DashboardAverage          `json:"call_ms"`
+	CreatedToAckSeconds     DashboardAverage          `json:"created_to_ack_seconds"`
+	UnknownToConfirmSeconds DashboardAverage          `json:"unknown_to_confirm_seconds"`
+	Methods                 []DashboardDeliveryMethod `json:"methods"`
+	claimWaitTotal          float64
+	callTotal               float64
+	createdToAckTotal       float64
+	unknownToConfirmTotal   float64
+}
+
+type DashboardDeliveryMethod struct {
+	Method                  string           `json:"method"`
+	Sent                    int64            `json:"sent"`
+	Unknown                 int64            `json:"unknown"`
+	UnknownRate             float64          `json:"unknown_rate"`
+	OpenUnknown             int64            `json:"open_unknown"`
+	Recovered               int64            `json:"recovered"`
+	ResultRetried           int64            `json:"result_retried"`
+	ClaimWaitMs             DashboardAverage `json:"claim_wait_ms"`
+	CallMs                  DashboardAverage `json:"call_ms"`
+	CreatedToAckSeconds     DashboardAverage `json:"created_to_ack_seconds"`
+	UnknownToConfirmSeconds DashboardAverage `json:"unknown_to_confirm_seconds"`
+}
+
+type DashboardAverage struct {
+	Mean    float64 `json:"mean"`
+	Samples int64   `json:"samples"`
+}
+
+var dashboardDirections = []DashboardDirection{
+	{Key: "codex_to_codex", From: "codex", To: "codex"},
+	{Key: "claude_to_claude", From: "claude", To: "claude"},
+	{Key: "codex_to_claude", From: "codex", To: "claude"},
+	{Key: "claude_to_codex", From: "claude", To: "codex"},
+}
+
+const dashboardCommunicationsSQL = `
+SELECT a.platform,b.platform,CASE WHEN x.delivery_method IN ('codex_thread','codex_queue','claude_send','claude_channel') THEN x.delivery_method ELSE 'unknown' END,
+       COUNT(*),
+       SUM(CASE WHEN x.unknown_at>0 OR x.state='UNKNOWN' THEN 1 ELSE 0 END),
+       SUM(CASE WHEN x.state='UNKNOWN' AND x.consumed_at=0 THEN 1 ELSE 0 END),
+       SUM(CASE WHEN x.state<>'CLOSED_UNKNOWN' AND x.unknown_at>0 AND
+           ((x.acked_at>=x.unknown_at AND x.acked_at>0) OR (x.consumed_at>=x.unknown_at AND x.consumed_at>0)) THEN 1 ELSE 0 END),
+       SUM(CASE WHEN x.result_retried>0 THEN 1 ELSE 0 END),
+       AVG(CASE WHEN x.route='center' AND x.claimed_at>=x.created_at AND x.claimed_at>0 THEN (x.claimed_at-x.created_at)*1000.0 END),
+       SUM(CASE WHEN x.route='center' AND x.claimed_at>=x.created_at AND x.claimed_at>0 THEN 1 ELSE 0 END),
+       AVG(CASE WHEN x.call_ms>=0 THEN x.call_ms END),
+       SUM(CASE WHEN x.call_ms>=0 THEN 1 ELSE 0 END),
+       AVG(CASE WHEN x.acked_at>=x.created_at AND x.acked_at>0 THEN (x.acked_at-x.created_at)*1.0 END),
+       SUM(CASE WHEN x.acked_at>=x.created_at AND x.acked_at>0 THEN 1 ELSE 0 END),
+       AVG(CASE WHEN x.state<>'CLOSED_UNKNOWN' AND x.unknown_at>0 AND
+           (CASE WHEN x.acked_at>=x.unknown_at AND x.acked_at>0 THEN x.acked_at
+                 WHEN x.consumed_at>=x.unknown_at AND x.consumed_at>0 THEN x.consumed_at END) IS NOT NULL
+           THEN (CASE WHEN x.acked_at>=x.unknown_at AND x.acked_at>0 THEN x.acked_at ELSE x.consumed_at END)-x.unknown_at END),
+       SUM(CASE WHEN x.state<>'CLOSED_UNKNOWN' AND x.unknown_at>0 AND
+           (CASE WHEN x.acked_at>=x.unknown_at AND x.acked_at>0 THEN x.acked_at
+                 WHEN x.consumed_at>=x.unknown_at AND x.consumed_at>0 THEN x.consumed_at END) IS NOT NULL THEN 1 ELSE 0 END)
+FROM mail_messages x INDEXED BY mail_project_created
+JOIN members a ON a.id=x.sender_id AND a.project=x.project
+JOIN members b ON b.id=x.target_id AND b.project=x.project
+WHERE x.project=? AND x.created_at>=? AND x.created_at<=?
+  AND a.platform IN ('codex','claude') AND b.platform IN ('codex','claude')
+GROUP BY a.platform,b.platform,CASE WHEN x.delivery_method IN ('codex_thread','codex_queue','claude_send','claude_channel') THEN x.delivery_method ELSE 'unknown' END`
 
 type DashboardMember struct {
 	Alias                            string `json:"alias"`
@@ -168,6 +250,10 @@ func ReadDashboardWithNames(ctx context.Context, path string, resolve func([]Das
 	if err != nil {
 		return nil, err
 	}
+	communicationsAvailable, err := dashboardHasCommunicationsSchema(ctx, conn)
+	if err != nil {
+		return nil, err
+	}
 	// Directory version, event badges and recipient counts must be one snapshot.
 	db, err := conn.BeginTx(ctx, &sql.TxOptions{ReadOnly: true})
 	if err != nil {
@@ -220,6 +306,12 @@ ORDER BY p.id`)
 			return nil, err
 		}
 		p := &projects[i]
+		p.Communications = DashboardCommunications{Available: communicationsAvailable, Directions: emptyDashboardDirections()}
+		if communicationsAvailable {
+			if err := dashboardCommunications(ctx, db, p, now-int64((24*time.Hour).Seconds()), now); err != nil {
+				return nil, err
+			}
+		}
 		if err := db.QueryRowContext(ctx, dashboardProjectActiveSQL, now-120, now, p.Project).Scan(
 			&p.Queued, &p.Unknown, &p.Pending, &p.Stalled, &p.Unconfirmed,
 		); err != nil {
@@ -251,6 +343,141 @@ ORDER BY p.id`)
 		}
 	}
 	return projects, nil
+}
+
+func emptyDashboardDirections() []DashboardDirection {
+	out := make([]DashboardDirection, len(dashboardDirections))
+	for i, direction := range dashboardDirections {
+		out[i] = direction
+		out[i].Methods = []DashboardDeliveryMethod{}
+	}
+	return out
+}
+
+func dashboardHasCommunicationsSchema(ctx context.Context, db *sql.DB) (bool, error) {
+	columns := map[string]bool{}
+	rows, err := db.QueryContext(ctx, `PRAGMA table_info(mail_messages)`)
+	if err != nil {
+		return false, err
+	}
+	for rows.Next() {
+		var cid, notnull, pk int
+		var name, columnType string
+		var defaultValue any
+		if err := rows.Scan(&cid, &name, &columnType, &notnull, &defaultValue, &pk); err != nil {
+			rows.Close()
+			return false, err
+		}
+		columns[name] = true
+	}
+	if err := rows.Err(); err != nil {
+		rows.Close()
+		return false, err
+	}
+	if err := rows.Close(); err != nil {
+		return false, err
+	}
+	for _, name := range []string{"delivery_method", "claimed_at", "call_ms", "result_retried", "unknown_at", "acked_at"} {
+		if !columns[name] {
+			return false, nil
+		}
+	}
+	indexes, err := db.QueryContext(ctx, `PRAGMA index_list(mail_messages)`)
+	if err != nil {
+		return false, err
+	}
+	defer indexes.Close()
+	for indexes.Next() {
+		var seq, unique, partial int
+		var name, origin string
+		if err := indexes.Scan(&seq, &name, &unique, &origin, &partial); err != nil {
+			return false, err
+		}
+		if name == "mail_project_created" {
+			return true, nil
+		}
+	}
+	return false, indexes.Err()
+}
+
+func dashboardCommunications(ctx context.Context, db *sql.Tx, p *DashboardProject, cutoff, now int64) error {
+	rows, err := db.QueryContext(ctx, dashboardCommunicationsSQL, p.Project, cutoff, now)
+	if err != nil {
+		return err
+	}
+	defer rows.Close()
+	index := make(map[string]int, len(p.Communications.Directions))
+	for i := range p.Communications.Directions {
+		index[p.Communications.Directions[i].From+"/"+p.Communications.Directions[i].To] = i
+	}
+	for rows.Next() {
+		var from, to, method string
+		var m DashboardDeliveryMethod
+		var claimMean, callMean, ackMean, confirmMean sql.NullFloat64
+		if err := rows.Scan(&from, &to, &method, &m.Sent, &m.Unknown, &m.OpenUnknown, &m.Recovered, &m.ResultRetried,
+			&claimMean, &m.ClaimWaitMs.Samples, &callMean, &m.CallMs.Samples, &ackMean, &m.CreatedToAckSeconds.Samples,
+			&confirmMean, &m.UnknownToConfirmSeconds.Samples); err != nil {
+			return err
+		}
+		direction, ok := index[from+"/"+to]
+		if !ok {
+			continue
+		}
+		m.Method = method
+		if m.Sent > 0 {
+			m.UnknownRate = float64(m.Unknown) / float64(m.Sent)
+		}
+		if claimMean.Valid {
+			m.ClaimWaitMs.Mean = claimMean.Float64
+		}
+		if callMean.Valid {
+			m.CallMs.Mean = callMean.Float64
+		}
+		if ackMean.Valid {
+			m.CreatedToAckSeconds.Mean = ackMean.Float64
+		}
+		if confirmMean.Valid {
+			m.UnknownToConfirmSeconds.Mean = confirmMean.Float64
+		}
+		p.Communications.Directions[direction].Methods = append(p.Communications.Directions[direction].Methods, m)
+		d := &p.Communications.Directions[direction]
+		d.Sent += m.Sent
+		d.Unknown += m.Unknown
+		d.OpenUnknown += m.OpenUnknown
+		d.Recovered += m.Recovered
+		d.ResultRetried += m.ResultRetried
+		d.ClaimWaitMs.Samples += m.ClaimWaitMs.Samples
+		d.claimWaitTotal += m.ClaimWaitMs.Mean * float64(m.ClaimWaitMs.Samples)
+		d.CallMs.Samples += m.CallMs.Samples
+		d.callTotal += m.CallMs.Mean * float64(m.CallMs.Samples)
+		d.CreatedToAckSeconds.Samples += m.CreatedToAckSeconds.Samples
+		d.createdToAckTotal += m.CreatedToAckSeconds.Mean * float64(m.CreatedToAckSeconds.Samples)
+		d.UnknownToConfirmSeconds.Samples += m.UnknownToConfirmSeconds.Samples
+		d.unknownToConfirmTotal += m.UnknownToConfirmSeconds.Mean * float64(m.UnknownToConfirmSeconds.Samples)
+	}
+	if err := rows.Err(); err != nil {
+		return err
+	}
+	for i := range p.Communications.Directions {
+		d := &p.Communications.Directions[i]
+		if d.Sent > 0 {
+			d.UnknownRate = float64(d.Unknown) / float64(d.Sent)
+		}
+		if d.ClaimWaitMs.Samples > 0 {
+			d.ClaimWaitMs.Mean = d.claimWaitTotal / float64(d.ClaimWaitMs.Samples)
+		}
+		if d.CallMs.Samples > 0 {
+			d.CallMs.Mean = d.callTotal / float64(d.CallMs.Samples)
+		}
+		if d.CreatedToAckSeconds.Samples > 0 {
+			d.CreatedToAckSeconds.Mean = d.createdToAckTotal / float64(d.CreatedToAckSeconds.Samples)
+		}
+		if d.UnknownToConfirmSeconds.Samples > 0 {
+			d.UnknownToConfirmSeconds.Mean = d.unknownToConfirmTotal / float64(d.UnknownToConfirmSeconds.Samples)
+		}
+		d.claimWaitTotal, d.callTotal, d.createdToAckTotal, d.unknownToConfirmTotal = 0, 0, 0, 0
+	}
+	return nil
 }
 
 type dashboardMemberKey struct {

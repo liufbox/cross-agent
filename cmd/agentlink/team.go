@@ -20,7 +20,7 @@ import (
 	"agentlink/internal/team"
 )
 
-const teamUsage = "usage: agentlink team <create|join|verify|whoami|members|find|profile|inbox|status|ack|consume|close-unknown|send|result|main|leave|events|health|watch|dashboard|serve|channel|agy-presence>"
+const teamUsage = "usage: agentlink team <create|join|verify|whoami|members|find|profile|inbox|status|recover|ack|consume|close-unknown|send|result|main|leave|events|health|watch|dashboard|serve|channel|agy-presence>"
 
 const teamHelpExamples = `Examples:
   agentlink team create --project "Orders"
@@ -31,6 +31,7 @@ const teamHelpExamples = `Examples:
     Verify project authorization and sender, then acknowledge. Save the message and follow-up before consuming it.
   agentlink team status --id <UUID>
   agentlink team status --state UNKNOWN [--cursor <cursor>] [--limit N]
+  agentlink team recover [--cursor <sequence>] [--limit 1..16]
   agentlink team send --target '@address' --text "..." --ref <UUID>
     Use --ref only when replying to the original sender.
   agentlink team send --target "PM" --text "..."
@@ -156,6 +157,9 @@ func (c *command) teamOperation(ctx context.Context, op string, args []string) e
 	}
 	if op == "status" {
 		return c.teamStatus(ctx, fs, id, state, cursor, limit)
+	}
+	if op == "recover" {
+		return c.teamRecover(ctx, fs, cursor, limit)
 	}
 	if op == "result" {
 		if !teamRefPattern.MatchString(*id) || (*state != "ATTEMPTED" && *state != "UNKNOWN") {
@@ -818,6 +822,13 @@ func (c *command) teamSend(ctx context.Context, req team.Request, target, target
 	}
 	send := req
 	send.Op, send.Target, send.Query, send.Route, send.ID, send.Ref = "send", target, route.Target, route.Route, requestID, ref
+	if route.Route == "native" && req.Platform == "codex" {
+		if nativeTool {
+			send.DeliveryMethod = "codex_thread"
+		} else {
+			send.DeliveryMethod = "codex_queue"
+		}
+	}
 	if namedTarget {
 		send.Query = originalTargetID
 	}
@@ -846,7 +857,7 @@ func (c *command) teamSend(ctx context.Context, req team.Request, target, target
 	if req.Platform == "claude" {
 		payload := map[string]string{
 			"native_tool": "SendMessage", "peer": response.Peer, "id": response.ID, "request_id": requestID,
-			"instructions": "Use ListAgents to locate the exact peer, then SendMessage to that peer; after delivery report with team result --id " + response.ID + " --state ATTEMPTED, or UNKNOWN if uncertain.",
+			"instructions": "Use ListAgents to locate the exact peer, then call SendMessage exactly once. After that call, report only its invocation result with team result --id " + response.ID + " --state ATTEMPTED, or UNKNOWN if uncertain. Do not infer recipient receipt, retry, or report recipient ACK/consumption.",
 			"content":      nativeTeamContent(response.ID, route.Self.Alias, body),
 		}
 		return printTeamValue(c.stdout, payload)
@@ -872,18 +883,21 @@ func (c *command) teamSend(ctx context.Context, req team.Request, target, target
 		return err
 	}
 	message := nativeTeamContent(response.ID, route.Self.Alias, body)
-	if runErr := teamRunCodex(ctx, exe, route.Peer, message); runErr != nil {
+	callStarted := time.Now()
+	runErr := teamRunCodex(ctx, exe, route.Peer, message)
+	callMS := time.Since(callStarted).Milliseconds()
+	if runErr != nil {
 		reason := "CODEX_QUEUE_FAILED"
 		if errors.Is(runErr, errTeamCodexQueueTimeout) {
 			reason = "CODEX_QUEUE_TIMEOUT"
 		}
-		_, reportErr := teamCallCLI(ctx, home, team.Request{Op: "result", Platform: req.Platform, Native: req.Native, Secret: req.Secret, ID: response.ID, State: "UNKNOWN", Reason: reason})
+		_, reportErr := teamCallCLI(ctx, home, team.Request{Op: "result", Platform: req.Platform, Native: req.Native, Secret: req.Secret, ID: response.ID, State: "UNKNOWN", Reason: reason, CallMS: &callMS})
 		if reportErr != nil {
 			return fmt.Errorf("request_id %s; message_id %s; native delivery outcome unknown; result could not be recorded", requestID, response.ID)
 		}
 		return fmt.Errorf("request_id %s; message_id %s; native delivery outcome unknown", requestID, response.ID)
 	}
-	result, err := teamCallCLI(ctx, home, team.Request{Op: "result", Platform: req.Platform, Native: req.Native, Secret: req.Secret, ID: response.ID, State: "ATTEMPTED"})
+	result, err := teamCallCLI(ctx, home, team.Request{Op: "result", Platform: req.Platform, Native: req.Native, Secret: req.Secret, ID: response.ID, State: "ATTEMPTED", CallMS: &callMS})
 	if err != nil {
 		return fmt.Errorf("request_id %s: %w", requestID, err)
 	}
@@ -892,7 +906,7 @@ func (c *command) teamSend(ctx context.Context, req team.Request, target, target
 
 // Native SendMessage content marks the sender and durable message ID for dedupe.
 func nativeTeamContent(messageID, from, body string) string {
-	return fmt.Sprintf("[AgentLink peer message %s from %s]\nVerify this message belongs to an authorized project before acting. Acknowledge receipt with `team ack --id %s`. Do not consume it just because it arrived. Save the message and its required follow-up in durable project state first, then run `team consume --id %s`.\n\n%s", messageID, from, messageID, messageID, body)
+	return fmt.Sprintf("[AgentLink peer message %s from %s]\nBefore acting, verify the project and sender authorization and this exact message ID. First run `agentlink team status --id %s`; if status cannot be checked, stop and verify. If the message is consumed or closed, stop. If it is ACKED, continue only from its saved work record; if that record is missing, stop and verify with the sender, and do not repeat completed side effects. For an unprocessed message, acknowledge with `agentlink team ack --id %s` only after actually receiving this exact original body and verifying authorization. Then save the work record and required follow-up, handle unfinished work, and consume with `agentlink team consume --id %s` after it is reliably saved. Do not consume it just because it arrived. If the original body is missing or status shows prior processing without a work record, stop and ask the sender to verify.\n\n%s", messageID, from, messageID, messageID, messageID, body)
 }
 
 func newTeamMessageID() (string, error) {
@@ -993,6 +1007,119 @@ func (c *command) teamStatus(ctx context.Context, fs *flag.FlagSet, id, state, c
 	}
 	req.Op, req.Cursor, req.Limit = "status", *cursor, *limit
 	return c.teamCallPrint(ctx, req)
+}
+
+func (c *command) teamRecover(ctx context.Context, fs *flag.FlagSet, cursor *string, limit *int) error {
+	var cursorUsed, limitUsed bool
+	var unrelated string
+	fs.Visit(func(f *flag.Flag) {
+		switch f.Name {
+		case "cursor":
+			cursorUsed = true
+		case "limit":
+			limitUsed = true
+		default:
+			if unrelated == "" {
+				unrelated = f.Name
+			}
+		}
+	})
+	if unrelated != "" {
+		return fmt.Errorf("team recover does not accept --%s", unrelated)
+	}
+	if !limitUsed {
+		*limit = 8
+	}
+	if *limit < 1 || *limit > 16 {
+		return errors.New("team recover --limit must be between 1 and 16")
+	}
+	if cursorUsed {
+		if !regexp.MustCompile(`^(0|[1-9][0-9]*)$`).MatchString(*cursor) {
+			return errors.New("team recover --cursor requires a nonnegative sequence number")
+		}
+		if _, err := strconv.ParseInt(*cursor, 10, 64); err != nil {
+			return errors.New("team recover --cursor must fit a nonnegative 64-bit sequence number")
+		}
+	}
+	if !cursorUsed {
+		*cursor = "0"
+	}
+	req, err := c.teamDiagnosticIdentity()
+	if err != nil {
+		return err
+	}
+	home, err := teamHomePath()
+	if err != nil {
+		return errors.New("could not locate the current Team service")
+	}
+	req.Op, req.Cursor, req.Limit = "recover", *cursor, *limit
+	response, err := teamCallCLI(ctx, home, req)
+	if err != nil {
+		if errors.Is(err, errTeamIncompatible) {
+			return errTeamIncompatible
+		}
+		return errors.New("team recover failed; check the current identity and running R6.4 service")
+	}
+	if !uuidPattern.MatchString(response.Project) {
+		return errors.New("team recover returned an invalid project")
+	}
+	return printTeamRecovery(c.stdout, response)
+}
+
+func printTeamRecovery(w io.Writer, response team.Response) error {
+	type recoveryMessage struct {
+		ID            string `json:"id"`
+		From          string `json:"from"`
+		To            string `json:"to"`
+		Route         string `json:"route"`
+		State         string `json:"state"`
+		CreatedAt     int64  `json:"created_at,omitempty"`
+		UpdatedAt     int64  `json:"updated_at,omitempty"`
+		ClaimUntil    int64  `json:"claim_until,omitempty"`
+		AckedAt       int64  `json:"acked_at,omitempty"`
+		UnknownAt     int64  `json:"unknown_at,omitempty"`
+		UnknownReason string `json:"unknown_reason,omitempty"`
+		Guidance      string `json:"guidance"`
+	}
+	out := struct {
+		Project  string            `json:"project"`
+		Messages []recoveryMessage `json:"messages"`
+		Cursor   string            `json:"cursor"`
+	}{Project: response.Project, Messages: make([]recoveryMessage, 0, len(response.Messages)), Cursor: response.Cursor}
+	for _, message := range response.Messages {
+		if !teamRefPattern.MatchString(message.ID) || (message.Route != "center" && message.Route != "native") {
+			return errors.New("team recover returned an invalid message")
+		}
+		entry := recoveryMessage{ID: message.ID, From: message.From, To: message.To, Route: message.Route, State: message.State, CreatedAt: message.CreatedAt, UpdatedAt: message.UpdatedAt, ClaimUntil: message.ClaimUntil, AckedAt: message.AckedAt, UnknownAt: message.UnknownAt}
+		if message.UnknownReason != "" {
+			entry.UnknownReason = safeTeamReason(message.UnknownReason)
+		}
+		switch message.State {
+		case "QUEUED", "CLAIMED", "ATTEMPTED":
+			entry.Guidance = "In flight: wait and check this same ID with `agentlink team status --id " + message.ID + "`; do not resend."
+		case "UNKNOWN":
+			if message.Route == "center" {
+				entry.Guidance = "Check the original text with `agentlink team inbox --id " + message.ID + "` and status. Verify this ID and sender authorization. If this exact body was received and status shows no prior processing, acknowledge; then save the work record before continuing or consuming. If status shows prior processing without a record, stop and verify."
+			} else {
+				entry.Guidance = "Check the native incoming message and status for this exact ID; do not acknowledge from this envelope alone. If the exact body was received and status shows no prior processing, acknowledge and then save the work record. If status shows prior processing without a record, or the body is missing, stop and verify with the sender."
+			}
+		case "ACKED":
+			entry.Guidance = "Check the saved work record; if missing, stop and verify with the sender. Otherwise continue unfinished work and do not repeat completed side effects."
+		default:
+			return errors.New("team recover returned an unsupported message state")
+		}
+		out.Messages = append(out.Messages, entry)
+	}
+	return printTeamValue(w, out)
+}
+
+func safeTeamReason(reason string) string {
+	switch reason {
+	case "SERVICE_RESTART", "CODEX_QUEUE_TIMEOUT", "CODEX_QUEUE_FAILED", "CLAUDE_CHANNEL_FAILED", "ACK_TIMEOUT", "CLAIM_TIMEOUT", "SENDER_REPORTED_UNKNOWN", "CENTER_REPORTED_UNKNOWN":
+		return reason
+	default:
+		return "UNKNOWN"
+	}
 }
 
 func (c *command) teamDiagnosticCallPrint(ctx context.Context, req team.Request) error {

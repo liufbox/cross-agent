@@ -1,0 +1,335 @@
+package main
+
+import (
+	"context"
+	"encoding/json"
+	"errors"
+	"net/http"
+	"net/http/httptest"
+	"os"
+	"path/filepath"
+	"strings"
+	"testing"
+	"time"
+
+	"agentlink/internal/team"
+)
+
+func TestTeamRecoverIsReadOnlyAndPrintsSafeJSON(t *testing.T) {
+	const nativeID = "123e4567-e89b-42d3-a456-426614174101"
+	const projectID = "123e4567-e89b-42d3-a456-426614174102"
+	const messageID = "123e4567-e89b-42d3-a456-426614174103"
+	home := t.TempDir()
+	t.Setenv("AGENTLINK_HOME", home)
+	writeClaudeTeamIdentity(t, home, nativeID, "private-secret")
+	calls := 0
+	withTeamCLIFakes(t, home, func(_ context.Context, gotHome string, req team.Request) (team.Response, error) {
+		calls++
+		if gotHome != home || req.Op != "recover" || req.Project != "" || req.Cursor != "0" || req.Limit != 8 || req.Native != nativeID || req.Secret != "private-secret" {
+			t.Fatalf("recover request leaked or changed its scope: home=%q req=%#v", gotHome, req)
+		}
+		return team.Response{Project: projectID, Cursor: "19", Messages: []team.Message{{ID: messageID, From: "@sender", To: "@self", Route: "center", State: "UNKNOWN", Text: "PRIVATE MESSAGE BODY", UnknownReason: "ACK_TIMEOUT"}}}, nil
+	})
+	var stdout strings.Builder
+	c := command{stdout: &stdout, stderr: &strings.Builder{}, getenv: func(key string) string {
+		if key == "CLAUDE_CODE_SESSION_ID" {
+			return nativeID
+		}
+		return ""
+	}}
+	if err := c.run(context.Background(), []string{"team", "recover"}); err != nil {
+		t.Fatal(err)
+	}
+	if calls != 1 {
+		t.Fatalf("recover service calls = %d, want 1 and no whoami", calls)
+	}
+	var result map[string]any
+	if err := json.Unmarshal([]byte(stdout.String()), &result); err != nil {
+		t.Fatalf("recover output is not JSON: %v: %s", err, stdout.String())
+	}
+	if result["project"] != projectID || result["cursor"] != "19" {
+		t.Fatalf("recover envelope = %#v", result)
+	}
+	messages, ok := result["messages"].([]any)
+	if !ok || len(messages) != 1 {
+		t.Fatalf("messages = %#v", result["messages"])
+	}
+	message := messages[0].(map[string]any)
+	if message["id"] != messageID || message["guidance"] == "" || message["unknown_reason"] != "ACK_TIMEOUT" {
+		t.Fatalf("safe recovery message = %#v", message)
+	}
+	if _, exists := message["text"]; exists || strings.Contains(stdout.String(), "PRIVATE MESSAGE BODY") || strings.Contains(stdout.String(), "private-secret") {
+		t.Fatalf("recover output leaked private data: %s", stdout.String())
+	}
+}
+
+func TestTeamRecoverRejectsUnrelatedAndExplicitInvalidOptions(t *testing.T) {
+	const nativeID = "123e4567-e89b-42d3-a456-426614174111"
+	home := t.TempDir()
+	t.Setenv("AGENTLINK_HOME", home)
+	writeClaudeTeamIdentity(t, home, nativeID, "secret")
+	calls := 0
+	withTeamCLIFakes(t, home, func(context.Context, string, team.Request) (team.Response, error) {
+		calls++
+		return team.Response{}, nil
+	})
+	c := command{stdout: &strings.Builder{}, stderr: &strings.Builder{}, getenv: func(key string) string {
+		if key == "CLAUDE_CODE_SESSION_ID" {
+			return nativeID
+		}
+		return ""
+	}}
+	for _, args := range [][]string{
+		{"team", "recover", "--text", "secret"},
+		{"team", "recover", "--confirm"},
+		{"team", "recover", "--limit", "0"},
+		{"team", "recover", "--limit", "17"},
+		{"team", "recover", "--cursor", "-1"},
+		{"team", "recover", "--cursor", "x"},
+	} {
+		if err := c.run(context.Background(), args); err == nil {
+			t.Fatalf("accepted invalid recover arguments: %#v", args)
+		}
+	}
+	if calls != 0 {
+		t.Fatalf("invalid recover options reached service %d times", calls)
+	}
+}
+
+func TestTeamRecoverEmptyPageUsesEmptyArrayAndNeedsRunningService(t *testing.T) {
+	const nativeID = "123e4567-e89b-42d3-a456-426614174121"
+	const projectID = "123e4567-e89b-42d3-a456-426614174122"
+	home := t.TempDir()
+	t.Setenv("AGENTLINK_HOME", home)
+	writeClaudeTeamIdentity(t, home, nativeID, "secret")
+	withTeamCLIFakes(t, home, func(_ context.Context, _ string, req team.Request) (team.Response, error) {
+		return team.Response{Project: projectID}, nil
+	})
+	c := command{stdout: &strings.Builder{}, stderr: &strings.Builder{}, getenv: func(key string) string {
+		if key == "CLAUDE_CODE_SESSION_ID" {
+			return nativeID
+		}
+		return ""
+	}}
+	if err := c.run(context.Background(), []string{"team", "recover", "--limit", "1"}); err != nil {
+		t.Fatal(err)
+	}
+	if !strings.Contains(c.stdout.(*strings.Builder).String(), `"messages": []`) || !strings.Contains(c.stdout.(*strings.Builder).String(), `"cursor": ""`) {
+		t.Fatalf("empty page shape = %s", c.stdout.(*strings.Builder).String())
+	}
+	missing := filepath.Join(t.TempDir(), "team")
+	if err := os.MkdirAll(missing, 0700); err != nil {
+		t.Fatal(err)
+	}
+	_, err := teamCall(context.Background(), missing, team.Request{Op: "recover"})
+	if err == nil || !strings.Contains(err.Error(), "not running") {
+		t.Fatalf("recover missing-service error = %v", err)
+	}
+	if _, statErr := os.Stat(filepath.Join(missing, teamDiscoveryName)); !os.IsNotExist(statErr) {
+		t.Fatalf("recover started or created service discovery: %v", statErr)
+	}
+}
+
+func TestTeamCenterResultRetryIsSingleAndUsesOnlyRetryTimestamp(t *testing.T) {
+	const projectID = "123e4567-e89b-42d3-a456-426614174131"
+	const messageID = "123e4567-e89b-42d3-a456-426614174132"
+	callMS := int64(0)
+	first := team.Request{Op: "result", Project: projectID, ID: messageID, State: "ATTEMPTED", CallMS: &callMS}
+	var calls []team.Request
+	recordTeamCenterResult(context.Background(), first, time.Now().Unix(), "codex_queue", func(req team.Request) (team.Response, error) {
+		calls = append(calls, req)
+		switch req.Op {
+		case "result":
+			if req.Project != projectID || req.ResultAt != 0 || req.CallMS == nil || *req.CallMS != 0 {
+				t.Fatalf("first result fields = %#v", req)
+			}
+			return team.Response{}, errors.New("private storage detail")
+		case "status-id":
+			return team.Response{Project: projectID, Messages: []team.Message{{ID: messageID, Route: "center", State: "CLAIMED", ClaimUntil: time.Now().Add(time.Minute).Unix()}}}, nil
+		case "result-retry":
+			if req.Project != projectID || req.ResultAt <= 0 || req.CallMS == nil || *req.CallMS != 0 {
+				t.Fatalf("retry fields = %#v", req)
+			}
+			return team.Response{Project: projectID, ID: messageID, State: "ATTEMPTED"}, nil
+		default:
+			t.Fatalf("unexpected result helper call: %#v", req)
+			return team.Response{}, nil
+		}
+	})
+	if len(calls) != 3 || calls[0].Op != "result" || calls[1].Op != "status-id" || calls[2].Op != "result-retry" {
+		t.Fatalf("result retry sequence = %#v", calls)
+	}
+}
+
+func TestTeamCenterResultRetryStopsAfterAckOrCancellation(t *testing.T) {
+	const projectID = "123e4567-e89b-42d3-a456-426614174141"
+	const messageID = "123e4567-e89b-42d3-a456-426614174142"
+	first := team.Request{Op: "result", Project: projectID, ID: messageID, State: "UNKNOWN"}
+	calls := 0
+	recordTeamCenterResult(context.Background(), first, time.Now().Unix(), "claude_channel", func(req team.Request) (team.Response, error) {
+		calls++
+		if req.Op == "result" {
+			return team.Response{}, errors.New("failure")
+		}
+		return team.Response{Project: projectID, Messages: []team.Message{{ID: messageID, Route: "center", State: "ACKED", ClaimUntil: time.Now().Add(time.Minute).Unix()}}}, nil
+	})
+	if calls != 2 {
+		t.Fatalf("ACKED status triggered an unsafe retry: %d calls", calls)
+	}
+	ctx, cancel := context.WithCancel(context.Background())
+	calls = 0
+	recordTeamCenterResult(ctx, first, time.Now().Unix(), "claude_channel", func(req team.Request) (team.Response, error) {
+		calls++
+		cancel()
+		return team.Response{}, errors.New("failure")
+	})
+	if calls != 1 {
+		t.Fatalf("canceled retry sequence called service %d times", calls)
+	}
+}
+
+func TestTeamCenterResultRetryStopsOnQueryFailureExpiredAndLostResponse(t *testing.T) {
+	const projectID = "123e4567-e89b-42d3-a456-426614174151"
+	const messageID = "123e4567-e89b-42d3-a456-426614174152"
+	for _, tc := range []struct {
+		name      string
+		status    team.Response
+		statusErr bool
+		retryErr  bool
+		wantCalls int
+	}{
+		{name: "status query failure", statusErr: true, wantCalls: 2},
+		{name: "expired claim", status: team.Response{Project: projectID, Messages: []team.Message{{ID: messageID, Route: "center", State: "CLAIMED", ClaimUntil: time.Now().Add(-time.Second).Unix()}}}, wantCalls: 2},
+		{name: "retry response lost", status: team.Response{Project: projectID, Messages: []team.Message{{ID: messageID, Route: "center", State: "CLAIMED", ClaimUntil: time.Now().Add(time.Minute).Unix()}}}, retryErr: true, wantCalls: 3},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			calls := 0
+			result := team.Request{Op: "result", Project: projectID, ID: messageID, State: "UNKNOWN", Reason: "CODEX_QUEUE_TIMEOUT"}
+			recordTeamCenterResult(context.Background(), result, time.Now().Unix(), "codex_queue", func(req team.Request) (team.Response, error) {
+				calls++
+				switch req.Op {
+				case "result":
+					if req.ResultAt != 0 {
+						t.Fatalf("first UNKNOWN result carried result_at: %#v", req)
+					}
+					return team.Response{}, errors.New("result acknowledgement lost")
+				case "status-id":
+					if tc.statusErr {
+						return team.Response{}, errors.New("private query detail")
+					}
+					return tc.status, nil
+				case "result-retry":
+					if req.State != "UNKNOWN" || req.Reason != "CODEX_QUEUE_TIMEOUT" || req.ResultAt == 0 {
+						t.Fatalf("UNKNOWN retry fields = %#v", req)
+					}
+					if tc.retryErr {
+						return team.Response{}, errors.New("committed but response lost")
+					}
+					return team.Response{}, nil
+				default:
+					t.Fatalf("unexpected request %q", req.Op)
+					return team.Response{}, nil
+				}
+			})
+			if calls != tc.wantCalls {
+				t.Fatalf("calls=%d, want %d", calls, tc.wantCalls)
+			}
+		})
+	}
+}
+
+func TestTeamRecoverOldServiceFailsWithoutStartingService(t *testing.T) {
+	home := t.TempDir()
+	const secret = "service-secret"
+	requests := 0
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		requests++
+		var request team.Request
+		if err := json.NewDecoder(r.Body).Decode(&request); err != nil {
+			t.Errorf("decode handshake: %v", err)
+			return
+		}
+		_ = json.NewEncoder(w).Encode(team.Response{Challenge: teamHandshakeServerMAC(secret, request.Challenge), Version: teamProtocolVersion - 1})
+	}))
+	defer server.Close()
+	address := strings.TrimPrefix(server.URL, "http://")
+	discoveryPath := filepath.Join(home, teamDiscoveryName)
+	data, _ := json.Marshal(teamDiscovery{Address: address, Secret: secret})
+	if err := os.WriteFile(discoveryPath, data, 0600); err != nil {
+		t.Fatal(err)
+	}
+	_, err := teamCall(context.Background(), home, team.Request{Op: "recover"})
+	if !errors.Is(err, errTeamIncompatible) {
+		t.Fatalf("recover did not explicitly reject old service: %v", err)
+	}
+	if requests != 1 {
+		t.Fatalf("old service was started/retried %d times", requests)
+	}
+	if _, statErr := os.Stat(discoveryPath); statErr != nil {
+		t.Fatalf("read-only recover changed service discovery: %v", statErr)
+	}
+}
+
+func TestTeamCodexNativeRouteSelectsMethodAndMeasuredResult(t *testing.T) {
+	const nativeID = "123e4567-e89b-42d3-a456-426614174161"
+	const targetPeer = "123e4567-e89b-42d3-a456-426614174162"
+	const messageID = "123e4567-e89b-42d3-a456-426614174163"
+	home := t.TempDir()
+	t.Setenv("AGENTLINK_HOME", home)
+	path, _ := teamCredentialPath(home, "codex", nativeID)
+	if err := writePrivateFile(path, []byte(`{"secret":"secret"}`)); err != nil {
+		t.Fatal(err)
+	}
+	for _, nativeTool := range []bool{true, false} {
+		t.Run(map[bool]string{true: "thread", false: "queue"}[nativeTool], func(t *testing.T) {
+			var requests []team.Request
+			withTeamCLIFakes(t, home, func(_ context.Context, _ string, req team.Request) (team.Response, error) {
+				requests = append(requests, req)
+				switch req.Op {
+				case "resolve":
+					return team.Response{Target: "member-id", Peer: targetPeer, Route: "native", Self: team.Member{Alias: "sender"}}, nil
+				case "send":
+					return team.Response{ID: messageID, Peer: targetPeer, State: "CLAIMED"}, nil
+				case "result":
+					return team.Response{ID: messageID, State: "ATTEMPTED"}, nil
+				default:
+					t.Fatalf("unexpected operation %q", req.Op)
+					return team.Response{}, nil
+				}
+			})
+			teamDesktopCodexCLI = func(context.Context) (string, error) { return "codex.exe", nil }
+			queueCalls := 0
+			teamRunCodex = func(context.Context, string, string, string) error { queueCalls++; return nil }
+			t.Cleanup(func() { teamDesktopCodexCLI, teamRunCodex = desktopCodex, runTeamCodex })
+			c := command{stdout: &strings.Builder{}, stderr: &strings.Builder{}, getenv: func(key string) string {
+				if key == "CODEX_THREAD_ID" {
+					return nativeID
+				}
+				return ""
+			}}
+			args := []string{"team", "send", "--target", "@peer", "--text", "body"}
+			if !nativeTool {
+				args = append(args, "--native-tool=false")
+			}
+			if err := c.run(context.Background(), args); err != nil {
+				t.Fatal(err)
+			}
+			wantMethod := "codex_thread"
+			if !nativeTool {
+				wantMethod = "codex_queue"
+			}
+			if len(requests) < 2 || requests[1].DeliveryMethod != wantMethod {
+				t.Fatalf("selected method=%q requests=%#v", wantMethod, requests)
+			}
+			if nativeTool {
+				if len(requests) != 2 || queueCalls != 0 {
+					t.Fatalf("native thread unexpectedly invoked local queue: calls=%#v queue=%d", requests, queueCalls)
+				}
+			} else {
+				if len(requests) != 3 || requests[2].Op != "result" || requests[2].ResultAt != 0 || requests[2].CallMS == nil || queueCalls != 1 {
+					t.Fatalf("queue result did not record one measured call: requests=%#v queue=%d", requests, queueCalls)
+				}
+			}
+		})
+	}
+}

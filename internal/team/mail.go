@@ -39,6 +39,10 @@ CREATE TABLE IF NOT EXISTS mail_messages (
 	unknown_wait_seconds INTEGER NOT NULL DEFAULT 0,
 	consumed_at INTEGER NOT NULL DEFAULT 0,
 	expires_at INTEGER NOT NULL DEFAULT 0,
+	delivery_method TEXT NOT NULL DEFAULT '',
+	claimed_at INTEGER NOT NULL DEFAULT 0,
+	call_ms INTEGER NOT NULL DEFAULT -1,
+	result_retried INTEGER NOT NULL DEFAULT 0,
 	UNIQUE(project,sender_id,request_id),
 	UNIQUE(project,seq)
 );
@@ -47,6 +51,7 @@ CREATE INDEX IF NOT EXISTS mail_recipient_page ON mail_messages(project,target_i
 CREATE INDEX IF NOT EXISTS mail_sender_page ON mail_messages(project,sender_id,seq);
 CREATE INDEX IF NOT EXISTS mail_expiry ON mail_messages(expires_at) WHERE expires_at > 0;
 CREATE INDEX IF NOT EXISTS mail_claim_expiry ON mail_messages(claim_until) WHERE claim_until > 0 AND state IN ('CLAIMED','ATTEMPTED');
+CREATE INDEX IF NOT EXISTS mail_project_created ON mail_messages(project,created_at);
 CREATE INDEX IF NOT EXISTS mail_status_active ON mail_messages(project,state,sender_id,target_id,seq) WHERE consumed_at=0 AND state<>'CLOSED_UNKNOWN';
 CREATE INDEX IF NOT EXISTS mail_status_closed ON mail_messages(project,sender_id,target_id,seq) WHERE state='CLOSED_UNKNOWN';
 CREATE TABLE IF NOT EXISTS mail_stats (
@@ -80,6 +85,10 @@ CREATE TABLE IF NOT EXISTS mail_late_acks (
 		{"unknown_at", `INTEGER NOT NULL DEFAULT 0`},
 		{"unknown_from", `TEXT NOT NULL DEFAULT ''`},
 		{"unknown_wait_seconds", `INTEGER NOT NULL DEFAULT 0`},
+		{"delivery_method", `TEXT NOT NULL DEFAULT ''`},
+		{"claimed_at", `INTEGER NOT NULL DEFAULT 0`},
+		{"call_ms", `INTEGER NOT NULL DEFAULT -1`},
+		{"result_retried", `INTEGER NOT NULL DEFAULT 0`},
 	} {
 		if err := ensureMailColumn(db, column.name, column.definition); err != nil {
 			return err
@@ -105,7 +114,7 @@ func (s *Store) mail(r Request, me Member) (Response, error) {
 	if me.ID == "" || me.Project == "" || (me.State != "READY" && me.State != "HANDOFF") {
 		return Response{}, errors.New("mail requires an authenticated READY member")
 	}
-	if me.State == "HANDOFF" && r.Op != "inbox" && r.Op != "next" && r.Op != "send" && r.Op != "resolve" && r.Op != "result" && r.Op != "ack" && r.Op != "consume" && r.Op != "close-unknown" && r.Op != "status" && r.Op != "status-id" && r.Op != "status-unknown" {
+	if me.State == "HANDOFF" && r.Op != "inbox" && r.Op != "next" && r.Op != "send" && r.Op != "resolve" && r.Op != "result" && r.Op != "result-retry" && r.Op != "ack" && r.Op != "consume" && r.Op != "close-unknown" && r.Op != "status" && r.Op != "status-id" && r.Op != "status-unknown" && r.Op != "recover" {
 		return Response{}, errors.New("member is in handoff; new mail operations are blocked")
 	}
 	var platform, state string
@@ -130,6 +139,9 @@ func (s *Store) mail(r Request, me Member) (Response, error) {
 	if r.Op == "status-id" || r.Op == "status-unknown" {
 		return s.mailDiagnostic(r, me)
 	}
+	if r.Op == "recover" {
+		return s.mailRecover(r, me)
+	}
 	now := time.Now().Unix()
 	tx, err := s.db.Begin()
 	if err != nil {
@@ -153,6 +165,13 @@ func (s *Store) mail(r Request, me Member) (Response, error) {
 		commit = true
 	case "result":
 		err = mailResult(tx, r, me, now)
+		if err == nil {
+			err = tx.QueryRow(`SELECT state FROM mail_messages WHERE id=?`, r.ID).Scan(&r.State)
+		}
+		out = Response{Project: me.Project, ID: r.ID, State: r.State}
+		commit = true
+	case "result-retry":
+		err = mailResultRetry(tx, r, me, now)
 		if err == nil {
 			err = tx.QueryRow(`SELECT state FROM mail_messages WHERE id=?`, r.ID).Scan(&r.State)
 		}
@@ -268,6 +287,57 @@ func (s *Store) mailDiagnostic(r Request, me Member) (Response, error) {
 		return Response{}, err
 	}
 	if err := tx.Commit(); err != nil {
+		return Response{}, err
+	}
+	return out, nil
+}
+
+func (s *Store) mailRecover(r Request, me Member) (Response, error) {
+	if (r.Project != "" && r.Project != me.Project) || r.Text != "" || r.Ref != "" || r.Target != "" || r.Query != "" || r.Route != "" || r.Digest != "" || r.State != "" || r.Reason != "" || r.ID != "" || r.Peer != "" || r.Alias != "" || r.Role != "" || r.Challenge != "" || r.DeliveryMethod != "" || r.CallMS != nil || r.ResultAt != 0 {
+		return Response{}, errors.New("recover requires the exact project and accepts only cursor and limit")
+	}
+	limit := r.Limit
+	if limit == 0 {
+		limit = 8
+	}
+	if limit < 1 || limit > 16 {
+		return Response{}, errors.New("recover limit must be between 1 and 16")
+	}
+	cursor := int64(0)
+	if r.Cursor != "" {
+		v, err := strconv.ParseInt(r.Cursor, 10, 64)
+		if err != nil || v < 0 {
+			return Response{}, errors.New("invalid sequence cursor")
+		}
+		cursor = v
+	}
+	var registeredPlatform, memberState string
+	if err := s.db.QueryRow(`SELECT platform,state FROM members WHERE project=? AND id=?`, me.Project, me.ID).Scan(&registeredPlatform, &memberState); err != nil {
+		if errors.Is(err, sql.ErrNoRows) {
+			return Response{}, errors.New("member is not registered in this project")
+		}
+		return Response{}, err
+	}
+	if registeredPlatform != me.Platform || (memberState != "READY" && memberState != "HANDOFF") {
+		return Response{}, errors.New("member is not eligible to recover messages")
+	}
+	rows, err := s.db.Query(`SELECT x.id,x.seq,a.alias,b.alias,x.route,x.state,x.created_at,x.updated_at,x.claim_until,x.acked_at,x.consumed_at,x.unknown_reason,x.unknown_at
+	FROM mail_messages x JOIN members a ON a.id=x.sender_id AND a.project=x.project JOIN members b ON b.id=x.target_id AND b.project=x.project
+	WHERE x.project=? AND x.target_id=? AND x.consumed_at=0 AND x.state<>'CLOSED_UNKNOWN' AND x.seq>? ORDER BY x.seq LIMIT ?`, me.Project, me.ID, cursor, limit)
+	if err != nil {
+		return Response{}, err
+	}
+	defer rows.Close()
+	out := Response{Project: me.Project}
+	for rows.Next() {
+		var m Message
+		if err := rows.Scan(&m.ID, &m.Seq, &m.From, &m.To, &m.Route, &m.State, &m.CreatedAt, &m.UpdatedAt, &m.ClaimUntil, &m.AckedAt, &m.ConsumedAt, &m.UnknownReason, &m.UnknownAt); err != nil {
+			return Response{}, err
+		}
+		out.Messages = append(out.Messages, m)
+		out.Cursor = strconv.FormatInt(m.Seq, 10)
+	}
+	if err := rows.Err(); err != nil {
 		return Response{}, err
 	}
 	return out, nil
@@ -390,6 +460,9 @@ func mailSend(tx *sql.Tx, r Request, me Member, now int64) (Response, error) {
 	if r.Route != "native" && r.Route != "center" {
 		return Response{}, errors.New("route must be native or center")
 	}
+	if r.CallMS != nil || r.ResultAt != 0 {
+		return Response{}, errors.New("send does not accept result timing fields")
+	}
 	wantDigest := r.Digest
 	if r.Route == "native" {
 		if r.Text != "" || !validDigest(r.Digest) {
@@ -441,6 +514,30 @@ func mailSend(tx *sql.Tx, r Request, me Member, now int64) (Response, error) {
 	if route == "native" && target.Peer == "" {
 		return Response{}, errors.New("native target has no verified peer address")
 	}
+	deliveryMethod := ""
+	if route == "center" {
+		deliveryMethod = mailCenterDeliveryMethod(target.Platform)
+		if r.DeliveryMethod != "" {
+			return Response{}, errors.New("delivery method is not accepted for center messages")
+		}
+	} else {
+		switch strings.ToLower(me.Platform) {
+		case "codex":
+			if r.DeliveryMethod != "" && r.DeliveryMethod != "codex_queue" && r.DeliveryMethod != "codex_thread" {
+				return Response{}, errors.New("invalid Codex native delivery method")
+			}
+			deliveryMethod = r.DeliveryMethod
+		case "claude":
+			if r.DeliveryMethod != "" {
+				return Response{}, errors.New("Claude native delivery method is assigned by the service")
+			}
+			deliveryMethod = "claude_send"
+		default:
+			if r.DeliveryMethod != "" {
+				return Response{}, errors.New("delivery method is not supported for this native platform")
+			}
+		}
+	}
 	if r.Ref != "" {
 		if err := validateMailRef(tx, me.Project, me.ID, target.ID, r.Ref, now); err != nil {
 			return Response{}, err
@@ -460,10 +557,12 @@ func mailSend(tx *sql.Tx, r Request, me Member, now int64) (Response, error) {
 	}
 	digest := wantDigest
 	claimUntil := int64(0)
+	claimedAt := int64(0)
 	if route == "native" {
 		claimUntil = now + 300
+		claimedAt = now
 	}
-	if _, err := tx.Exec(`INSERT INTO mail_messages(id,project,seq,sender_id,target_id,request_id,target_address,route,digest,text,ref,state,created_at,updated_at,claim_until) VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)`, serverID, me.Project, seq, me.ID, target.ID, r.ID, r.Target, route, digest, body, r.Ref, state, now, now, claimUntil); err != nil {
+	if _, err := tx.Exec(`INSERT INTO mail_messages(id,project,seq,sender_id,target_id,request_id,target_address,route,digest,text,ref,state,created_at,updated_at,claim_until,claimed_at,delivery_method) VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)`, serverID, me.Project, seq, me.ID, target.ID, r.ID, r.Target, route, digest, body, r.Ref, state, now, now, claimUntil, claimedAt, deliveryMethod); err != nil {
 		return Response{}, err
 	}
 	statCol := "center"
@@ -550,6 +649,17 @@ func boolInt(v bool) int {
 	return 0
 }
 
+func mailCenterDeliveryMethod(platform string) string {
+	switch strings.ToLower(platform) {
+	case "codex":
+		return "codex_queue"
+	case "claude":
+		return "claude_channel"
+	default:
+		return ""
+	}
+}
+
 func mailNext(tx *sql.Tx, me Member, now int64) (Response, error) {
 	var id string
 	err := tx.QueryRow(`SELECT id FROM mail_messages WHERE project=? AND target_id=? AND route='center' AND state='QUEUED' AND consumed_at=0 ORDER BY seq LIMIT 1`, me.Project, me.ID).Scan(&id)
@@ -559,7 +669,8 @@ func mailNext(tx *sql.Tx, me Member, now int64) (Response, error) {
 	if err != nil {
 		return Response{}, err
 	}
-	if _, err := tx.Exec(`UPDATE mail_messages SET state='CLAIMED',claim_until=?,updated_at=? WHERE id=? AND state='QUEUED'`, now+300, now, id); err != nil {
+	deliveryMethod := mailCenterDeliveryMethod(me.Platform)
+	if _, err := tx.Exec(`UPDATE mail_messages SET state='CLAIMED',claim_until=?,claimed_at=?,updated_at=?,delivery_method=CASE WHEN delivery_method='' THEN ? ELSE delivery_method END WHERE id=? AND state='QUEUED'`, now+300, now, now, deliveryMethod, id); err != nil {
 		return Response{}, err
 	}
 	msg, err := mailMessage(tx, id, true)
@@ -659,48 +770,39 @@ func mailMessage(tx *sql.Tx, id string, includeText bool) (Message, error) {
 }
 
 func mailResult(tx *sql.Tx, r Request, me Member, now int64) error {
+	if r.ResultAt != 0 || r.DeliveryMethod != "" {
+		return errors.New("result does not accept result-retry or delivery method fields")
+	}
+	callMS := int64(-1)
+	if r.CallMS != nil {
+		if *r.CallMS < 0 {
+			return errors.New("call_ms must be non-negative")
+		}
+		callMS = *r.CallMS
+	}
 	if r.State != "ATTEMPTED" && r.State != "UNKNOWN" {
 		return errors.New("result state must be ATTEMPTED or UNKNOWN")
 	}
 	if r.State == "ATTEMPTED" && r.Reason != "" {
 		return errors.New("ATTEMPTED result cannot include an unknown reason")
 	}
-	var project, sender, target, route, state string
-	if err := tx.QueryRow(`SELECT project,sender_id,target_id,route,state FROM mail_messages WHERE id=?`, r.ID).Scan(&project, &sender, &target, &route, &state); err != nil {
+	var project, sender, target, route, state, deliveryMethod string
+	var claimUntil int64
+	if err := tx.QueryRow(`SELECT project,sender_id,target_id,route,state,delivery_method,claim_until FROM mail_messages WHERE id=?`, r.ID).Scan(&project, &sender, &target, &route, &state, &deliveryMethod, &claimUntil); err != nil {
 		return err
 	}
 	if project != me.Project || (route == "native" && sender != me.ID) || (route == "center" && target != me.ID) {
 		return errors.New("member is not authorized to report this delivery")
 	}
+	if callMS >= 0 && !((route == "center" && (deliveryMethod == "codex_queue" || deliveryMethod == "claude_channel")) || (route == "native" && me.Platform == "codex" && deliveryMethod == "codex_queue")) {
+		return errors.New("call_ms is only supported for measured queue or channel delivery paths")
+	}
 	reason, unknownFrom := "", state
 	if r.State == "UNKNOWN" {
-		reason = r.Reason
-		if reason == "" {
-			if route == "native" {
-				reason = "SENDER_REPORTED_UNKNOWN"
-			} else {
-				reason = "CENTER_REPORTED_UNKNOWN"
-			}
-		}
-		switch reason {
-		case "SENDER_REPORTED_UNKNOWN":
-			if route != "native" || sender != me.ID {
-				return errors.New("unknown reason is not valid for this reporter and route")
-			}
-		case "CENTER_REPORTED_UNKNOWN":
-			if route != "center" || target != me.ID {
-				return errors.New("unknown reason is not valid for this reporter and route")
-			}
-		case "CODEX_QUEUE_TIMEOUT", "CODEX_QUEUE_FAILED":
-			if me.Platform != "codex" || !((route == "native" && sender == me.ID) || (route == "center" && target == me.ID)) {
-				return errors.New("unknown reason is not valid for this reporter and route")
-			}
-		case "CLAUDE_CHANNEL_FAILED":
-			if route != "center" || target != me.ID || me.Platform != "claude" {
-				return errors.New("unknown reason is not valid for this reporter and route")
-			}
-		default:
-			return errors.New("unknown reason is not supported")
+		var reasonErr error
+		reason, reasonErr = mailUnknownReason(r.Reason, route, sender, target, me)
+		if reasonErr != nil {
+			return reasonErr
 		}
 	}
 	if state == "ACKED" || state == "CONSUMED" || state == "CLOSED_UNKNOWN" {
@@ -709,16 +811,19 @@ func mailResult(tx *sql.Tx, r Request, me Member, now int64) error {
 	if state != "CLAIMED" {
 		return fmt.Errorf("delivery result requires CLAIMED state, got %s", state)
 	}
-	claimUntil := int64(0)
+	if claimUntil <= now {
+		return errors.New("delivery result arrived after the claim expired")
+	}
+	nextClaimUntil := int64(0)
 	if r.State == "ATTEMPTED" {
-		claimUntil = now + 300
+		nextClaimUntil = now + 300
 	}
 	var result sql.Result
 	var err error
 	if r.State == "ATTEMPTED" {
-		result, err = tx.Exec(`UPDATE mail_messages SET state=?,claim_until=?,updated_at=? WHERE id=? AND state='CLAIMED' AND consumed_at=0`, r.State, claimUntil, now, r.ID)
+		result, err = tx.Exec(`UPDATE mail_messages SET state=?,claim_until=?,updated_at=?,call_ms=CASE WHEN ?>=0 THEN ? ELSE call_ms END WHERE id=? AND state='CLAIMED' AND consumed_at=0`, r.State, nextClaimUntil, now, callMS, callMS, r.ID)
 	} else {
-		result, err = tx.Exec(`UPDATE mail_messages SET state='UNKNOWN',claim_until=0,updated_at=?,unknown_reason=?,unknown_at=?,unknown_from=?,unknown_wait_seconds=MAX(0,?-updated_at) WHERE id=? AND state='CLAIMED' AND consumed_at=0`, now, reason, now, unknownFrom, now, r.ID)
+		result, err = tx.Exec(`UPDATE mail_messages SET state='UNKNOWN',claim_until=0,updated_at=?,unknown_reason=?,unknown_at=?,unknown_from=?,unknown_wait_seconds=MAX(0,?-updated_at),call_ms=CASE WHEN ?>=0 THEN ? ELSE call_ms END WHERE id=? AND state='CLAIMED' AND consumed_at=0`, now, reason, now, unknownFrom, now, callMS, callMS, r.ID)
 	}
 	if err != nil {
 		return err
@@ -729,6 +834,106 @@ func mailResult(tx *sql.Tx, r Request, me Member, now int64) error {
 	}
 	if changed != 1 {
 		return errors.New("delivery state changed before result was recorded")
+	}
+	return nil
+}
+
+func mailUnknownReason(input, route, sender, target string, me Member) (string, error) {
+	reason := input
+	if reason == "" {
+		if route == "native" {
+			reason = "SENDER_REPORTED_UNKNOWN"
+		} else {
+			reason = "CENTER_REPORTED_UNKNOWN"
+		}
+	}
+	switch reason {
+	case "SENDER_REPORTED_UNKNOWN":
+		if route != "native" || sender != me.ID {
+			return "", errors.New("unknown reason is not valid for this reporter and route")
+		}
+	case "CENTER_REPORTED_UNKNOWN":
+		if route != "center" || target != me.ID {
+			return "", errors.New("unknown reason is not valid for this reporter and route")
+		}
+	case "CODEX_QUEUE_TIMEOUT", "CODEX_QUEUE_FAILED":
+		if me.Platform != "codex" || !((route == "native" && sender == me.ID) || (route == "center" && target == me.ID)) {
+			return "", errors.New("unknown reason is not valid for this reporter and route")
+		}
+	case "CLAUDE_CHANNEL_FAILED":
+		if route != "center" || target != me.ID || me.Platform != "claude" {
+			return "", errors.New("unknown reason is not valid for this reporter and route")
+		}
+	default:
+		return "", errors.New("unknown reason is not supported")
+	}
+	return reason, nil
+}
+
+func mailResultRetry(tx *sql.Tx, r Request, me Member, now int64) error {
+	if r.Project != me.Project || r.Text != "" || r.Ref != "" || r.Target != "" || r.Query != "" || r.Route != "" || r.Digest != "" || r.Peer != "" || r.Alias != "" || r.Role != "" || r.Challenge != "" || r.Cursor != "" || r.Limit != 0 || r.DeliveryMethod != "" {
+		return errors.New("result-retry requires the exact project and accepts only original result fields")
+	}
+	if !uuidNative.MatchString(r.ID) || r.ResultAt <= 0 || r.ResultAt > now {
+		return errors.New("result-retry requires a message UUID and valid result_at")
+	}
+	if r.State != "ATTEMPTED" && r.State != "UNKNOWN" {
+		return errors.New("result state must be ATTEMPTED or UNKNOWN")
+	}
+	if r.State == "ATTEMPTED" && r.Reason != "" {
+		return errors.New("ATTEMPTED result cannot include an unknown reason")
+	}
+	callMS := int64(-1)
+	if r.CallMS != nil {
+		if *r.CallMS < 0 {
+			return errors.New("call_ms must be non-negative")
+		}
+		callMS = *r.CallMS
+	}
+	var project, sender, target, route, state, deliveryMethod string
+	var claimedAt, claimUntil, consumedAt int64
+	if err := tx.QueryRow(`SELECT project,sender_id,target_id,route,state,delivery_method,claimed_at,claim_until,consumed_at FROM mail_messages WHERE id=?`, r.ID).Scan(&project, &sender, &target, &route, &state, &deliveryMethod, &claimedAt, &claimUntil, &consumedAt); err != nil {
+		return err
+	}
+	if project != me.Project || route != "center" || target != me.ID || sender == me.ID {
+		return errors.New("only the actual center recipient may retry this result")
+	}
+	if callMS >= 0 && deliveryMethod != "codex_queue" && deliveryMethod != "claude_channel" {
+		return errors.New("call_ms is only supported for measured center delivery paths")
+	}
+	if state != "CLAIMED" || consumedAt != 0 || claimedAt <= 0 || claimedAt > r.ResultAt || r.ResultAt > now || claimUntil <= now {
+		return errors.New("delivery result is no longer eligible for retry")
+	}
+	reason := ""
+	if r.State == "UNKNOWN" {
+		var reasonErr error
+		reason, reasonErr = mailUnknownReason(r.Reason, route, sender, target, me)
+		if reasonErr != nil {
+			return reasonErr
+		}
+	}
+	claimUntilNext := int64(0)
+	if r.State == "ATTEMPTED" {
+		claimUntilNext = r.ResultAt + 300
+	}
+	result, err := tx.Exec(`UPDATE mail_messages SET state=?,claim_until=?,updated_at=?,result_retried=1,
+	unknown_reason=CASE WHEN ?='UNKNOWN' THEN ? ELSE unknown_reason END,
+	unknown_at=CASE WHEN ?='UNKNOWN' THEN ? ELSE unknown_at END,
+	unknown_from=CASE WHEN ?='UNKNOWN' THEN 'CLAIMED' ELSE unknown_from END,
+	unknown_wait_seconds=CASE WHEN ?='UNKNOWN' THEN MAX(0,?-updated_at) ELSE unknown_wait_seconds END,
+	call_ms=CASE WHEN ?>=0 THEN ? ELSE call_ms END
+	WHERE id=? AND project=? AND target_id=? AND route='center' AND state='CLAIMED' AND consumed_at=0 AND claimed_at>0 AND claimed_at<=? AND claim_until>?`,
+		r.State, claimUntilNext, r.ResultAt, r.State, reason, r.State, r.ResultAt, r.State, r.State, r.ResultAt, callMS, callMS,
+		r.ID, me.Project, me.ID, r.ResultAt, now)
+	if err != nil {
+		return err
+	}
+	changed, err := result.RowsAffected()
+	if err != nil {
+		return err
+	}
+	if changed != 1 {
+		return errors.New("delivery state changed before result was retried")
 	}
 	return nil
 }

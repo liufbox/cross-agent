@@ -22,7 +22,10 @@ function Get-AgentLinkNamedSendHint {
 
 function Get-AgentLinkPromptForKind([string]$Kind, [string]$Project) {
     $text = Get-AgentLinkPrompt -Kind $Kind -Project $Project
-    if ($Kind -eq 'Create' -or $Kind -eq 'Join') { $text += ' ' + (Get-AgentLinkNamedSendHint) }
+    if ($Kind -eq 'Create' -or $Kind -eq 'Join') {
+        $text += ' READY 后、原会话恢复后、阶段交付时以及转入空闲前，使用当前已验证身份对本项目执行一次 team recover；若有下一页再按需继续，无消息即停止。按项目和原消息 ID 核对当前状态及已有处理记录：中心未结 UNKNOWN 由本人用 team inbox --id 精确取回并先核对记录，原生消息只核对原生实收及已有工作记录；不代回执，不重复执行，不盲目重发。不得把 PENDING 核验流程改成恢复流程。'
+        $text += ' ' + (Get-AgentLinkNamedSendHint)
+    }
     return $text
 }
 

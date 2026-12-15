@@ -437,16 +437,74 @@ func (d *teamDispatch) dispatchCodex(ctx context.Context, nativeID string) bool 
 	msg := response.Messages[0]
 	state := "UNKNOWN"
 	reason := "CODEX_QUEUE_FAILED"
-	if err = teamRunCodex(ctx, exe, nativeID, nativeTeamContent(msg.ID, msg.From, msg.Text)); err == nil {
+	callStarted := time.Now()
+	err = teamRunCodex(ctx, exe, nativeID, nativeTeamContent(msg.ID, msg.From, msg.Text))
+	callMS := time.Since(callStarted).Milliseconds()
+	callDone := time.Now()
+	if err == nil {
 		state = "ATTEMPTED"
 		reason = ""
 	} else if errors.Is(err, errTeamCodexQueueTimeout) {
 		reason = "CODEX_QUEUE_TIMEOUT"
 	}
 	result := req
-	result.Op, result.ID, result.State, result.Reason = "result", msg.ID, state, reason
-	_, _ = d.s.Do(result)
+	result.Op, result.Project, result.ID, result.State, result.Reason = "result", response.Project, msg.ID, state, reason
+	result.CallMS, result.ResultAt = &callMS, 0
+	recordTeamCenterResult(ctx, result, callDone.Unix(), "codex_queue", d.s.Do)
 	return true
+}
+
+type teamRequestCaller func(team.Request) (team.Response, error)
+
+func recordTeamCenterResult(ctx context.Context, result team.Request, resultAt int64, path string, call teamRequestCaller) {
+	_, firstErr := call(result)
+	if firstErr == nil {
+		return
+	}
+	category, action := "RESULT_REGISTER_FAILED", "retry-not-attempted"
+	defer func() { logTeamDeliveryResult(result.ID, path, category, action) }()
+	if ctx.Err() != nil {
+		action = "context-canceled"
+		return
+	}
+	status := result
+	status.Op, status.ID = "status-id", result.ID
+	status.State, status.Reason, status.CallMS, status.ResultAt = "", "", nil, 0
+	response, err := call(status)
+	if err != nil {
+		action = "status-check-failed"
+		return
+	}
+	if ctx.Err() != nil {
+		action = "context-canceled"
+		return
+	}
+	if response.Project != result.Project || len(response.Messages) != 1 {
+		action = "status-mismatch"
+		return
+	}
+	message := response.Messages[0]
+	if message.ID != result.ID || message.Route != "center" || message.State != "CLAIMED" || message.ClaimUntil <= time.Now().Unix() {
+		action = "status-not-retryable"
+		return
+	}
+	retry := result
+	retry.Op, retry.ResultAt = "result-retry", resultAt
+	if _, err := call(retry); err != nil {
+		action = "result-retry-failed"
+		return
+	}
+	action = "result-retry-registered"
+}
+
+func logTeamDeliveryResult(id, path, category, action string) {
+	if !teamRefPattern.MatchString(id) {
+		id = "invalid-id"
+	}
+	if path != "codex_queue" && path != "claude_channel" {
+		path = "unknown"
+	}
+	fmt.Fprintf(os.Stderr, "agentlink team delivery: message_id=%s path=%s error=%s action=%s\n", id, path, category, action)
 }
 
 func (d *teamDispatch) claimCodexChallenge(req team.Request, expected string) bool {
@@ -515,7 +573,7 @@ func teamChannelMessagePrompt(messageID string) (string, error) {
 		}
 	}
 	command := shellQuote(filepath.ToSlash(exe)) + " team inbox --id " + shellQuote(messageID)
-	return fmt.Sprintf("AgentLink message ID: %s. Immediately run %s using this session's native identity. Continue only if the returned message ID exactly matches %s; if it is missing or mismatched, stop. Verify the sender and project authorization, then acknowledge with `team ack --id %s`. Handle the message and save the required follow-up in durable project state. Only after saving, consume it with `team consume --id %s`. Do not consume it just because it arrived.", messageID, command, messageID, messageID, messageID), nil
+	return fmt.Sprintf("AgentLink message ID: %s. Immediately run %s using this session's native identity. Continue only if the returned message ID exactly matches %s; if it is missing or mismatched, stop. Verify sender and project authorization and this exact ID. Run `agentlink team status --id %s`; if status cannot be checked, stop and verify. If consumed or closed, stop. If ACKED, continue only from its saved work record; if that record is missing, stop and verify with the sender, without repeating completed side effects. For an unprocessed message, acknowledge with `agentlink team ack --id %s` only after actually receiving this exact original body and verifying authorization. Then save the work record and save the required follow-up, handle unfinished work, and consume with `team consume --id %s` after it is reliably saved. If the original body is missing or status shows prior processing without a work record, stop and verify with the sender. Do not consume it just because it arrived.", messageID, command, messageID, messageID, messageID, messageID), nil
 }
 
 func shellQuote(value string) string { return "'" + strings.ReplaceAll(value, "'", "'\\''") + "'" }
@@ -644,20 +702,30 @@ func (c *command) pollTeamChannel(ctx context.Context, home, platform, native st
 		state := "UNKNOWN"
 		prompt, promptErr := teamChannelMessagePrompt(msg.ID)
 		err = promptErr
+		var callMS *int64
+		var callDone time.Time
 		if err == nil {
 			writeMu.Lock()
+			callStarted := time.Now()
 			err = writeTeamRPC(c.stdout, map[string]any{"jsonrpc": "2.0", "method": "notifications/claude/channel", "params": map[string]string{"content": prompt}})
+			measured := time.Since(callStarted).Milliseconds()
+			callDone = time.Now()
 			writeMu.Unlock()
+			callMS = &measured
 			if err == nil {
 				state = "ATTEMPTED"
 			}
 		}
 		result := identity
-		result.Op, result.ID, result.State = "result", msg.ID, state
+		result.Op, result.Project, result.ID, result.State = "result", response.Project, msg.ID, state
 		if state == "UNKNOWN" {
 			result.Reason = "CLAUDE_CHANNEL_FAILED"
 		}
-		_, _ = teamCallCLI(ctx, home, result)
+		if callDone.IsZero() {
+			callDone = time.Now()
+		}
+		result.CallMS, result.ResultAt = callMS, 0
+		recordTeamCenterResult(ctx, result, callDone.Unix(), "claude_channel", func(r team.Request) (team.Response, error) { return teamCallCLI(ctx, home, r) })
 		if err != nil {
 			return
 		}

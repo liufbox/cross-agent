@@ -46,7 +46,7 @@ blockquote,.note{margin:12px 0;padding:13px 17px;background:#eaf5f2;border-left:
 <h3>第一步　建项一次</h3>
 <ol><li>选好主控会话。若选 Claude Code，先按下文用 <kbd>7</kbd> 打开它。</li>
 <li>菜单选 <kbd>1</kbd>，把提示粘贴到该会话，补一句“项目名为仓库调拨，你负责总控和接口协调”。允许它执行本机程序。首次创建会启动共享服务。剪贴板不可用时复制菜单显示的文字。</li>
-<li>会话会收到仅发给本人的一次性验证挑战，验证成功后应报告项目名、项目编号、地址和 <code>READY</code>。不要复制挑战给其他会话。若仍为 <code>PENDING</code>，先结束当前轮等原生挑战，暂不派工。</li></ol>
+<li>会话会收到仅发给本人的一次性验证挑战。成功后应报告项目名、项目编号、地址和 <code>READY</code>，再用 <code>team recover</code> 检查本人来信。不要复制挑战给其他会话。若仍为 <code>PENDING</code>，先结束当前轮等原生挑战，暂不派工。</li></ol>
 <h3>第二步　其他每个会话各加入一次</h3>
 <ol><li>菜单选 <kbd>2</kbd>，按项目编号选择。重名时核对短 ID。把生成的同一份提示分别粘贴到其余三个目标会话，可各补一句职责。已在工作的旧线程同样适用。</li>
 <li>同一平台允许多个会话。每个原生会话同时只绑定一个项目。若同一人另做一个项目，可新建其他会话。不可用其他成员的身份、密钥或验证消息代办。</li>
@@ -107,7 +107,7 @@ blockquote,.note{margin:12px 0;padding:13px 17px;background:#eaf5f2;border-left:
 <tr><th>补交与结案</th><td>修复后提交新批次，关联原问题。主控将最终结论、残余风险和需要人的决定写回项目记录。</td><td>旧版结果不能覆盖新提交。合入、发布或对外发送仍按原授权处理。</td></tr>
 </tbody></table>
 <h3>让主控做一次收尾检查</h3>
-<blockquote class="prompt"><span>请按任务清单逐项核对交付位置、当前规格版本、验收人、复验结论和遗留问题。请各成员核查自己的收件箱和未结发件，把未处理、结果未知、待答复、已退回的项目单独列出。不要代替别人确认消息。请给我已验收清单、未结事项、负责人、下一步，以及哪些决定仍需要我批准。</span></blockquote>
+<blockquote class="prompt"><span>请按任务清单逐项核对交付位置、当前规格版本、验收人、复验结论和遗留问题。阶段交付或转入空闲时，每位成员用 team recover 检查本人的未结来信，按原编号查重，另用 team status 核查发件。不代收、不重复执行。请给我已验收清单、未结事项、负责人、下一步，以及哪些决定仍需要我批准。</span></blockquote>
 <h3>完成以后，人只需做选择</h3>
 <ul><li><b>明天继续</b>　保存代码、任务清单与恢复说明，正常关闭窗口。不要正式退组。</li>
 <li><b>成员不再参与</b>　先交接工作，再按第 6 页正式退出。若只完成了一项任务，可保留成员身份并更新职责。</li>
@@ -115,6 +115,8 @@ blockquote,.note{margin:12px 0;padding:13px 17px;background:#eaf5f2;border-left:
 <div class="note"><code>ACKED</code> 表示实际收件。<code>consume</code> 表示已处理或已可靠保存，中心会清除对应正文。二者都不能代替业务验收。代码和验收证据应存入项目权威位置。</div>
 <h3>主控是在等回执，还是收到后没处理？</h3>
 <p>在看板选中主控或其他成员。“已收待消费”显示数量，最久等待从首次确认收件起算，重复确认不重置。“领取/尝试未确认”从消息创建起算。没有记录显示横线，旧消息缺少首次确认时间显示未知。成员变更待确认另计。</p>
+<h3>哪个方向需要核对？</h3>
+<p>在项目看板展开“近 24 小时通讯”，先看各方向的发送量和当前未结 UNKNOWN，再看曾出现 UNKNOWN 的占比、恢复数和耗时样本。统计以消息创建时间为准。补登记只补投递结果，不重发。旧记录可能缺少时间或方式，不能把没有样本当作即时送达。恢复数不代表任务已验收。</p>
 </section>
 <section id="recover"><header><span>AgentLink Team　/　成员管理</span><span>06　换人及恢复</span></header>
 <h2>临时关闭、转交、正式退出</h2>
@@ -122,7 +124,9 @@ blockquote,.note{margin:12px 0;padding:13px 17px;background:#eaf5f2;border-left:
 <ol><li>先保存手头工作和未完成任务。临时关闭无需退组。启用服务自启后，Windows 登录时会尝试恢复已有数据；没有自启时可用 <kbd>6</kbd> 检查，已有完整数据且服务未运行时选 <kbd>10</kbd>。</li>
 <li>重新打开原 Codex 线程，或用 <kbd>7</kbd> 从原工作区和原 UUID 恢复 Claude。原生登录、模型额度、Channel 与工具权限仍由各平台决定。新开窗口不会自动继承另一会话的身份。</li>
 <li>让每个恢复的会话检查自己的项目、地址和收件箱，再看 <kbd>9</kbd> 中的状态。积压时按原消息编号处理。只有身份缺失或确需新成员时才重新加入，不要另建同名项目。</li></ol>
-<blockquote class="prompt"><span>请在原项目先执行 team whoami、team members、team inbox 和 team status，核对身份、当前分工、未读消息与未结发件。只处理实际收到的原消息，恢复工作前先读项目里的最新规格和任务清单。身份或项目不符时停止并报告。</span></blockquote>
+<blockquote class="prompt"><span>请在原会话用 team whoami 和 team members 核对项目、本人地址与职责。确认无误后运行 team recover，按项目和原消息 ID 对照处理记录，已办的不要再做。只确认实际收到的原文，完成或可靠保存后再消费。每次恢复、阶段交付或转入空闲时检查一次，无消息即停止。身份或项目不符时停止并报告。</span></blockquote>
+<p><b>老会话也可复制上方提示。</b> 单纯打开窗口可能不会触发检查。R6.4 默认每次列 8 条本人未结来信，可用 <code>team recover --cursor 返回的序号</code> 翻页。服务未运行时先选 <kbd>6</kbd> 检查。旧程序不支持时升级，或用 <code>team status</code> 和本人 <code>team inbox</code> 核对。</p>
+<p>收到通知或补查时，先用 <code>team status --id 消息UUID</code> 核对当前状态。中心 UNKNOWN 由本人用 <code>team inbox --id 消息UUID</code> 取原文。原生信封没有正文，须查原生来信，找不到就向原发件人核实。只有在途记录时等待，不重发。已收待办继续原工作，已消费或已核销停止。</p>
 <h3>更换主控</h3>
 <p>让当前会话核对名册、项目 UUID、继任者地址及最新版本。告诉它“将这个项目的主控移交给已验证的 @ledger，请先核实项目和目标，再发起本机授权”。会话执行 <code>team main --project 项目UUID --target '@ledger' --version 当前版本</code>。本人在 Windows 弹窗核对项目、目标和版本后点“是”。不匹配则取消。版本已变化时重新查询，不能沿用旧确认。</p>
 <p>让新旧主控分别检查身份和看板的主控标识。移交不会自动转移原主控个人任务。新主控用 <kbd>4</kbd> 查看未确认变更。仅查看用 <code>team events</code>。本版明确确认某一条用 <code>team events --confirm --id 事件编号</code>。旧客户端仅传编号就可能确认，勿混用。</p>

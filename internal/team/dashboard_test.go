@@ -307,6 +307,7 @@ func TestDashboardAggregateQueryPlansUseMailIndexes(t *testing.T) {
 		{"member active aggregate", dashboardMemberActiveSQL, []any{now - 120, now, "p"}, "mail_status_active"},
 		{"health active aggregate", healthActiveCountsSQL, []any{now - 120, now, "p"}, "mail_status_active"},
 		{"bounded activity aggregate", dashboardActivitySQL, []any{cutoff, now, receiptMin, receiptMax, cutoff, now, cutoff, now, receiptMin, receiptMax, cutoff, now}, "mail_status_active"},
+		{"bounded communications aggregate", dashboardCommunicationsSQL, []any{"p", now - int64((24 * time.Hour).Seconds()), now}, "mail_project_created"},
 	}
 	for _, check := range checks {
 		t.Run(check.name, func(t *testing.T) {
@@ -335,6 +336,145 @@ func TestDashboardAggregateQueryPlansUseMailIndexes(t *testing.T) {
 				t.Fatalf("activity query did not use receipt expiry index:\n%s", details.String())
 			}
 		})
+	}
+}
+
+func TestDashboardCommunicationsDirectionMetricsAndLegacySchema(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "dashboard-communications.db")
+	s := healthTestStore(t, path)
+	defer s.Close()
+	healthAddProject(t, s, "p", "Project", "a")
+	healthAddProject(t, s, "other", "Other", "x")
+	for _, id := range []string{"a", "b", "c", "d"} {
+		healthAddMember(t, s, id, "p", "READY")
+	}
+	healthAddMember(t, s, "x", "other", "READY")
+	// Use clear aliases for direction checks; one recipient belongs to Claude.
+	if _, err := s.db.Exec(`UPDATE members SET platform='claude' WHERE id IN ('c','d','x')`); err != nil {
+		t.Fatal(err)
+	}
+	now := time.Now().Unix()
+	healthAddMessage(t, s, "p", "center-unknown-acked", "a", "c", "center", "ACKED", now-40, 0, 0)
+	healthAddMessage(t, s, "p", "native-unknown-open", "a", "b", "native", "UNKNOWN", now-30, 0, 0)
+	healthAddMessage(t, s, "p", "native-old-window", "a", "b", "native", "ACKED", now-20, 0, 0)
+	healthAddMessage(t, s, "p", "codex-native-acked", "b", "a", "native", "ACKED", now-60, 0, 0)
+	healthAddMessage(t, s, "p", "claude-direct-consumed", "c", "d", "native", "ACKED", now-15, 0, now-5)
+	healthAddMessage(t, s, "p", "claude-old-unknown", "d", "c", "native", "UNKNOWN", now-10, 0, 0)
+	healthAddMessage(t, s, "p", "claude-center-acked", "c", "a", "center", "ACKED", now-60, 0, 0)
+	healthAddMessage(t, s, "p", "claude-center-old-mode", "d", "b", "center", "ACKED", now-50, 0, 0)
+	healthAddMessage(t, s, "p", "claude-closed-late-ack", "c", "b", "center", "CLOSED_UNKNOWN", now-20, 0, 0)
+	healthAddMessage(t, s, "other", "other-message", "x", "x", "native", "ACKED", now-10, 0, 0)
+	if _, err := s.db.Exec(`UPDATE mail_messages SET delivery_method='claude_channel',claimed_at=?,call_ms=0,unknown_at=?,acked_at=?,result_retried=1 WHERE id='center-unknown-acked'`, now-39, now-38, now-37); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := s.db.Exec(`UPDATE mail_messages SET delivery_method='codex_thread',claimed_at=?,call_ms=-1,unknown_at=? WHERE id='native-unknown-open'`, now-30, now-29); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := s.db.Exec(`UPDATE mail_messages SET delivery_method='codex_queue',claimed_at=?,call_ms=200,acked_at=? WHERE id='codex-native-acked'`, now-50, now-54); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := s.db.Exec(`UPDATE mail_messages SET delivery_method='claude_send',call_ms=-1,consumed_at=? WHERE id='claude-direct-consumed'`, now-5); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := s.db.Exec(`UPDATE mail_messages SET delivery_method='',call_ms=-1 WHERE id='claude-old-unknown'`); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := s.db.Exec(`UPDATE mail_messages SET delivery_method='codex_queue',claimed_at=?,call_ms=100,acked_at=? WHERE id='claude-center-acked'`, now-50, now-55); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := s.db.Exec(`UPDATE mail_messages SET delivery_method='',claimed_at=?,call_ms=-1,acked_at=? WHERE id='claude-center-old-mode'`, now-47, now-44); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := s.db.Exec(`UPDATE mail_messages SET delivery_method='codex_queue',unknown_at=? WHERE id='claude-closed-late-ack'`, now-18); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := s.db.Exec(`INSERT INTO mail_late_acks(message_id,project,receiver_id,acked_at) VALUES('claude-closed-late-ack','p','b',?)`, now-17); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := s.db.Exec(`UPDATE mail_messages SET created_at=? WHERE id='native-old-window'`, now-int64((25*time.Hour).Seconds())); err != nil {
+		t.Fatal(err)
+	}
+	projects, err := ReadDashboard(context.Background(), path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	byProject := map[string]DashboardProject{}
+	for _, project := range projects {
+		byProject[project.Project] = project
+	}
+	p := byProject["p"]
+	if !p.Communications.Available || len(p.Communications.Directions) != 4 {
+		t.Fatalf("communications unavailable or directions missing: %+v", p.Communications)
+	}
+	if p.Communications.Directions[0].Key != "codex_to_codex" || p.Communications.Directions[0].From != "codex" || p.Communications.Directions[0].To != "codex" {
+		t.Fatalf("unexpected first direction: %+v", p.Communications.Directions[0])
+	}
+	if p.Communications.Directions[2].Key != "codex_to_claude" || len(p.Communications.Directions[2].Methods) != 1 {
+		t.Fatalf("cross-platform direction not isolated: %+v", p.Communications.Directions[2])
+	}
+	center := p.Communications.Directions[2].Methods[0]
+	if direction := p.Communications.Directions[2]; direction.Sent != 1 || direction.Unknown != 1 || direction.UnknownRate != 1 || direction.OpenUnknown != 0 || direction.Recovered != 1 || direction.ResultRetried != 1 || direction.CallMs.Samples != 1 || direction.CallMs.Mean != 0 {
+		t.Fatalf("direction rollup did not aggregate the method once: %+v", direction)
+	}
+	if center.Method != "claude_channel" || center.Sent != 1 || center.Unknown != 1 || center.UnknownRate != 1 || center.OpenUnknown != 0 || center.Recovered != 1 || center.ResultRetried != 1 {
+		t.Fatalf("unexpected center counters: %+v", center)
+	}
+	if center.CallMs.Samples != 1 || center.CallMs.Mean != 0 || center.ClaimWaitMs.Samples != 1 || center.ClaimWaitMs.Mean != 1000 || center.CreatedToAckSeconds.Samples != 1 || center.CreatedToAckSeconds.Mean != 3 || center.UnknownToConfirmSeconds.Samples != 1 || center.UnknownToConfirmSeconds.Mean != 1 {
+		t.Fatalf("zero or timing samples incorrect: %+v", center)
+	}
+	if got := p.Communications.Directions[0].Methods; len(got) != 2 {
+		t.Fatalf("native direction or old-window exclusion incorrect: %+v", got)
+	} else {
+		byMethod := map[string]DashboardDeliveryMethod{}
+		for _, method := range got {
+			byMethod[method.Method] = method
+		}
+		if byMethod["codex_thread"].Sent != 1 || byMethod["codex_thread"].OpenUnknown != 1 || byMethod["codex_thread"].UnknownRate != 1 || byMethod["codex_thread"].CallMs.Samples != 0 || byMethod["codex_queue"].Sent != 1 || byMethod["codex_queue"].ClaimWaitMs.Samples != 0 || p.Communications.Directions[0].ClaimWaitMs.Samples != 0 {
+			t.Fatalf("native direction/missing timing or old-window exclusion incorrect: %+v", got)
+		}
+	}
+	if len(p.Communications.Directions[1].Methods) != 2 || len(p.Communications.Directions[3].Methods) != 2 {
+		t.Fatalf("all directions must retain their method samples: %+v", p.Communications.Directions)
+	}
+	claudeToClaude := p.Communications.Directions[1]
+	if claudeToClaude.Sent != 2 || claudeToClaude.Unknown != 1 || claudeToClaude.UnknownRate != 0.5 || claudeToClaude.OpenUnknown != 1 || claudeToClaude.Recovered != 0 {
+		t.Fatalf("Claude-to-Claude totals failed for direct consumption and legacy UNKNOWN: %+v", claudeToClaude)
+	}
+	claudeMethods := map[string]DashboardDeliveryMethod{}
+	for _, method := range claudeToClaude.Methods {
+		claudeMethods[method.Method] = method
+	}
+	if claudeMethods["claude_send"].Sent != 1 || claudeMethods["claude_send"].Unknown != 0 || claudeMethods["unknown"].Sent != 1 || claudeMethods["unknown"].Unknown != 1 {
+		t.Fatalf("unknown legacy method was not grouped distinctly: %+v", claudeMethods)
+	}
+	claudeToCodex := p.Communications.Directions[3]
+	if claudeToCodex.Sent != 3 || claudeToCodex.Unknown != 1 || claudeToCodex.UnknownRate != 1.0/3.0 || claudeToCodex.OpenUnknown != 0 || claudeToCodex.Recovered != 0 || claudeToCodex.UnknownToConfirmSeconds.Samples != 0 {
+		t.Fatalf("Claude-to-Codex totals counted closed late ACK as recovery: %+v", claudeToCodex)
+	}
+	if claudeToCodex.ClaimWaitMs.Samples != 2 || claudeToCodex.ClaimWaitMs.Mean != 6500 || claudeToCodex.CreatedToAckSeconds.Samples != 2 || claudeToCodex.CreatedToAckSeconds.Mean != 5.5 {
+		t.Fatalf("direction means were not sample-weighted: %+v", claudeToCodex)
+	}
+	if len(claudeToCodex.Methods) != 2 {
+		t.Fatalf("expected one known and one historical-unknown delivery mode: %+v", claudeToCodex.Methods)
+	}
+	if byProject["other"].Communications.Directions[1].Methods[0].Sent != 1 {
+		t.Fatalf("other project data missing: %+v", byProject["other"].Communications)
+	}
+	if _, err := s.db.Exec(`DROP INDEX mail_project_created`); err != nil {
+		t.Fatal(err)
+	}
+	for _, column := range []string{"delivery_method", "claimed_at", "call_ms", "result_retried"} {
+		if _, err := s.db.Exec(`ALTER TABLE mail_messages DROP COLUMN ` + column); err != nil {
+			t.Fatal(err)
+		}
+	}
+	projects, err = ReadDashboard(context.Background(), path)
+	byProject = map[string]DashboardProject{}
+	for _, project := range projects {
+		byProject[project.Project] = project
+	}
+	if err != nil || byProject["p"].Communications.Available {
+		t.Fatalf("legacy database should keep dashboard readable and mark stats unavailable: %+v err=%v", projects, err)
 	}
 }
 

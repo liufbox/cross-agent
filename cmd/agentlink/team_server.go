@@ -92,7 +92,7 @@ func teamCall(ctx context.Context, home string, r team.Request) (team.Response, 
 		return team.Response{}, errors.New("team home must be absolute")
 	}
 	file := filepath.Join(home, teamDiscoveryName)
-	readOnlyDiagnostic := r.Op == "status-id" || r.Op == "status-unknown"
+	readOnlyDiagnostic := r.Op == "status-id" || r.Op == "status-unknown" || r.Op == "recover" || r.Op == "result-retry"
 	discovery, err := readTeamDiscovery(file)
 	if err != nil {
 		if readOnlyDiagnostic {
