@@ -1,0 +1,116 @@
+<!doctype html><html lang="zh-CN"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><title>AgentLink · D1 交互演示</title>
+<style>
+:root{--paper:#f5f3ec;--card:#fffefa;--ink:#173b38;--muted:#73817b;--line:#e4e5dc;--teal:#18766a;--shadow:0 12px 34px #24433a0c}*{box-sizing:border-box}body{margin:0;background:var(--paper);color:#263d38;font:14px/1.55 -apple-system,BlinkMacSystemFont,"Segoe UI","Microsoft YaHei",sans-serif}.demo{position:sticky;top:0;z-index:5;text-align:center;background:#174b43;color:#fff;padding:8px 12px;font-size:12px;letter-spacing:.04em}.shell{max-width:1160px;margin:auto;padding:30px 28px 60px}.top{display:flex;align-items:center;gap:12px;margin-bottom:28px}.logo{width:36px;height:36px;border-radius:12px;background:#d8ebe2;color:var(--ink);display:grid;place-items:center;font-weight:800;font-size:18px}.brand{font-weight:700;color:var(--ink);font-size:16px}.crumb{color:#92a099;margin-left:auto;font-size:12px}.crumb b{color:#42645b;font-weight:500}.title{display:flex;align-items:end;justify-content:space-between;margin-bottom:20px}.eyebrow{color:var(--teal);font-size:11px;letter-spacing:.14em;font-weight:700}.title h1{margin:5px 0 2px;font-size:27px;letter-spacing:-.03em;color:var(--ink)}.sub{margin:0;color:var(--muted)}.project{background:#e9eee7;border-radius:9px;padding:8px 12px;color:#49625a;font-size:12px}.layout{display:grid;grid-template-columns:1.15fr .85fr;gap:18px}.card{background:var(--card);border:1px solid var(--line);border-radius:16px;box-shadow:var(--shadow)}.members{padding:18px 20px}.cardhead{display:flex;align-items:center;justify-content:space-between;margin-bottom:14px}.cardhead h2{font-size:14px;margin:0;color:var(--ink)}.count{font-size:11px;color:var(--muted)}.row{display:grid;grid-template-columns:minmax(0,1fr) auto;align-items:center;gap:10px;padding:13px 10px;border-top:1px solid #eef0e9;border-radius:10px}.row.selected{background:#f0f7f3}.identity{display:flex;align-items:center;gap:11px;min-width:0}.avatar{width:34px;height:34px;flex:none;border-radius:12px;display:grid;place-items:center;background:#e4eee8;color:#32655a;font-weight:700}.avatar.pm{background:#ece9dc;color:#79622d}.avatar.obs{background:#eeeeec;color:#7e8780}.who{min-width:0}.who strong{display:block;color:#28443d;font-size:13px}.who small{color:#819089;font-size:11px}.state{font-size:10px;color:#347960;background:#e7f3ea;padding:2px 7px;border-radius:20px;margin-left:6px}.state.observe{background:#f0f0ed;color:#81857e}.row button{border:1px solid #dce5dd;background:#fff;color:#287165;border-radius:8px;padding:7px 10px;font:inherit;font-size:11px;cursor:pointer;white-space:nowrap}.row button:hover{background:#eaf4ef}.row button:disabled{color:#9da69f;background:#f2f2ef;cursor:not-allowed}.detail{padding:21px}.detailtop{display:flex;align-items:center;gap:12px;padding-bottom:16px;border-bottom:1px solid var(--line)}.detailtop .avatar{width:42px;height:42px}.detailtop h2{margin:0;font-size:16px;color:var(--ink)}.detailtop p{margin:2px 0 0;color:var(--muted);font-size:11px}.ready{margin-left:auto;color:#38785d;font-size:11px}.section{padding:16px 0;border-bottom:1px solid #eceee7}.section:last-child{border:0;padding-bottom:0}.label{font-size:10px;color:#8b9990;letter-spacing:.07em;text-transform:uppercase;margin-bottom:8px}.route{display:flex;align-items:center;gap:8px;color:#45625a;font-size:12px;flex-wrap:wrap}.tag{background:#edf2ec;border-radius:6px;padding:4px 7px}.arrow{color:#96a69d}.impact{display:flex;gap:10px;align-items:start;background:#f8f4e8;border-radius:9px;padding:10px 11px;color:#766443;font-size:11px}.impact b{font-size:17px;line-height:1;color:#9a742d}.muted{font-size:11px;color:var(--muted);margin:8px 0 0}.primary{width:100%;border:0;background:var(--teal);color:#fff;border-radius:9px;padding:10px 12px;font:inherit;font-size:12px;font-weight:600;cursor:pointer}.primary:hover{background:#126358}.secondary{border:0;background:none;color:#347b70;padding:9px 0 0;cursor:pointer;font:inherit;font-size:11px}.status{display:none;margin-top:11px;border:1px solid #cfe5d9;background:#eff8f2;color:#326650;padding:10px 11px;border-radius:9px;font-size:11px}.status.show{display:block}.hint{margin-top:18px;padding:13px 15px;border-left:3px solid #b6cfc1;color:#60756b;font-size:11px;background:#f0f2eb;border-radius:0 9px 9px 0}.hint b{color:#42665a}.scrim{display:none;position:fixed;inset:0;background:#142d28a6;z-index:10;align-items:center;justify-content:center;padding:18px}.scrim.open{display:flex}.modal{background:#fffefa;border-radius:16px;max-width:620px;width:100%;box-shadow:0 24px 80px #10292355;overflow:hidden}.modalhead{padding:18px 22px;border-bottom:1px solid var(--line);display:flex;justify-content:space-between;align-items:center}.modalhead h3{margin:0;color:var(--ink);font-size:16px}.x{border:0;background:none;color:#7b8a82;font-size:21px;cursor:pointer}.modalbody{padding:18px 22px}.reply{background:#f4f5ef;border:1px solid #e7e9df;border-radius:10px;padding:14px;color:#405b51;font:12px/1.8 ui-monospace,SFMono-Regular,Consolas,monospace;white-space:pre-wrap}.warning{font-size:11px;color:#92713e;margin-top:10px}.modalfoot{padding:12px 22px;border-top:1px solid var(--line);text-align:right}.modalfoot button{border:1px solid #dce5dd;background:white;color:#42665a;border-radius:8px;padding:7px 14px;cursor:pointer}@media(max-width:760px){.shell{padding:20px 14px 40px}.layout{grid-template-columns:1fr}.title{align-items:start;gap:12px;flex-direction:column}.crumb{display:none}.members{padding:15px 12px}.row{padding:11px 5px}.row button{padding:7px 8px}.detail{padding:17px}.title h1{font-size:24px}}
+
+    :root{--muted:#586c65}
+    .detail{scroll-margin-top:48px}
+    .route{display:grid;grid-template-columns:1fr auto 1fr;text-align:center}
+    .tag{padding:7px 4px;color:#17453e}
+    .tag strong,.tag small{display:block;overflow-wrap:anywhere}
+    .tag strong{font-size:14px}.tag small{font-size:11.5px;margin-top:3px}
+    .arrow{font-size:21px;color:#18766a}
+    .primary:disabled,.secondary:disabled{opacity:.55;cursor:not-allowed}
+    .primary,.status,.reply,#guide{font-size:14px}
+    #guide{margin:0 0 10px;color:#214740;font-weight:600}
+    .secondary,.label,.impact,.hint,.warning,.muted,.row small{font-size:13px}
+    .label{color:#536961}.state{white-space:nowrap}
+    .layout{align-items:start}.members{position:relative}
+    .modal{max-height:90vh;overflow:auto}
+    .choice{display:flex;gap:6px;flex-wrap:wrap;margin:0 0 14px}
+    .choice button{border:1px solid #c8d6d0;background:transparent;border-radius:7px;padding:7px 11px;color:#184e44;cursor:pointer}
+    .choice button[aria-pressed=true]{color:white;background:#18766a;border-color:#18766a}
+    .reply{font-family:"Segoe UI","Microsoft YaHei",sans-serif}
+    .row.selected button{background:#d6ebe2}
+    @media(max-width:440px){.tag small{font-size:11px}.route{gap:4px}.row .who small{font-size:11px}.row .who strong{font-size:12px}}
+</style></head><body><div class="demo">●　交互演示 · 模拟数据，不发送消息</div><main class="shell"><div class="top"><div class="logo">A</div><div class="brand">AgentLink <span style="font-weight:400;color:#829089">/ 团队看板</span></div><div class="crumb">项目　/　<b>示例项目</b></div></div><div class="title"><div><div class="eyebrow">双向通讯检测　/　操作预览</div><h1>成员与通讯</h1><p class="sub">选中要检测的成员，复制提示，再交给发起会话。</p></div></div><div class="layout"><section class="card members"><div class="cardhead"><h2>项目成员</h2><span class="count">4 位成员</span></div>
+<div class="row" data-id="pm"><div class="identity"><div class="avatar pm">PM</div><div class="who"><strong>主控 PM <span class="state">已验证</span></strong><small>Codex　·　@creator</small></div></div><button data-select="pm">检测通讯</button></div>
+<div class="row selected" data-id="release"><div class="identity"><div class="avatar">发</div><div class="who"><strong>版本发布 <span class="state">已验证</span></strong><small>Claude Code　·　@member-9</small></div></div><button data-select="release">检测通讯</button></div>
+<div class="row" data-id="spec"><div class="identity"><div class="avatar">审</div><div class="who"><strong>规格审核 <span class="state">已验证</span></strong><small>Codex　·　@member-2</small></div></div><button data-select="spec">检测通讯</button></div>
+<div class="row" data-id="observer"><div class="identity"><div class="avatar obs">观</div><div class="who"><strong>只读观察 <span class="state observe">仅观察</span></strong><small>Antigravity　·　观察者</small></div></div><button disabled title="观察者不能参与通讯检测">不可检测</button></div></section>
+<section class="card detail"><div class="detailtop"><div class="avatar" id="targetAvatar">发</div><div><h2 id="targetName">版本发布</h2><p id="targetMeta">Claude Code · @member-9</p></div><span class="ready" id="targetState">● 已验证</span></div>
+<div class="section"><div class="label">本轮参与者</div><div class="route"><span class="tag" id="initiator">主控 PM · Codex @creator</span><span class="arrow">↔</span><span class="tag" id="targetTag">版本发布 · Claude Code · @member-9</span></div><div id="initiatorPick" style="display:none;margin-top:12px"><div class="label">请选择发起会话</div><select id="starter" aria-label="发起会话" style="width:100%;padding:9px;border:1px solid #dce5dd;border-radius:8px;background:white;color:#36584f"><option value="" disabled selected>选择其他已验证成员</option><option value="spec">规格审核 · Codex @member-2（已验证）</option><option value="release">版本发布 · Claude Code @member-9（已验证）</option></select><p class="muted">检测主控时，请选另一名已验证的成员发起。</p></div></div>
+<div class="section"><div class="label" id="pathLabel"></div><div class="impact"><b>2</b><div><strong>两条普通消息</strong><br>一条请求、一条回信。正式检测可能消耗双方模型额度。</div></div></div>
+<div class="section"><p id="guide"></p><button class="primary" id="copyBtn">复制双向检测提示</button><div class="status" id="status" role="status"></div>
+<button class="secondary" id="exampleBtn">查看回复示例　↗</button>
+</div></section></div>
+<div class="hint"><b>本页仅供演示。</b>　复制按钮只模拟操作，不写入剪贴板，也不连接任何会话。正式检测的结果由发起会话汇报。</div></main>
+<div class="scrim" id="modal"><div class="modal" role="dialog" aria-modal="true" aria-labelledby="sampleTitle">
+<div class="modalhead"><h3 id="sampleTitle">发起会话回复示例</h3><button class="x" id="close" aria-label="关闭">×</button></div>
+<div class="modalbody">
+<div class="choice"><button data-case="ok">双向确认</button><button data-case="one">回信待核实</button><button data-case="manual">人工补查</button></div>
+<div class="reply" aria-live="polite"></div>
+<div class="warning">以上是模拟结果。实际检测只验证选中双方的本轮收件，不会清除其他待核消息。</div></div>
+<div class="modalfoot"><button id="done">关闭示例</button></div></div></div>
+<script>
+const members = {
+  pm: {name:'主控 PM', platform:'Codex', address:'@creator', avatar:'PM'},
+  release: {name:'版本发布', platform:'Claude Code', address:'@member-9', avatar:'发'},
+  spec: {name:'规格审核', platform:'Codex', address:'@member-2', avatar:'审'}
+};
+const $ = s => document.querySelector(s);
+let current = 'release';
+function starter() { return current === 'pm' ? members[$('#starter').value] : members.pm; }
+function tag(selector,m) {
+  const title = document.createElement('strong'), address = document.createElement('small');
+  title.textContent = m ? m.name : '待选择';
+  address.textContent = m ? m.platform + ' ' + m.address : '请选择发起人';
+  $(selector).replaceChildren(title,address);
+}
+function render() {
+  const to = members[current], from = starter();
+  for (const row of document.querySelectorAll('.row')) row.classList.toggle('selected', row.dataset.id===current);
+  $('#targetName').textContent = to.name;
+  $('#targetMeta').textContent = to.platform+' · '+to.address;
+  $('#targetAvatar').textContent = to.avatar;
+  $('#initiatorPick').style.display = current==='pm' ? 'block' : 'none';
+  tag('#initiator',from);
+  tag('#targetTag',to);
+  $('#pathLabel').textContent = from ? (from.platform===to.platform ? '同平台 · 原生通讯' : '跨平台 · AgentLink 消息中心') : '选定发起人后显示通讯方式';
+  $('#guide').textContent = from ? '复制后，粘贴到「'+from.name+'」原会话' : '请先选择发起会话';
+  $('#copyBtn').disabled = $('#exampleBtn').disabled = !from;
+  $('#status').classList.remove('show');
+  $('#status').textContent = '';
+}
+for (const button of document.querySelectorAll('[data-select]')) {
+  button.onclick = () => {
+    current=button.dataset.select;
+    $('#starter').value='';
+    render();
+    if (matchMedia('(max-width:760px)').matches) $('.detail').scrollIntoView({block:'start'});
+    if (current==='pm') $('#starter').focus({preventScroll:true});
+  };
+}
+$('#starter').onchange = render;
+$('#copyBtn').onclick = () => {
+  const who = starter().name;
+  $('#status').textContent = '已模拟复制。正式使用时，请在「'+who+'」原会话粘贴并提交一次，在同一会话查看结果。提示 15 分钟内有效。';
+  $('#status').classList.add('show');
+};
+function showCase(which) {
+  for (const btn of document.querySelectorAll('[data-case]')) btn.setAttribute('aria-pressed',String(btn.dataset.case===which));
+  const a=starter().name, b=members[current].name;
+  const pair=a+' → '+b+'　已确认收件\n'+b+' → '+a;
+  const replies={
+    ok:'本轮双向收件已验证\n\n'+pair+'　已确认收件\n测试码和原消息引用均匹配，双方已消费。',
+    one:'正向已确认，回信待核实\n\n'+pair+'　尚无完整回信证据\n请查看「'+b+'」原终端是否在等待操作，并按本轮编号核对。请勿重发。',
+    manual:'补查后双向收件\n\n'+pair+'　已确认收件\n本轮需要人工提醒后补查，自动收件仍待验证。'
+  };
+  $('.reply').textContent = replies[which];
+}
+for (const btn of document.querySelectorAll('[data-case]')) btn.onclick=()=>showCase(btn.dataset.case);
+$('#exampleBtn').onclick = () => {
+  showCase('ok');
+  $('#modal').classList.add('open');
+  $('main').inert=true;
+  $('#close').focus();
+};
+function closeExample() {
+  $('#modal').classList.remove('open');
+  $('main').inert=false;
+  $('#exampleBtn').focus();
+}
+$('#close').onclick=$('#done').onclick=closeExample;
+$('#modal').onclick=e=>{if(e.target.id==='modal')closeExample();};
+document.addEventListener('keydown',e=>{if(e.key==='Escape' && $('#modal').classList.contains('open'))closeExample();});
+render();
+</script></body></html>
