@@ -9,22 +9,23 @@ import (
 )
 
 type DashboardProject struct {
-	Project        string                  `json:"project"`
-	Name           string                  `json:"name"`
-	Version        int64                   `json:"version"`
-	Sent           int64                   `json:"sent"`
-	Consumed       int64                   `json:"consumed"`
-	Center         int64                   `json:"center"`
-	Native         int64                   `json:"native"`
-	Queued         int64                   `json:"queued"`
-	Unknown        int64                   `json:"unknown"`
-	Pending        int64                   `json:"pending"`
-	Stalled        int64                   `json:"stalled"`
-	Unconfirmed    int64                   `json:"unconfirmed"`
-	Members        []DashboardMember       `json:"members"`
-	PendingEvents  int64                   `json:"pending_events"`
-	Events         []MemberEvent           `json:"events,omitempty"`
-	Communications DashboardCommunications `json:"communications"`
+	Project              string                  `json:"project"`
+	Name                 string                  `json:"name"`
+	Version              int64                   `json:"version"`
+	Sent                 int64                   `json:"sent"`
+	Consumed             int64                   `json:"consumed"`
+	Center               int64                   `json:"center"`
+	Native               int64                   `json:"native"`
+	Queued               int64                   `json:"queued"`
+	Unknown              int64                   `json:"unknown"`
+	Pending              int64                   `json:"pending"`
+	Stalled              int64                   `json:"stalled"`
+	Unconfirmed          int64                   `json:"unconfirmed"`
+	AnomalyDetailLimited bool                    `json:"anomaly_detail_limited"`
+	Members              []DashboardMember       `json:"members"`
+	PendingEvents        int64                   `json:"pending_events"`
+	Events               []MemberEvent           `json:"events,omitempty"`
+	Communications       DashboardCommunications `json:"communications"`
 }
 
 // DashboardCommunications contains aggregate delivery evidence for the last 24 hours.
@@ -123,34 +124,35 @@ WHERE x.project=? AND x.created_at>=? AND x.created_at<=?
 GROUP BY a.platform,b.platform,CASE WHEN x.delivery_method IN ('codex_thread','codex_queue','claude_send','claude_channel') THEN x.delivery_method ELSE 'unknown' END`
 
 type DashboardMember struct {
-	Alias                            string `json:"alias"`
-	Platform                         string `json:"platform"`
-	SessionName                      string `json:"session_name,omitempty"`
-	NameSource                       string `json:"name_source,omitempty"`
-	Role                             string `json:"role"`
-	RoleSource                       string `json:"role_source"`
-	RoleUpdatedAt                    int64  `json:"role_updated_at"`
-	RoleReminder                     bool   `json:"role_reminder"`
-	State                            string `json:"state"`
-	Main                             bool   `json:"main"`
-	Handoff                          bool   `json:"handoff,omitempty"`
-	Sent                             int64  `json:"sent"`
-	Consumed                         int64  `json:"consumed"`
-	Center                           int64  `json:"center"`
-	Native                           int64  `json:"native"`
-	Pending                          int64  `json:"pending"`
-	Unknown                          int64  `json:"unknown"`
-	Queued                           int64  `json:"queued"`
-	Stalled                          int64  `json:"stalled"`
-	Unconfirmed                      int64  `json:"unconfirmed"`
-	AwaitingConsumption              int64  `json:"awaiting_consumption"`
-	OldestAwaitingConsumptionSeconds *int64 `json:"oldest_awaiting_consumption_seconds"`
-	OldestAwaitingConsumptionUnknown bool   `json:"oldest_awaiting_consumption_unknown"`
-	OldestUnackedSeconds             *int64 `json:"oldest_unacked_seconds"`
-	LastActivity                     int64  `json:"last_activity"`
-	SessionStatus                    string `json:"session_status"`
-	LastContact                      int64  `json:"last_contact"`
-	LastChannel                      int64  `json:"last_channel"`
+	Alias                            string           `json:"alias"`
+	Platform                         string           `json:"platform"`
+	SessionName                      string           `json:"session_name,omitempty"`
+	NameSource                       string           `json:"name_source,omitempty"`
+	Role                             string           `json:"role"`
+	RoleSource                       string           `json:"role_source"`
+	RoleUpdatedAt                    int64            `json:"role_updated_at"`
+	RoleReminder                     bool             `json:"role_reminder"`
+	State                            string           `json:"state"`
+	Main                             bool             `json:"main"`
+	Handoff                          bool             `json:"handoff,omitempty"`
+	Sent                             int64            `json:"sent"`
+	Consumed                         int64            `json:"consumed"`
+	Center                           int64            `json:"center"`
+	Native                           int64            `json:"native"`
+	Pending                          int64            `json:"pending"`
+	Unknown                          int64            `json:"unknown"`
+	Queued                           int64            `json:"queued"`
+	Stalled                          int64            `json:"stalled"`
+	Unconfirmed                      int64            `json:"unconfirmed"`
+	AwaitingConsumption              int64            `json:"awaiting_consumption"`
+	OldestAwaitingConsumptionSeconds *int64           `json:"oldest_awaiting_consumption_seconds"`
+	OldestAwaitingConsumptionUnknown bool             `json:"oldest_awaiting_consumption_unknown"`
+	OldestUnackedSeconds             *int64           `json:"oldest_unacked_seconds"`
+	Anomalies                        []AnomalySummary `json:"anomalies"`
+	LastActivity                     int64            `json:"last_activity"`
+	SessionStatus                    string           `json:"session_status"`
+	LastContact                      int64            `json:"last_contact"`
+	LastChannel                      int64            `json:"last_channel"`
 	nativeID                         string
 	peerID                           string
 }
@@ -279,6 +281,10 @@ func ReadDashboardWithNames(ctx context.Context, path string, resolve func([]Das
 		return nil, err
 	}
 	defer db.Rollback()
+	unknownAt, err := anomalyUnknownAtExpression(ctx, db)
+	if err != nil {
+		return nil, err
+	}
 
 	rows, err := db.QueryContext(ctx, `
 SELECT p.id,p.name,p.version,
@@ -336,7 +342,18 @@ ORDER BY p.id`)
 		); err != nil {
 			return nil, err
 		}
-		members, err := dashboardMembers(ctx, db, p.Project, exitSource, roleUpdatedAt, now-120, now, activity, targetList, ackedAtAvailable)
+		anomalySummaries, err := readAnomalySummaries(ctx, db, p.Project, now, false, unknownAt)
+		if err != nil {
+			return nil, err
+		}
+		anomaliesByMember := make(map[string][]AnomalySummary)
+		var anomalyCount int64
+		for _, item := range anomalySummaries {
+			anomaliesByMember[item.memberID] = append(anomaliesByMember[item.memberID], item)
+			anomalyCount += item.Recent + item.Historical + item.Undated
+		}
+		p.AnomalyDetailLimited = anomalyCount > 256
+		members, err := dashboardMembers(ctx, db, p.Project, exitSource, roleUpdatedAt, now-120, now, activity, targetList, ackedAtAvailable, anomaliesByMember)
 		if err != nil {
 			return nil, err
 		}
@@ -585,7 +602,7 @@ func dashboardActivity(ctx context.Context, db *sql.Tx, cutoff, now, receiptMin,
 	return activity, nil
 }
 
-func dashboardMembers(ctx context.Context, db *sql.Tx, project, exitSource, roleUpdatedAt string, stalledCutoff, now int64, activity map[dashboardMemberKey]int64, targets *[]DashboardNameTarget, ackedAtAvailable bool) ([]DashboardMember, error) {
+func dashboardMembers(ctx context.Context, db *sql.Tx, project, exitSource, roleUpdatedAt string, stalledCutoff, now int64, activity map[dashboardMemberKey]int64, targets *[]DashboardNameTarget, ackedAtAvailable bool, anomaliesByMember map[string][]AnomalySummary) ([]DashboardMember, error) {
 	activeSQL := dashboardMemberActiveSQL
 	if !ackedAtAvailable {
 		activeSQL = dashboardMemberActiveLegacySQL
@@ -644,6 +661,10 @@ ORDER BY m.alias,m.id`,
 			m.RoleUpdatedAt = 0
 		}
 		m.LastActivity = activity[dashboardMemberKey{project: project, member: memberID}]
+		m.Anomalies = anomaliesByMember[memberID]
+		if m.Anomalies == nil {
+			m.Anomalies = []AnomalySummary{}
+		}
 		if targets != nil && m.State == "READY" && uuidNative.MatchString(native) {
 			m.nativeID, m.peerID = native, peer
 			*targets = append(*targets, DashboardNameTarget{Platform: m.Platform, Native: native, Peer: peer})

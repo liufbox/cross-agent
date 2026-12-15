@@ -34,6 +34,20 @@ try {
         if ($menuItems[$menuID] -cne $manualItems[$menuID]) { throw "Menu item $menuID differs: launcher='$($menuItems[$menuID])'; manual='$($manualItems[$menuID])'." }
     }
     if ($menuItems.Count -ne 18 -or $manualItems.Count -ne 18) { throw 'Launcher and user manual must each contain exactly menu items 0 through 17.' }
+    $healthFixture = [pscustomobject]@{
+        checked_at_utc = '2026-12-15T07:35:49Z'
+        projects = @([pscustomobject]@{
+            Name = '测试项目'; Project = '11111111-2222-4333-8444-555555555555'
+            Ready = 2; Joining = 0; Handoff = 0; Queued = 1; Stalled = 0; Unknown = 1; awaiting_consumption = 0
+            anomalies = @([pscustomobject]@{ alias = 'builder'; stage = 'UNKNOWN'; recent = 2; historical = 1; undated = 1; oldest_seconds = 900 })
+            anomaly_detail_limited = $false
+        })
+        issues = @(); watchdog = [pscustomobject]@{ state = 'running' }
+    }
+    $healthDisplay = (& { Show-AgentLinkHealthSummary $healthFixture } 6>&1 | Out-String)
+    foreach ($required in @('2026-12-15T07:35:49Z','@builder','结果待核清','近期 2 / 历史 1 / 时间未知 1','最久等待 900 秒','按原消息 ID 核实，先不要重发')) {
+        if ($healthDisplay -notlike "*$required*") { throw "Menu 6 health summary omitted anomaly evidence: $required" }
+    }
     foreach ($scriptFile in @((Join-Path $PSScriptRoot '..\Start-AgentLink.ps1'), (Join-Path $PSScriptRoot 'Build-Portable.ps1'), (Join-Path $PSScriptRoot 'Install-TeamLogon.ps1'), (Join-Path $PSScriptRoot 'Install-TeamMonitor.ps1'), (Join-Path $PSScriptRoot 'Manage-TeamAntigravityHooks.ps1'), (Join-Path $PSScriptRoot 'Manage-TeamMonitor.ps1'), (Join-Path $PSScriptRoot 'New-TeamAntigravityHooks.ps1'), (Join-Path $PSScriptRoot 'Start-TeamClaude.ps1'))) {
         $sourceBytes = [System.IO.File]::ReadAllBytes([System.IO.Path]::GetFullPath($scriptFile))
         if ($sourceBytes.Length -lt 3 -or $sourceBytes[0] -ne 0xEF -or $sourceBytes[1] -ne 0xBB -or $sourceBytes[2] -ne 0xBF) { throw "PowerShell source must use UTF-8 BOM for Windows PowerShell 5.1: $scriptFile" }

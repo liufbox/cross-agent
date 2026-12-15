@@ -209,6 +209,9 @@ func (d *teamDispatch) handle(ctx context.Context, r team.Request) (team.Respons
 		response, err := d.s.Do(r)
 		if err == nil && clientPresenceOperation(r.Op) {
 			d.recordPresence(response, false)
+			if r.Op == "inbox" || r.Op == "status" {
+				response.Self = team.Member{}
+			}
 		}
 		return response, err
 	}

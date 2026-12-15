@@ -62,6 +62,16 @@ func TestReadDashboardAggregatesWithoutPrivateFields(t *testing.T) {
 	if b.Sent != 2 || b.Consumed != 2 || b.Pending != 5 || b.Unknown != 1 || b.Queued != 1 || b.Stalled != 1 || b.Unconfirmed != 1 || b.LastActivity != now-15 {
 		t.Fatalf("unexpected receiver member counters/activity: %+v", b)
 	}
+	if len(b.Anomalies) != 3 || len(a.Anomalies) != 0 {
+		t.Fatalf("per-member anomaly summaries are missing or misrouted: a=%+v b=%+v", a.Anomalies, b.Anomalies)
+	}
+	stages := map[string]AnomalySummary{}
+	for _, anomaly := range b.Anomalies {
+		stages[anomaly.Stage] = anomaly
+	}
+	if stages["QUEUED"].Recent != 1 || stages["UNKNOWN"].Undated != 1 || stages["ATTEMPTED"].Recent != 1 {
+		t.Fatalf("unexpected dashboard anomaly timing buckets: %+v", stages)
+	}
 	if projects[1].Members == nil || len(projects[1].Members) != 1 || projects[1].Pending != 0 {
 		t.Fatalf("empty project members should be a non-null array: %+v", projects[1])
 	}

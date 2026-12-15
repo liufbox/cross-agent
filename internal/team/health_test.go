@@ -3,6 +3,8 @@ package team
 import (
 	"bytes"
 	"context"
+	"encoding/json"
+	"fmt"
 	"os"
 	"path/filepath"
 	"strings"
@@ -169,11 +171,92 @@ func TestReadHealthCountsAndLeavesStateUnchangedAcrossProjects(t *testing.T) {
 	if got.Unknown == 2 || got.AwaitingConsumption == 2 {
 		t.Fatal("closed UNKNOWN or consumed ACK was counted")
 	}
+	if len(got.Anomalies) != 4 || got.AnomalyDetailLimited || len(got.AnomalyIDsForWatch()) != 4 {
+		t.Fatalf("unexpected anomaly summaries or watch IDs: %+v ids=%+v", got.Anomalies, got.AnomalyIDsForWatch())
+	}
+	stages := map[string]AnomalySummary{}
+	for _, anomaly := range got.Anomalies {
+		stages[anomaly.Alias+"/"+anomaly.Stage] = anomaly
+	}
+	if stages["b/QUEUED"].Recent != 1 || stages["b/CLAIMED"].Recent != 1 || stages["c/ATTEMPTED"].Recent != 1 || stages["c/UNKNOWN"].Undated != 1 {
+		t.Fatalf("unexpected anomaly timing buckets: %+v", stages)
+	}
+	encoded, err := json.Marshal(got)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if strings.Contains(string(encoded), "q-old") || strings.Contains(string(encoded), "unknown-open") || strings.Contains(string(encoded), "member_id") {
+		t.Fatalf("health serialized private anomaly IDs: %s", encoded)
+	}
 	if err := s.db.QueryRow(`SELECT group_concat(state,',') FROM mail_messages WHERE project='p1' ORDER BY seq`).Scan(&statesAfter); err != nil {
 		t.Fatal(err)
 	}
 	if statesBefore != statesAfter {
 		t.Fatalf("ReadHealth changed delivery states: before=%q after=%q", statesBefore, statesAfter)
+	}
+}
+
+func TestAnomalySummariesReadLegacyDatabaseWithoutUnknownAt(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "legacy-anomalies.db")
+	s := healthTestStore(t, path)
+	healthAddProject(t, s, "p", "Project", "m")
+	healthAddMember(t, s, "m", "p", "READY")
+	healthAddMessage(t, s, "p", "unknown", "m", "m", "native", "UNKNOWN", 100, 0, 0)
+	if _, err := s.db.Exec(`ALTER TABLE mail_messages DROP COLUMN unknown_at`); err != nil {
+		t.Fatal(err)
+	}
+	if err := s.Close(); err != nil {
+		t.Fatal(err)
+	}
+	health, err := ReadHealth(context.Background(), path, time.Unix(200, 0))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(health) != 1 || len(health[0].Anomalies) != 1 || health[0].Anomalies[0].Undated != 1 {
+		t.Fatalf("legacy UNKNOWN should remain visible as undated: %+v", health)
+	}
+	dashboard, err := ReadDashboard(context.Background(), path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(dashboard) != 1 || len(dashboard[0].Members) != 1 || len(dashboard[0].Members[0].Anomalies) != 1 || dashboard[0].Members[0].Anomalies[0].Undated != 1 {
+		t.Fatalf("legacy dashboard anomaly should remain visible as undated: %+v", dashboard)
+	}
+}
+
+func TestHealthAnomalyIdentifierLimit256To257(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "anomaly-limit.db")
+	s := healthTestStore(t, path)
+	healthAddProject(t, s, "p", "Project", "m")
+	healthAddMember(t, s, "m", "p", "READY")
+	for i := 0; i < healthAnomalyIDLimit; i++ {
+		healthAddMessage(t, s, "p", fmt.Sprintf("unknown-%03d", i), "m", "m", "center", "UNKNOWN", 100, 0, 0)
+	}
+	now := time.Unix(200, 0)
+	projects, err := ReadHealth(context.Background(), path, now)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(projects[0].AnomalyIDsForWatch()) != healthAnomalyIDLimit || !projects[0].AnomalyDetailLimited || projects[0].Anomalies[0].Undated != healthAnomalyIDLimit {
+		t.Fatalf("257 anomalies should keep only the bounded ID sample and exact summary: %+v ids=%d", projects[0], len(projects[0].AnomalyIDsForWatch()))
+	}
+	dashboard, err := ReadDashboard(context.Background(), path)
+	if err != nil || len(dashboard) != 1 || !dashboard[0].AnomalyDetailLimited {
+		t.Fatalf("dashboard should flag over-256 anomaly summaries: %+v err=%v", dashboard, err)
+	}
+	if _, err := s.db.Exec(`UPDATE mail_messages SET state='CLOSED_UNKNOWN' WHERE id='unknown-000'`); err != nil {
+		t.Fatal(err)
+	}
+	projects, err = ReadHealth(context.Background(), path, now)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(projects[0].AnomalyIDsForWatch()) != 256 || projects[0].AnomalyDetailLimited || projects[0].Anomalies[0].Undated != 256 {
+		t.Fatalf("256 anomalies should restore a complete bounded sample: %+v ids=%d", projects[0], len(projects[0].AnomalyIDsForWatch()))
+	}
+	dashboard, err = ReadDashboard(context.Background(), path)
+	if err != nil || len(dashboard) != 1 || dashboard[0].AnomalyDetailLimited {
+		t.Fatalf("dashboard should clear detail limit at 256: %+v err=%v", dashboard, err)
 	}
 }
 

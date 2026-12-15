@@ -98,7 +98,24 @@ function Show-AgentLinkHealthSummary($Health) {
     $projects = @($Health.projects)
     $issues = @($Health.issues)
     Write-Host ("项目 {0} 个；问题 {1} 项。" -f $projects.Count, $issues.Count)
-    foreach ($project in $projects) { Write-Host ("项目 {0} [{1}]：就绪 {2}，加入中 {3}，交接中 {4}，排队消息 {5}，投递超时 {6}，结果未知 {7}，待消费 {8}" -f $project.Name, $project.Project.Substring(0,8), $project.Ready, $project.Joining, $project.Handoff, $project.Queued, $project.Stalled, $project.Unknown, $project.awaiting_consumption) }
+    foreach ($project in $projects) {
+        Write-Host ("项目 {0} [{1}]：就绪 {2}，加入中 {3}，交接中 {4}，排队消息 {5}，投递超时 {6}，结果未知 {7}，待消费 {8}" -f $project.Name, $project.Project.Substring(0,8), $project.Ready, $project.Joining, $project.Handoff, $project.Queued, $project.Stalled, $project.Unknown, $project.awaiting_consumption)
+        $anomalies = @($project.anomalies | Where-Object { $_.recent -gt 0 -or $_.historical -gt 0 -or $_.undated -gt 0 })
+        foreach ($anomaly in $anomalies) {
+            $alias = Get-AgentLinkSafeDisplay ([string]$anomaly.alias)
+            $stage = switch ([string]$anomaly.stage) {
+                'QUEUED' { '排队超时'; '检查收件通道' }
+                'CLAIMED' { '领取后未登记结果'; '核对接收端及投递结果' }
+                'ATTEMPTED' { '尝试后未确认'; '核对原生调用记录和收件端' }
+                'UNKNOWN' { '结果待核清'; '按原消息 ID 核实，先不要重发' }
+                default { continue }
+            }
+            $ageText = if ($anomaly.oldest_seconds -gt 0) { "最久等待 $([int64]$anomaly.oldest_seconds) 秒" } else { '最久等待时间未知' }
+            Write-Host ("  收件 @{0} · {1} · 近期 {2} / 历史 {3} / 时间未知 {4} · {5}。建议：{6}" -f $alias, $stage[0], $anomaly.recent, $anomaly.historical, $anomaly.undated, $ageText, $stage[1]) -ForegroundColor Yellow
+        }
+        if ($project.anomaly_detail_limited) { Write-Host '  异常明细仅汇总；本次未保留逐件差异。' -ForegroundColor DarkYellow }
+    }
+    if ($Health.checked_at_utc) { Write-Host ("健康检查采样时间（UTC）：{0}" -f $Health.checked_at_utc) }
     foreach ($issue in $issues) {
         $code = if ($issue -is [string]) { $issue } else { $issue.Code }
         $countText = if ($issue -isnot [string] -and $issue.Count -gt 0) { "（数量 $($issue.Count)）" } else { '' }

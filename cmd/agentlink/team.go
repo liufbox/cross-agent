@@ -1192,15 +1192,31 @@ func (c *command) teamDiagnosticCallPrint(ctx context.Context, req team.Request)
 		Messages []team.Message `json:"messages"`
 	}{Project: response.Project, Cursor: response.Cursor, Messages: make([]team.Message, 0, len(response.Messages))}
 	for _, message := range response.Messages {
+		method := safeTeamDeliveryMethod(message.DeliveryMethod)
+		var callMS *int64
+		if message.CallMS != nil && *message.CallMS >= 0 {
+			value := *message.CallMS
+			callMS = &value
+		}
 		clean.Messages = append(clean.Messages, team.Message{
-			ID: message.ID, From: message.From, To: message.To, Route: message.Route, State: message.State,
+			ID: message.ID, Seq: message.Seq, From: message.From, To: message.To, Route: message.Route, State: message.State,
 			CreatedAt: message.CreatedAt, UpdatedAt: message.UpdatedAt, ClaimUntil: message.ClaimUntil,
+			DeliveryMethod: method, ClaimedAt: message.ClaimedAt, CallMS: callMS, ResultRetried: message.ResultRetried,
 			AckedAt: message.AckedAt, ConsumedAt: message.ConsumedAt, UnknownReason: message.UnknownReason,
 			UnknownAt: message.UnknownAt, UnknownFrom: message.UnknownFrom, UnknownWaitSeconds: message.UnknownWaitSeconds,
 			LateAckAt: message.LateAckAt,
 		})
 	}
 	return printTeamValue(c.stdout, clean)
+}
+
+func safeTeamDeliveryMethod(method string) string {
+	switch method {
+	case "codex_thread", "codex_queue", "claude_send", "claude_channel":
+		return method
+	default:
+		return ""
+	}
 }
 
 func (c *command) teamDiagnosticIdentity() (team.Request, error) {

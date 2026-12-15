@@ -80,6 +80,7 @@ type Presence struct {
 
 type Message struct {
 	ID                 string `json:"id,omitempty"`
+	Seq                int64  `json:"seq,omitempty"`
 	From               string `json:"from,omitempty"`
 	To                 string `json:"to,omitempty"`
 	Route              string `json:"route,omitempty"`
@@ -87,9 +88,12 @@ type Message struct {
 	BodyAvailable      *bool  `json:"body_available,omitempty"`
 	State              string `json:"state,omitempty"`
 	Ref                string `json:"ref,omitempty"`
-	Seq                int64  `json:"seq,omitempty"`
 	CreatedAt          int64  `json:"created_at,omitempty"`
 	UpdatedAt          int64  `json:"updated_at,omitempty"`
+	DeliveryMethod     string `json:"delivery_method,omitempty"`
+	ClaimedAt          int64  `json:"claimed_at,omitempty"`
+	CallMS             *int64 `json:"call_ms,omitempty"`
+	ResultRetried      *bool  `json:"result_retried,omitempty"`
 	ClaimUntil         int64  `json:"claim_until,omitempty"`
 	AckedAt            int64  `json:"acked_at,omitempty"`
 	ConsumedAt         int64  `json:"consumed_at,omitempty"`

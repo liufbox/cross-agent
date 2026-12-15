@@ -8,6 +8,8 @@ AgentLink Team 让同一台 Windows 电脑上的多个 Codex 桌面线程和 Cla
 | Claude Code → Claude Code | 发件会话使用 Claude Code 内置 `SendMessage` |
 | Codex ↔ Claude Code | AgentLink 通过本地 SQLite 排队，由目标平台的原生入口接收 |
 
+[R6.6](docs/r6.6.md) 按收件成员显示未结异常，标明快照与接收信号的有效期。检测新通讯时在看板复制提示给发起会话，核对旧件时交给原收件人。后台只记录消息异常，不自动发探针。实际操作参见[使用手册](使用手册.html)。
+
 [R6.5.2](docs/r6.5.2.md) 菜单 7 可按项目和会话编号选择 Claude 原会话，菜单 8 用文件夹对话框选工作区。完整解压包后重新打开菜单。
 
 [R6.5.1 看板](docs/r6.5.1.md) 在 Claude 会话活动旁补充收信通道证据，便于定位排队超时的收件人。

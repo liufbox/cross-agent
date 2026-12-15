@@ -64,6 +64,7 @@ type teamMonitorReport struct {
 	Watchdog          teamMonitorWatchdog  `json:"watchdog"`
 	Projects          []team.HealthProject `json:"projects"`
 	Issues            []teamMonitorIssue   `json:"issues"`
+	healthReadOK      bool
 }
 
 type teamMonitorLogEvent struct {
@@ -86,12 +87,13 @@ type teamMonitorAlertState struct {
 }
 
 type teamMonitorChannelState struct {
-	LogPending     []teamMonitorTransition `json:"log_pending,omitempty"`
-	NotifyPending  []teamMonitorTransition `json:"notify_pending,omitempty"`
-	path           string
-	persistFailed  bool
-	dirty          bool
-	notifyDeferred map[string]bool
+	LogPending        []teamMonitorTransition `json:"log_pending,omitempty"`
+	NotifyPending     []teamMonitorTransition `json:"notify_pending,omitempty"`
+	AnomalyLogPending bool                    `json:"anomaly_log_pending,omitempty"`
+	path              string
+	persistFailed     bool
+	dirty             bool
+	notifyDeferred    map[string]bool
 }
 
 func (c *command) teamHealth(ctx context.Context) error {
@@ -158,11 +160,29 @@ func (c *command) teamWatch(ctx context.Context, args []string) error {
 		writeTeamMonitorDiagnostic(c.stderr, "ALERT_STATE_FAILED")
 	}
 	channelState.applyLogPending(state)
+	anomalyState := newTeamMonitorAnomalyState()
 	lastHeartbeat := time.Time{}
 	heartbeatFailed := false
 	check := func() (teamMonitorReport, error) {
 		now := teamMonitorNow()
 		report := collectTeamMonitorReport(ctx, home, now)
+		if report.healthReadOK {
+			events := anomalyState.UpdateAt(report.Projects, now)
+			if channelState.AnomalyLogPending && len(events) == 0 {
+				events = []teamMonitorAnomalyEvent{{Kind: "B1_LOG_RECHECK"}}
+			}
+			if len(events) > 0 {
+				if err := appendTeamMonitorAnomalyEvents(logPath, now, events); err != nil {
+					channelState.setAnomalyLogPending(true)
+					writeTeamMonitorDiagnostic(c.stderr, "MONITOR_LOG_WRITE_FAILED")
+				} else {
+					anomalyState.ClearPending()
+					channelState.setAnomalyLogPending(false)
+				}
+			}
+		} else {
+			anomalyState.ObserveFailure()
+		}
 		transitions := state.Update(teamMonitorWatchIssues(report))
 		channelState.enqueue(transitions)
 		channelState.reconcileNotifyPending(state)
@@ -247,6 +267,7 @@ func collectTeamMonitorReport(ctx context.Context, home string, now time.Time) t
 	if err != nil {
 		report.Issues = append(report.Issues, teamMonitorIssue{Code: "DATABASE_UNAVAILABLE", Count: 1})
 	} else {
+		report.healthReadOK = true
 		report.Projects = projects
 		for _, project := range projects {
 			if project.Unknown > 0 {
@@ -642,11 +663,19 @@ func (s *teamMonitorChannelState) flush(logPath string, now time.Time, notify fu
 	}
 }
 
+func (s *teamMonitorChannelState) setAnomalyLogPending(pending bool) {
+	if s.AnomalyLogPending != pending {
+		s.AnomalyLogPending = pending
+		s.dirty = true
+	}
+}
+
 func (s *teamMonitorChannelState) pendingJSON() string {
 	data, _ := json.Marshal(struct {
-		LogPending    []teamMonitorTransition `json:"log_pending,omitempty"`
-		NotifyPending []teamMonitorTransition `json:"notify_pending,omitempty"`
-	}{s.LogPending, s.NotifyPending})
+		LogPending        []teamMonitorTransition `json:"log_pending,omitempty"`
+		NotifyPending     []teamMonitorTransition `json:"notify_pending,omitempty"`
+		AnomalyLogPending bool                    `json:"anomaly_log_pending,omitempty"`
+	}{s.LogPending, s.NotifyPending, s.AnomalyLogPending})
 	return string(data)
 }
 
@@ -654,16 +683,17 @@ func (s *teamMonitorChannelState) persist() error {
 	if s.path == "" {
 		return errors.New("monitor alert state path is unavailable")
 	}
-	if len(s.LogPending) == 0 && len(s.NotifyPending) == 0 {
+	if len(s.LogPending) == 0 && len(s.NotifyPending) == 0 && !s.AnomalyLogPending {
 		if err := os.Remove(s.path); err != nil && !errors.Is(err, os.ErrNotExist) {
 			return err
 		}
 		return nil
 	}
 	data, err := json.Marshal(struct {
-		LogPending    []teamMonitorTransition `json:"log_pending,omitempty"`
-		NotifyPending []teamMonitorTransition `json:"notify_pending,omitempty"`
-	}{s.LogPending, s.NotifyPending})
+		LogPending        []teamMonitorTransition `json:"log_pending,omitempty"`
+		NotifyPending     []teamMonitorTransition `json:"notify_pending,omitempty"`
+		AnomalyLogPending bool                    `json:"anomaly_log_pending,omitempty"`
+	}{s.LogPending, s.NotifyPending, s.AnomalyLogPending})
 	if err != nil {
 		return err
 	}
@@ -693,7 +723,7 @@ func (s *teamMonitorChannelState) persist() error {
 
 func (s *teamMonitorChannelState) issueCodes() []string {
 	var codes []string
-	if len(s.LogPending) != 0 {
+	if len(s.LogPending) != 0 || s.AnomalyLogPending {
 		codes = append(codes, "ALERT_LOG_FAILED")
 	}
 	if len(s.NotifyPending) != 0 {

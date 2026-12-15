@@ -60,6 +60,54 @@ func TestTeamHelpAliasesWorkWithoutIdentityOrService(t *testing.T) {
 	}
 }
 
+func TestTeamDiagnosticPrinterKeepsSafeEvidenceAndZeroDuration(t *testing.T) {
+	zero := int64(0)
+	retried := true
+	var output strings.Builder
+	c := &command{stdout: &output}
+	withTeamCLIFakes(t, t.TempDir(), func(_ context.Context, _ string, req team.Request) (team.Response, error) {
+		if req.Op != "status-id" {
+			t.Fatalf("unexpected operation: %s", req.Op)
+		}
+		return team.Response{Project: "p", Messages: []team.Message{{
+			ID: req.ID, Seq: 7, DeliveryMethod: "codex_queue", ClaimedAt: 123, CallMS: &zero, ResultRetried: &retried,
+		}}}, nil
+	})
+	id := "123e4567-e89b-42d3-a456-426614174132"
+	if err := c.teamDiagnosticCallPrint(context.Background(), team.Request{Op: "status-id", ID: id}); err != nil {
+		t.Fatal(err)
+	}
+	var got struct {
+		Messages []team.Message `json:"messages"`
+	}
+	if err := json.Unmarshal([]byte(output.String()), &got); err != nil {
+		t.Fatal(err)
+	}
+	if len(got.Messages) != 1 {
+		t.Fatalf("unexpected printer output: %s", output.String())
+	}
+	m := got.Messages[0]
+	if m.Seq != 7 || m.DeliveryMethod != "codex_queue" || m.ClaimedAt != 123 || m.CallMS == nil || *m.CallMS != 0 || m.ResultRetried == nil || !*m.ResultRetried {
+		t.Fatalf("diagnostic evidence was not printed: %+v", m)
+	}
+}
+
+func TestTeamDiagnosticPrinterDropsUnknownMethodAndNegativeDuration(t *testing.T) {
+	negative := int64(-1)
+	var output strings.Builder
+	c := &command{stdout: &output}
+	withTeamCLIFakes(t, t.TempDir(), func(_ context.Context, _ string, req team.Request) (team.Response, error) {
+		return team.Response{Messages: []team.Message{{ID: req.ID, DeliveryMethod: "private-path", CallMS: &negative}}}, nil
+	})
+	id := "123e4567-e89b-42d3-a456-426614174132"
+	if err := c.teamDiagnosticCallPrint(context.Background(), team.Request{Op: "status-id", ID: id}); err != nil {
+		t.Fatal(err)
+	}
+	if strings.Contains(output.String(), "private-path") || strings.Contains(output.String(), `"call_ms"`) {
+		t.Fatalf("invalid evidence was printed: %s", output.String())
+	}
+}
+
 func TestTeamStatusDiagnosticsUseExactReadOnlyOperations(t *testing.T) {
 	const nativeID = "123e4567-e89b-42d3-a456-426614174111"
 	const messageID = "123e4567-e89b-42d3-a456-426614174112"
@@ -87,7 +135,7 @@ func TestTeamStatusDiagnosticsUseExactReadOnlyOperations(t *testing.T) {
 		t.Fatalf("exact diagnostic request = %#v", calls)
 	}
 	printed := c.stdout.(*strings.Builder).String()
-	if strings.Contains(printed, "private body") || strings.Contains(printed, "do-not-print") || strings.Contains(printed, "private-native-id") || strings.Contains(printed, "private-member-id") || strings.Contains(printed, `"ref"`) || strings.Contains(printed, `"seq"`) || strings.Contains(printed, `"pending_events"`) || strings.Contains(printed, `"self"`) || strings.Contains(printed, `"role_hint"`) {
+	if strings.Contains(printed, "private body") || strings.Contains(printed, "do-not-print") || strings.Contains(printed, "private-native-id") || strings.Contains(printed, "private-member-id") || strings.Contains(printed, `"ref"`) || strings.Contains(printed, `"pending_events"`) || strings.Contains(printed, `"self"`) || strings.Contains(printed, `"role_hint"`) {
 		t.Fatalf("diagnostic output leaked non-status data: %s", printed)
 	}
 	c.stdout = &strings.Builder{}

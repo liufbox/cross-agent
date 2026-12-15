@@ -16,7 +16,7 @@ code,kbd{font-family:Consolas,"Microsoft YaHei",monospace;font-size:.94em;overfl
 blockquote,.note{margin:12px 0;padding:13px 17px;background:#eaf5f2;border-left:3px solid #007463;border-radius:2px}.note{background:#fff4df;border-color:#c38025;color:#624110}small{color:#516972}button{background:#fff;color:#006957;padding:6px 12px;border:1px solid #8eaca6;border-radius:6px;cursor:pointer;margin:6px 0}button:hover{background:#eaf5f2}.prompt button{display:block}.prompt span{display:block}.index tbody th{min-width:0}.index td:nth-child(2){width:43%}
 @media(max-width:800px){main{display:block;width:calc(100% - 18px);margin:10px auto}aside{position:static;padding:10px}nav{display:grid;grid-template-columns:1fr 1fr;margin-top:6px;font-size:14px}section{padding:20px 16px}h1{font-size:26px}h2{font-size:23px}table{font-size:14px}th,td{padding:6px 4px}tbody th{min-width:4.4em}}
 @page{size:A4;margin:14mm 15mm}
-@media print{html{scroll-behavior:auto}body{background:white;font-size:10.8pt;line-height:1.46;print-color-adjust:exact;-webkit-print-color-adjust:exact}aside,button,.prompt button{display:none}main{display:block;width:100%;margin:0}section{padding:0;box-shadow:none;border-radius:0;margin:0;break-before:page}section:first-child{break-before:auto}header{font-size:10pt}h1{font-size:23pt}h2{font-size:19pt}h3{font-size:13pt;margin-top:13px}p{margin:5px 0 8px}li{margin:3px 0}th,td{padding:4px}table{font-size:10.2pt;line-height:1.38}tr,blockquote,.note{break-inside:avoid}blockquote,.note{padding:9px 12px}a{color:inherit;text-decoration:none}.index{font-size:10pt}}
+@media print{html{scroll-behavior:auto}body{background:white;font-size:10.8pt;line-height:1.46;print-color-adjust:exact;-webkit-print-color-adjust:exact}aside,button,.prompt button{display:none}main{display:block;width:100%;margin:0}section{padding:0;box-shadow:none;border-radius:0;margin:0;break-before:page}section:first-child{break-before:auto}header{font-size:10pt}h1{font-size:23pt}h2{font-size:19pt}h3{font-size:13pt;margin-top:13px}p{margin:5px 0 8px}li{margin:3px 0}th,td{padding:4px}table{font-size:10.2pt;line-height:1.38}tr,blockquote,.note{break-inside:avoid}blockquote,.note{padding:9px 12px}a{color:inherit;text-decoration:none}.index{font-size:10pt}#status{font-size:10.4pt;line-height:1.38}#status h3{margin:9px 0 4px}#status ul,#status ol{margin-block:6px}#status table{font-size:10pt;line-height:1.32}}
 </style></head><body><main>
 <aside><strong>AgentLink Team</strong><br><small>Windows x64 · 单机版<br>2026-12-14 · R6</small>
 <nav aria-label="章节"><a href="#start">01　安装与准备</a><a href="#join">02　建项与多会话加入</a><a href="#roles">03　分工与联系同事</a><a href="#change">04　派工与规格变更</a><a href="#finish">05　交付验收与收尾</a><a href="#recover">06　换人及恢复</a><a href="#status">07　看板与排障</a><a href="#menu">08　菜单速查与维护</a></nav>
@@ -24,7 +24,7 @@ blockquote,.note{margin:12px 0;padding:13px 17px;background:#eaf5f2;border-left:
 <article>
 <section id="start"><header><span>AgentLink Team　/　使用手册</span><span>01　准备</span></header>
 <h1>让多个原生会话一起做项目</h1>
-<p>适用 Windows x64 单机版 R6.5.3，2026-12-15。一个人使用同一 Windows 账户，在多个 Codex 桌面线程和 Claude Code 终端中分工。你决定谁参与、目标是什么、什么结果可以接受。会话负责查名册、发送消息和执行任务。</p>
+<p>适用 Windows x64 单机版 R6.6，2026-12-15。一个人使用同一 Windows 账户，在多个 Codex 桌面线程和 Claude Code 终端中分工。你决定谁参与、目标是什么、什么结果可以接受。会话负责查名册、发送消息和执行任务。</p>
 <blockquote><b>第一次使用只记三个数字</b><br><kbd>1</kbd> 给主控建项目　 <kbd>2</kbd> 给其他会话生成加入提示　 <kbd>9</kbd> 打开看板核对</blockquote>
 <h3>准备原生客户端</h3>
 <table><thead><tr><th>客户端</th><th>你要准备什么</th><th>本版可做什么</th></tr></thead><tbody>
@@ -55,7 +55,7 @@ blockquote,.note{margin:12px 0;padding:13px 17px;background:#eaf5f2;border-left:
 <p><b>权限和收信</b>　菜单 <kbd>7</kbd> 新建和恢复都会加载 AgentLink 接收通道，并带上 <code>--allow-dangerously-skip-permissions</code>。它允许用 <kbd>Shift+Tab</kbd> 选择跳过权限检查，启动器不会主动切换到该模式。仅在可信、隔离的工作区使用。即使在计划模式下，部分操作也可能不再询问。仍需按 Claude 的提示确认可信通道。已打开的终端不会自动更新。</p>
 <p><b>可选启动参数</b>　直接用 PowerShell 运行 <code>scripts\Start-TeamClaude.ps1</code> 时，可追加 <code>-ExtraClaudeArgs @('--verbose')</code>。只传自己核对过的参数，启动失败时去掉该选项再试。菜单 <kbd>7</kbd> 无需配置。</p>
 <p><b>新建 Claude</b>　选 <kbd>7</kbd> → <kbd>2</kbd>，在弹窗选工作文件夹。另开菜单选 <kbd>2</kbd> 生成加入提示。已有终端直接粘贴同一条加入提示。</p>
-<p><b>恢复或卡在 PENDING</b>　先选 <kbd>7</kbd> → <kbd>1</kbd>，按编号选项目和原会话，核对标题与 @地址。按提示保存工作并正常退出原终端。核对自动找到的目录，缺失或有误时用弹窗选原文件夹。确认原终端已退出后恢复，按需授权可信 Channel。勿重复开启。看板应显示“已验证”和“通道在线”。找不到成员时先核对原安装与项目，不要新建替代。</p>
+<p><b>恢复或卡在 PENDING</b>　先选 <kbd>7</kbd> → <kbd>1</kbd>，按编号选项目和原会话，核对标题与 @地址。按提示保存工作并正常退出原终端。核对自动找到的目录，缺失或有误时用弹窗选原文件夹。确认原终端已退出后恢复，按需授权可信 Channel。勿重复开启。看板应显示“已验证”和“近 60 秒有轮询”。找不到成员时先核对原安装与项目，不要新建替代。</p>
 <h3>Antigravity 只观察</h3>
 <p>菜单选 <kbd>8</kbd>，选工作区和项目，选 <kbd>1</kbd> 启用。让客户端加载 Hook 后，在目标会话单独发送 <code>AgentLink 看板登记 接口评审</code>。标签说明职责。登记后可另发 <code>AgentLink 看板名称 接口审查窗口</code> 设置手工对照名，用 <code>AgentLink 看板清除名称</code> 清除。移除前先在原会话单独发送 <code>AgentLink 看板移除</code>，再用同一菜单选 <kbd>2</kbd> 撤销配置。配置冲突时保持原文件。</p>
 </section>
@@ -136,20 +136,22 @@ blockquote,.note{margin:12px 0;padding:13px 17px;background:#eaf5f2;border-left:
 <p>菜单选 <kbd>3</kbd>，把退出提示粘贴到要退出的原会话。先核对预览。开始交接后不再接新任务，但要结清旧收发。确认已交接后才允许完成退出；改变主意可以取消交接。普通待验证成员加错项目可撤销。主控要先移交。会话若已丢失，先尝试恢复原会话，不能由他人代消费。退出后旧身份失效，重新参与需重新加入。</p>
 <div class="note">单独测过服务重启和原生会话恢复。未验证整台电脑重启后所有客户端无人值守恢复。服务自启不会替人启动或登录原生客户端。</div>
 </section><section id="status"><header><span>AgentLink Team　/　日常巡检</span><span>07　看板与排障</span></header>
-<h2>怎样知道系统运行正常</h2>
-<p>先选 <kbd>6</kbd> 查看服务兼容性、项目和异常，再选 <kbd>9</kbd> 选中项目，按成员筛选，查看地址、职责、登记状态、最近活动、收信通道、消息量和告警。升级看板后从入口重新打开。五分钟确认率只统计满五分钟的消息。重复 ACK 表示再次确认。</p>
-<p><b>怎样对应原窗口</b>　成员行和详情标明名称来源。Codex 改名后等本地索引更新再刷新。Claude Code 优先显示原生自定义标题。老会话已有标题文件时刷新新版看板即可，无需退组。看到“未取得 Claude 标题”时按个人地址联系，详情可核对通信启动名。Antigravity 区分客户端标题和手工对照名。</p>
-<p><b>职责提醒</b>　普通成员待分配满 24 小时会记录，旧库缺少起始时间时也计入。请按第 3 页让本人更新。提醒不影响收发。名称用于找人，投递使用项目内的 <code>@地址</code> 和已核验的会话身份。</p>
-<ul><li><b>已验证</b>　表示身份曾通过验证。近期活动、通道在线、通道待核实、在线未知是另一组证据。通道在线也不能证明模型有额度或已完成工作。</li>
-<li><b>Claude 自动收信</b>　近期活跃也可能“未见通道信号”。近两小时内的信号超过 60 秒显示“通道待核实”。重启后信号需重新积累。“通道信息暂不可用”时先刷新，仍异常选 <kbd>6</kbd>。</li>
-<li><b>核实收件</b>　看板连接失败时，从开始菜单重开“AgentLink 项目看板”。选 <kbd>6</kbd> 可独立检查服务和积压。让发件会话或主控用 <code>team status --id 消息UUID</code> 查原编号。通道在线只表示接收程序在联系服务。收到 ACK 才有收件确认，任务完成另看交付结果。超时先让原收件会话核对，勿重复发送。</li>
-<li><b>有待处理</b>　Codex 忙时消息可能排在输入框上方。普通消息等下一轮，紧急消息点该条的“引导”。按编号核对回执，请勿重发。已确认但尚未消费可能仍在处理。</li></ul>
-<h3>想收到异常提醒时</h3>
-<p>建项后选 <kbd>11</kbd> 启动监控，<kbd>12</kbd> 停止菜单管理的监控。<kbd>15</kbd> 开启监控登录自启，<kbd>16</kbd> 移除该登录项，不影响服务自启。升级后重启监控才生效。每 30 秒检查一次，仅服务不可用、版本不兼容或数据库不可用连续出现两次才弹窗，同次故障不重复提示。恢复只记日志。投递、职责及存储异常可查看板或交给已有监控会话跟进。不会自动重发、代确认或唤醒会话。</p>
+<h2>看板数据可靠吗</h2>
+<p>从开始菜单重开“AgentLink 项目看板”或选 <kbd>9</kbd>。先看最新采样时间，选项目，再按原生标题和 @地址找人。重名或标题未更新时以地址为准。消息统计只说明收发情况，业务完成看交付。</p>
+<ul><li><b>刷新</b>　前台约 15 秒、后台约 60 秒自动刷新，也可手动刷新。请求超过 10 秒或失败会提示重试。快照超过 120 秒、时间异常时，旧信息不能作为当前状态。旧页面连接失效时从开始菜单重新打开。</li>
+<li><b>会话与收信</b>　“已验证”指身份。15 分钟内有活动不保证能立即接任务。Claude 的“近 60 秒有轮询”仅表示接收程序联系过服务。Codex 不提供此轮询。长时间安静、未见信号或通道查询失败都不能证明会话已关闭。</li>
+<li><b>定位异常</b>　菜单 <kbd>6</kbd> 和看板各自采样，按收件人与阶段列出近期（异常起点距今 15 分钟内）、历史及时间未知的未结数。超过 256 条异常时仅汇总。单击成员看详情。已收待消费单列，重复确认不表示执行了两次。</li></ul>
+<h3>确认空闲会话能否收发</h3>
+<ol><li>在目标行点<b>检测通讯</b>，核对双方。默认由主控发起。检测主控本人时选另一位已验证成员。仅观察、交接中或待验证成员不可测。</li>
+<li>点<b>复制双向检测提示</b>，在 15 分钟内粘贴给界面指定的<b>发起人原会话</b>并提交一次。失败时手动复制。同一页面再次复制沿用原编号。一次往返产生两条消息，可能消耗双方额度。</li>
+<li>在发起会话查看双方确认和回信关联。人工补查成功不保证自动投递。无回复先核对原编号。迟到另计。确需重测再点<b>新建检测轮次</b>。看板不代发、不判定通过。</li></ol>
+<p><b>核对已有消息</b>　用成员详情的<b>复制核对提示</b>，粘给<b>原收件会话</b>。Codex 忙时可查看输入框上方队列，急件按需点“引导”。收件人按第 6 页查重，不重复处理。</p>
+<h3>后台监控</h3>
+<p>菜单 <kbd>11</kbd> 启动，<kbd>12</kbd> 停止菜单管理的监控，<kbd>15</kbd> 和 <kbd>16</kbd> 管理登录自启。升级后重启监控。每 30 秒巡检，持续到下次采样的新增异常按成员静默记录。只有服务不可用、版本不兼容或数据库不可用连续两次才弹窗。未开启监控时可用 <kbd>6</kbd> 主动查。</p>
 <table><thead><tr><th>看到什么</th><th>你可以采取的下一步</th></tr></thead><tbody>
 <tr><th>一直待验证</th><td>确认是原线程或原终端，已放行通道。不要让模型忙等。超过五分钟先核实原项目和本人身份，再在同一会话用原项目 UUID 重新加入。不要重复创建。</td></tr>
-<tr><th>跨平台排队超时</th><td>本人有消息超过 120 秒未领取。若 Claude 同时缺少新信号，检查原终端和 Channel 授权。用 <kbd>7</kbd> 选恢复、项目和原会话，再按提示保存并退出原终端。核对“通道在线”和积压。勿重发。</td></tr>
-<tr><th>未确认或 UNKNOWN</th><td>请主控用 <code>team status --id 消息UUID</code> 查阶段、原因和回执。<code>team status --state UNKNOWN</code> 只列当前 UNKNOWN。旧客户端可能忽略筛选。勿直接重发或代收。</td></tr>
+<tr><th>跨平台排队超时</th><td>本人有消息超过 120 秒未领取。若 Claude 同时缺少新信号，检查原终端和 Channel 授权。用 <kbd>7</kbd> 选恢复、项目和原会话，再按提示保存并退出原终端。核对最近轮询和积压。勿重发。</td></tr>
+<tr><th>未确认或 UNKNOWN</th><td>请主控用 <code>team status --id 消息UUID</code> 查登记路径、阶段、耗时及回执。<code>team status --state UNKNOWN</code> 只列当前 UNKNOWN。旧客户端可能忽略筛选。勿直接重发或代收。</td></tr>
 <tr><th>监控心跳缺失或过期</th><td>主动暂停时属预期。若需要告警，检查独立监控状态及登录项。只看这一项不能判断消息服务中断。</td></tr>
 <tr><th>服务不可用</th><td>稍后再查。持续异常时用 5 核对数据盘和文件，完整且确实未运行才选 10。不要并行启动第二套程序。版本冲突按第 8 页处理。</td></tr>
 <tr><th>磁盘或数据库异常</th><td>先停止新派工，检查原磁盘、空闲空间、目录联接和权限。禁止新建同名空库覆盖，也不要清理未消费消息。</td></tr>

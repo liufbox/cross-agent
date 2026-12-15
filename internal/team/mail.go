@@ -266,10 +266,21 @@ func (s *Store) mailDiagnostic(r Request, me Member) (Response, error) {
 	for rows.Next() {
 		var m Message
 		var unknownWaitSeconds int64
+		var callMS int64
+		var resultRetried bool
 		if err := rows.Scan(&m.ID, &m.Seq, &m.From, &m.To, &m.Route, &m.State,
 			&m.CreatedAt, &m.UpdatedAt, &m.ClaimUntil, &m.AckedAt, &m.ConsumedAt,
-			&m.UnknownReason, &m.UnknownAt, &m.UnknownFrom, &unknownWaitSeconds, &m.LateAckAt); err != nil {
+			&m.UnknownReason, &m.UnknownAt, &m.UnknownFrom, &unknownWaitSeconds, &m.LateAckAt,
+			&m.DeliveryMethod, &m.ClaimedAt, &callMS, &resultRetried); err != nil {
 			return Response{}, err
+		}
+		m.ResultRetried = &resultRetried
+		m.DeliveryMethod = safeMailDeliveryMethod(m.DeliveryMethod)
+		if m.ClaimedAt <= 0 {
+			m.ClaimedAt = 0
+		}
+		if callMS >= 0 {
+			m.CallMS = &callMS
 		}
 		if m.UnknownAt > 0 {
 			m.UnknownWaitSeconds = &unknownWaitSeconds
@@ -293,6 +304,15 @@ func (s *Store) mailDiagnostic(r Request, me Member) (Response, error) {
 		return Response{}, err
 	}
 	return out, nil
+}
+
+func safeMailDeliveryMethod(method string) string {
+	switch method {
+	case "codex_thread", "codex_queue", "claude_send", "claude_channel":
+		return method
+	default:
+		return ""
+	}
 }
 
 func (s *Store) mailRecover(r Request, me Member) (Response, error) {
@@ -357,7 +377,7 @@ func mailDiagnosticQuery(op string, isMain bool) string {
 CASE WHEN x.consumed_at>0 THEN 'CONSUMED' ELSE x.state END,
 x.created_at,x.updated_at,x.claim_until,x.acked_at,x.consumed_at,
 x.unknown_reason,x.unknown_at,x.unknown_from,x.unknown_wait_seconds,
-COALESCE(l.acked_at,0)
+COALESCE(l.acked_at,0),x.delivery_method,x.claimed_at,x.call_ms,x.result_retried
 ` + from + `
 JOIN members a ON a.id=x.sender_id AND a.project=x.project
 JOIN members b ON b.id=x.target_id AND b.project=x.project
@@ -725,7 +745,7 @@ func mailInbox(tx *sql.Tx, r Request, me Member) (Response, error) {
 		return Response{}, err
 	}
 	defer rows.Close()
-	out := Response{Project: me.Project}
+	out := Response{Project: me.Project, Self: publicMember(me)}
 	for rows.Next() {
 		var m Message
 		if err := rows.Scan(&m.ID, &m.Seq, &m.From, &m.To, &m.Route, &m.Text, &m.State, &m.Ref); err != nil {
@@ -1038,7 +1058,7 @@ func mailStatus(tx *sql.Tx, r Request, me Member) (Response, error) {
 	if err := tx.QueryRow(`SELECT sent,consumed,center,native FROM `+statTable+` WHERE `+statScope, statArgs...).Scan(&sent, &consumed, &center, &native); err != nil && !errors.Is(err, sql.ErrNoRows) {
 		return Response{}, err
 	}
-	out := Response{Project: me.Project, Counts: map[string]int64{"sent": sent, "consumed": consumed, "center": center, "native": native}}
+	out := Response{Project: me.Project, Self: publicMember(me), Counts: map[string]int64{"sent": sent, "consumed": consumed, "center": center, "native": native}}
 	for _, pair := range []struct{ key, where string }{
 		{"pending", `consumed_at=0 AND state<>'CLOSED_UNKNOWN' AND state<>'CONSUMED'`},
 		{"unknown", `state='UNKNOWN' AND consumed_at=0 AND state<>'CLOSED_UNKNOWN' AND state<>'CONSUMED'`},

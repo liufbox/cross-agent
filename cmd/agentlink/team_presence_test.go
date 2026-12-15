@@ -54,6 +54,49 @@ func TestTeamDispatchPresenceRequiresReadySuccessfulClientOperations(t *testing.
 	if err != nil || len(got.Presence) != 1 || got.Presence[0].LastContact <= verifiedAt {
 		t.Fatalf("successful whoami did not refresh contact: %#v, %v", got, err)
 	}
+	for _, op := range []string{"inbox", "status"} {
+		d.mu.Lock()
+		entry = d.presence[key]
+		entry.LastContact = verifiedAt
+		d.presence[key] = entry
+		d.mu.Unlock()
+		response, err := d.handle(context.Background(), team.Request{Op: op, Project: created.Project, Platform: "codex", Native: "codex-presence", Secret: "secret"})
+		if err != nil {
+			t.Fatalf("successful %s: %v", op, err)
+		}
+		if response.Self.ID != "" {
+			t.Fatalf("successful %s exposed an internal identity in its response: %+v", op, response.Self)
+		}
+		d.mu.Lock()
+		contactAt := d.presence[key].LastContact
+		d.mu.Unlock()
+		if contactAt <= verifiedAt {
+			t.Fatalf("successful %s did not refresh contact: %d", op, contactAt)
+		}
+	}
+	d.mu.Lock()
+	entry = d.presence[key]
+	entry.LastContact = verifiedAt
+	d.presence[key] = entry
+	d.mu.Unlock()
+	if _, err := d.handle(context.Background(), team.Request{Op: "status-unknown", Project: created.Project, Platform: "codex", Native: "codex-presence", Secret: "secret"}); err != nil {
+		t.Fatalf("diagnostic status: %v", err)
+	}
+	d.mu.Lock()
+	contactAt := d.presence[key].LastContact
+	d.mu.Unlock()
+	if contactAt != verifiedAt {
+		t.Fatalf("diagnostic status refreshed contact evidence: %d", contactAt)
+	}
+	if _, err := d.handle(context.Background(), team.Request{Op: "inbox", Project: created.Project, Platform: "codex", Native: "codex-presence", Secret: "wrong"}); err == nil {
+		t.Fatal("inbox with an invalid identity unexpectedly succeeded")
+	}
+	d.mu.Lock()
+	contactAt = d.presence[key].LastContact
+	d.mu.Unlock()
+	if contactAt != verifiedAt {
+		t.Fatalf("failed inbox refreshed contact evidence: %d", contactAt)
+	}
 }
 
 func TestTeamDispatchPresenceTracksClaudeWaitSeparatelyAndExpiresByProject(t *testing.T) {

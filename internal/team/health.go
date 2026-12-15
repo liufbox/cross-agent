@@ -12,18 +12,21 @@ import (
 )
 
 type HealthProject struct {
-	Project             string `json:"project"`
-	Name                string `json:"name"`
-	Ready               int64  `json:"ready"`
-	Joining             int64  `json:"joining"`
-	Handoff             int64  `json:"handoff"`
-	Queued              int64  `json:"queued"`
-	Stalled             int64  `json:"stalled"`
-	Unconfirmed         int64  `json:"unconfirmed"`
-	Unknown             int64  `json:"unknown"`
-	AwaitingConsumption int64  `json:"awaiting_consumption"`
-	OldestQueuedSeconds int64  `json:"oldest_queued_seconds"`
-	RoleReminders       int64  `json:"role_reminders"`
+	Project              string           `json:"project"`
+	Name                 string           `json:"name"`
+	Ready                int64            `json:"ready"`
+	Joining              int64            `json:"joining"`
+	Handoff              int64            `json:"handoff"`
+	Queued               int64            `json:"queued"`
+	Stalled              int64            `json:"stalled"`
+	Unconfirmed          int64            `json:"unconfirmed"`
+	Unknown              int64            `json:"unknown"`
+	AwaitingConsumption  int64            `json:"awaiting_consumption"`
+	OldestQueuedSeconds  int64            `json:"oldest_queued_seconds"`
+	RoleReminders        int64            `json:"role_reminders"`
+	Anomalies            []AnomalySummary `json:"anomalies"`
+	anomalyIDs           []HealthAnomalyID
+	AnomalyDetailLimited bool `json:"anomaly_detail_limited"`
 }
 
 const healthActiveCountsSQL = `
@@ -59,12 +62,17 @@ func ReadHealth(ctx context.Context, path string, now time.Time) ([]HealthProjec
 	if _, err := db.ExecContext(ctx, `PRAGMA query_only=ON`); err != nil {
 		return nil, err
 	}
-	roleUpdatedAt, err := memberRoleUpdatedAtColumn(ctx, db)
+	tx, err := db.BeginTx(ctx, &sql.TxOptions{ReadOnly: true})
+	if err != nil {
+		return nil, err
+	}
+	defer tx.Rollback()
+	roleUpdatedAt, err := memberRoleUpdatedAtColumn(ctx, tx)
 	if err != nil {
 		return nil, err
 	}
 
-	rows, err := db.QueryContext(ctx, `SELECT id,name FROM projects ORDER BY id`)
+	rows, err := tx.QueryContext(ctx, `SELECT id,name FROM projects ORDER BY id`)
 	if err != nil {
 		return nil, err
 	}
@@ -85,17 +93,21 @@ func ReadHealth(ctx context.Context, path string, now time.Time) ([]HealthProjec
 		return nil, err
 	}
 
-	exitSource, err := memberExitSource(ctx, db)
+	exitSource, err := memberExitSource(ctx, tx)
 	if err != nil {
 		return nil, err
 	}
 	nowUnix := now.Unix()
+	unknownAt, err := anomalyUnknownAtExpression(ctx, tx)
+	if err != nil {
+		return nil, err
+	}
 	for i := range projects {
 		if err := ctx.Err(); err != nil {
 			return nil, err
 		}
 		project := &projects[i]
-		if err := db.QueryRowContext(ctx, `
+		if err := tx.QueryRowContext(ctx, `
 SELECT
 	COALESCE(SUM(CASE WHEN m.state='READY' AND x.state IS NULL THEN 1 ELSE 0 END),0),
 	COALESCE(SUM(CASE WHEN m.state='PENDING' AND x.state IS NULL THEN 1 ELSE 0 END),0),
@@ -103,7 +115,7 @@ SELECT
 FROM members m LEFT JOIN `+exitSource+` x ON x.member_id=m.id WHERE m.project=?`, project.Project).Scan(&project.Ready, &project.Joining, &project.Handoff); err != nil {
 			return nil, err
 		}
-		roleRows, err := db.QueryContext(ctx, `
+		roleRows, err := tx.QueryContext(ctx, `
 SELECT m.role,(m.id=p.main_id),`+roleUpdatedAt+`
 FROM members m JOIN projects p ON p.id=m.project
 LEFT JOIN `+exitSource+` x ON x.member_id=m.id
@@ -131,7 +143,7 @@ LEFT JOIN `+exitSource+` x ON x.member_id=m.id
 			return nil, err
 		}
 		var oldestCreated int64
-		if err := db.QueryRowContext(ctx, healthActiveCountsSQL, nowUnix-120, nowUnix, project.Project).Scan(
+		if err := tx.QueryRowContext(ctx, healthActiveCountsSQL, nowUnix-120, nowUnix, project.Project).Scan(
 			&project.Queued,
 			&project.Stalled,
 			&project.Unconfirmed,
@@ -144,13 +156,27 @@ LEFT JOIN `+exitSource+` x ON x.member_id=m.id
 		if project.Queued > 0 && oldestCreated > 0 && nowUnix > oldestCreated {
 			project.OldestQueuedSeconds = nowUnix - oldestCreated
 		}
+		project.Anomalies, err = readAnomalySummaries(ctx, tx, project.Project, nowUnix, true, unknownAt)
+		if err != nil {
+			return nil, err
+		}
+		project.anomalyIDs, err = readHealthAnomalyIDs(ctx, tx, project.Project, nowUnix, unknownAt)
+		if err != nil {
+			return nil, err
+		}
+		project.AnomalyDetailLimited = len(project.anomalyIDs) >= healthAnomalyIDLimit
+	}
+	if err := tx.Commit(); err != nil {
+		return nil, err
 	}
 	return projects, nil
 }
 
 // memberRoleUpdatedAtColumn detects the optional R6 column without changing an
 // older database. The returned SQL fragment is a fixed identifier or literal.
-func memberRoleUpdatedAtColumn(ctx context.Context, db *sql.DB) (string, error) {
+func memberRoleUpdatedAtColumn(ctx context.Context, db interface {
+	QueryRowContext(context.Context, string, ...any) *sql.Row
+}) (string, error) {
 	var found bool
 	if err := db.QueryRowContext(ctx, `SELECT EXISTS(SELECT 1 FROM pragma_table_info('members') WHERE name='role_updated_at')`).Scan(&found); err != nil {
 		return "", err
@@ -162,7 +188,9 @@ func memberRoleUpdatedAtColumn(ctx context.Context, db *sql.DB) (string, error) 
 }
 
 // The startup check runs before Open upgrades an existing database.
-func memberExitSource(ctx context.Context, db *sql.DB) (string, error) {
+func memberExitSource(ctx context.Context, db interface {
+	QueryRowContext(context.Context, string, ...any) *sql.Row
+}) (string, error) {
 	var found bool
 	if err := db.QueryRowContext(ctx, "SELECT EXISTS(SELECT 1 FROM sqlite_master WHERE type='table' AND name='member_exits')").Scan(&found); err != nil {
 		return "", err

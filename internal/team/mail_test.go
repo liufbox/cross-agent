@@ -520,6 +520,80 @@ func TestMailStatusCountsUsePartialIndexes(t *testing.T) {
 	}
 }
 
+func TestMailDiagnosticStatusIncludesSafeDeliveryEvidenceAndPreservesZero(t *testing.T) {
+	s, alice, carol := mailTestStore(t)
+	r := mailRequest("send", fmt.Sprintf("%d-diagnostic-evidence", time.Now().Unix()))
+	r.Target, r.Route, r.Text = "@carol", "center", "must not be returned"
+	sent, err := s.mail(r, alice)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := s.mail(Request{Op: "next"}, carol); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := s.db.Exec(`UPDATE mail_messages SET call_ms=0,result_retried=1 WHERE id=?`, sent.ID); err != nil {
+		t.Fatal(err)
+	}
+	diagnostic, err := s.mail(Request{Op: "status-id", ID: sent.ID}, alice)
+	if err != nil || len(diagnostic.Messages) != 1 {
+		t.Fatalf("status-id: response=%+v err=%v", diagnostic, err)
+	}
+	got := diagnostic.Messages[0]
+	if got.Seq == 0 || got.DeliveryMethod != "claude_channel" || got.ClaimedAt == 0 || got.CallMS == nil || *got.CallMS != 0 || got.ResultRetried == nil || !*got.ResultRetried {
+		t.Fatalf("status-id missing evidence or lost measured zero: %+v", got)
+	}
+	encoded, err := json.Marshal(diagnostic)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if strings.Contains(string(encoded), "must not be returned") || strings.Contains(string(encoded), "ref") {
+		t.Fatalf("diagnostic leaked content or reference: %s", encoded)
+	}
+}
+
+func TestMailDiagnosticStatusOmitsUnavailableLegacyMeasurement(t *testing.T) {
+	s, alice, _ := mailTestStore(t)
+	r := mailRequest("send", fmt.Sprintf("%d-legacy-diagnostic", time.Now().Unix()))
+	r.Target, r.Route, r.Text = "@carol", "center", "text"
+	sent, err := s.mail(r, alice)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := s.db.Exec(`UPDATE mail_messages SET delivery_method='',claimed_at=0,call_ms=-1 WHERE id=?`, sent.ID); err != nil {
+		t.Fatal(err)
+	}
+	diagnostic, err := s.mail(Request{Op: "status-id", ID: sent.ID}, alice)
+	if err != nil || len(diagnostic.Messages) != 1 {
+		t.Fatalf("status-id: response=%+v err=%v", diagnostic, err)
+	}
+	got := diagnostic.Messages[0]
+	if got.DeliveryMethod != "" || got.ClaimedAt != 0 || got.CallMS != nil || got.ResultRetried == nil || *got.ResultRetried {
+		t.Fatalf("missing evidence was reported as recorded: %+v", got)
+	}
+}
+
+func TestMailInboxDoesNotExposeDiagnosticOnlyFields(t *testing.T) {
+	s, alice, carol := mailTestStore(t)
+	r := mailRequest("send", fmt.Sprintf("%d-inbox-contract", time.Now().Unix()))
+	r.Target, r.Route, r.Text = "@carol", "center", "inbox body"
+	if _, err := s.mail(r, alice); err != nil {
+		t.Fatal(err)
+	}
+	inbox, err := s.mail(Request{Op: "inbox"}, carol)
+	if err != nil || len(inbox.Messages) != 1 {
+		t.Fatalf("inbox: response=%+v err=%v", inbox, err)
+	}
+	encoded, err := json.Marshal(inbox)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, field := range []string{`"delivery_method"`, `"claimed_at"`, `"call_ms"`, `"result_retried"`} {
+		if strings.Contains(string(encoded), field) {
+			t.Fatalf("ordinary inbox exposed diagnostic-only field %s: %s", field, encoded)
+		}
+	}
+}
+
 func TestMailSelfUnknownPlatformAndEscapedPageBound(t *testing.T) {
 	s, alice, carol := mailTestStore(t)
 	digest := sha256.Sum256([]byte("self"))
