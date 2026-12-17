@@ -21,7 +21,7 @@ import (
 	"agentlink/internal/team"
 )
 
-const teamUsage = "usage: agentlink team <create|join|verify|whoami|members|find|profile|inbox|pull|status|recover|ack|consume|close-unknown|send|result|main|leave|events|health|watch|dashboard|claude-choices|serve|channel|agy-presence|agy-event|agy-sidecar>"
+const teamUsage = "usage: agentlink team <create|join|verify|whoami|members|find|profile|inbox|pull|status|recover|ack|consume|close-unknown|send|result|main|leave|events|health|watch|dashboard|claude-choices|serve|channel|agy-presence|agy-event|agy-sidecar|session-name>"
 
 const teamHelpExamples = `Examples:
   agentlink team create --project "Orders"
@@ -94,6 +94,9 @@ func (c *command) team(ctx context.Context, args []string) error {
 			return c.agyEvent(ctx, os.Stdin)
 		}
 		return c.agySidecar(ctx)
+	}
+	if op == "session-name" {
+		return c.teamAGYSessionName(ctx, args[1:])
 	}
 	if op == "agy-presence" {
 		return c.teamAGYPresence(ctx, args[1:])

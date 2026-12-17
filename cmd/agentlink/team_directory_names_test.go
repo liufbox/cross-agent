@@ -13,6 +13,28 @@ import (
 	_ "modernc.org/sqlite"
 )
 
+func TestAGYRoleSummaryIsDisplayOnlyAndCollisionVisible(t *testing.T) {
+	for input, want := range map[string]string{
+		"研究员：负责检索 | 只读":  "研究员",
+		"架构师 | 后端":       "架构师",
+		"   ":            "",
+		"待分配：后续指派":       "",
+		"default | task": "",
+	} {
+		if got := teamAGYRoleSummary(input); got != want {
+			t.Errorf("teamAGYRoleSummary(%q) = %q, want %q", input, got, want)
+		}
+	}
+	roleOnly := teamNamedMember{Member: team.Member{ID: "agy-id", Alias: "observer", Platform: "antigravity"}, SessionName: "研究员", NameSource: "agy_role"}
+	if got := exactTeamNamedMatches([]teamNamedMember{roleOnly}, "研究员"); len(got) != 0 {
+		t.Fatalf("role summary became a send address: %+v", got)
+	}
+	actualTitle := teamNamedMember{Member: team.Member{ID: "codex-id", Alias: "worker", Platform: "codex"}, SessionName: "研究员", NameSource: "codex", ExactName: "研究员"}
+	if got := teamNamedNameCandidates([]teamNamedMember{roleOnly, actualTitle}, "研究员"); len(got) != 2 {
+		t.Fatalf("role summary collision was hidden from the existing send ambiguity guard: %+v", got)
+	}
+}
+
 func TestLocalTeamNamedMembersUsesOnlyCurrentRosterAndExactness(t *testing.T) {
 	t.Setenv("CLAUDE_CONFIG_DIR", t.TempDir())
 	home := t.TempDir()

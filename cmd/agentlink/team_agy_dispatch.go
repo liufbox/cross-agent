@@ -324,6 +324,7 @@ func (c *command) agyEvent(ctx context.Context, in io.Reader) error {
 	var event struct {
 		HookEventName, ConversationID, RootConversationID, TerminationReason string
 		FullyIdle                                                            *bool
+		ConversationTitle                                                    json.RawMessage `json:"conversationTitle"`
 	}
 	if err := json.NewDecoder(io.LimitReader(in, agyHookMaxBytes+1)).Decode(&event); err != nil {
 		return errors.New("invalid Antigravity event")
@@ -373,7 +374,27 @@ func (c *command) agyEvent(ctx context.Context, in io.Reader) error {
 	hookCtx, cancel := context.WithTimeout(ctx, 5*time.Second)
 	defer cancel()
 	_, err = teamCallCLI(hookCtx, home, r)
-	return err
+	if err != nil {
+		return err
+	}
+	// Cache only an explicit title from a verified top-level conversation, and
+	// only after the execution event has been accepted by the dispatcher.
+	var nativeTitle *string
+	if len(event.ConversationTitle) != 0 && string(event.ConversationTitle) != "null" {
+		var value string
+		if json.Unmarshal(event.ConversationTitle, &value) == nil {
+			nativeTitle = &value
+		}
+	}
+	if validRoot && nativeTitle != nil {
+		whoami := team.Request{Op: "whoami", Platform: r.Platform, Native: r.Native, Secret: r.Secret}
+		identity, verifyErr := teamCallCLI(hookCtx, home, whoami)
+		if verifyErr == nil && identity.Self.State == "READY" && identity.Self.Platform == "antigravity" &&
+			uuidPattern.MatchString(identity.Self.ID) && uuidPattern.MatchString(identity.Self.Project) {
+			_ = cacheAGYMemberTitle(home, identity.Self, r.Native, *nativeTitle)
+		}
+	}
+	return nil
 }
 
 func agyPointer(exe, id string) (string, error) {

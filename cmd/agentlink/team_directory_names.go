@@ -80,6 +80,16 @@ func localTeamNamedMembers(ctx context.Context, home string, roster team.Respons
 		}
 		named := teamNamedMember{Member: member}
 		switch member.Platform {
+		case "antigravity":
+			named.SessionName, named.NameSource, named.ExactName = readAGYMemberTitle(home, member.Project, member.ID, item.Native)
+			if named.SessionName == "" {
+				if member.RoleSource == "explicit" {
+					named.SessionName = teamAGYRoleSummary(member.Role)
+				}
+				if named.SessionName != "" {
+					named.NameSource = "agy_role"
+				}
+			}
 		case "codex":
 			raw := codexTitles[strings.ToLower(item.Native)]
 			named.SessionName = cleanTeamSessionName(raw)
@@ -106,6 +116,20 @@ func exactTeamSessionName(raw string) string {
 		return ""
 	}
 	return trimmed
+}
+
+// teamAGYRoleSummary exposes only an explicit, concise role label for display.
+// It is intentionally never an exact addressable title.
+func teamAGYRoleSummary(raw string) string {
+	if i := strings.IndexAny(raw, ":：|｜\r\n"); i >= 0 {
+		raw = raw[:i]
+	}
+	name := cleanTeamSessionName(raw)
+	switch strings.ToLower(strings.TrimSpace(name)) {
+	case "", "default", "待分配", "未分配", "unassigned", "unset", "未设置", "未设置职责":
+		return ""
+	}
+	return name
 }
 
 func verifiedClaudeLaunchName(native, peer string) bool {

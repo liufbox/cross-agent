@@ -43,6 +43,14 @@ func teamDashboardReadWithNames(ctx context.Context, dbPath string) ([]team.Dash
 		for _, target := range targets {
 			var name, source string
 			switch target.Platform {
+			case "antigravity":
+				name, source, _ = readAGYMemberTitle(home, target.Project, target.MemberID, target.Native)
+				if name == "" {
+					name = teamAGYRoleSummary(target.Role)
+					if name != "" {
+						source = "agy_role"
+					}
+				}
 			case "codex":
 				if name = cleanTeamSessionName(codexTitles[strings.ToLower(target.Native)]); name != "" {
 					source = "codex"

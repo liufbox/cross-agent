@@ -111,18 +111,21 @@ func TestReadDashboardWithNamesOnlyResolvesReadyUUIDMembers(t *testing.T) {
 	healthAddProject(t, s, "p", "Project", "ready")
 	healthAddProject(t, s, "q", "Other project", "other")
 	healthAddMember(t, s, "ready", "p", "READY")
+	healthAddMember(t, s, "agy-ready", "p", "READY")
 	healthAddMember(t, s, "handoff", "p", "READY")
 	healthAddMember(t, s, "pending", "p", "PENDING")
 	healthAddMember(t, s, "invalid", "p", "READY")
 	healthAddMember(t, s, "other", "q", "READY")
 	healthAddMember(t, s, "old", "q", "READY")
 	readyID := "11111111-2222-4333-8444-abcdefabcdef"
+	agyNative := "55555555-2222-4333-8444-abcdefabcdef"
 	handoffID := "aaaaaaaa-bbbb-4ccc-8ddd-eeeeeeeeeeee"
 	pendingID := "22222222-2222-4333-8444-abcdefabcdef"
 	otherID := "33333333-2222-4333-8444-abcdefabcdef"
 	oldID := "44444444-2222-4333-8444-abcdefabcdef"
 	for _, update := range []struct{ id, native, peer, alias string }{
 		{"ready", readyID, "private-peer-ready", "shared"},
+		{"agy-ready", agyNative, "private-peer-agy", "agy"},
 		{"handoff", handoffID, "private-peer-handoff", "handoff"},
 		{"pending", pendingID, "private-peer-pending", "pending"},
 		{"invalid", "not-a-uuid", "private-peer-invalid", "invalid"},
@@ -133,6 +136,9 @@ func TestReadDashboardWithNamesOnlyResolvesReadyUUIDMembers(t *testing.T) {
 			t.Fatal(err)
 		}
 	}
+	if _, err := s.db.Exec(`UPDATE members SET platform='antigravity',role='研究员：执行 | 内部' WHERE id='agy-ready'`); err != nil {
+		t.Fatal(err)
+	}
 	if _, err := s.db.Exec(`INSERT INTO member_exits(member_id,project,state,started_at) VALUES('handoff','p','HANDOFF',1),('old','q','LEFT',2)`); err != nil {
 		t.Fatal(err)
 	}
@@ -142,7 +148,11 @@ func TestReadDashboardWithNamesOnlyResolvesReadyUUIDMembers(t *testing.T) {
 		names := make(map[DashboardNameTarget]DashboardSessionName)
 		for _, target := range targets {
 			title := map[string]string{readyID: "Project P title", handoffID: "Handoff title", otherID: "Project Q title"}[target.Native]
-			names[target] = DashboardSessionName{Name: title, Source: "codex"}
+			source := "codex"
+			if target.Platform == "antigravity" {
+				title, source = "AGY title", "agy_manual"
+			}
+			names[target] = DashboardSessionName{Name: title, Source: source}
 		}
 		return names
 	})
@@ -153,8 +163,12 @@ func TestReadDashboardWithNamesOnlyResolvesReadyUUIDMembers(t *testing.T) {
 	for _, target := range called {
 		gotTargets[target.Native] = target
 	}
-	if len(gotTargets) != 3 || gotTargets[readyID] != (DashboardNameTarget{Platform: "codex", Native: readyID, Peer: "private-peer-ready"}) || gotTargets[handoffID] != (DashboardNameTarget{Platform: "codex", Native: handoffID, Peer: "private-peer-handoff"}) || gotTargets[otherID] != (DashboardNameTarget{Platform: "codex", Native: otherID, Peer: "private-peer-other"}) {
+	if len(gotTargets) != 4 || gotTargets[readyID] != (DashboardNameTarget{Platform: "codex", Native: readyID, Peer: "private-peer-ready"}) || gotTargets[handoffID] != (DashboardNameTarget{Platform: "codex", Native: handoffID, Peer: "private-peer-handoff"}) || gotTargets[otherID] != (DashboardNameTarget{Platform: "codex", Native: otherID, Peer: "private-peer-other"}) {
 		t.Fatalf("resolver called for wrong identities: %v", called)
+	}
+	agyTarget := gotTargets[agyNative]
+	if agyTarget.Project != "p" || agyTarget.MemberID != "agy-ready" || agyTarget.Role != "研究员：执行 | 内部" || agyTarget.Platform != "antigravity" {
+		t.Fatalf("formal AGY resolver identity incomplete: %+v", agyTarget)
 	}
 	if _, ok := gotTargets[pendingID]; ok {
 		t.Fatalf("pending member was resolved despite valid UUID: %v", called)
@@ -171,7 +185,7 @@ func TestReadDashboardWithNamesOnlyResolvesReadyUUIDMembers(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	for _, secret := range []string{readyID, handoffID, pendingID, otherID, oldID, "private-peer-ready", "private-peer-handoff", "private-peer-pending", "private-peer-invalid", "private-peer-other", "private-peer-old"} {
+	for _, secret := range []string{readyID, agyNative, handoffID, pendingID, otherID, oldID, "private-peer-ready", "private-peer-agy", "private-peer-handoff", "private-peer-pending", "private-peer-invalid", "private-peer-other", "private-peer-old", "agy-ready"} {
 		if strings.Contains(string(encoded), secret) {
 			t.Fatalf("dashboard exposed private identity %q: %s", secret, encoded)
 		}
@@ -183,7 +197,7 @@ func TestReadDashboardWithNamesOnlyResolvesReadyUUIDMembers(t *testing.T) {
 			byProject[project.Project][member.Alias] = member
 		}
 	}
-	if byProject["p"]["shared"].SessionName != "Project P title" || byProject["p"]["handoff"].SessionName != "Handoff title" || byProject["p"]["pending"].SessionName != "" || byProject["p"]["invalid"].SessionName != "" {
+	if byProject["p"]["shared"].SessionName != "Project P title" || byProject["p"]["handoff"].SessionName != "Handoff title" || byProject["p"]["agy"].SessionName != "AGY title" || byProject["p"]["agy"].NameSource != "agy_manual" || byProject["p"]["pending"].SessionName != "" || byProject["p"]["invalid"].SessionName != "" {
 		t.Fatalf("unexpected first project title projection: %+v", byProject["p"])
 	}
 	if byProject["q"]["shared"].SessionName != "Project Q title" || byProject["q"]["old"].Alias != "" {

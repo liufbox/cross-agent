@@ -163,8 +163,8 @@ type DashboardMember struct {
 	SessionStatus                    string           `json:"session_status"`
 	LastContact                      int64            `json:"last_contact"`
 	LastChannel                      int64            `json:"last_channel"`
-	nativeID                         string
-	peerID                           string
+	nameTarget                       DashboardNameTarget
+	hasNameTarget                    bool
 }
 
 const dashboardProjectActiveSQL = `
@@ -239,6 +239,9 @@ type DashboardNameTarget struct {
 	Platform string
 	Native   string
 	Peer     string
+	Project  string
+	MemberID string
+	Role     string
 }
 
 type DashboardSessionName struct {
@@ -390,9 +393,11 @@ ORDER BY p.id`)
 		for i := range projects {
 			for j := range projects[i].Members {
 				m := &projects[i].Members[j]
-				name := names[DashboardNameTarget{Platform: m.Platform, Native: m.nativeID, Peer: m.peerID}]
-				m.SessionName, m.NameSource = name.Name, name.Source
-				m.nativeID, m.peerID = "", ""
+				if m.hasNameTarget {
+					name := names[m.nameTarget]
+					m.SessionName, m.NameSource = name.Name, name.Source
+				}
+				m.nameTarget, m.hasNameTarget = DashboardNameTarget{}, false
 			}
 		}
 	}
@@ -692,8 +697,15 @@ ORDER BY m.alias,m.id`,
 			m.AGYObservationFile = AGYObservationFile(project, native)
 		}
 		if targets != nil && m.State == "READY" && uuidNative.MatchString(native) {
-			m.nativeID, m.peerID = native, peer
-			*targets = append(*targets, DashboardNameTarget{Platform: m.Platform, Native: native, Peer: peer})
+			target := DashboardNameTarget{Platform: m.Platform, Native: native, Peer: peer}
+			if m.Platform == "antigravity" {
+				target.Project, target.MemberID = project, memberID
+				if m.RoleSource == "explicit" {
+					target.Role = rawRole
+				}
+			}
+			m.nameTarget, m.hasNameTarget = target, true
+			*targets = append(*targets, target)
 		}
 		members = append(members, m)
 	}

@@ -230,6 +230,12 @@ Windows x64、Go 1.25.6、Windows PowerShell 5.1.26100.10248。仅供评估候�
 
 **包与入口**　全量 Go 测试、go vet、Windows PowerShell 5.1 的 Test-PortableScripts、Test-Install-TeamStartMenu 和 Test-BuildPortable 通过。解压到包含中文和空格的临时路径，核对 19 项校验和。菜单模拟输入并将配置根目录重定向到临时目录，复验一次接入、加入提示路径和分别撤销，保留旧探针。Edge 148.0.3967.96 核对 390 像素宽度、6 个复制按钮、锚点和 A4 打印布局（8 页）。复制测试截取写入内容，不改系统剪贴板。
 
+### 正式成员标题与看板刷新（2026-12-17）
+
+**隔离模拟**　定向 Go 用例以临时 SQLite、合成事件和模拟 whoami 核对：只有 READY 的正式 Antigravity 根会话可写入标题，项目、成员和根 UUID 隔离；客户端标题、手工名及显式职责摘要按序投影到名册和看板。主控默认职责不作摘要，摘要不可寻址；完整名称与摘要重名时，直接调用按名发送入口会被拒绝，且断言未进入 `resolve`。另覆盖非法及有损标题、清除回退、非 READY 事件和投递入口失败时不改标题。看板用例仅做源码契约检查：核对 19 项预期源码片段存在且未使用 `innerHTML`，不执行 DOM、刷新或筛选逻辑，不能作为刷新恢复和筛选提示的行为验证。未执行真实发送，未改消息投递。
+
+**真实客户端与发布硬门限制**　本轮没有从 Antigravity App 收到或核验 `conversationTitle`，也没有在真实 App 中执行 `team session-name` 做端到端标题验收，因此不声称 App 已提供标题。真实客户端字段可用性、手工命令及刷新后端到端投影均为 `NOT_VERIFIED`；看板 DOM 行为同样为 `NOT_VERIFIED`。本轮未重跑三项 Windows PowerShell 5.1 脚本，也未从当前候选的实际解压包复验入口、手册、窄屏和打印版；这些当前候选绑定结果均为 `NOT_VERIFIED`，留待控制器最终包验证，既有历史结果不替代当前候选验收。
+
 ### 原生 App 双会话实测（2026-12-16）
 
 **结论**　Antigravity → Antigravity 隔离样本通过。两个新会话分别创建和加入独立项目，从 PENDING 自动按控制 ID 取件、验证到 READY。A 连发 PING 和 NEXT。B 收到 PING 后 ACK，回复带原 ID 的 PONG 并消费 PING。A 取回并消费 PONG。B 在新一轮空闲后收到并消费 NEXT。提交两份角色提示和一次发件指令后，无人工转发、催收、补发或权限点击。没有向工作会话发消息。
