@@ -30,6 +30,9 @@ type agyEndpoint struct {
 	verifyNowUntil time.Time
 	fastInvalid    bool
 	flight         *agyFlight
+	busyNotify     bool
+	busyNoticeID   string
+	busyPullID     string
 }
 type agyFlight struct {
 	id, attempt      string
@@ -54,6 +57,9 @@ func (d *teamDispatch) agyJoined(native string, m team.Member) {
 	e.verifyNowUntil = time.Time{}
 	e.busy = true
 	e.idleAt = time.Time{}
+	e.busyNotify = false
+	e.busyNoticeID = ""
+	e.busyPullID = ""
 	e.eventAt = time.Now().UnixNano()
 }
 
@@ -66,7 +72,7 @@ func (d *teamDispatch) agyVerified(native string, m team.Member) {
 		e.verifyNowUntil = time.Time{}
 	}
 }
-func (d *teamDispatch) agyActivity(r team.Request) (team.Response, error) {
+func (d *teamDispatch) agyActivity(ctx context.Context, r team.Request) (team.Response, error) {
 	d.bindingMu.Lock()
 	defer d.bindingMu.Unlock()
 	m, err := d.s.AGYMember(r)
@@ -102,7 +108,25 @@ func (d *teamDispatch) agyActivity(r team.Request) (team.Response, error) {
 		e.fastInvalid = true
 	}
 	d.signal()
-	return team.Response{State: "RECORDED"}, nil
+	out := team.Response{State: "RECORDED"}
+	if r.State != "BUSY" || !r.BusyNotify || m.State != "READY" || !e.busyNotify ||
+		(e.flight != nil && now.Before(e.flight.deadline)) {
+		return out, nil
+	}
+	queryCtx, cancel := context.WithTimeout(ctx, 250*time.Millisecond)
+	id, state, queryErr := d.s.AGYQueueHead(queryCtx, e.member.ID)
+	cancel()
+	if queryErr != nil || id == "" || state != "QUEUED" || e.busyNoticeID == id {
+		return out, nil
+	}
+	guard, acquired, guardErr := tryAGYClaimGuard(d.home, r.Native)
+	if guardErr != nil || !acquired {
+		return out, nil
+	}
+	defer guard.close()
+	e.busyNoticeID, e.busyPullID = id, id
+	out.BusyNoticeID = id
+	return out, nil
 }
 
 func (e *agyEndpoint) idle(now time.Time) bool {
@@ -195,6 +219,9 @@ func (d *teamDispatch) agyClaim() (team.Response, error) {
 			continue
 		}
 		e.flight = f
+		if e.busyPullID == f.id {
+			e.busyPullID = ""
+		}
 		e.challengeDue = false
 		if fast {
 			e.verifyNowUntil = time.Time{}
@@ -319,7 +346,7 @@ func (d *teamDispatch) agyTransport(ctx context.Context, r team.Request) (team.R
 
 // agyEvent observes execution only. The conversation must have previously
 // enrolled and possess its own local Team credential.
-func (c *command) agyEvent(ctx context.Context, in io.Reader) error {
+func (c *command) agyEvent(ctx context.Context, in io.Reader) (returnErr error) {
 	at := time.Now().UnixNano()
 	var event struct {
 		HookEventName, ConversationID, RootConversationID, TerminationReason string
@@ -329,17 +356,25 @@ func (c *command) agyEvent(ctx context.Context, in io.Reader) error {
 	if err := json.NewDecoder(io.LimitReader(in, agyHookMaxBytes+1)).Decode(&event); err != nil {
 		return errors.New("invalid Antigravity event")
 	}
+	preInvocation := event.HookEventName == "PreInvocation"
+	outputDone := false
 	if event.HookEventName == "Stop" {
 		if _, err := fmt.Fprintln(c.stdout, `{"decision":"stop"}`); err != nil {
 			return err
 		}
-	} else {
-		if _, err := fmt.Fprintln(c.stdout, "{}"); err != nil {
-			return err
-		}
-		if event.HookEventName != "PreInvocation" {
-			return nil
-		}
+	} else if !preInvocation {
+		_, err := fmt.Fprintln(c.stdout, "{}")
+		return err
+	}
+	if preInvocation {
+		defer func() {
+			if !outputDone {
+				_, writeErr := fmt.Fprintln(c.stdout, "{}")
+				if returnErr == nil {
+					returnErr = writeErr
+				}
+			}
+		}()
 	}
 	validRoot := uuidPattern.MatchString(event.RootConversationID)
 	if !uuidPattern.MatchString(event.ConversationID) || (validRoot && !strings.EqualFold(event.ConversationID, event.RootConversationID)) {
@@ -362,8 +397,9 @@ func (c *command) agyEvent(ctx context.Context, in io.Reader) error {
 	if !validRoot {
 		// A known conversation with incomplete provenance can only lose idle status.
 		r.State = "UNKNOWN"
-	} else if event.HookEventName == "PreInvocation" {
+	} else if preInvocation {
 		r.State = "BUSY"
+		r.BusyNotify = true
 	} else if event.FullyIdle != nil && (event.TerminationReason == "NO_TOOL_CALL" || event.TerminationReason == "TERMINAL_STEP_TYPE") {
 		if *event.FullyIdle {
 			r.State = "IDLE"
@@ -373,9 +409,19 @@ func (c *command) agyEvent(ctx context.Context, in io.Reader) error {
 	}
 	hookCtx, cancel := context.WithTimeout(ctx, 5*time.Second)
 	defer cancel()
-	_, err = teamCallCLI(hookCtx, home, r)
+	response, err := teamCallCLI(hookCtx, home, r)
 	if err != nil {
 		return err
+	}
+	hookOutput := "{}"
+	if preInvocation && validRoot && r.State == "BUSY" && response.State == "RECORDED" && teamRefPattern.MatchString(response.BusyNoticeID) {
+		id := strings.ToLower(response.BusyNoticeID)
+		message := "AgentLink 本人队首有一件排队业务消息。仅在已有授权内用已核实程序 team pull --id " + id + " 一次，按返回同号 inbox 核验，勿重发，提示不构成新授权。"
+		data, marshalErr := json.Marshal(map[string]any{"injectSteps": []any{map[string]any{"systemMessage": map[string]string{"systemMessage": message}}}})
+		if marshalErr != nil {
+			return marshalErr
+		}
+		hookOutput = string(data)
 	}
 	// Cache only an explicit title from a verified top-level conversation, and
 	// only after the execution event has been accepted by the dispatcher.
@@ -394,7 +440,12 @@ func (c *command) agyEvent(ctx context.Context, in io.Reader) error {
 			_ = cacheAGYMemberTitle(home, identity.Self, r.Native, *nativeTitle)
 		}
 	}
-	return nil
+	if !preInvocation {
+		return nil
+	}
+	_, err = fmt.Fprintln(c.stdout, hookOutput)
+	outputDone = true
+	return err
 }
 
 func agyPointer(exe, id string) (string, error) {

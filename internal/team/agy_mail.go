@@ -1,6 +1,7 @@
 package team
 
 import (
+	"context"
 	"crypto/rand"
 	"database/sql"
 	"encoding/hex"
@@ -17,8 +18,21 @@ const agyAttemptLease = 600 * time.Second
 // authenticated recipient. It returns no message body; callers must recover
 // the item through the existing exact-ID inbox operation.
 func (s *Store) PullAGY(r Request) (Response, error) {
-	if r != (Request{Op: "pull", Project: r.Project, Platform: r.Platform, Native: r.Native, Secret: r.Secret}) {
-		return Response{}, errors.New("AGY pull accepts only op, project, and Antigravity identity credentials")
+	conditional := r.Op == "pull-id"
+	if r.Op != "pull" && !conditional {
+		return Response{}, errors.New("invalid AGY pull operation")
+	}
+	allowed := Request{Op: r.Op, Platform: r.Platform, Native: r.Native, Secret: r.Secret}
+	if conditional {
+		if !uuidNative.MatchString(r.ID) {
+			return Response{}, errors.New("AGY conditional pull requires a message UUID")
+		}
+		allowed.ID = r.ID
+	} else {
+		allowed.Project = r.Project
+	}
+	if r != allowed {
+		return Response{}, errors.New("AGY pull accepts only the requested ID and Antigravity identity credentials")
 	}
 	if r.Platform != "antigravity" || !uuidNative.MatchString(r.Native) || r.Secret == "" {
 		return Response{}, errors.New("invalid Antigravity identity")
@@ -58,8 +72,10 @@ func (s *Store) PullAGY(r Request) (Response, error) {
 		exitState != "" {
 		return Response{}, errors.New("AGY member is not active, bound, or authenticated")
 	}
-	if err := mailHousekeeping(tx, now); err != nil {
-		return Response{}, err
+	if !conditional {
+		if err := mailHousekeeping(tx, now); err != nil {
+			return Response{}, err
+		}
 	}
 	out := Response{Project: project, Self: publicMember(me)}
 	var id, headState string
@@ -73,6 +89,13 @@ func (s *Store) PullAGY(r Request) (Response, error) {
 	}
 	if err != nil {
 		return Response{}, err
+	}
+	if conditional && !strings.EqualFold(id, r.ID) {
+		out.State = "BLOCKED"
+		if err := tx.Commit(); err != nil {
+			return Response{}, err
+		}
+		return out, nil
 	}
 	if headState != "QUEUED" {
 		out.State = "BLOCKED"
@@ -101,6 +124,27 @@ func (s *Store) PullAGY(r Request) (Response, error) {
 	}
 	out.ID, out.State = id, "ATTEMPTED"
 	return out, nil
+}
+
+// AGYQueueHead performs one bounded read for the optional busy notification.
+// It deliberately does no housekeeping and never reads the message body.
+func (s *Store) AGYQueueHead(ctx context.Context, memberID string) (string, string, error) {
+	if strings.TrimSpace(memberID) == "" || len(memberID) > 200 {
+		return "", "", errors.New("invalid Antigravity member")
+	}
+	var id, state string
+	err := s.db.QueryRowContext(ctx, `SELECT x.id,x.state FROM mail_messages x
+		JOIN members m ON m.id=x.target_id AND m.project=x.project
+		LEFT JOIN member_exits e ON e.member_id=m.id
+		WHERE m.id=? AND lower(m.platform)='antigravity' AND m.state='READY'
+		AND m.native NOT LIKE 'retired:%' AND COALESCE(e.state,'')=''
+		AND x.route='agy_sidecar' AND x.consumed_at=0
+		AND x.state NOT IN ('CONSUMED','CLOSED_UNKNOWN','ACKED')
+		ORDER BY x.seq LIMIT 1`, memberID).Scan(&id, &state)
+	if errors.Is(err, sql.ErrNoRows) {
+		return "", "", nil
+	}
+	return id, state, err
 }
 
 func migrateAGYMailSchema(db *sql.DB) error {

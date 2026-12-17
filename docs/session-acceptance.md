@@ -751,3 +751,35 @@ READY 后由新会话发一件隔离业务信：消息 `cd185131-6546-46b3-8e1b-
 **真实收发与故障恢复。** 新会话向老会话发送一件 `fde0ef79-053a-482a-a9db-52dfa4dee8dd`。20:07:08 通过 `agy_sidecar` 入库并领取。准备提醒发件人时切换测试投递进程，恰遇领取，未见该业务件的原生指针成功记录。提醒器复核已有信件，没有再提醒发件人或重投。租期结束后为 UNKNOWN。单独提醒原收件会话按 recover 和 status 找回编号，没有在提醒中提供信件 ID 或正文。20:12:00 取件，20:13:04 ACK，20:13:41 已消费，重复 ACK 为零。此项通过人工触发的原编号恢复，未证明本件自动推送成功。两轮临时注册均撤销，原有六项注册保留，隔离工作区 Hook 恢复，测试服务已退出。
 
 **本地回归。** 全量 Go 测试、Linux 命令包测试编译及 Windows PowerShell 5.1 的 Test-PortableScripts、Test-Install-TeamStartMenu 和 Test-BuildPortable 通过。解压包核对 19 项校验值、菜单 1 和 2 提示、安装及撤销、保留 App 版本字段、360 像素窄屏、6 个复制示例与 8 页打印。两个既有项目的数据库副本启动两次，原表逐行比对一致。未重跑 Codex 内部、Claude Code 内部及两者跨平台实机收发，仍见上轮单列记录。
+
+## 实验性 Antigravity 忙时提示与按号领取（2026-12-18）
+
+**范围和授权。** 本补丁只提供默认关闭、由本人 READY 根会话手动开启的实验性提示，以及对本次绑定实际提示原号的条件领取。菜单和安装不自动开启，不新增后台常驻或轮询，不改消息路由、数据库结构、服务协议号、旧无参 pull 或 fullyIdle 语义。操作、安全和失败恢复见[团队指南](team.md)、[监控排障](monitor.md)及[设计](design.md)。
+
+### 真实 App 隔离机制实验（仅模拟 pull）
+
+环境为 Windows Antigravity App 2.41.1。以下记录真实 Hook／客户端机制与真实只读子代理工作状态，但“取件”是台架模拟，不是正式 Team 的 `pull --id`、inbox、ACK 或 consume；没有真实 Team 业务消息编号，不能据此宣称正式 Team 条件领取已通过。
+
+| 轮次／会话 | 真实工作证据 | Hook 与模拟取件结果 |
+| --- | --- | --- |
+| 第一轮 | 子代理存在 | 台架跨沙箱 mutex 不可用，未达到注入条件；不计提示或取件成功。 |
+| 第二轮 sky | 外部核对真实只读子代理正在工作 | 02:03:37 Hook 单次提示，02:03:57 模拟取件，间隔 20 秒；截至第二次短检查，随后 3 次重复 Hook 均去重，子代理后续结束时又抑制 1 次，取件后共 4 次重复抑制。 |
+| 第二轮 sun | 外部核对真实只读子代理正在工作 | 02:03:54 后台命令结束，02:04:21 模拟取件，间隔 27 秒。 |
+
+这些是两个单例样本，不能承诺提示或取件时限。后台等待会影响 fullyIdle 的问题不在本补丁处理范围内。未接触现役服务、真实项目或工作会话，未发送业务消息。
+
+### 开发阶段定向隔离回归
+
+从候选工作树以 `go -C <候选工作树> test ./internal/team ./cmd/agentlink -run "Test(AGYBusyNotify|PullAGY|AGYQueueHead|TeamAGYChallengeAndOrderedDelivery|AGYPull|TeamVerifyNowWireAndPullCLI|AGYEventCachesTitleOnlyAfterAcceptedRootEvent|AGYImmediatePendingGrantWorksWhileBusyAndVerifyClearsIdle)" -count=1 -timeout=120s -v` 运行，17 个顶层用例通过；当前修订复测 `internal/team` 3.437 秒，`cmd/agentlink` 3.835 秒。覆盖空队列、旧 Hook、开关查询及绑定失效、重启和重新 join、双绑定与子代理、身份缺失、12 路并发 Hook 去重、迟到原号不越过、CLAIMED／ATTEMPTED／UNKNOWN 阻塞、guard／flight、普通空闲 Sidecar、旧服务不支持，以及完整隔离 CLI→服务→模拟 Hook→条件 pull→inbox→首次 ACK（first）→consume。另单独复跑完整生命周期并加入根 UUID 不一致及身份文件缺失输入，确认只输出 `{}` 且不占用去重。当前修订另验证条件 wire 请求夹带 `project` 会被拒绝；首次严格化复测暴露存储夹具仍带无参 pull 项目字段，仅把条件夹具改为 CLI 实际请求形状后复跑通过，未删除或放宽既有断言。
+
+空队列队首查询当前修订实测 128 次共 7.1409 ms，平均 55.788 µs；这是本机隔离 SQLite 单向只读查询，不含真实 Hook 进程、网络、模型或 App 调度耗时。开发中曾发现 Stop 尾部多输出 `{}`，已修正并复验只保留原 `decision=stop`；夹具的同 tick 事件、并发事件未来纳秒偏移、初始投递方式和缩进 JSON 断言问题也分别修正，没有删除既有断言或降低验收条件。此前首次复测因并发夹具的最高事件时间可能晚于服务端当前时间而失败，保留全部断言并修正夹具后，同一命令 17 个顶层用例全部通过。
+
+| 通讯方向 | 本补丁开发阶段证据 |
+| --- | --- |
+| Codex 内部 | 未重跑真实原生收发；本补丁不改路由，历史结果不替代当前候选。 |
+| Claude Code 内部 | 未重跑真实原生收发；本补丁不改路由，历史结果不替代当前候选。 |
+| Codex → Claude Code | 未重跑真实原生收发；本补丁不改路由，历史结果不替代当前候选。 |
+| Claude Code → Codex | 未重跑真实原生收发；本补丁不改路由，历史结果不替代当前候选。 |
+| Antigravity 忙时提示 | 上述真实 App 机制实验与隔离 Go 回归分栏；正式 Team 条件领取实机仍为 `NOT_VERIFIED`。 |
+
+**当前候选未验证项。** 正式 Team 上真实 `pull --id`、同号 inbox、ACK、consume 为 `NOT_VERIFIED`。最终全量 Go、Windows PowerShell 5.1 三项脚本、实际解压包、Edge DOM、窄屏及 A4 8 页打印验收均由既有监督流程执行；上一监督轮次的 Go、三项脚本、解压包与清单检查通过，但布局检查因手册 9 页失败，后续 Edge DOM 未执行。本次已将忙时提示整段移至第 3 页并复用紧凑打印样式，源手册定向复验 360px 窄屏、6 个复制提示和 A4 8 页通过。本修订的最终全量与打包、Edge 复验尚未完成，仍为 `NOT_VERIFIED`。未提交凭据、私密聊天、原生身份文件或用户信息。

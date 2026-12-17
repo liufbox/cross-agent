@@ -226,6 +226,12 @@ SQLite 用项目内复合外键约束任务、绑定、消息和投递路由。�
 
 **忙时查收。** 已获授权的 READY 根会话执行 `team pull`，在绑定锁内核对身份和在途调用，持有目标进程间互斥锁直至事务提交。仅接受本人未结队首的 QUEUED，原子转成 ATTEMPTED，保留 `agy_sidecar` 路由，领取方式为 `agy_pull`。不调用客户端，不计原生耗时，不置已读。清除旧空闲。无件返回 EMPTY，已有投递或前件未结返回 BLOCKED。回包丢失时本人从 recover 和 status 核对原号及方式，再按编号取正文。沿用首次确认和消费规则，600 秒未确认转 UNKNOWN。禁止提前读 QUEUED、跨过未结前件、重发或自动清空队列。
 
+**实验性忙时提示与按号领取（2026-12-18）。** 本人 READY 根会话用独立 `busy-notify` 操作查询或手动设置开关，默认 OFF，仅保存在当前服务进程和当前项目、成员、native 绑定内。查询不写活动或空闲证据；重启、退出、换绑定和重新 join 使旧开关及提示失效。菜单和接入程序不自动开启。新 Hook 只在双 UUID 相等的 PreInvocation BUSY 请求增加可选 `busy_notify`，Stop、旧 Hook、子代理和身份缺失请求不带此标志。服务先按原逻辑落 BUSY 并撤销旧空闲，再在 bindingMu 内复核 READY 和开关，以一次最多 250 毫秒的附加上下文只读查询取得本人最早未结 `agy_sidecar` 队首的 ID 和状态；不做 housekeeping，不读正文，不改消息。仅 QUEUED、无有效 flight 且目标 guard 可取得时返回 `busy_notice_id`。查询、guard 或后续输出失败均不回滚 BUSY，也不给 Sidecar 制造空闲。
+
+每个绑定进程对同一队首最多提示一次，并发 PreInvocation 由 bindingMu 去重。关闭开关撤销该号的条件领取资格且不重放；重新开启也不重复同一队首。客户端只在新请求收到 `RECORDED` 和严格 UUID 的新结构化字段时输出一次官方 `injectSteps.systemMessage.systemMessage` JSON，否则保持 `{}`；Stop 的 `decision=stop` 不变。固定短句只含排队状态和 `team pull --id <规范UUID>` 的一次执行建议，以及按同号 inbox 核验、勿重发和不构成新授权的约束，不拼接标题、路径、来源、身份、挑战、正文或服务文案。旧服务没有该字段，不得注入。提示仅在下一次调用生效，不唤醒沉默窗口，不新增常驻或轮询，也不改变后台等待对 fullyIdle 的既有影响。
+
+条件领取使用独立 `pull-id` 操作，旧服务拒绝，绝不回退为无参 `pull`。CLI 只接受严格 UUID，wire 除该 ID 和原生身份凭据外拒绝其他参数；服务在 bindingMu 内复核当前绑定开关和本次实际提示的原号，再沿用 flight、guard、READY 及身份检查。`PullAGY` 的同一事务只在最早未结队首 ID 相等且仍为 QUEUED 时转为原 `agy_pull` ATTEMPTED；条件不符提交只读事务，返回 EMPTY 或 BLOCKED 且不泄露其他编号，不执行 housekeeping，不领取下一件。成功响应核验 ID、本人 READY Antigravity 绑定及状态。关闭、重启、重加、Sidecar 已领取或成功领取后，旧提示均不能再用。丢回包或状态不符时由本人走 recover/status；正文读取、首次 ACK、consume 及原 slide/ACK/consume 防护完全沿用，不代读、不代确认、不代消费。
+
 能力按机器、平台、版本与会话类型验证，升级后重新探测。子 Agent 或团队通信成功不能证明独立旧会话可用。当前测试版通过中心调用原生入口不计作原生直达。当前本机版本复用信封事务保存原文。独立发件箱和自动接续投递仍属规划。
 
 适配器以路由代次做条件更新，先把待发路由持久标为 `CLAIMED`，记录本次 `attempt_id`、领取时刻和有限 `lease_until`，再调用原生入口。broker 不论是否重启，均扫描超过租限且未收到有效 ACK 的领取；即使仅 Sidecar 或适配器消失，也将其转为 `UNKNOWN` 并提示核查，**不自动再次调用**。若在领取与调用间崩溃，无法确定调用是否发生，绝不把 `CLAIMED` 称为实际投递尝试。调用返回成功只在尚未 ACK 的当前代次上记录 `INJECTION_ATTEMPTED`；有效的早到、迟到和重复 ACK 始终单调地保留 `ACKED`，不能被调用结果或恢复扫描回退。原生调用前的确定失败可退避重试；调用后或进程崩溃导致结果不明时标 `UNKNOWN`，先由收发双方通过 `delivery reconcile` 核查，无法判断时仅向主控升级必要的待决摘要，离任私信遵守第 3.1 节的访问限制，不自动重做可能有副作用的任务。确认尚未调用时才可用原消息 ID 在同一路径重新解析。禁止改走其他路由补发。旧路由必须已撤销，两个消费者不得同时投递。调用前复核项目及绑定状态。

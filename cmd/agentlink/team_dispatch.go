@@ -142,17 +142,19 @@ func (d *teamDispatch) handle(ctx context.Context, r team.Request) (team.Respons
 	// Binding changes and their challenge cache changes must be ordered together.
 	// Neither a long poll nor a native subprocess runs under this lock.
 	switch r.Op {
-	case "create", "join", "agy-create-now", "agy-join-now", "verify", "leave", "inbox", "ack", "consume", "close-unknown", "whoami", "pull":
+	case "create", "join", "agy-create-now", "agy-join-now", "verify", "leave", "inbox", "ack", "consume", "close-unknown", "whoami", "pull", "pull-id", "busy-notify":
 		d.bindingMu.Lock()
 		defer d.bindingMu.Unlock()
 	}
 	switch r.Op {
 	case "agy-event":
-		return d.agyActivity(r)
+		return d.agyActivity(ctx, r)
 	case "agy-wait", "agy-check", "agy-finish", "agy-release":
 		return d.agyTransport(ctx, r)
-	case "pull":
+	case "pull", "pull-id":
 		return d.agyPull(r)
+	case "busy-notify":
+		return d.agyBusyNotify(r)
 	case "dashboard-presence":
 		out, err := d.dashboardPresence()
 		if err == nil {

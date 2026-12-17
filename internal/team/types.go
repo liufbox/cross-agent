@@ -2,6 +2,7 @@ package team
 
 type Request struct {
 	EventAt        int64  `json:"event_at,omitempty"`
+	BusyNotify     bool   `json:"busy_notify,omitempty"`
 	Attempt        string `json:"attempt,omitempty"`
 	Op             string `json:"op,omitempty"`
 	Project        string `json:"project,omitempty"`
@@ -42,6 +43,7 @@ type Member struct {
 }
 
 type Response struct {
+	BusyNoticeID      string           `json:"busy_notice_id,omitempty"`
 	UnknownID         string           `json:"unknown_id,omitempty"`
 	RecipientPlatform string           `json:"recipient_platform,omitempty"`
 	RecipientState    string           `json:"recipient_state,omitempty"`

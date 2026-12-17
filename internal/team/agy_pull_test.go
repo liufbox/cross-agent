@@ -1,6 +1,7 @@
 package team
 
 import (
+	"context"
 	"fmt"
 	"sync"
 	"testing"
@@ -171,5 +172,91 @@ func TestPullAGYConcurrentClaimsAreExclusive(t *testing.T) {
 	wg.Wait()
 	if attempted != 1 || blocked != workers-1 || wrong != 0 {
 		t.Fatalf("contention attempted=%d blocked=%d wrong=%d", attempted, blocked, wrong)
+	}
+}
+
+func TestPullAGYConditionalIDNeverFallsBackOrSkipsHead(t *testing.T) {
+	s, alice, r, _ := pullAGYSetup(t)
+	first := pullAGYSend(t, s, alice, "c", "conditional-first", "first body")
+	second := pullAGYSend(t, s, alice, "c", "conditional-second", "second body")
+	conditional := r
+	conditional.Op, conditional.ID = "pull-id", second
+	conditional.Project = ""
+	out, err := s.PullAGY(conditional)
+	if err != nil || out.State != "BLOCKED" || out.ID != "" {
+		t.Fatalf("later ID conditional pull=%+v err=%v", out, err)
+	}
+	for _, id := range []string{first, second} {
+		var state, method, attempt string
+		if err := s.db.QueryRow(`SELECT state,delivery_method,agy_attempt FROM mail_messages WHERE id=?`, id).Scan(&state, &method, &attempt); err != nil {
+			t.Fatal(err)
+		}
+		if state != "QUEUED" || method != "agy_sidecar" || attempt != "" {
+			t.Fatalf("mismatch mutated %s: state=%s method=%s attempt=%q", id, state, method, attempt)
+		}
+	}
+	conditional.ID = first
+	out, err = s.PullAGY(conditional)
+	if err != nil || out.State != "ATTEMPTED" || out.ID != first || out.Self.State != "READY" || out.Self.Platform != "antigravity" {
+		t.Fatalf("exact conditional pull=%+v err=%v", out, err)
+	}
+	conditional.ID = second
+	out, err = s.PullAGY(conditional)
+	if err != nil || out.State != "BLOCKED" || out.ID != "" {
+		t.Fatalf("conditional pull crossed attempted head=%+v err=%v", out, err)
+	}
+	if _, err := s.db.Exec(`UPDATE mail_messages SET state='UNKNOWN',claim_until=0 WHERE id=?`, first); err != nil {
+		t.Fatal(err)
+	}
+	out, err = s.PullAGY(conditional)
+	if err != nil || out.State != "BLOCKED" || out.ID != "" {
+		t.Fatalf("conditional pull crossed unknown head=%+v err=%v", out, err)
+	}
+	bad := conditional
+	bad.Text = "forbidden"
+	if _, err := s.PullAGY(bad); err == nil {
+		t.Fatal("conditional pull accepted unrelated parameters")
+	}
+	bad = conditional
+	bad.ID = "not-a-uuid"
+	if _, err := s.PullAGY(bad); err == nil {
+		t.Fatal("conditional pull accepted an invalid UUID")
+	}
+	bad = conditional
+	bad.Project = "p"
+	if _, err := s.PullAGY(bad); err == nil {
+		t.Fatal("conditional pull accepted an unrelated project parameter")
+	}
+}
+
+func TestAGYQueueHeadReadOnlyStatesAndEmptyQueryCost(t *testing.T) {
+	s, alice, _, me := pullAGYSetup(t)
+	const emptyQueries = 128
+	started := time.Now()
+	for index := 0; index < emptyQueries; index++ {
+		id, state, err := s.AGYQueueHead(context.Background(), me.ID)
+		if err != nil || id != "" || state != "" {
+			t.Fatalf("empty head=%q state=%q err=%v", id, state, err)
+		}
+	}
+	elapsed := time.Since(started)
+	t.Logf("empty AGY queue head: %d queries in %s, average %s", emptyQueries, elapsed, elapsed/emptyQueries)
+	first := pullAGYSend(t, s, alice, "c", "peek-first", "private first body")
+	second := pullAGYSend(t, s, alice, "c", "peek-second", "private second body")
+	for _, blockedState := range []string{"QUEUED", "CLAIMED", "ATTEMPTED", "UNKNOWN"} {
+		if _, err := s.db.Exec(`UPDATE mail_messages SET state=? WHERE id=?`, blockedState, first); err != nil {
+			t.Fatal(err)
+		}
+		id, state, err := s.AGYQueueHead(context.Background(), me.ID)
+		if err != nil || id != first || state != blockedState {
+			t.Fatalf("head state %s returned id=%q state=%q err=%v; second=%s", blockedState, id, state, err, second)
+		}
+	}
+	if _, err := s.db.Exec(`INSERT INTO member_exits(member_id,project,state,started_at) VALUES('c','p','HANDOFF',unixepoch())`); err != nil {
+		t.Fatal(err)
+	}
+	id, state, err := s.AGYQueueHead(context.Background(), me.ID)
+	if err != nil || id != "" || state != "" {
+		t.Fatalf("handoff head=%q state=%q err=%v", id, state, err)
 	}
 }

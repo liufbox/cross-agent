@@ -21,13 +21,15 @@ import (
 	"agentlink/internal/team"
 )
 
-const teamUsage = "usage: agentlink team <create|join|verify|whoami|members|find|profile|inbox|pull|status|recover|ack|consume|close-unknown|send|result|main|leave|events|health|watch|dashboard|claude-choices|serve|channel|agy-presence|agy-event|agy-sidecar|session-name>"
+const teamUsage = "usage: agentlink team <create|join|verify|whoami|members|find|profile|inbox|pull|busy-notify|status|recover|ack|consume|close-unknown|send|result|main|leave|events|health|watch|dashboard|claude-choices|serve|channel|agy-presence|agy-event|agy-sidecar|session-name>"
 
 const teamHelpExamples = `Examples:
   agentlink team create --project "Orders"
   agentlink team join --project "Orders"
   agentlink team join --project "Orders" --verify-now
   agentlink team pull
+  agentlink team pull --id <UUID>
+  agentlink team busy-notify [--on|--off]
   agentlink team inbox --id <UUID>
   agentlink team recover --state UNKNOWN [--cursor <cursor>] [--limit N]
   agentlink team ack --id <UUID>
@@ -94,6 +96,9 @@ func (c *command) team(ctx context.Context, args []string) error {
 			return c.agyEvent(ctx, os.Stdin)
 		}
 		return c.agySidecar(ctx)
+	}
+	if op == "busy-notify" {
+		return c.teamAGYBusyNotify(ctx, args[1:])
 	}
 	if op == "session-name" {
 		return c.teamAGYSessionName(ctx, args[1:])
@@ -192,10 +197,20 @@ func (c *command) teamOperation(ctx context.Context, op string, args []string) e
 		return fmt.Errorf("team %s does not accept --verify-now", op)
 	}
 	if op == "pull" {
-		used := false
-		fs.Visit(func(*flag.Flag) { used = true })
-		if fs.NArg() != 0 || used {
-			return errors.New("team pull accepts no arguments")
+		idUsed := false
+		var unrelated string
+		fs.Visit(func(f *flag.Flag) {
+			if f.Name == "id" {
+				idUsed = true
+			} else if unrelated == "" {
+				unrelated = f.Name
+			}
+		})
+		if fs.NArg() != 0 || unrelated != "" {
+			return errors.New("team pull accepts only --id UUID")
+		}
+		if idUsed && !teamRefPattern.MatchString(*id) {
+			return errors.New("team pull --id requires a message UUID")
 		}
 		req, err := c.teamCurrentIdentity()
 		if err != nil {
@@ -205,6 +220,9 @@ func (c *command) teamOperation(ctx context.Context, op string, args []string) e
 			return errors.New("team pull is only supported in Antigravity")
 		}
 		req.Op = "pull"
+		if idUsed {
+			req.Op, req.ID = "pull-id", strings.ToLower(*id)
+		}
 		return c.teamCallPrint(ctx, req)
 	}
 	if op == "main" {
@@ -1345,6 +1363,17 @@ func (c *command) teamCallPrint(ctx context.Context, req team.Request) error {
 		return printTeamValue(c.stdout, map[string]string{"id": response.ID, "project": response.Project, "state": "PENDING", "verify": teamChallengePrompt("antigravity", response.Challenge)})
 	}
 	response.Challenge, response.Peer = "", ""
+	if req.Op == "pull-id" {
+		if response.State == "ATTEMPTED" {
+			validBinding := uuidPattern.MatchString(response.Self.ID) && uuidPattern.MatchString(response.Self.Project) &&
+				response.Project == response.Self.Project && response.Self.Platform == "antigravity" && response.Self.State == "READY"
+			if !strings.EqualFold(response.ID, req.ID) || !validBinding || len(response.Messages) != 0 {
+				return errors.New("team pull --id returned mismatched message, binding, or state; check recover/status and do not retry automatically")
+			}
+		} else if response.State != "BLOCKED" && response.State != "EMPTY" || response.ID != "" || len(response.Messages) != 0 {
+			return errors.New("team pull --id returned an invalid response; check recover/status and do not retry automatically")
+		}
+	}
 	if req.Op == "ack" {
 		if response.ID != req.ID {
 			return errors.New("team ack returned a mismatched message ID; stop and check status before continuing")

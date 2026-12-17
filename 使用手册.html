@@ -17,7 +17,7 @@ blockquote,.note{margin:12px 0;padding:13px 17px;background:#eaf5f2;border-left:
 @media(max-width:800px){main{display:block;width:calc(100% - 18px);margin:10px auto}aside{position:static;padding:10px}nav{display:grid;grid-template-columns:1fr 1fr;margin-top:6px;font-size:14px}section{padding:20px 16px}h1{font-size:26px}h2{font-size:23px}table{font-size:14px}th,td{padding:6px 4px}tbody th{min-width:4.4em}}
 @page{size:A4;margin:14mm 15mm}
 @media print{html{scroll-behavior:auto}body{background:white;font-size:10.8pt;line-height:1.46;print-color-adjust:exact;-webkit-print-color-adjust:exact}aside,button,.prompt button{display:none}main{display:block;width:100%;margin:0}section{padding:0;box-shadow:none;border-radius:0;margin:0;break-before:page}section:first-child{break-before:auto}header{font-size:10pt}h1{font-size:23pt}h2{font-size:19pt}h3{font-size:13pt;margin-top:13px}p{margin:5px 0 8px}li{margin:3px 0}th,td{padding:4px}table{font-size:10.2pt;line-height:1.38}tr,blockquote,.note{break-inside:avoid}blockquote,.note{padding:9px 12px}a{color:inherit;text-decoration:none}.index{font-size:10pt}#status{font-size:10.4pt;line-height:1.38}#status h3{margin:9px 0 4px}#status ul,#status ol{margin-block:6px}#status table{font-size:10pt;line-height:1.32}}
-@media print{#join,#change{font-size:10pt;line-height:1.32}#join h3,#change h3{margin:7px 0 3px}#join p,#change p{margin:3px 0 4px}#join li,#change li{margin:1px 0}}
+@media print{#join,#roles,#change{font-size:10pt;line-height:1.32}#join h3,#roles h3,#change h3{margin:7px 0 3px}#join p,#roles p,#change p{margin:3px 0 4px}#join li,#roles li,#change li{margin:1px 0}}
 </style></head><body><main>
 <aside><strong>AgentLink Team</strong><br><small>Windows x64 · 单机版<br>2026-12-16 · R6.6 候选版</small>
 <nav aria-label="章节"><a href="#start">01　安装与准备</a><a href="#join">02　建项与多会话加入</a><a href="#roles">03　分工与联系同事</a><a href="#change">04　派工与规格变更</a><a href="#finish">05　交付验收与收尾</a><a href="#recover">06　换人及恢复</a><a href="#status">07　看板与排障</a><a href="#menu">08　菜单速查与维护</a></nav>
@@ -70,6 +70,7 @@ blockquote,.note{margin:12px 0;padding:13px 17px;background:#eaf5f2;border-left:
 <ol><li>打开 <kbd>9</kbd>，选项目和成员，按原生名称和个人地址核对窗口。在详情点<b>复制职责同步提示</b>，粘贴给原会话。可补一句“改为负责接口验收，订单模块，DF-02”。无需退组或重建。</li>
 <li>会话核对身份、更新自己的职责并读回。刷新看板，核对职责、来源和时间。旧记录时间未知会保留，重复提交相同职责不会刷新时间。若身份不符，请回到原窗口；旧版不支持时按第 8 页升级。</li></ol>
 <p><b>Antigravity 正式成员</b>　已验证的原会话可用 <code>team session-name --name "购买流程前端"</code> 设置手工对照名，<code>team session-name --clear</code> 清除。客户端提供标题时优先显示。都没有时显示可用的职责摘要。摘要仅用于查找，发信请用 @地址。无需退组。</p>
+<p><b>实验性忙时提示（默认关闭，非必做）</b>　仅限明确启用隔离试验的本人 READY 根会话；<code>team busy-notify</code> 查询，<code>--on</code> 开启，<code>--off</code> 关闭，菜单和安装不会自动开启。重启、退出、换绑定或重新 join 后须重开，关闭不重放。提示不含正文或新授权，仅在下一次调用生效。看到提示后，仅在已有授权内用已核实程序执行一次 <code>team pull --id 消息UUID</code>，按同号 inbox 核验，勿重发；条件不符不领下一件，丢回包查 recover/status，必要时本人明确用无参 pull。后台等待仍可能影响 fullyIdle。<br><b>一句话授权范例</b>　“仅限本人在本次隔离试验开启；看到固定提示时，只在已有授权内按原号做一次条件 pull 和同号 inbox 核验，勿重发，不授权其他操作。”</p>
 <p>以后接手任务、范围变化或完工时，让会话主动同步名片。仅在聊天里讨论不会自动改名册。明确回到“待分配”可清除原分工。主控移交和任务交接仍需分别办理。</p>
 <table><thead><tr><th>地址</th><th>客户端</th><th>职责示例</th></tr></thead><tbody>
 <tr><th>@plan</th><td>Codex</td><td>主控，同时负责规格确认，库存接口，任务 DF-02</td></tr>
