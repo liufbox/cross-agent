@@ -241,7 +241,7 @@ func TestDashboardOldMessageCheckKeepsQueuedInspectionNarrow(t *testing.T) {
 		t.Fatal(err)
 	}
 	source := string(html)
-	for _, fragment := range []string{"function oldMessageCheckPrompt(p,m)", `const claudeReady=m.platform==='claude'&&registration(m)==='READY'&&!m.handoff`, "const queuedCheck=claudeReady?", "center/QUEUED", "正文可取", "READY 的原收件 Claude 会话", "Claude Channel 已确认离线", "用户明确授权单件补查", "team inbox --id <原消息 UUID> 读取本人原文", "核对发件人、项目、授权和已保存处理记录", "再运行 team status --id <原消息 UUID> 复查", "仍为 QUEUED 且没有处理过", "仅 disposition=first", "不算 Channel 通知成功", "此例外不适用 AGY、CLAIMED、ATTEMPTED"} {
+	for _, fragment := range []string{"function oldMessageCheckPrompt(p,m)", `const claudeReady=m.platform==='claude'&&registration(m)==='READY'&&!m.handoff`, "const queuedCheck=claudeReady?", "仅本人已主动领取且核实方式为 agy_pull 的 ATTEMPTED 件", "不得直接读取 QUEUED", "center/QUEUED", "正文可取", "READY 的原收件 Claude 会话", "Claude Channel 已确认离线", "用户明确授权单件补查", "team inbox --id <原消息 UUID> 读取本人原文", "核对发件人、项目、授权和已保存处理记录", "再运行 team status --id <原消息 UUID> 复查", "仍为 QUEUED 且没有处理过", "仅 disposition=first", "不算 Channel 通知成功", "此例外不适用 AGY、CLAIMED、ATTEMPTED"} {
 		if !strings.Contains(source, fragment) {
 			t.Errorf("old-message recovery prompt omitted %q", fragment)
 		}

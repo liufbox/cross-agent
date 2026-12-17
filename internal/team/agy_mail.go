@@ -1,7 +1,9 @@
 package team
 
 import (
+	"crypto/rand"
 	"database/sql"
+	"encoding/hex"
 	"errors"
 	"fmt"
 	"strings"
@@ -10,6 +12,96 @@ import (
 
 const agyClaimLease = 120 * time.Second
 const agyAttemptLease = 600 * time.Second
+
+// PullAGY atomically advances the oldest unresolved AGY delivery for the
+// authenticated recipient. It returns no message body; callers must recover
+// the item through the existing exact-ID inbox operation.
+func (s *Store) PullAGY(r Request) (Response, error) {
+	if r != (Request{Op: "pull", Project: r.Project, Platform: r.Platform, Native: r.Native, Secret: r.Secret}) {
+		return Response{}, errors.New("AGY pull accepts only op, project, and Antigravity identity credentials")
+	}
+	if r.Platform != "antigravity" || !uuidNative.MatchString(r.Native) || r.Secret == "" {
+		return Response{}, errors.New("invalid Antigravity identity")
+	}
+	var rawAttempt [24]byte
+	if _, err := rand.Read(rawAttempt[:]); err != nil {
+		return Response{}, err
+	}
+	attempt := hex.EncodeToString(rawAttempt[:])
+
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	me, err := s.authenticate(r)
+	if err != nil {
+		return Response{}, err
+	}
+	if me.Platform != "antigravity" || me.State != "READY" {
+		return Response{}, errors.New("AGY member is not active or is exited")
+	}
+	tx, err := s.db.Begin()
+	if err != nil {
+		return Response{}, err
+	}
+	defer tx.Rollback()
+	now := time.Now().Unix()
+	var project, native, digest, state, exitState string
+	err = tx.QueryRow(`SELECT m.project,m.native,m.secret,m.state,COALESCE(x.state,'') FROM members m LEFT JOIN member_exits x ON x.member_id=m.id WHERE m.id=? AND lower(m.platform)='antigravity'`, me.ID).Scan(&project, &native, &digest, &state, &exitState)
+	if err != nil {
+		if errors.Is(err, sql.ErrNoRows) {
+			return Response{}, errors.New("authentication failed")
+		}
+		return Response{}, err
+	}
+	if (project != me.Project) || (r.Project != "" && r.Project != project) ||
+		!(native == r.Native || (uuidNative.MatchString(r.Native) && strings.EqualFold(native, r.Native))) ||
+		!secretMatches(digest, r.Secret) || state != "READY" || strings.HasPrefix(native, "retired:") ||
+		exitState != "" {
+		return Response{}, errors.New("AGY member is not active, bound, or authenticated")
+	}
+	if err := mailHousekeeping(tx, now); err != nil {
+		return Response{}, err
+	}
+	out := Response{Project: project, Self: publicMember(me)}
+	var id, headState string
+	err = tx.QueryRow(`SELECT id,state FROM mail_messages WHERE project=? AND target_id=? AND route='agy_sidecar' AND consumed_at=0 AND state NOT IN ('CONSUMED','CLOSED_UNKNOWN','ACKED') ORDER BY seq LIMIT 1`, project, me.ID).Scan(&id, &headState)
+	if errors.Is(err, sql.ErrNoRows) {
+		out.State = "EMPTY"
+		if err := tx.Commit(); err != nil {
+			return Response{}, err
+		}
+		return out, nil
+	}
+	if err != nil {
+		return Response{}, err
+	}
+	if headState != "QUEUED" {
+		out.State = "BLOCKED"
+		if err := tx.Commit(); err != nil {
+			return Response{}, err
+		}
+		return out, nil
+	}
+	res, err := tx.Exec(`UPDATE mail_messages SET state='ATTEMPTED',claim_until=?,claimed_at=?,updated_at=?,delivery_method='agy_pull',agy_attempt=?,call_ms=-1 WHERE id=? AND project=? AND target_id=? AND route='agy_sidecar' AND state='QUEUED' AND consumed_at=0 AND agy_attempt=''`, now+int64(agyAttemptLease.Seconds()), now, now, attempt, id, project, me.ID)
+	if err != nil {
+		return Response{}, err
+	}
+	changed, err := res.RowsAffected()
+	if err != nil {
+		return Response{}, err
+	}
+	if changed != 1 {
+		out.State = "BLOCKED"
+		if err := tx.Commit(); err != nil {
+			return Response{}, err
+		}
+		return out, nil
+	}
+	if err := tx.Commit(); err != nil {
+		return Response{}, err
+	}
+	out.ID, out.State = id, "ATTEMPTED"
+	return out, nil
+}
 
 func migrateAGYMailSchema(db *sql.DB) error {
 	tx, err := db.Begin()

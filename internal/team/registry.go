@@ -898,7 +898,7 @@ func (s *Store) pendingResponse(m Member, name string) (Response, error) {
 	var challenge string
 	var issued int64
 	if m.Platform == "antigravity" {
-		// Start the five-minute window only when an idle session can be notified.
+		// Start the five-minute window when the Sidecar claims this control message.
 		_, err = tx.Exec("DELETE FROM join_challenges WHERE member_id=?", m.ID)
 	} else {
 		err = tx.QueryRow(`SELECT challenge,issued_at FROM join_challenges WHERE member_id=?`, m.ID).Scan(&challenge, &issued)

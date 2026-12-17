@@ -293,7 +293,7 @@ func (s *Store) mailDiagnostic(r Request, me Member) (Response, error) {
 
 func safeMailDeliveryMethod(method string) string {
 	switch method {
-	case "codex_thread", "codex_queue", "claude_send", "claude_channel", "agy_sidecar":
+	case "codex_thread", "codex_queue", "claude_send", "claude_channel", "agy_sidecar", "agy_pull":
 		return method
 	default:
 		return ""
@@ -341,7 +341,7 @@ func (s *Store) mailRecover(r Request, me Member) (Response, error) {
 	if r.State == "UNKNOWN" {
 		stateFilter = " AND x.state='UNKNOWN'"
 	}
-	rows, err := s.db.Query(`SELECT x.id,x.seq,a.alias,b.alias,x.route,x.state,x.created_at,x.updated_at,x.claim_until,x.acked_at,x.consumed_at,x.unknown_reason,x.unknown_at,(x.text<>'')
+	rows, err := s.db.Query(`SELECT x.id,x.seq,a.alias,b.alias,x.route,x.state,x.created_at,x.updated_at,x.claim_until,x.acked_at,x.consumed_at,x.unknown_reason,x.unknown_at,(x.text<>''),x.delivery_method
 	FROM mail_messages x JOIN members a ON a.id=x.sender_id AND a.project=x.project JOIN members b ON b.id=x.target_id AND b.project=x.project
 	WHERE x.project=? AND x.target_id=? AND x.consumed_at=0 AND x.state<>'CLOSED_UNKNOWN' AND x.state<>'CONSUMED' AND x.seq>?`+stateFilter+` ORDER BY x.seq LIMIT ?`, me.Project, me.ID, cursor, limit)
 	if err != nil {
@@ -351,10 +351,11 @@ func (s *Store) mailRecover(r Request, me Member) (Response, error) {
 	for rows.Next() {
 		var m Message
 		var bodyAvailable bool
-		if err := rows.Scan(&m.ID, &m.Seq, &m.From, &m.To, &m.Route, &m.State, &m.CreatedAt, &m.UpdatedAt, &m.ClaimUntil, &m.AckedAt, &m.ConsumedAt, &m.UnknownReason, &m.UnknownAt, &bodyAvailable); err != nil {
+		if err := rows.Scan(&m.ID, &m.Seq, &m.From, &m.To, &m.Route, &m.State, &m.CreatedAt, &m.UpdatedAt, &m.ClaimUntil, &m.AckedAt, &m.ConsumedAt, &m.UnknownReason, &m.UnknownAt, &bodyAvailable, &m.DeliveryMethod); err != nil {
 			return Response{}, err
 		}
 		m.BodyAvailable = &bodyAvailable
+		m.DeliveryMethod = safeMailDeliveryMethod(m.DeliveryMethod)
 		out.Messages = append(out.Messages, m)
 		out.Cursor = strconv.FormatInt(m.Seq, 10)
 	}

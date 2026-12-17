@@ -142,7 +142,7 @@ func (d *teamDispatch) handle(ctx context.Context, r team.Request) (team.Respons
 	// Binding changes and their challenge cache changes must be ordered together.
 	// Neither a long poll nor a native subprocess runs under this lock.
 	switch r.Op {
-	case "create", "join", "verify", "leave", "inbox", "ack", "consume", "close-unknown", "whoami":
+	case "create", "join", "agy-create-now", "agy-join-now", "verify", "leave", "inbox", "ack", "consume", "close-unknown", "whoami", "pull":
 		d.bindingMu.Lock()
 		defer d.bindingMu.Unlock()
 	}
@@ -151,6 +151,8 @@ func (d *teamDispatch) handle(ctx context.Context, r team.Request) (team.Respons
 		return d.agyActivity(r)
 	case "agy-wait", "agy-check", "agy-finish", "agy-release":
 		return d.agyTransport(ctx, r)
+	case "pull":
+		return d.agyPull(r)
 	case "dashboard-presence":
 		out, err := d.dashboardPresence()
 		if err == nil {
@@ -159,13 +161,34 @@ func (d *teamDispatch) handle(ctx context.Context, r team.Request) (team.Respons
 		return out, err
 	case "health-probe":
 		return d.healthProbe(ctx)
-	case "create", "join":
+	case "create", "join", "agy-create-now", "agy-join-now":
+		verifyNow := r.Op == "agy-create-now" || r.Op == "agy-join-now"
+		if verifyNow {
+			if r.Platform != "antigravity" {
+				return team.Response{}, errors.New("immediate verification is Antigravity only")
+			}
+			if r.Op == "agy-create-now" {
+				r.Op = "create"
+			} else {
+				r.Op = "join"
+			}
+		}
 		response, err := d.s.Do(r)
 		if err != nil {
 			return team.Response{}, err
 		}
 		if r.Platform == "antigravity" {
 			d.agyJoined(r.Native, response.Self)
+			if verifyNow && response.Self.State == "PENDING" {
+				if e := d.agy[r.Native]; e != nil && e.member.ID == response.Self.ID && e.flight != nil && e.flight.control && !e.flight.started {
+					// Rejoin already invalidated the old PENDING challenge in Store.Do.
+					// Drop only its unstarted control placeholder so a fresh fast grant can be claimed.
+					e.flight = nil
+					e.challengeDue = true
+				}
+				d.agy[r.Native].verifyNowUntil = time.Now().Add(90 * time.Second)
+				d.agy[r.Native].fastInvalid = false
+			}
 		}
 		if response.Challenge != "" {
 			d.putChallengeFor(r.Platform, r.Native, response.Challenge, r.Secret)

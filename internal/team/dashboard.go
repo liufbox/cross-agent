@@ -96,7 +96,7 @@ var dashboardDirections = []DashboardDirection{
 }
 
 const dashboardCommunicationsSQL = `
-SELECT a.platform,b.platform,CASE WHEN x.delivery_method IN ('codex_thread','codex_queue','claude_send','claude_channel','agy_sidecar') THEN x.delivery_method ELSE 'unknown' END,
+SELECT a.platform,b.platform,CASE WHEN x.delivery_method IN ('codex_thread','codex_queue','claude_send','claude_channel','agy_sidecar','agy_pull') THEN x.delivery_method ELSE 'unknown' END,
        COUNT(*),
        SUM(CASE WHEN x.unknown_at>0 OR x.state='UNKNOWN' THEN 1 ELSE 0 END),
        SUM(CASE WHEN x.state='UNKNOWN' AND x.consumed_at=0 THEN 1 ELSE 0 END),
@@ -124,7 +124,7 @@ JOIN members a ON a.id=x.sender_id AND a.project=x.project
 JOIN members b ON b.id=x.target_id AND b.project=x.project
 WHERE x.project=? AND x.created_at>=? AND x.created_at<=?
   AND a.platform IN ('codex','claude','antigravity') AND b.platform IN ('codex','claude','antigravity')
-GROUP BY a.platform,b.platform,CASE WHEN x.delivery_method IN ('codex_thread','codex_queue','claude_send','claude_channel','agy_sidecar') THEN x.delivery_method ELSE 'unknown' END`
+GROUP BY a.platform,b.platform,CASE WHEN x.delivery_method IN ('codex_thread','codex_queue','claude_send','claude_channel','agy_sidecar','agy_pull') THEN x.delivery_method ELSE 'unknown' END`
 
 // AGYObservationFile matches the private observer record without publishing a native ID.
 func AGYObservationFile(project, conversation string) string {

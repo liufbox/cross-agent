@@ -319,7 +319,7 @@
       }
     }
     const directionLabels={codex_to_codex:'Codex → Codex',claude_to_claude:'Claude Code → Claude Code',codex_to_claude:'Codex → Claude Code',claude_to_codex:'Claude Code → Codex'};
-    const methodLabels={codex_thread:'Codex 原生会话',codex_queue:'Codex queue',claude_send:'Claude 原生发送',claude_channel:'Claude Channel',agy_sidecar:'Antigravity Sidecar',unknown:'方式未知'};
+    const methodLabels={codex_thread:'Codex 原生会话',codex_queue:'Codex queue',claude_send:'Claude 原生发送',claude_channel:'Claude Channel',agy_sidecar:'Antigravity Sidecar',agy_pull:'Antigravity 主动领取',unknown:'方式未知'};
     const avgLabel=(metric,unit)=>Number(metric?.samples)>0?`${Number(metric.mean).toLocaleString('zh-CN',{maximumFractionDigits:1})} ${unit} · ${safeCount(metric.samples)} 个样本`:'—';
     function renderCommunications(p){
       const section=$('#communications'),list=$('#communications-directions');
@@ -441,7 +441,7 @@
     }
     function oldMessageCheckPrompt(p,m){
       const claudeReady=m.platform==='claude'&&registration(m)==='READY'&&!m.handoff;
-      const queuedCheck=claudeReady?'QUEUED、CLAIMED、ATTEMPTED 默认等待正常投递或确认。唯一人工例外仅限 center/QUEUED 且正文可取、Claude Channel 已确认离线并由用户明确授权单件补查：仅 READY 的原收件 Claude 会话可运行 team inbox --id <原消息 UUID> 读取本人原文，核对发件人、项目、授权和已保存处理记录，再运行 team status --id <原消息 UUID> 复查。仍为 QUEUED 且没有处理过时才 ACK；仅 disposition=first 开工，不算 Channel 通知成功。此例外不适用 AGY、CLAIMED、ATTEMPTED。':'QUEUED、CLAIMED、ATTEMPTED 默认等待正常投递或确认。';
+      const queuedCheck=claudeReady?'QUEUED、CLAIMED、ATTEMPTED 默认等待正常投递或确认。唯一人工例外仅限 center/QUEUED 且正文可取、Claude Channel 已确认离线并由用户明确授权单件补查：仅 READY 的原收件 Claude 会话可运行 team inbox --id <原消息 UUID> 读取本人原文，核对发件人、项目、授权和已保存处理记录，再运行 team status --id <原消息 UUID> 复查。仍为 QUEUED 且没有处理过时才 ACK；仅 disposition=first 开工，不算 Channel 通知成功。此例外不适用 AGY、CLAIMED、ATTEMPTED。':m.platform==='antigravity'&&registration(m)==='READY'&&!m.handoff?'在途件默认等待。仅本人已主动领取且核实方式为 agy_pull 的 ATTEMPTED 件，可在原授权内按原号 team inbox --id <原消息 UUID> 核对原文、来源、授权和处理记录。不得直接读取 QUEUED。':'QUEUED、CLAIMED、ATTEMPTED 默认等待正常投递或确认。';
       return `请在本人原接收会话核对 AgentLink 未结旧件，不要发探测消息或重发。先运行 team whoami，确认项目 ${p.project}、本人地址 @${m.alias} 和 READY 身份；不符或不能确认时停止。若 recovery.unknown 有编号或看板提示结果未知，优先用 team recover --state UNKNOWN 列出本人待核件。必要时用 team recover 检查全部未结来信，满页继续按原筛选和 --cursor 翻页。逐一用 team status --id <原消息 UUID> 复核。${queuedCheck} 不得自动补查或重发。另对 UNKNOWN 且正文可取的来件，才按原号运行 team inbox --id <原消息 UUID> 核对原文、来源、授权及处理记录。只有确认实际收件且授权充分时才 ACK；仅 disposition=first 才允许开始新工作。已确认先核实保存记录，已消费或核销即停止。正文缺失、权限不明、已有处理迹象却缺少工作记录或状态结果不明时报告阻塞，不重发、不重复执行。仅汇报必要原编号、状态、证据缺口和下一步，不转贴业务正文。`;
     }
     function renderOldMessageCheck(p,m){

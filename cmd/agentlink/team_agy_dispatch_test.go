@@ -334,7 +334,7 @@ func TestTeamAGYChallengeAndOrderedDelivery(t *testing.T) {
 	if next().ID != "" {
 		t.Fatal("incomplete signal preserved idle")
 	}
-	if !strings.Contains(pendingRoleHint("antigravity", false), "立即结束本轮") || safeTeamReason("AGY_CALL_UNKNOWN") == "" {
+	if !strings.Contains(pendingRoleHint("antigravity", false), "当前工作可继续") || safeTeamReason("AGY_CALL_UNKNOWN") == "" {
 		t.Fatal("lost pending or recovery advice")
 	}
 	// UNKNOWN blocks later work until the sender explicitly closes it.

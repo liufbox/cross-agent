@@ -92,7 +92,8 @@ func teamCall(ctx context.Context, home string, r team.Request) (team.Response, 
 		return team.Response{}, errors.New("team home must be absolute")
 	}
 	file := filepath.Join(home, teamDiscoveryName)
-	readOnlyDiagnostic := strings.HasPrefix(r.Op, "agy-") || r.Op == "status-id" || r.Op == "status-unknown" || r.Op == "recover" || r.Op == "result-retry"
+	agyRegistration := r.Op == "agy-create-now" || r.Op == "agy-join-now"
+	readOnlyDiagnostic := (strings.HasPrefix(r.Op, "agy-") && !agyRegistration) || r.Op == "status-id" || r.Op == "status-unknown" || r.Op == "recover" || r.Op == "result-retry"
 	discovery, err := readTeamDiscovery(file)
 	if err != nil {
 		if readOnlyDiagnostic {
@@ -104,7 +105,7 @@ func teamCall(ctx context.Context, home string, r team.Request) (team.Response, 
 		if !os.IsNotExist(err) {
 			return team.Response{}, err
 		}
-		existing, err := teamStartupMode(home, r.Op == "create")
+		existing, err := teamStartupMode(home, r.Op == "create" || r.Op == "agy-create-now")
 		if err != nil {
 			return team.Response{}, err
 		}
@@ -613,7 +614,8 @@ func teamAdminHandler(s *team.Store, adminKey string, handle func(context.Contex
 
 func teamStorageHandler(path string, available func(string) (uint64, error), handle func(context.Context, team.Request) (team.Response, error)) func(context.Context, team.Request) (team.Response, error) {
 	return func(ctx context.Context, r team.Request) (team.Response, error) {
-		if r.Op != "create" && r.Op != "join" && r.Op != "send" {
+		registration := r.Op == "create" || r.Op == "join" || r.Op == "agy-create-now" || r.Op == "agy-join-now"
+		if !registration && r.Op != "send" {
 			return handle(ctx, r)
 		}
 		free, err := available(path)
@@ -627,7 +629,7 @@ func teamStorageHandler(path string, available func(string) (uint64, error), han
 		if err != nil {
 			return team.Response{}, err
 		}
-		if (r.Op == "create" || r.Op == "join") && free < teamRecommendedFree {
+		if registration && free < teamRecommendedFree {
 			response.Warning = "Less than 8 GiB is free on the AgentLink storage volume; reserve at least 8 GiB for reliable operation."
 		}
 		return response, nil

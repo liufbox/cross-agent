@@ -126,7 +126,13 @@ function Assert-OrdinaryDirectories([string]$Path) {
 
 function Assert-AgentLinkSidecarEntry([System.Collections.IDictionary]$Entry) {
     foreach ($name in (Get-DictionaryKeys $Entry)) {
-        if ($name -notin @('enabled','projectId')) { throw "config.json sidecars.agentlink-team contains unexpected user data '$name'; preserving it." }
+        if ($name -cnotin @('enabled','projectId','schemaVersion')) { throw "config.json sidecars.agentlink-team contains unexpected user data '$name'; preserving it." }
+        if ($name -ceq 'schemaVersion') {
+            $value = $Entry[$name]
+            if ($value -is [bool] -or ($value -isnot [int] -and $value -isnot [long] -and $value -isnot [short] -and $value -isnot [byte] -and $value -isnot [uint16] -and $value -isnot [uint32] -and $value -isnot [uint64]) -or $value -ne 1) {
+                throw 'config.json sidecars.agentlink-team.schemaVersion must be the integer 1; preserving it.'
+            }
+        }
     }
 }
 

@@ -730,6 +730,24 @@ func TestTeamStorageGuardOnlyChecksWritesAndWarnsOrRejectsAtThresholds(t *testin
 	}
 }
 
+func TestTeamStorageGuardIncludesImmediateAGYRegistration(t *testing.T) {
+	const gib = uint64(1 << 30)
+	for _, op := range []string{"agy-create-now", "agy-join-now"} {
+		probes, dispatches := 0, 0
+		handle := teamStorageHandler(filepath.Join(t.TempDir(), "team.db"), func(string) (uint64, error) { probes++; return 4 * gib, nil }, func(_ context.Context, r team.Request) (team.Response, error) {
+			dispatches++
+			if r.Op != op {
+				t.Fatalf("fast registration op changed: %s", r.Op)
+			}
+			return team.Response{State: "PENDING"}, nil
+		})
+		out, err := handle(context.Background(), team.Request{Op: op})
+		if err != nil || out.Warning == "" || probes != 1 || dispatches != 1 {
+			t.Fatalf("%s warning path response=%+v err=%v probes=%d dispatches=%d", op, out, err, probes, dispatches)
+		}
+	}
+}
+
 func errorIsFixed(t *testing.T, call func() error, target error) error {
 	t.Helper()
 	err := call()

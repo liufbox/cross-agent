@@ -22,18 +22,22 @@ const agySidecarKey = "agy-sidecar.key"
 // bindingMu serializes registration, lifecycle signals and dispatch grants.
 // The lock is never held while polling or invoking the desktop app.
 type agyEndpoint struct {
-	member       team.Member
-	eventAt      int64
-	busy         bool
-	idleAt       time.Time
-	challengeDue bool
-	flight       *agyFlight
+	member         team.Member
+	eventAt        int64
+	busy           bool
+	idleAt         time.Time
+	challengeDue   bool
+	verifyNowUntil time.Time
+	fastInvalid    bool
+	flight         *agyFlight
 }
 type agyFlight struct {
 	id, attempt      string
 	eventAt          int64
 	deadline         time.Time
 	control, started bool
+	fast             bool
+	fastDeadline     time.Time
 }
 
 func (d *teamDispatch) agyJoined(native string, m team.Member) {
@@ -41,17 +45,25 @@ func (d *teamDispatch) agyJoined(native string, m team.Member) {
 	if e == nil || e.member.ID != m.ID {
 		e = &agyEndpoint{}
 		d.agy[native] = e
+	} else if e.flight != nil && e.flight.fast && !e.flight.started {
+		e.flight = nil
 	}
 	e.member = m
 	e.challengeDue = m.State == "PENDING"
+	e.fastInvalid = false
+	e.verifyNowUntil = time.Time{}
 	e.busy = true
 	e.idleAt = time.Time{}
 	e.eventAt = time.Now().UnixNano()
 }
+
 func (d *teamDispatch) agyVerified(native string, m team.Member) {
 	if e := d.agy[native]; e != nil && e.member.ID == m.ID {
 		e.member = m
 		e.challengeDue = false
+		e.idleAt = time.Time{}
+		e.eventAt = time.Now().UnixNano()
+		e.verifyNowUntil = time.Time{}
 	}
 }
 func (d *teamDispatch) agyActivity(r team.Request) (team.Response, error) {
@@ -71,6 +83,8 @@ func (d *teamDispatch) agyActivity(r team.Request) (team.Response, error) {
 		// A stale signal must never re-establish idle after another activity.
 		e.idleAt = time.Time{}
 		e.busy = false
+		e.fastInvalid = true
+		e.verifyNowUntil = time.Time{}
 		return team.Response{}, errors.New("stale Antigravity activity")
 	}
 	e.eventAt = r.EventAt
@@ -85,6 +99,7 @@ func (d *teamDispatch) agyActivity(r team.Request) (team.Response, error) {
 		e.busy = false
 	default:
 		e.busy = false
+		e.fastInvalid = true
 	}
 	d.signal()
 	return team.Response{State: "RECORDED"}, nil
@@ -139,7 +154,8 @@ func (d *teamDispatch) agyClaim() (team.Response, error) {
 			// The worker disappeared. Never re-dispatch its previous notification.
 			e.flight = nil
 		}
-		if !e.idle(now) {
+		fast := e.member.State == "PENDING" && !e.verifyNowUntil.IsZero() && now.Before(e.verifyNowUntil) && !e.fastInvalid
+		if !e.idle(now) && !fast {
 			continue
 		}
 		if e.member.State == "PENDING" && !e.challengeDue {
@@ -162,7 +178,7 @@ func (d *teamDispatch) agyClaim() (team.Response, error) {
 		if err != nil {
 			return team.Response{}, err
 		}
-		f := &agyFlight{attempt: token, control: e.challengeDue, eventAt: e.eventAt, deadline: now.Add(120 * time.Second)}
+		f := &agyFlight{attempt: token, control: e.challengeDue, eventAt: e.eventAt, deadline: now.Add(120 * time.Second), fast: fast, fastDeadline: e.verifyNowUntil}
 		if f.control {
 			f.id, err = d.s.BeginAGYChallenge(e.member.ID)
 		} else {
@@ -180,6 +196,9 @@ func (d *teamDispatch) agyClaim() (team.Response, error) {
 		}
 		e.flight = f
 		e.challengeDue = false
+		if fast {
+			e.verifyNowUntil = time.Time{}
+		}
 		return team.Response{State: "CLAIMED", ID: f.id, Attempt: token, Peer: native}, nil
 	}
 	return team.Response{}, firstErr
@@ -235,7 +254,9 @@ func (d *teamDispatch) agyTransport(ctx context.Context, r team.Request) (team.R
 		// attempt can be returned to QUEUED.
 		// Keep enough time for the full 60s call, 5s result report, and one
 		// second of database clock granularity.
-		if e.eventAt != f.eventAt || !e.idle(time.Now()) || time.Until(f.deadline) <= 66*time.Second {
+		busyInvalid := f.fast && (e.fastInvalid || e.member.State != "PENDING" || !time.Now().Before(f.fastDeadline))
+		ordinaryInvalid := !f.fast && (e.eventAt != f.eventAt || !e.idle(time.Now()))
+		if busyInvalid || ordinaryInvalid || time.Until(f.deadline) <= 66*time.Second {
 			if f.control {
 				if err := d.s.CancelAGYChallenge(e.member.ID, r.Native, f.id); err != nil {
 					return team.Response{}, err

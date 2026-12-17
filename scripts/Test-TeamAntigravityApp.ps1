@@ -69,7 +69,7 @@ try {
     Assert-True ([IO.File]::ReadAllText($configPath) -ceq $installedConfigText -and [IO.File]::ReadAllText($sidecarPath) -ceq $installedSidecarText) 'Repeated Sidecar install was not idempotent.'
 
     # Existing semantic matches with user formatting/order are read-only.
-    $formattedConfig = "{`n  `"sidecars`": {`n    `"other-app`": { `"enabled`": false },`n    `"agentlink-team`": { `"projectId`": `"keep-me`", `"enabled`": true },`n    `"cross-agent-lab`": { `"projectId`": `"lab-42`", `"enabled`": true }`n  },`n  `"theme`": `"dark`"`n}"
+    $formattedConfig = "{`n  `"sidecars`": {`n    `"other-app`": { `"enabled`": false },`n    `"agentlink-team`": { `"projectId`": `"keep-me`", `"enabled`": true, `"schemaVersion`": 1 },`n    `"cross-agent-lab`": { `"projectId`": `"lab-42`", `"enabled`": true }`n  },`n  `"theme`": `"dark`"`n}"
     $escapedExe = [IO.Path]::GetFullPath($exe).Replace('\', '\\')
     $formattedSidecar = "{`n  `"restart_policy`": `"on-failure`",`n  `"args`": [ `"team`", `"agy-sidecar`" ],`n  `"command`": `"$escapedExe`"`n}"
     [IO.File]::WriteAllText($configPath, $formattedConfig, (New-Object Text.UTF8Encoding($false)))
@@ -93,7 +93,7 @@ try {
     Assert-True ((Test-Path -LiteralPath $sidecarPath -PathType Leaf) -and [Linq.Enumerable]::SequenceEqual([byte[]]$configBeforeMissingSidecar, [byte[]][IO.File]::ReadAllBytes($configPath)) -and [IO.File]::GetLastWriteTimeUtc($configPath) -eq $configTimeBeforeMissingSidecar) 'Install did not add only the missing Sidecar file.'
     Invoke-AppConfig 'RemoveSidecar'
     $removedConfig = Read-Json $configPath
-    Assert-True ($removedConfig.sidecars.'agentlink-team'.projectId -ceq 'keep-me' -and -not $removedConfig.sidecars.'agentlink-team'.enabled -and $removedConfig.sidecars.'cross-agent-lab'.projectId -ceq 'lab-42' -and $removedConfig.sidecars.'other-app'.enabled -eq $false -and -not (Test-Path -LiteralPath $sidecarPath)) 'Sidecar removal changed unrelated config or left its own files.'
+    Assert-True ($removedConfig.sidecars.'agentlink-team'.projectId -ceq 'keep-me' -and $removedConfig.sidecars.'agentlink-team'.schemaVersion -eq 1 -and -not $removedConfig.sidecars.'agentlink-team'.enabled -and $removedConfig.sidecars.'cross-agent-lab'.projectId -ceq 'lab-42' -and $removedConfig.sidecars.'other-app'.enabled -eq $false -and -not (Test-Path -LiteralPath $sidecarPath)) 'Sidecar removal changed unrelated config or failed to preserve schemaVersion.'
     Invoke-AppConfig 'RemoveSidecar'
 
     $configWithProject = '{"sidecars":{"agentlink-team":{"projectId":"auto-added"},"cross-agent-lab":{"enabled":true}}}'
@@ -184,6 +184,38 @@ try {
     Assert-True ($blocked -and [Linq.Enumerable]::SequenceEqual([byte[]]$beforeInvalidEntryConfig, [byte[]][IO.File]::ReadAllBytes($configPath)) -and [Linq.Enumerable]::SequenceEqual([byte[]]$beforeInvalidEntrySidecar, [byte[]][IO.File]::ReadAllBytes($sidecarPath))) 'Removal did not reject an unexpected count field while preserving both files.'
     Assert-NoTransactionTemps
     Remove-Item -LiteralPath $sidecarPath -Force
+
+    # Antigravity adds only the exact integer schemaVersion 1; all other forms are preserved and rejected.
+    [IO.File]::WriteAllText($configPath, '{"sidecars":{"cross-agent-lab":{"enabled":true}}}', (New-Object Text.UTF8Encoding($false)))
+    Invoke-AppConfig 'InstallBoth'
+    $invalidSchemaValues = @(
+        [pscustomobject]@{ Name = 'boolean'; Value = 'true' },
+        [pscustomobject]@{ Name = 'string'; Value = '"1"' },
+        [pscustomobject]@{ Name = 'unsupported version'; Value = '2' },
+        [pscustomobject]@{ Name = 'non-integer number'; Value = '1.0' },
+        [pscustomobject]@{ Name = 'case variant'; Value = '1'; Key = 'SchemaVersion' }
+    )
+    foreach ($schemaCase in $invalidSchemaValues) {
+        $schemaKey = if ($schemaCase.Key) { $schemaCase.Key } else { 'schemaVersion' }
+        $invalidSchemaConfig = '{"sidecars":{"agentlink-team":{"enabled":true,"' + $schemaKey + '":' + $schemaCase.Value + '}}}'
+        [IO.File]::WriteAllText($configPath, $invalidSchemaConfig, (New-Object Text.UTF8Encoding($false)))
+        foreach ($action in @('InstallSidecar','InstallBoth','RemoveSidecar')) {
+            $beforeSchemaConfig = [IO.File]::ReadAllBytes($configPath)
+            $beforeSchemaSidecar = [IO.File]::ReadAllBytes($sidecarPath)
+            $beforeSchemaHooks = [IO.File]::ReadAllBytes($hooks)
+            $blocked = $false
+            try { Invoke-AppConfig $action } catch { $blocked = $true }
+            Assert-True ($blocked -and [Linq.Enumerable]::SequenceEqual([byte[]]$beforeSchemaConfig, [byte[]][IO.File]::ReadAllBytes($configPath)) -and [Linq.Enumerable]::SequenceEqual([byte[]]$beforeSchemaSidecar, [byte[]][IO.File]::ReadAllBytes($sidecarPath)) -and [Linq.Enumerable]::SequenceEqual([byte[]]$beforeSchemaHooks, [byte[]][IO.File]::ReadAllBytes($hooks))) "$action accepted $($schemaCase.Name) schemaVersion or changed configuration."
+            Assert-NoTransactionTemps
+        }
+    }
+    [IO.File]::WriteAllText($configPath, '{"sidecars":{"agentlink-team":{"enabled":true,"schemaVersion":1}}}', (New-Object Text.UTF8Encoding($false)))
+    $validSchemaBytes = [IO.File]::ReadAllBytes($configPath)
+    $validSchemaTime = [IO.File]::GetLastWriteTimeUtc($configPath)
+    Invoke-AppConfig 'InstallBoth'
+    Assert-True ((Read-Json $configPath).sidecars.'agentlink-team'.schemaVersion -eq 1 -and [Linq.Enumerable]::SequenceEqual([byte[]]$validSchemaBytes, [byte[]][IO.File]::ReadAllBytes($configPath)) -and [IO.File]::GetLastWriteTimeUtc($configPath) -eq $validSchemaTime) 'InstallBoth did not preserve a matching integer schemaVersion 1 byte-for-byte.'
+    Invoke-AppConfig 'RemoveSidecar'
+    Assert-True ((Read-Json $configPath).sidecars.'agentlink-team'.schemaVersion -eq 1) 'Sidecar removal did not retain integer schemaVersion 1.'
 
     # Arrays receive the same depth check, and their original bytes remain intact.
     $deepArrayJson = '0'

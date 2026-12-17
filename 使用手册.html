@@ -47,7 +47,7 @@ blockquote,.note{margin:12px 0;padding:13px 17px;background:#eaf5f2;border-left:
 <h3>第一步　建项一次</h3>
 <ol><li>选好主控会话。若选 Claude Code，先按下文用 <kbd>7</kbd> 打开它。</li>
 <li>菜单选 <kbd>1</kbd>，把提示粘贴到该会话，补一句“项目名为仓库调拨，你负责总控和接口协调”。允许它执行本机程序。首次创建会启动共享服务。剪贴板不可用时复制菜单显示的文字。</li>
-<li><code>PENDING</code> 时先结束本轮，暂不派工。本人核对原生通知和程序路径后，用原参数验证一次，勿展示或转交挑战。Claude 只认已授权的 agentlink 通道。<code>pending_events</code> 只计成员事件。就绪后报告项目名、编号、地址和 <code>READY</code>，检查本人来信。</li></ol>
+<li><code>PENDING</code> 时暂不派工。Codex 和 Claude 先结束本轮，Antigravity 见下文。本人核对原生通知和程序路径后，用原参数验证一次，勿展示或转交挑战。Claude 只认已授权的 agentlink 通道。<code>pending_events</code> 只计成员事件。就绪后报告项目名、编号、地址和 <code>READY</code>，检查本人来信。</li></ol>
 <h3>第二步　其他每个会话各加入一次</h3>
 <ol><li>菜单选 <kbd>2</kbd>，按项目编号选择。重名时核对短 ID。把生成的同一份提示分别粘贴到其余三个目标会话，可各补一句职责。已在工作的旧线程同样适用。</li>
 <li>同一平台允许多个会话。每个原生会话同时只绑定一个项目。若同一人另做一个项目，可新建其他会话。不可用其他成员的身份、密钥或验证消息代办。</li>
@@ -61,7 +61,7 @@ blockquote,.note{margin:12px 0;padding:13px 17px;background:#eaf5f2;border-left:
 <h3>Antigravity 桌面版</h3>
 <p><b>观察</b>　选 <kbd>8</kbd> → <kbd>1</kbd>，选工作区和项目，选 <kbd>1</kbd> 启用。让客户端加载 Hook 后，在目标会话单独发送 <code>AgentLink 看板登记 接口评审</code>。标签说明职责。登记后可另发 <code>AgentLink 看板名称 接口审查窗口</code> 设置手工对照名，用 <code>AgentLink 看板清除名称</code> 清除。移除前先在原会话单独发送 <code>AgentLink 看板移除</code>，再从观察菜单选 <kbd>2</kbd> 撤销配置。配置冲突时保持原文件。</p>
 <p><b>通讯试验三步（候选版）</b>　仅限单独测试账户或等效隔离环境；新工作区不隔离默认数据目录。① 菜单 <kbd>8</kbd> → <kbd>2</kbd> → <kbd>1</kbd> 查看目录，确认是测试环境后输入 <kbd>1</kbd> 写入，否则取消。② 在 App 确认共享 Sidecar 和工作区 Hook；新测试会话创建主控选菜单 <kbd>1</kbd>，加入已有项目选 <kbd>2</kbd>，粘贴对应提示。本人 <code>READY</code> 后才能收发。③ 仅对已核实且仅限所需 AgentLink 程序和操作的许可选“始终允许”；否则逐次确认或取消。</p>
-<p>以本人 <code>READY</code> 为加入成功标志。卡在 <code>PENDING</code> 时结束当前轮，核对通道，过期后让原会话按原项目重新加入。结果未知时按原编号核查，勿重发。</p>
+<p>仅 Antigravity 创建或加入时可加 <code>--verify-now</code>。已有任务继续，90 秒内可尝试一次验证通知，未发出则等待空闲。<code>PENDING</code> 时不轮询，按本人原生通知编号取件验证，见到 <code>READY</code> 才收发。控制件签发五分钟后过期，核对通道后让原会话按原项目重新加入。</p>
 </section>
 <section id="roles"><header><span>AgentLink Team　/　日常协作</span><span>03　职责</span></header>
 <h2>让会话知道该找谁</h2>
@@ -130,7 +130,7 @@ blockquote,.note{margin:12px 0;padding:13px 17px;background:#eaf5f2;border-left:
 <h3>临时关闭或机器重启</h3>
 <ol><li>先保存手头工作和未完成任务。临时关闭无需退组。启用服务自启后，Windows 登录时会尝试恢复已有数据；没有自启时可用 <kbd>6</kbd> 检查，已有完整数据且服务未运行时选 <kbd>10</kbd>。</li>
 <li>重新打开原 Codex 线程，或用 <kbd>7</kbd> 选项目和原会话恢复 Claude。原生登录、模型额度、Channel 与工具权限仍由各平台决定。新开窗口不会自动继承另一会话的身份。</li>
-<li>Antigravity 正常空闲信号只在 15 分钟内有效。若 Team 在会话忙碌期间重启，会丢弃重启前的活动证据；重启后单独收到一次 Stop/空闲信号不会放行新信。恢复原会话并让它真实产生新活动，等本轮正常结束产生新的空闲信号后再查看队列。超过时限时新信会排队，勿重发。</li>
+<li>Antigravity 空闲信号有效期 15 分钟。服务重启后须有新活动及正常空闲才推送。获授权的 READY 根会话忙时可用 <code>team pull</code> 领一件。EMPTY 或 BLOCKED 即停。回包丢失查 recover 和 status，确认本人 <code>agy_pull</code> 的 ATTEMPTED 件后按原号取信，勿重发。</li>
 <li>让每个恢复的会话检查自己的项目、地址和收件箱，再看 <kbd>9</kbd> 中的状态。积压时按原消息编号处理。只有身份缺失或确需新成员时才重新加入，不要另建同名项目。</li></ol>
 <blockquote class="prompt"><span>请用原程序 team whoami 和 team members 核对项目、地址与职责，不符就停止。查看 recovery，缺失或失败时用 team recover，按项目和原编号核对记录。仅实际收件且有授权才确认，只有 disposition=first 开始新工作，已确认的按记录继续。交付或空闲前检查未结项。仅合并同任务、同项目、同收件地址、同引用的普通进展；其他分别发送。阻塞直报责任人，不回复礼貌消息。</span></blockquote>
 <p><b>老会话无需退组。</b> 打开窗口可能不会执行命令。验证就绪、核实身份或消费后自动补查前 8 条。<code>recovery.unknown.id</code> 另列本人最早的未核清编号。原会话用 <code>team recover --state UNKNOWN</code> 筛选，满页保留筛选并加 <code>--cursor 返回的序号</code>。缺少结果或失败时用 <code>team recover</code> 补查。服务异常先选 <kbd>6</kbd> 检查。</p>
