@@ -232,12 +232,21 @@ func readTeamDashboardPresence(ctx context.Context, home string) ([]team.Presenc
 
 func applyTeamDashboardPresence(projects []team.DashboardProject, presence []team.Presence, now int64) {
 	byMember := make(map[dashboardPresenceKey]team.Presence, len(presence))
+	var agyPoll int64
 	for _, signal := range presence {
+		if signal.AGYState == "SIDECAR" {
+			agyPoll = validDashboardEvidence(signal.LastChannel, now)
+			continue
+		}
 		byMember[dashboardPresenceKey{project: signal.Project, alias: signal.Alias}] = signal
 	}
 	for i := range projects {
 		for j := range projects[i].Members {
 			member := &projects[i].Members[j]
+			if member.Platform == "antigravity" {
+				member.LastChannel = agyPoll
+				member.SessionStatus = "UNKNOWN"
+			}
 			if member.State != "READY" {
 				if member.State == "PENDING" {
 					member.SessionStatus = "PENDING"
@@ -247,8 +256,18 @@ func applyTeamDashboardPresence(projects []team.DashboardProject, presence []tea
 				continue
 			}
 			signal, ok := byMember[dashboardPresenceKey{project: projects[i].Project, alias: member.Alias}]
+			if member.Platform == "antigravity" && !ok {
+				continue
+			}
 			if ok {
 				member.LastContact = validDashboardEvidence(signal.LastContact, now)
+				if member.Platform == "antigravity" {
+					member.SessionStatus = signal.AGYState
+					if member.SessionStatus == "" {
+						member.SessionStatus = "UNKNOWN"
+					}
+					continue
+				}
 				if strings.EqualFold(member.Platform, "claude") {
 					member.LastChannel = validDashboardEvidence(signal.LastChannel, now)
 				}

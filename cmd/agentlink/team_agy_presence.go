@@ -2,8 +2,6 @@ package main
 
 import (
 	"context"
-	"crypto/sha256"
-	"encoding/hex"
 	"encoding/json"
 	"errors"
 	"flag"
@@ -201,8 +199,7 @@ func agyStatusPath(home, project, conversation string) (string, error) {
 	if !filepath.IsAbs(home) || !uuidPattern.MatchString(project) || !uuidPattern.MatchString(conversation) {
 		return "", errors.New("invalid Antigravity status path")
 	}
-	digest := sha256.Sum256([]byte(strings.ToLower(project) + "\x00" + strings.ToLower(conversation)))
-	return filepath.Join(home, "agy-presence", strings.ToLower(project), hex.EncodeToString(digest[:])+".json"), nil
+	return filepath.Join(home, "agy-presence", strings.ToLower(project), team.AGYObservationFile(project, conversation)), nil
 }
 
 func readAGYStatus(path string) (agySessionStatus, error) {
@@ -334,8 +331,17 @@ func appendAGYPresence(home string, projects []team.DashboardProject, now int64)
 			readFailed = true
 			continue
 		}
+		formal := make(map[string]bool)
+		for _, member := range projects[i].Members {
+			if member.AGYObservationFile != "" {
+				formal[member.AGYObservationFile] = true
+			}
+		}
 		for _, item := range entries {
 			name := item.Name()
+			if formal[name] {
+				continue
+			}
 			if !agyHashFilePattern.MatchString(name) || item.IsDir() || item.Type()&os.ModeSymlink != 0 {
 				continue
 			}

@@ -733,3 +733,125 @@ func TestMailOldRequestAndIdempotencyConflict(t *testing.T) {
 		t.Fatalf("idempotency created duplicate: count=%d err=%v", n, err)
 	}
 }
+
+func TestMailMasterAddressCaseNormalizationAndSameRequestReplay(t *testing.T) {
+	s, alice, _ := mailTestStore(t)
+	body := "master replay body"
+	digest := sha256.Sum256([]byte(body))
+	r := Request{
+		Op: "resolve", Project: "p", Target: "@Master", ID: fmt.Sprintf("%d-master-case", time.Now().Unix()),
+		Digest: hex.EncodeToString(digest[:]),
+	}
+	resolved, err := s.mail(r, alice)
+	if err != nil || resolved.Target != "m" || resolved.Route != "native" {
+		t.Fatalf("resolve @Master: response=%+v err=%v", resolved, err)
+	}
+	send := r
+	send.Op, send.Route, send.Query, send.Text = "send", resolved.Route, resolved.Target, body
+	first, err := s.mail(send, alice)
+	if err != nil || first.ID == "" {
+		t.Fatalf("send @Master: response=%+v err=%v", first, err)
+	}
+	count := func() int {
+		t.Helper()
+		var count int
+		if err := s.db.QueryRow(`SELECT COUNT(*) FROM mail_messages WHERE project='p' AND sender_id='a' AND request_id=?`, r.ID).Scan(&count); err != nil {
+			t.Fatal(err)
+		}
+		return count
+	}
+	if count() != 1 {
+		t.Fatalf("first send created %d messages, want 1", count())
+	}
+	replay := send
+	replay.Target = "@master"
+	second, err := s.mail(replay, alice)
+	if err != nil || second.ID != first.ID || second.State != "REPLAY" || count() != 1 {
+		t.Fatalf("same-number @master replay: response=%+v count=%d err=%v", second, count(), err)
+	}
+	resolveReplay := r
+	resolveReplay.Target = "@master"
+	resolvedAgain, err := s.mail(resolveReplay, alice)
+	if err != nil || resolvedAgain.ID != first.ID || resolvedAgain.Target != "m" || resolvedAgain.State != "REPLAY" {
+		t.Fatalf("same-number resolve replay: response=%+v err=%v", resolvedAgain, err)
+	}
+	changed := replay
+	changed.Text = "different body"
+	changedDigest := sha256.Sum256([]byte(changed.Text))
+	changed.Digest = hex.EncodeToString(changedDigest[:])
+	if _, err := s.mail(changed, alice); err == nil {
+		t.Fatal("same request ID accepted a different body")
+	}
+	changed = replay
+	changed.Ref = "different-reference"
+	if _, err := s.mail(changed, alice); err == nil {
+		t.Fatal("same request ID accepted a different reference")
+	}
+}
+
+func TestMailRejectsBareAndUnicodeFoldedMasterTargets(t *testing.T) {
+	s, alice, _ := mailTestStore(t)
+	for _, target := range []string{"master", "Master", "@maſter"} {
+		resolve := Request{Op: "resolve", Project: "p", Target: target}
+		if _, err := s.mail(resolve, alice); err == nil {
+			t.Fatalf("resolve accepted non-canonical dynamic master address %q", target)
+		}
+		send := mailRequest("send", fmt.Sprintf("%d-bad-master-%d", time.Now().Unix(), len(target)))
+		send.Target, send.Route, send.Text = target, "center", "body"
+		if _, err := s.mail(send, alice); err == nil {
+			t.Fatalf("send accepted non-canonical dynamic master address %q", target)
+		}
+	}
+}
+
+func TestMailMasterReplaySurvivesTransferAndNewSendChecksTargetID(t *testing.T) {
+	s, alice, _ := mailTestStore(t)
+	body := "old master message"
+	digest := sha256.Sum256([]byte(body))
+	r := Request{
+		Op: "resolve", Project: "p", Target: "@Master", ID: fmt.Sprintf("%d-master-transfer", time.Now().Unix()),
+		Digest: hex.EncodeToString(digest[:]),
+	}
+	resolved, err := s.mail(r, alice)
+	if err != nil || resolved.Target != "m" || resolved.Route != "native" {
+		t.Fatalf("initial resolve: response=%+v err=%v", resolved, err)
+	}
+	send := r
+	send.Op, send.Route, send.Query, send.Text = "send", resolved.Route, resolved.Target, body
+	original, err := s.mail(send, alice)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := s.db.Exec(`UPDATE members SET platform='antigravity',peer='' WHERE id='c'`); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := s.db.Exec(`UPDATE projects SET main_id='c' WHERE id='p'`); err != nil {
+		t.Fatal(err)
+	}
+	resolveReplay := r
+	resolveReplay.Target = "@master"
+	replay, err := s.mail(resolveReplay, alice)
+	if err != nil || replay.State != "REPLAY" || replay.ID != original.ID || replay.Target != "m" || replay.Route != "native" {
+		t.Fatalf("same-number resolve after master transfer: response=%+v err=%v", replay, err)
+	}
+	sendReplay := send
+	sendReplay.Target = "@master"
+	replayed, err := s.mail(sendReplay, alice)
+	if err != nil || replayed.State != "REPLAY" || replayed.ID != original.ID {
+		t.Fatalf("same-number send after master transfer: response=%+v err=%v", replayed, err)
+	}
+	fresh := mailRequest("send", fmt.Sprintf("%d-new-master-target", time.Now().Unix()))
+	fresh.Target, fresh.Query, fresh.Route, fresh.Text = "@master", "m", "agy_sidecar", "new target body"
+	if _, err := s.mail(fresh, alice); err == nil {
+		t.Fatal("new send accepted the old target ID after master transfer")
+	}
+	fresh.Query = "c"
+	accepted, err := s.mail(fresh, alice)
+	if err != nil || accepted.Route != "agy_sidecar" {
+		t.Fatalf("new READY Antigravity master was not accepted: response=%+v err=%v", accepted, err)
+	}
+	var currentTarget string
+	if err := s.db.QueryRow(`SELECT target_id FROM mail_messages WHERE id=?`, accepted.ID).Scan(&currentTarget); err != nil || currentTarget != "c" {
+		t.Fatalf("new message target=%q err=%v, want current main c", currentTarget, err)
+	}
+}

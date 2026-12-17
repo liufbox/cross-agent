@@ -4,7 +4,7 @@ AgentLink Team 让同一台 Windows 电脑上的多个 Codex 桌面线程和 Cla
 
 | 收发双方 | 正文走哪条路 |
 | --- | --- |
-| Codex → Codex | 发件线程使用桌面原生消息工具，也可显式选择桌面随附的 `codex queue` |
+| Codex → Codex | 新提示和看板检测优先用桌面随附的公开命令 `codex queue`，旧脚本仍可请求原生工具指令 |
 | Claude Code → Claude Code | 发件会话使用 Claude Code 内置 `SendMessage` |
 | Codex ↔ Claude Code | AgentLink 通过本地 SQLite 排队，由目标平台的原生入口接收 |
 
@@ -26,7 +26,7 @@ AgentLink Team 让同一台 Windows 电脑上的多个 Codex 桌面线程和 Cla
 
 **Windows x64 试用**　将便携 ZIP 完整解压到固定目录，双击 [安装到开始菜单.cmd](安装到开始菜单.cmd)，从开始菜单打开 **AgentLink** 或 **AgentLink 项目看板**。若系统要求手动固定，搜索 AgentLink 后分别右键固定。也可以直接运行 [Start-AgentLink.cmd](Start-AgentLink.cmd)。选 1 把创建提示粘贴给主控，选 2 按项目编号生成其他成员共用的加入提示，选 9 看项目。客户端仍由本人登录和授权。操作详见[会话指南](docs/team.md)，实测范围见[单机专项验收](docs/session-acceptance.md)。
 
-运行 `bin\team\agentlink.exe team dashboard` 打开本机项目看板，按会话状态筛选成员，核对原生会话名称、名称来源、项目地址和职责，查看最近联系、收信通道、待核实的投递和通讯量。名称仅供人识别，通讯按项目成员和已验证的平台会话身份寻址。Antigravity 桌面会话可按项目登记观察，支持手工对照名，原生客户端验证待补。运行 `bin\team\agentlink.exe team health` 检查服务、数据库、派发循环、监控心跳和队列。状态含义、Antigravity 接入及独立监控见[运行指南](docs/monitor.md)。
+运行 `bin\team\agentlink.exe team dashboard` 打开本机项目看板，按会话状态筛选成员，核对原生会话名称、名称来源、项目地址和职责，查看最近联系、收信通道、待核实的投递和通讯量。名称仅供人识别，通讯按项目成员和已验证的平台会话身份寻址。Antigravity 桌面版支持按项目登记观察。菜单 8 另含隔离通讯试验，正式客户端收发待验收。运行 `bin\team\agentlink.exe team health` 检查服务、数据库、派发循环、监控心跳和队列。状态含义、Antigravity 接入及独立监控见[运行指南](docs/monitor.md)。
 
 **R6 按名称联系、老会话补职责**　可以说“发给 PM”，会话按本项目完整原生名称查找，有重名时让人选。指定当前主控时直接说“发给主控”。打开看板，选成员，复制职责同步提示发给原窗口。业务分工由本人核对后登记，原有名片和地址保留。未填分工的主控自动显示协调职责。查看[更新步骤](docs/team.md)和[待分配提醒](docs/monitor.md)。升级需要新版客户端和本机服务同时生效。
 
@@ -50,7 +50,7 @@ $exe
 & $exe team join --project Stockflow --alias store --role '库存事务和并发'
 ```
 
-先等待各自通道的挑战并完成验证，再查看 `team members`。Claude 需要加载该会话专属的接收通道，旧会话可在安全点从原目录通过 [Start-TeamClaude.ps1](scripts/Start-TeamClaude.ps1) 恢复。保留客户端登录及原生权限确认。
+先等待各自通道的挑战并完成验证，再查看 `team members`。Claude 验证和跨端自动通知依赖[研究预览中的 Channel](https://code.claude.com/docs/en/channels)，升级后先在隔离会话复验。Claude 需要加载该会话专属的接收通道，旧会话可在安全点从原目录通过 [Start-TeamClaude.ps1](scripts/Start-TeamClaude.ps1) 恢复。保留客户端登录及原生权限确认。
 
 ## 验证与边界
 
@@ -58,4 +58,4 @@ $exe
 - [DepotFlow 七会话示例](examples/depotflow/README.md)覆盖多仓调拨、在途库存、签收对账、接口变更及两套独立黑盒测试。
 - [协作验收记录](docs/team-report.md)区分真实客户端、Go 存储压力测试和模拟时间的容量试验。
 - [需求规格](docs/spec.md)与[技术方案](docs/design.md)列出正式版目标，交付边界以使用指南和实测记录为准。
-- [第一阶段操作手册](docs/probe.md)和[历史测试结果](docs/probe-report.md)适用于原有独立项目。Antigravity 的消息适配仍在探针阶段，Team 看板中的观察会话没有消息收发或主控权限。
+- [第一阶段操作手册](docs/probe.md)和[历史测试结果](docs/probe-report.md)适用于原有独立项目。旧探针与 Team 通讯试验独立。后者使用协议 3 和 `agy_sidecar`，只限 Windows 原生 App 的新建隔离测试会话。看板观察席位没有消息收发或主控权限。

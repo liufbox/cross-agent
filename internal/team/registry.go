@@ -69,7 +69,9 @@ func Open(path string) (*Store, error) {
 		CREATE TEMP TABLE IF NOT EXISTS join_challenges (
 			member_id TEXT PRIMARY KEY,
 			challenge TEXT NOT NULL,
-			issued_at INTEGER NOT NULL
+			issued_at INTEGER NOT NULL,
+			pointer TEXT NOT NULL DEFAULT '',
+			fetched INTEGER NOT NULL DEFAULT 0
 		);
 	`); err != nil {
 		return closeOnError(err)
@@ -197,6 +199,17 @@ func (s *Store) do(r Request) (Response, error) {
 		me, err := s.authenticate(r)
 		if err != nil {
 			return Response{}, err
+		}
+		if me.Platform == "antigravity" && me.State == "PENDING" && r.Op == "inbox" && uuidNative.MatchString(r.ID) {
+			var value string
+			err := s.db.QueryRow(`UPDATE join_challenges SET fetched=1 WHERE member_id=? AND pointer=? AND issued_at>=unixepoch()-300 RETURNING challenge`, me.ID, r.ID).Scan(&value)
+			if errors.Is(err, sql.ErrNoRows) {
+				return Response{}, errors.New("no current verification message")
+			}
+			if err != nil {
+				return Response{}, err
+			}
+			return Response{Project: me.Project, ID: r.ID, State: "PENDING", Challenge: value}, nil
 		}
 		return s.mail(r, me)
 	}
@@ -424,7 +437,7 @@ var safeAlias = regexp.MustCompile(`^[a-z0-9]+(?:-[a-z0-9]+)*$`)
 
 func normalizeRegistration(r Request, creating bool) (Request, error) {
 	r.Platform = strings.ToLower(strings.TrimSpace(r.Platform))
-	if r.Platform != "codex" && r.Platform != "claude" {
+	if r.Platform != "codex" && r.Platform != "claude" && r.Platform != "antigravity" {
 		return Request{}, errors.New("unsupported platform")
 	}
 	r.Native = strings.TrimSpace(r.Native)
@@ -687,7 +700,7 @@ func (s *Store) verify(r Request, me Member) (Response, error) {
 	defer tx.Rollback()
 	var challenge string
 	var issued int64
-	if err := tx.QueryRow(`SELECT challenge,issued_at FROM join_challenges WHERE member_id=?`, me.ID).Scan(&challenge, &issued); err != nil || r.Challenge == "" || challenge != r.Challenge || issued < time.Now().Unix()-300 {
+	if err := tx.QueryRow(`SELECT challenge,issued_at FROM join_challenges WHERE member_id=? AND (pointer='' OR fetched=1)`, me.ID).Scan(&challenge, &issued); err != nil || r.Challenge == "" || challenge != r.Challenge || issued < time.Now().Unix()-300 {
 		return Response{}, errors.New("invalid or expired challenge")
 	}
 	r.Peer = strings.TrimSpace(r.Peer)
@@ -884,10 +897,15 @@ func (s *Store) pendingResponse(m Member, name string) (Response, error) {
 	defer tx.Rollback()
 	var challenge string
 	var issued int64
-	err = tx.QueryRow(`SELECT challenge,issued_at FROM join_challenges WHERE member_id=?`, m.ID).Scan(&challenge, &issued)
-	if errors.Is(err, sql.ErrNoRows) || (err == nil && issued < time.Now().Unix()-300) {
-		challenge = uid()
-		_, err = tx.Exec(`INSERT INTO join_challenges(member_id,challenge,issued_at) VALUES(?,?,unixepoch()) ON CONFLICT(member_id) DO UPDATE SET challenge=excluded.challenge,issued_at=excluded.issued_at`, m.ID, challenge)
+	if m.Platform == "antigravity" {
+		// Start the five-minute window only when an idle session can be notified.
+		_, err = tx.Exec("DELETE FROM join_challenges WHERE member_id=?", m.ID)
+	} else {
+		err = tx.QueryRow(`SELECT challenge,issued_at FROM join_challenges WHERE member_id=?`, m.ID).Scan(&challenge, &issued)
+		if errors.Is(err, sql.ErrNoRows) || (err == nil && issued < time.Now().Unix()-300) {
+			challenge = uid()
+			_, err = tx.Exec(`INSERT INTO join_challenges(member_id,challenge,issued_at) VALUES(?,?,unixepoch()) ON CONFLICT(member_id) DO UPDATE SET challenge=excluded.challenge,issued_at=excluded.issued_at`, m.ID, challenge)
+		}
 	}
 	if err != nil {
 		return Response{}, err
@@ -900,6 +918,60 @@ func (s *Store) pendingResponse(m Member, name string) (Response, error) {
 		return Response{}, err
 	}
 	return Response{Project: m.Project, Name: name, Self: publicMember(m), Challenge: challenge, Version: version}, nil
+}
+
+// BeginAGYChallenge returns only the lookup ID to the dispatch process.
+func (s *Store) BeginAGYChallenge(memberID string) (string, error) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	pointer := uid()
+	res, err := s.db.Exec(`INSERT INTO join_challenges(member_id,challenge,issued_at,pointer)
+	SELECT id,?,unixepoch(),? FROM members WHERE id=? AND platform='antigravity' AND state='PENDING' AND native NOT LIKE 'retired:%'
+	ON CONFLICT(member_id) DO UPDATE SET challenge=excluded.challenge,pointer=excluded.pointer,issued_at=excluded.issued_at,fetched=0`, uid(), pointer, memberID)
+	if err != nil {
+		return "", err
+	}
+	n, err := res.RowsAffected()
+	if err != nil {
+		return "", err
+	}
+	if n != 1 {
+		return "", errors.New("inactive Antigravity binding")
+	}
+	return pointer, nil
+}
+
+// CancelAGYChallenge removes only the still-unread, current challenge pointer
+// for this pending Antigravity member.
+func (s *Store) CancelAGYChallenge(memberID, native, pointer string) error {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if memberID == "" || !uuidNative.MatchString(native) || pointer == "" {
+		return errors.New("invalid Antigravity challenge cancellation")
+	}
+	res, err := s.db.Exec(`DELETE FROM join_challenges WHERE member_id=? AND pointer=? AND pointer<>'' AND fetched=0 AND issued_at>=unixepoch()-300
+AND EXISTS(SELECT 1 FROM members WHERE id=? AND native=? AND platform='antigravity' AND state='PENDING')`, memberID, pointer, memberID, native)
+	if err != nil {
+		return err
+	}
+	n, err := res.RowsAffected()
+	if err != nil {
+		return err
+	}
+	if n != 1 {
+		return errors.New("Antigravity challenge is no longer cancellable")
+	}
+	return nil
+}
+
+// AGYMember checks a lifecycle signal without recording it as a mailbox action.
+func (s *Store) AGYMember(r Request) (Member, error) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if r.Platform != "antigravity" || !uuidNative.MatchString(r.Native) {
+		return Member{}, errors.New("invalid Antigravity identity")
+	}
+	return s.authenticate(r)
 }
 
 func (s *Store) target(project, alias string) (Member, error) {
@@ -1016,6 +1088,11 @@ func secretMatches(digest, secret string) bool { return digest != "" && digest =
 
 func peerFor(r Request) (string, error) {
 	switch r.Platform {
+	case "antigravity":
+		if !uuidNative.MatchString(r.Native) || r.Peer != "" {
+			return "", errors.New("Antigravity requires a conversation UUID and no peer override")
+		}
+		return "", nil
 	case "codex":
 		return r.Native, nil
 	case "claude":

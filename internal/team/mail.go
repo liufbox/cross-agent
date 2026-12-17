@@ -25,7 +25,7 @@ CREATE TABLE IF NOT EXISTS mail_messages (
 	target_id TEXT NOT NULL,
 	request_id TEXT NOT NULL,
 	target_address TEXT NOT NULL,
-	route TEXT NOT NULL CHECK(route IN ('native','center')),
+	route TEXT NOT NULL CHECK(route IN ('native','center','agy_sidecar')),
 	digest TEXT NOT NULL DEFAULT '',
 	text TEXT NOT NULL DEFAULT '',
 	ref TEXT NOT NULL DEFAULT '',
@@ -45,6 +45,8 @@ CREATE TABLE IF NOT EXISTS mail_messages (
 	call_ms INTEGER NOT NULL DEFAULT -1,
 	result_retried INTEGER NOT NULL DEFAULT 0,
 	duplicate_acks INTEGER NOT NULL DEFAULT 0,
+	agy_attempt TEXT NOT NULL DEFAULT '',
+	agy_read_at INTEGER NOT NULL DEFAULT 0,
 	UNIQUE(project,sender_id,request_id),
 	UNIQUE(project,seq)
 );
@@ -61,7 +63,8 @@ CREATE TABLE IF NOT EXISTS mail_stats (
 	sent INTEGER NOT NULL DEFAULT 0,
 	consumed INTEGER NOT NULL DEFAULT 0,
 	center INTEGER NOT NULL DEFAULT 0,
-	native INTEGER NOT NULL DEFAULT 0
+	native INTEGER NOT NULL DEFAULT 0,
+	agy_sidecar INTEGER NOT NULL DEFAULT 0
 );
 CREATE TABLE IF NOT EXISTS member_mail_stats (
 	project TEXT NOT NULL,
@@ -70,6 +73,7 @@ CREATE TABLE IF NOT EXISTS member_mail_stats (
 	consumed INTEGER NOT NULL DEFAULT 0,
 	center INTEGER NOT NULL DEFAULT 0,
 	native INTEGER NOT NULL DEFAULT 0,
+	agy_sidecar INTEGER NOT NULL DEFAULT 0,
 	PRIMARY KEY(project,member_id)
 );
 CREATE TABLE IF NOT EXISTS mail_late_acks (
@@ -81,35 +85,13 @@ CREATE TABLE IF NOT EXISTS mail_late_acks (
 	if err != nil {
 		return err
 	}
-	for _, column := range []struct{ name, definition string }{
-		{"acked_at", `INTEGER NOT NULL DEFAULT 0`},
-		{"unknown_reason", `TEXT NOT NULL DEFAULT ''`},
-		{"unknown_at", `INTEGER NOT NULL DEFAULT 0`},
-		{"unknown_from", `TEXT NOT NULL DEFAULT ''`},
-		{"unknown_wait_seconds", `INTEGER NOT NULL DEFAULT 0`},
-		{"delivery_method", `TEXT NOT NULL DEFAULT ''`},
-		{"claimed_at", `INTEGER NOT NULL DEFAULT 0`},
-		{"call_ms", `INTEGER NOT NULL DEFAULT -1`},
-		{"result_retried", `INTEGER NOT NULL DEFAULT 0`},
-		{"duplicate_acks", `INTEGER NOT NULL DEFAULT 0`},
-	} {
-		if err := ensureMailColumn(db, column.name, column.definition); err != nil {
-			return err
-		}
-	}
-	_, err = db.Exec(`UPDATE mail_messages SET state='UNKNOWN',claim_until=0,updated_at=unixepoch(),unknown_reason='SERVICE_RESTART',unknown_at=unixepoch(),unknown_from=state,unknown_wait_seconds=MAX(0,unixepoch()-updated_at) WHERE state IN ('CLAIMED','ATTEMPTED') AND claim_until>0`)
-	return err
-}
-
-func ensureMailColumn(db *sql.DB, name, definition string) error {
-	var found bool
-	if err := db.QueryRow(`SELECT EXISTS(SELECT 1 FROM pragma_table_info('mail_messages') WHERE name=?)`, name).Scan(&found); err != nil {
+	if err := migrateAGYMailSchema(db); err != nil {
 		return err
 	}
-	if found {
-		return nil
+	if _, err = db.Exec(`CREATE INDEX IF NOT EXISTS mail_recipient_unknown ON mail_messages(project,target_id,seq) WHERE state='UNKNOWN' AND consumed_at=0`); err != nil {
+		return err
 	}
-	_, err := db.Exec(`ALTER TABLE mail_messages ADD COLUMN ` + name + ` ` + definition)
+	_, err = db.Exec(`UPDATE mail_messages SET state='UNKNOWN',claim_until=0,updated_at=unixepoch(),unknown_reason='SERVICE_RESTART',unknown_at=unixepoch(),unknown_from=state,unknown_wait_seconds=MAX(0,unixepoch()-updated_at) WHERE state IN ('CLAIMED','ATTEMPTED') AND claim_until>0`)
 	return err
 }
 
@@ -144,6 +126,9 @@ func (s *Store) mail(r Request, me Member) (Response, error) {
 	}
 	if r.Op == "recover" {
 		return s.mailRecover(r, me)
+	}
+	if strings.EqualFold(me.Platform, "antigravity") && (r.Op == "next" || r.Op == "wait" || r.Op == "result" || r.Op == "result-retry") {
+		return Response{}, errors.New("Antigravity messages use the AGY sidecar queue")
 	}
 	now := time.Now().Unix()
 	tx, err := s.db.Begin()
@@ -308,7 +293,7 @@ func (s *Store) mailDiagnostic(r Request, me Member) (Response, error) {
 
 func safeMailDeliveryMethod(method string) string {
 	switch method {
-	case "codex_thread", "codex_queue", "claude_send", "claude_channel":
+	case "codex_thread", "codex_queue", "claude_send", "claude_channel", "agy_sidecar":
 		return method
 	default:
 		return ""
@@ -316,8 +301,8 @@ func safeMailDeliveryMethod(method string) string {
 }
 
 func (s *Store) mailRecover(r Request, me Member) (Response, error) {
-	if (r.Project != "" && r.Project != me.Project) || r.Text != "" || r.Ref != "" || r.Target != "" || r.Query != "" || r.Route != "" || r.Digest != "" || r.State != "" || r.Reason != "" || r.ID != "" || r.Peer != "" || r.Alias != "" || r.Role != "" || r.Challenge != "" || r.DeliveryMethod != "" || r.CallMS != nil || r.ResultAt != 0 {
-		return Response{}, errors.New("recover requires the exact project and accepts only cursor and limit")
+	if (r.Project != "" && r.Project != me.Project) || r.Text != "" || r.Ref != "" || r.Target != "" || r.Query != "" || r.Route != "" || r.Digest != "" || (r.State != "" && r.State != "UNKNOWN") || r.Reason != "" || r.ID != "" || r.Peer != "" || r.Alias != "" || r.Role != "" || r.Challenge != "" || r.DeliveryMethod != "" || r.CallMS != nil || r.ResultAt != 0 || r.Attempt != "" || r.EventAt != 0 {
+		return Response{}, errors.New("recover accepts only cursor, limit and the UNKNOWN filter for this project")
 	}
 	limit := r.Limit
 	if limit == 0 {
@@ -344,14 +329,25 @@ func (s *Store) mailRecover(r Request, me Member) (Response, error) {
 	if registeredPlatform != me.Platform || (memberState != "READY" && memberState != "HANDOFF") {
 		return Response{}, errors.New("member is not eligible to recover messages")
 	}
+	out := Response{Project: me.Project, RecipientPlatform: registeredPlatform, RecipientState: me.State}
+	// Keep the oldest unresolved delivery visible even when earlier ACKs fill page one.
+	if cursor == 0 {
+		err := s.db.QueryRow(`SELECT id FROM mail_messages WHERE project=? AND target_id=? AND state='UNKNOWN' AND consumed_at=0 ORDER BY seq LIMIT 1`, me.Project, me.ID).Scan(&out.UnknownID)
+		if err != nil && !errors.Is(err, sql.ErrNoRows) {
+			return Response{}, err
+		}
+	}
+	stateFilter := ""
+	if r.State == "UNKNOWN" {
+		stateFilter = " AND x.state='UNKNOWN'"
+	}
 	rows, err := s.db.Query(`SELECT x.id,x.seq,a.alias,b.alias,x.route,x.state,x.created_at,x.updated_at,x.claim_until,x.acked_at,x.consumed_at,x.unknown_reason,x.unknown_at,(x.text<>'')
 	FROM mail_messages x JOIN members a ON a.id=x.sender_id AND a.project=x.project JOIN members b ON b.id=x.target_id AND b.project=x.project
-	WHERE x.project=? AND x.target_id=? AND x.consumed_at=0 AND x.state<>'CLOSED_UNKNOWN' AND x.state<>'CONSUMED' AND x.seq>? ORDER BY x.seq LIMIT ?`, me.Project, me.ID, cursor, limit)
+	WHERE x.project=? AND x.target_id=? AND x.consumed_at=0 AND x.state<>'CLOSED_UNKNOWN' AND x.state<>'CONSUMED' AND x.seq>?`+stateFilter+` ORDER BY x.seq LIMIT ?`, me.Project, me.ID, cursor, limit)
 	if err != nil {
 		return Response{}, err
 	}
 	defer rows.Close()
-	out := Response{Project: me.Project}
 	for rows.Next() {
 		var m Message
 		var bodyAvailable bool
@@ -421,6 +417,11 @@ func (s *Store) Cleanup() error {
 func (s *Store) mailResolve(r Request, me Member) (Response, error) {
 	self := me
 	self.Peer = ""
+	canonicalTarget, err := normalizeDynamicMasterAddress(r.Target)
+	if err != nil {
+		return Response{}, err
+	}
+	r.Target = canonicalTarget
 	if r.Text != "" {
 		return Response{}, errors.New("resolve does not accept message text")
 	}
@@ -454,13 +455,33 @@ func (s *Store) mailResolve(r Request, me Member) (Response, error) {
 		return Response{}, errors.New("unrecognized target platform")
 	}
 	route, peer := "center", ""
-	if strings.EqualFold(target.Platform, me.Platform) {
+	if strings.EqualFold(target.Platform, "antigravity") {
+		route = "agy_sidecar"
+	} else if strings.EqualFold(target.Platform, me.Platform) {
 		route, peer = "native", target.Peer
 		if peer == "" {
 			return Response{}, errors.New("native target has no verified peer address")
 		}
 	}
 	return Response{Project: me.Project, Target: target.ID, Route: route, Peer: peer, NativeBody: route == "native", Self: self}, nil
+}
+
+func normalizeDynamicMasterAddress(address string) (string, error) {
+	if strings.EqualFold(address, "master") {
+		return "", errors.New("master target must use @master")
+	}
+	if !strings.EqualFold(address, "@master") {
+		return address, nil
+	}
+	if len(address) != len("@master") {
+		return "", errors.New("@master must use ASCII case variation only")
+	}
+	for i := range address {
+		if address[i] >= 0x80 {
+			return "", errors.New("@master must use ASCII case variation only")
+		}
+	}
+	return "@master", nil
 }
 
 func knownMailPlatform(platform string) bool {
@@ -473,6 +494,11 @@ func knownMailPlatform(platform string) bool {
 }
 
 func mailSend(tx *sql.Tx, r Request, me Member, now int64) (Response, error) {
+	canonicalTarget, err := normalizeDynamicMasterAddress(r.Target)
+	if err != nil {
+		return Response{}, err
+	}
+	r.Target = canonicalTarget
 	if r.ID == "" || r.Target == "" {
 		return Response{}, errors.New("send requires request ID and target")
 	}
@@ -482,8 +508,8 @@ func mailSend(tx *sql.Tx, r Request, me Member, now int64) (Response, error) {
 	if err := validRequestID(r.ID, now); err != nil {
 		return Response{}, err
 	}
-	if r.Route != "native" && r.Route != "center" {
-		return Response{}, errors.New("route must be native or center")
+	if r.Route != "native" && r.Route != "center" && r.Route != "agy_sidecar" {
+		return Response{}, errors.New("route must be native, center, or agy_sidecar")
 	}
 	if r.CallMS != nil || r.ResultAt != 0 {
 		return Response{}, errors.New("send does not accept result timing fields")
@@ -509,7 +535,7 @@ func mailSend(tx *sql.Tx, r Request, me Member, now int64) (Response, error) {
 	var oldID string
 	var oldTargetID string
 	var oldTargetAddress, oldRoute, oldDigest, oldRef string
-	err := tx.QueryRow(`SELECT id,target_id,target_address,route,digest,ref FROM mail_messages WHERE project=? AND sender_id=? AND request_id=?`, me.Project, me.ID, r.ID).Scan(&oldID, &oldTargetID, &oldTargetAddress, &oldRoute, &oldDigest, &oldRef)
+	err = tx.QueryRow(`SELECT id,target_id,target_address,route,digest,ref FROM mail_messages WHERE project=? AND sender_id=? AND request_id=?`, me.Project, me.ID, r.ID).Scan(&oldID, &oldTargetID, &oldTargetAddress, &oldRoute, &oldDigest, &oldRef)
 	if err == nil {
 		if oldTargetAddress != r.Target || (r.Query != "" && oldTargetID != r.Query) || oldRoute != r.Route || oldDigest != wantDigest || oldRef != r.Ref {
 			return Response{}, errors.New("request ID was already used with different content")
@@ -536,7 +562,9 @@ func mailSend(tx *sql.Tx, r Request, me Member, now int64) (Response, error) {
 		return Response{}, errors.New("resolved target changed; resolve the address again")
 	}
 	route := "center"
-	if strings.EqualFold(target.Platform, me.Platform) {
+	if strings.EqualFold(target.Platform, "antigravity") {
+		route = "agy_sidecar"
+	} else if strings.EqualFold(target.Platform, me.Platform) {
 		route = "native"
 	}
 	if r.Route != route {
@@ -546,7 +574,12 @@ func mailSend(tx *sql.Tx, r Request, me Member, now int64) (Response, error) {
 		return Response{}, errors.New("native target has no verified peer address")
 	}
 	deliveryMethod := ""
-	if route == "center" {
+	if route == "agy_sidecar" {
+		if r.DeliveryMethod != "" {
+			return Response{}, errors.New("delivery method is assigned by the AGY sidecar")
+		}
+		deliveryMethod = "agy_sidecar"
+	} else if route == "center" {
 		deliveryMethod = mailCenterDeliveryMethod(target.Platform)
 		if r.DeliveryMethod != "" {
 			return Response{}, errors.New("delivery method is not accepted for center messages")
@@ -599,11 +632,13 @@ func mailSend(tx *sql.Tx, r Request, me Member, now int64) (Response, error) {
 	statCol := "center"
 	if route == "native" {
 		statCol = "native"
+	} else if route == "agy_sidecar" {
+		statCol = "agy_sidecar"
 	}
-	if _, err := tx.Exec(`INSERT INTO mail_stats(project,sent,consumed,center,native) VALUES(?,1,0,?,?) ON CONFLICT(project) DO UPDATE SET sent=sent+1,`+statCol+`=`+statCol+`+1`, me.Project, boolInt(route == "center"), boolInt(route == "native")); err != nil {
+	if _, err := tx.Exec(`INSERT INTO mail_stats(project,sent,consumed,center,native,agy_sidecar) VALUES(?,1,0,?,?,?) ON CONFLICT(project) DO UPDATE SET sent=sent+1,`+statCol+`=`+statCol+`+1`, me.Project, boolInt(route == "center"), boolInt(route == "native"), boolInt(route == "agy_sidecar")); err != nil {
 		return Response{}, err
 	}
-	if _, err := tx.Exec(`INSERT INTO member_mail_stats(project,member_id,sent,center,native) VALUES(?,?,1,?,?) ON CONFLICT(project,member_id) DO UPDATE SET sent=sent+1,`+statCol+`=`+statCol+`+1`, me.Project, me.ID, boolInt(route == "center"), boolInt(route == "native")); err != nil {
+	if _, err := tx.Exec(`INSERT INTO member_mail_stats(project,member_id,sent,center,native,agy_sidecar) VALUES(?,?,1,?,?,?) ON CONFLICT(project,member_id) DO UPDATE SET sent=sent+1,`+statCol+`=`+statCol+`+1`, me.Project, me.ID, boolInt(route == "center"), boolInt(route == "native"), boolInt(route == "agy_sidecar")); err != nil {
 		return Response{}, err
 	}
 	return Response{Project: me.Project, ID: serverID, Route: route, Peer: peer, State: state}, nil
@@ -740,6 +775,21 @@ func mailInbox(tx *sql.Tx, r Request, me Member) (Response, error) {
 	}
 	query += ` LIMIT ?`
 	args = append(args, limit)
+	if r.ID != "" {
+		var route, state string
+		if err := tx.QueryRow(`SELECT route,state FROM mail_messages WHERE project=? AND target_id=? AND id=? AND consumed_at=0 AND state NOT IN ('CLOSED_UNKNOWN','CONSUMED')`, me.Project, me.ID, r.ID).Scan(&route, &state); err == nil {
+			if route == "agy_sidecar" {
+				if state == "QUEUED" {
+					return Response{}, errors.New("AGY message must be claimed before it can be read")
+				}
+				if _, err := tx.Exec(`UPDATE mail_messages SET agy_read_at=CASE WHEN agy_read_at=0 THEN unixepoch() ELSE agy_read_at END WHERE id=? AND project=? AND target_id=? AND route='agy_sidecar' AND state<>'QUEUED'`, r.ID, me.Project, me.ID); err != nil {
+					return Response{}, err
+				}
+			}
+		} else if !errors.Is(err, sql.ErrNoRows) {
+			return Response{}, err
+		}
+	}
 	rows, err := tx.Query(query, args...)
 	if err != nil {
 		return Response{}, err
@@ -751,7 +801,7 @@ func mailInbox(tx *sql.Tx, r Request, me Member) (Response, error) {
 		if err := rows.Scan(&m.ID, &m.Seq, &m.From, &m.To, &m.Route, &m.Text, &m.State, &m.Ref); err != nil {
 			return Response{}, err
 		}
-		if m.Route == "native" && r.ID == "" {
+		if (m.Route == "native" || m.Route == "agy_sidecar") && r.ID == "" {
 			m.Text = ""
 		}
 		out.Messages = append(out.Messages, m)
@@ -821,6 +871,9 @@ func mailResult(tx *sql.Tx, r Request, me Member, now int64) error {
 	var claimUntil int64
 	if err := tx.QueryRow(`SELECT project,sender_id,target_id,route,state,delivery_method,claim_until FROM mail_messages WHERE id=?`, r.ID).Scan(&project, &sender, &target, &route, &state, &deliveryMethod, &claimUntil); err != nil {
 		return err
+	}
+	if route == "agy_sidecar" {
+		return errors.New("AGY delivery results must use FinishAGY")
 	}
 	if project != me.Project || (route == "native" && sender != me.ID) || (route == "center" && target != me.ID) {
 		return errors.New("member is not authorized to report this delivery")
@@ -926,6 +979,9 @@ func mailResultRetry(tx *sql.Tx, r Request, me Member, now int64) error {
 	if err := tx.QueryRow(`SELECT project,sender_id,target_id,route,state,delivery_method,claimed_at,claim_until,consumed_at FROM mail_messages WHERE id=?`, r.ID).Scan(&project, &sender, &target, &route, &state, &deliveryMethod, &claimedAt, &claimUntil, &consumedAt); err != nil {
 		return err
 	}
+	if route == "agy_sidecar" {
+		return errors.New("AGY delivery results must use FinishAGY")
+	}
 	if project != me.Project || route != "center" || target != me.ID || sender == me.ID {
 		return errors.New("only the actual center recipient may retry this result")
 	}
@@ -970,9 +1026,9 @@ func mailResultRetry(tx *sql.Tx, r Request, me Member, now int64) error {
 }
 
 func mailReceipt(tx *sql.Tx, r Request, me Member, now int64) (Response, error) {
-	var project, target, state string
-	var consumedAt int64
-	if err := tx.QueryRow(`SELECT project,target_id,state,consumed_at FROM mail_messages WHERE id=?`, r.ID).Scan(&project, &target, &state, &consumedAt); err != nil {
+	var project, target, state, route string
+	var consumedAt, agyReadAt int64
+	if err := tx.QueryRow(`SELECT project,target_id,state,consumed_at,route,agy_read_at FROM mail_messages WHERE id=?`, r.ID).Scan(&project, &target, &state, &consumedAt, &route, &agyReadAt); err != nil {
 		return Response{}, err
 	}
 	if project != me.Project || target != me.ID {
@@ -989,6 +1045,17 @@ func mailReceipt(tx *sql.Tx, r Request, me Member, now int64) (Response, error) 
 	}
 	if consumedAt > 0 || state == "CONSUMED" {
 		return Response{Project: project, ID: r.ID, State: "CONSUMED", Disposition: "consumed"}, nil
+	}
+	if route == "agy_sidecar" {
+		if state == "QUEUED" {
+			return Response{}, errors.New("QUEUED AGY message cannot be acknowledged or consumed")
+		}
+		if agyReadAt == 0 {
+			return Response{}, errors.New("AGY message must be read by exact ID before acknowledgment")
+		}
+		if r.Op == "consume" && state != "ACKED" {
+			return Response{}, errors.New("AGY message must be acknowledged before consumption")
+		}
 	}
 	if r.Op == "consume" {
 		if _, err := tx.Exec(`UPDATE mail_messages SET state=CASE WHEN state='ACKED' THEN state ELSE 'ACKED' END,text='',consumed_at=?,expires_at=?,claim_until=0,updated_at=? WHERE id=? AND consumed_at=0`, now, now+int64(mailRequestTTL.Seconds())+300, now, r.ID); err != nil {
@@ -1054,11 +1121,11 @@ func mailStatus(tx *sql.Tx, r Request, me Member) (Response, error) {
 		statTable, statScope = "member_mail_stats", "project=? AND member_id=?"
 		statArgs = append(statArgs, me.ID)
 	}
-	var sent, consumed, center, native int64
-	if err := tx.QueryRow(`SELECT sent,consumed,center,native FROM `+statTable+` WHERE `+statScope, statArgs...).Scan(&sent, &consumed, &center, &native); err != nil && !errors.Is(err, sql.ErrNoRows) {
+	var sent, consumed, center, native, agySidecar int64
+	if err := tx.QueryRow(`SELECT sent,consumed,center,native,agy_sidecar FROM `+statTable+` WHERE `+statScope, statArgs...).Scan(&sent, &consumed, &center, &native, &agySidecar); err != nil && !errors.Is(err, sql.ErrNoRows) {
 		return Response{}, err
 	}
-	out := Response{Project: me.Project, Self: publicMember(me), Counts: map[string]int64{"sent": sent, "consumed": consumed, "center": center, "native": native}}
+	out := Response{Project: me.Project, Self: publicMember(me), Counts: map[string]int64{"sent": sent, "consumed": consumed, "center": center, "native": native, "agy_sidecar": agySidecar}}
 	for _, pair := range []struct{ key, where string }{
 		{"pending", `consumed_at=0 AND state<>'CLOSED_UNKNOWN' AND state<>'CONSUMED'`},
 		{"unknown", `state='UNKNOWN' AND consumed_at=0 AND state<>'CLOSED_UNKNOWN' AND state<>'CONSUMED'`},

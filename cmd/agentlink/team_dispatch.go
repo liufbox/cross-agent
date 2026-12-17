@@ -33,19 +33,19 @@ type teamDispatch struct {
 	s    *team.Store
 
 	bindingMu  sync.Mutex
+	agy        map[string]*agyEndpoint
+	agyPoll    time.Time
 	mu         sync.Mutex
 	challenges map[teamNativeID]teamChallenge
 	presence   map[teamPresenceKey]team.Presence
 	wake       chan struct{}
 	locksMu    sync.Mutex
 	locks      map[teamNativeID]*sync.Mutex
-	exeMu      sync.Mutex
-	codexExe   string
 	heartbeat  atomic.Int64
 }
 
 func newTeamDispatch(home string, s *team.Store) *teamDispatch {
-	return &teamDispatch{home: home, s: s, challenges: make(map[teamNativeID]teamChallenge), presence: make(map[teamPresenceKey]team.Presence), wake: make(chan struct{}), locks: make(map[teamNativeID]*sync.Mutex)}
+	return &teamDispatch{home: home, s: s, agy: make(map[string]*agyEndpoint), challenges: make(map[teamNativeID]teamChallenge), presence: make(map[teamPresenceKey]team.Presence), wake: make(chan struct{}), locks: make(map[teamNativeID]*sync.Mutex)}
 }
 
 func (d *teamDispatch) signal() {
@@ -120,19 +120,7 @@ func (d *teamDispatch) clearChallengeFor(platform, native, secret, value string)
 }
 
 func (d *teamDispatch) codexExecutable(ctx context.Context) (string, error) {
-	d.exeMu.Lock()
-	defer d.exeMu.Unlock()
-	if d.codexExe != "" {
-		if info, err := os.Stat(d.codexExe); err == nil && !info.IsDir() {
-			return d.codexExe, nil
-		}
-		d.codexExe = ""
-	}
-	exe, err := teamDesktopCodexCLI(ctx)
-	if err == nil {
-		d.codexExe = exe
-	}
-	return exe, err
+	return teamDesktopCodexCLI(ctx)
 }
 
 func (d *teamDispatch) challengeTargets() []string {
@@ -154,19 +142,30 @@ func (d *teamDispatch) handle(ctx context.Context, r team.Request) (team.Respons
 	// Binding changes and their challenge cache changes must be ordered together.
 	// Neither a long poll nor a native subprocess runs under this lock.
 	switch r.Op {
-	case "create", "join", "verify", "leave":
+	case "create", "join", "verify", "leave", "inbox", "ack", "consume", "close-unknown", "whoami":
 		d.bindingMu.Lock()
 		defer d.bindingMu.Unlock()
 	}
 	switch r.Op {
+	case "agy-event":
+		return d.agyActivity(r)
+	case "agy-wait", "agy-check", "agy-finish", "agy-release":
+		return d.agyTransport(ctx, r)
 	case "dashboard-presence":
-		return d.dashboardPresence()
+		out, err := d.dashboardPresence()
+		if err == nil {
+			d.agyPresence(&out)
+		}
+		return out, err
 	case "health-probe":
 		return d.healthProbe(ctx)
 	case "create", "join":
 		response, err := d.s.Do(r)
 		if err != nil {
 			return team.Response{}, err
+		}
+		if r.Platform == "antigravity" {
+			d.agyJoined(r.Native, response.Self)
 		}
 		if response.Challenge != "" {
 			d.putChallengeFor(r.Platform, r.Native, response.Challenge, r.Secret)
@@ -179,17 +178,23 @@ func (d *teamDispatch) handle(ctx context.Context, r team.Request) (team.Respons
 		response, err := d.s.Do(r)
 		if err == nil && (response.State == "WITHDRAWN" || response.State == "LEFT") {
 			d.takeChallengeFor(r.Platform, r.Native, r.Secret)
+			if r.Platform == "antigravity" {
+				delete(d.agy, r.Native)
+			}
 			d.mu.Lock()
 			delete(d.presence, teamPresenceKey{project: response.Project, alias: response.Self.Alias})
 			d.mu.Unlock()
 			d.signal()
 		}
 		return response, err
-	case "verify", "send", "result":
+	case "verify", "send", "result", "ack", "consume", "close-unknown":
 		response, err := d.s.Do(r)
 		if err == nil {
 			if r.Op == "verify" {
 				d.clearChallengeFor(r.Platform, r.Native, r.Secret, r.Challenge)
+				if r.Platform == "antigravity" {
+					d.agyVerified(r.Native, response.Self)
+				}
 				d.recordPresence(response, false)
 			}
 			d.signal()
@@ -208,7 +213,14 @@ func (d *teamDispatch) handle(ctx context.Context, r team.Request) (team.Respons
 	default:
 		response, err := d.s.Do(r)
 		if err == nil && clientPresenceOperation(r.Op) {
+			if r.Op == "whoami" && r.Platform == "antigravity" && response.Self.State == "READY" && d.agy[r.Native] == nil {
+				d.agyJoined(r.Native, response.Self)
+			}
 			d.recordPresence(response, false)
+			if r.Op == "inbox" && r.ID != "" && response.Self.State == "READY" && response.Project == response.Self.Project && len(response.Messages) == 1 {
+				m := response.Messages[0]
+				response.RecipientChecked = m.ID == r.ID && m.To == response.Self.Alias && m.To != "" && m.Text != "" && (m.State == "CLAIMED" || m.State == "ATTEMPTED")
+			}
 			if r.Op == "inbox" || r.Op == "status" {
 				response.Self = team.Member{}
 			}
@@ -528,23 +540,155 @@ func desktopCodex(ctx context.Context) (string, error) {
 	if runtimeOS() != "windows" {
 		return "", errors.New("desktop Codex discovery is supported on Windows only")
 	}
-	command := `$p = Get-AppxPackage -Name OpenAI.Codex; if ($null -eq $p -or $p.Count -gt 1) { exit 1 }; $p.InstallLocation`
+	return verifiedDesktopCodex(ctx)
+}
+
+type codexDiscoveryCache struct {
+	path     string
+	size     int64
+	modified time.Time
+	checked  time.Time
+}
+
+var desktopCodexCache codexDiscoveryCache
+var desktopCodexCacheMu sync.Mutex
+var desktopCodexPackageRoot = appxCodexRoot
+var desktopCodexPreflight = preflightCodexQueue
+
+func appxCodexRoot(ctx context.Context) (string, error) {
+	command := `$p = @(Get-AppxPackage -Name OpenAI.Codex); if ($p.Count -ne 1) { exit 1 }; $p[0].InstallLocation`
 	callCtx, cancel := context.WithTimeout(ctx, 15*time.Second)
 	defer cancel()
-	output, err := exec.CommandContext(callCtx, "powershell.exe", "-NoProfile", "-NonInteractive", "-Command", command).Output()
-	if err != nil {
+	var out boundedOutput
+	cmd := exec.CommandContext(callCtx, "powershell.exe", "-NoProfile", "-NonInteractive", "-Command", command)
+	cmd.Stdout = &out
+	cmd.Stderr = io.Discard
+	if err := cmd.Run(); err != nil {
 		return "", fmt.Errorf("find desktop Codex package: %w", err)
 	}
-	root := strings.TrimSpace(string(output))
-	if root == "" {
+	root := strings.TrimSpace(out.String())
+	if root == "" || !filepath.IsAbs(root) || isUNCPath(root) {
 		return "", errors.New("desktop Codex package was not found")
 	}
-	exe := filepath.Join(root, "app", "resources", "codex.exe")
-	info, err := os.Stat(exe)
-	if err != nil || info.IsDir() {
-		return "", errors.New("desktop Codex executable was not found in its package")
+	return canonicalLocalPath(root)
+}
+
+func verifiedDesktopCodex(ctx context.Context) (string, error) {
+	desktopCodexCacheMu.Lock()
+	defer desktopCodexCacheMu.Unlock()
+	if cached := desktopCodexCache; cached.path != "" && time.Since(cached.checked) < 30*time.Second {
+		if info, err := os.Stat(cached.path); err == nil && !info.IsDir() && info.Size() == cached.size && info.ModTime().Equal(cached.modified) {
+			return cached.path, nil
+		}
 	}
-	return filepath.Abs(exe)
+	root, err := desktopCodexPackageRoot(ctx)
+	if err != nil {
+		return "", err
+	}
+	root, err = canonicalLocalPath(root)
+	if err != nil {
+		return "", fmt.Errorf("invalid desktop Codex package root: %w", err)
+	}
+	var candidates []string
+	for _, dir := range filepath.SplitList(os.Getenv("PATH")) {
+		if filepath.IsAbs(dir) && !isUNCPath(dir) {
+			candidates = append(candidates, filepath.Join(dir, "codex.exe"))
+		}
+	}
+	candidates = append(candidates, filepath.Join(root, "app", "resources", "codex.exe"))
+	var candidate string
+	for _, path := range candidates {
+		if resolved, ok := resolvePackagedCodex(root, path); ok {
+			candidate = resolved
+			break
+		}
+	}
+	if candidate == "" {
+		return "", errors.New("desktop Codex executable was not found inside its Appx package")
+	}
+	info, err := os.Stat(candidate)
+	if err != nil || info.IsDir() {
+		return "", errors.New("desktop Codex executable disappeared")
+	}
+	if !desktopCodexPreflight(ctx, candidate) {
+		return "", errors.New("packaged Codex does not support the required queue options (--thread and --message)")
+	}
+	desktopCodexCache = codexDiscoveryCache{candidate, info.Size(), info.ModTime(), time.Now()}
+	return candidate, nil
+}
+
+func isUNCPath(path string) bool {
+	return strings.HasPrefix(path, `\\`) || strings.HasPrefix(path, `//`)
+}
+func resolvePackagedCodex(root, path string) (string, bool) {
+	if !lexicallyWithinPackage(root, path) {
+		return "", false
+	}
+	resolved, err := canonicalLocalPath(path)
+	if err != nil || !strings.EqualFold(filepath.Base(resolved), "codex.exe") {
+		return "", false
+	}
+	info, err := os.Stat(resolved)
+	if err != nil || info.IsDir() {
+		return "", false
+	}
+	root, err = canonicalLocalPath(root)
+	if err != nil {
+		return "", false
+	}
+	rel, err := filepath.Rel(root, resolved)
+	return resolved, err == nil && rel != "." && rel != ".." && !strings.HasPrefix(rel, ".."+string(filepath.Separator)) && !filepath.IsAbs(rel)
+}
+func lexicallyWithinPackage(root, path string) bool {
+	if !filepath.IsAbs(root) || !filepath.IsAbs(path) || isUNCPath(root) || isUNCPath(path) {
+		return false
+	}
+	rel, err := filepath.Rel(filepath.Clean(root), filepath.Clean(path))
+	return err == nil && rel != "." && rel != ".." && !strings.HasPrefix(rel, ".."+string(filepath.Separator)) && !filepath.IsAbs(rel)
+}
+
+type boundedOutput struct{ b strings.Builder }
+
+func (w *boundedOutput) Write(p []byte) (int, error) {
+	const limit = 64 << 10
+	remaining := limit - w.b.Len()
+	if remaining > 0 {
+		if len(p) > remaining {
+			_, _ = w.b.Write(p[:remaining])
+		} else {
+			_, _ = w.b.Write(p)
+		}
+	}
+	return len(p), nil
+}
+func (w *boundedOutput) String() string { return w.b.String() }
+func preflightCodexQueue(ctx context.Context, exe string) bool {
+	callCtx, cancel := context.WithTimeout(ctx, 5*time.Second)
+	defer cancel()
+	var out boundedOutput
+	cmd := exec.CommandContext(callCtx, exe, "queue", "--help")
+	cmd.Stdout = &out
+	cmd.Stderr = &out
+	if cmd.Run() != nil {
+		return false
+	}
+	return hasQueueOption(out.String(), "--thread") && hasQueueOption(out.String(), "--message")
+}
+func hasQueueOption(help, option string) bool {
+	for _, line := range strings.Split(help, "\n") {
+		line = strings.TrimSpace(line)
+		candidate := line
+		if len(line) >= 5 && line[0] == '-' && line[2] == ',' && (line[3] == ' ' || line[3] == '\t') && ((line[1] >= 'a' && line[1] <= 'z') || (line[1] >= 'A' && line[1] <= 'Z') || (line[1] >= '0' && line[1] <= '9')) {
+			candidate = strings.TrimLeft(line[4:], " \t")
+		}
+		if strings.HasPrefix(candidate, option) {
+			tail := strings.TrimPrefix(candidate, option)
+			if tail == "" || strings.HasPrefix(tail, " ") || strings.HasPrefix(tail, "\t") || strings.HasPrefix(tail, "=") {
+				return true
+			}
+		}
+	}
+	return false
 }
 
 // runtimeOS is a variable so path discovery can be tested without invoking PowerShell.
@@ -555,7 +699,7 @@ func teamChallengePrompt(platform, challenge string) string {
 	if err != nil {
 		return "agentlink team verify --challenge " + challenge
 	}
-	if platform == "codex" && runtime.GOOS == "windows" {
+	if (platform == "codex" || platform == "antigravity") && runtime.GOOS == "windows" {
 		return "& '" + strings.ReplaceAll(exe, "'", "''") + "' team verify --challenge " + challenge
 	}
 	return shellQuote(filepath.ToSlash(exe)) + " team verify --challenge " + challenge

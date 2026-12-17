@@ -981,7 +981,7 @@ func TestPendingClaudeJoinProvidesExactSafeResumeCommand(t *testing.T) {
 	if !strings.Contains(command, "Start-TeamClaude.ps1") || !strings.Contains(command, "-Session '"+nativeID+"'") || !strings.Contains(command, "-Exe '") {
 		t.Fatalf("pending Claude response did not include exact resume invocation: %q", command)
 	}
-	if !strings.Contains(note, "保存工作") || !strings.Contains(note, "安全点") || !strings.Contains(note, "原工作目录") || !strings.Contains(note, "本地开发 Channel") || !strings.Contains(note, "不会自动终止") || !strings.Contains(note, "填写当前原会话 UUID，不要留空") || !strings.Contains(roleHint, "优先按 resume_command") || strings.Count(roleHint, "PENDING") != 1 || strings.Contains(roleHint, "team profile") || strings.Contains(stdout.String(), "private-challenge") {
+	if !strings.Contains(note, "保存工作") || !strings.Contains(note, "安全点") || !strings.Contains(note, "原工作目录") || !strings.Contains(note, "本地开发 Channel") || !strings.Contains(note, "不会自动终止") || !strings.Contains(note, "pending_events 只计成员事件，与验证通知无关") || !strings.Contains(note, "本次创建、加入或恢复已获用户授权") || !strings.Contains(note, "本人原生验证通知") || !strings.Contains(note, "原参数") || !strings.Contains(note, "单条执行 team verify 一次") || !strings.Contains(note, "READY 前不登记职责或处理业务") || !strings.Contains(note, "填写当前原会话 UUID，不要留空") || !strings.Contains(roleHint, "优先按 resume_command") || strings.Count(roleHint, "PENDING") != 1 || strings.Contains(roleHint, "team profile") || strings.Contains(stdout.String(), "private-challenge") {
 		t.Fatalf("resume note/challenge handling is wrong: note=%q output=%q", note, stdout.String())
 	}
 }
@@ -1054,7 +1054,7 @@ func TestWhoamiPendingClaudeWithoutChannelProvidesRecovery(t *testing.T) {
 			} else if hasResume || output["resume_note"] != nil {
 				t.Fatalf("unexpected recovery fields for %s: %s", tc.name, stdout.String())
 			}
-			if strings.Count(roleHint, "PENDING") > 1 || tc.state == "PENDING" && (strings.Contains(roleHint, "team profile") || tc.wantRecovery && !strings.Contains(roleHint, "优先按 resume_command") || !tc.wantRecovery && !strings.Contains(roleHint, "仅等待原生挑战")) || tc.wantProfile && !strings.Contains(roleHint, "team profile --self-only") {
+			if strings.Count(roleHint, "PENDING") > 1 || tc.state == "PENDING" && (strings.Contains(roleHint, "team profile") || !strings.Contains(roleHint, "pending_events 只计成员事件，与验证通知无关") || !strings.Contains(roleHint, "本人原生验证通知") || !strings.Contains(roleHint, "原参数") || !strings.Contains(roleHint, "单条执行 team verify") || !strings.Contains(roleHint, "READY 前不登记职责") || tc.wantRecovery && !strings.Contains(roleHint, "优先按 resume_command") || !tc.wantRecovery && !strings.Contains(roleHint, "等待本人原生验证通知")) || tc.wantProfile && !strings.Contains(roleHint, "team profile --self-only") {
 				t.Fatalf("unexpected role hint for %s: %q", tc.name, roleHint)
 			}
 			if strings.Contains(stdout.String(), "private-challenge") {
@@ -1183,6 +1183,10 @@ func TestTeamSendNativeResolvesWithoutBodyAndSendsDigestOnly(t *testing.T) {
 			return team.Response{}, nil
 		}
 	})
+	var preflights int
+	oldDesktop := teamDesktopCodexCLI
+	teamDesktopCodexCLI = func(context.Context) (string, error) { preflights++; return "codex.exe", nil }
+	t.Cleanup(func() { teamDesktopCodexCLI = oldDesktop })
 	teamRunCodex = func(_ context.Context, _ string, peer, message string) error {
 		directPeer, directBody = peer, message
 		return nil
@@ -1200,6 +1204,9 @@ func TestTeamSendNativeResolvesWithoutBodyAndSendsDigestOnly(t *testing.T) {
 	}
 	if len(calls) != 3 || calls[0].Op != "resolve" || calls[1].Op != "send" || calls[2].Op != "result" {
 		t.Fatalf("calls = %#v", calls)
+	}
+	if preflights != 1 {
+		t.Fatalf("successful queue path preflight count=%d", preflights)
 	}
 	digest := sha256.Sum256([]byte(body))
 	if calls[0].Text != "" || calls[0].Digest != hex.EncodeToString(digest[:]) || calls[1].Text != body || calls[1].Digest != hex.EncodeToString(digest[:]) {
@@ -1221,6 +1228,7 @@ func TestTeamSendNativeResolvesWithoutBodyAndSendsDigestOnly(t *testing.T) {
 		reportErr error
 	}{{errTeamCodexQueueTimeout, "CODEX_QUEUE_TIMEOUT", nil}, {errors.New(`exec: "C:\\private\\codex.exe": failed`), "CODEX_QUEUE_FAILED", nil}, {errors.New("queue failed"), "CODEX_QUEUE_FAILED", errors.New(`private result path`)}} {
 		calls = nil
+		preflights = 0
 		resultErr = tc.reportErr
 		teamRunCodex = func(context.Context, string, string, string) error { return tc.err }
 		stdout.Reset()
@@ -1230,6 +1238,9 @@ func TestTeamSendNativeResolvesWithoutBodyAndSendsDigestOnly(t *testing.T) {
 		}
 		if len(calls) != 3 || calls[2].Op != "result" || calls[2].State != "UNKNOWN" || calls[2].Reason != tc.reason {
 			t.Fatalf("unknown result for %s = %#v", tc.reason, calls)
+		}
+		if preflights != 1 {
+			t.Fatalf("queue attempt did not preflight exactly once: %d", preflights)
 		}
 		if !strings.Contains(err.Error(), "request_id "+calls[0].ID) || !strings.Contains(err.Error(), "message_id server-message-id") {
 			t.Fatalf("queue failure omitted correlatable IDs: %v", err)
@@ -1337,7 +1348,7 @@ func TestTeamSendNativeRequiresBodyCapableServiceBeforeDispatch(t *testing.T) {
 	}
 }
 
-func TestTeamSendRegistersUnknownWhenCodexQueueIsUnavailable(t *testing.T) {
+func TestTeamSendCodexQueuePreflightFailureDoesNotEnqueue(t *testing.T) {
 	const nativeID = "123e4567-e89b-42d3-a456-426614174051"
 	const peer = "123e4567-e89b-42d3-a456-426614174052"
 	const messageID = "123e4567-e89b-42d3-a456-426614174053"
@@ -1347,6 +1358,7 @@ func TestTeamSendRegistersUnknownWhenCodexQueueIsUnavailable(t *testing.T) {
 		t.Fatal(err)
 	}
 	var calls []team.Request
+	var queueCalls int
 	withTeamCLIFakes(t, home, func(_ context.Context, _ string, req team.Request) (team.Response, error) {
 		calls = append(calls, req)
 		switch req.Op {
@@ -1364,6 +1376,8 @@ func TestTeamSendRegistersUnknownWhenCodexQueueIsUnavailable(t *testing.T) {
 	oldLookup := teamDesktopCodexCLI
 	teamDesktopCodexCLI = func(context.Context) (string, error) { return "", errors.New("private executable path") }
 	t.Cleanup(func() { teamDesktopCodexCLI = oldLookup })
+	teamRunCodex = func(context.Context, string, string, string) error { queueCalls++; return nil }
+	t.Cleanup(func() { teamRunCodex = runTeamCodex })
 	var stdout strings.Builder
 	c := command{stdout: &stdout, stderr: &strings.Builder{}, getenv: func(key string) string {
 		if key == "CODEX_THREAD_ID" {
@@ -1372,11 +1386,19 @@ func TestTeamSendRegistersUnknownWhenCodexQueueIsUnavailable(t *testing.T) {
 		return ""
 	}}
 	err := c.run(context.Background(), []string{"team", "send", "--target", "@peer", "--text", "body", "--native-tool=false"})
-	if err == nil || strings.Contains(err.Error(), "private executable path") || !strings.Contains(err.Error(), "request_id "+calls[0].ID) || !strings.Contains(err.Error(), "message_id "+messageID) {
+	if err == nil || strings.Contains(err.Error(), "private executable path") || strings.Contains(err.Error(), "private") || !strings.Contains(err.Error(), "request_id "+calls[0].ID) || !strings.Contains(err.Error(), "this invocation was not submitted") || !strings.Contains(err.Error(), "verify the original request") || !strings.Contains(err.Error(), "do not change the ID or resend") || strings.Contains(err.Error(), "status --id "+calls[0].ID) {
 		t.Fatalf("queue lookup failure did not return safe correlation: %v", err)
 	}
-	if len(calls) != 3 || calls[2].Op != "result" || calls[2].State != "UNKNOWN" || calls[2].Reason != "CODEX_QUEUE_FAILED" || calls[2].CallMS != nil || stdout.Len() != 0 {
-		t.Fatalf("queue lookup failure was not recorded without dispatch: calls=%#v output=%q", calls, stdout.String())
+	if len(calls) != 1 || calls[0].Op != "resolve" || queueCalls != 0 || stdout.Len() != 0 {
+		t.Fatalf("queue preflight failure wrote or dispatched a message: calls=%#v queue=%d output=%q", calls, queueCalls, stdout.String())
+	}
+	calls, queueCalls = nil, 0
+	teamDesktopCodexCLI = func(ctx context.Context) (string, error) { return "", ctx.Err() }
+	deadlineCtx, cancel := context.WithDeadline(context.Background(), time.Now().Add(-time.Second))
+	defer cancel()
+	err = c.run(deadlineCtx, []string{"team", "send", "--target", "@peer", "--text", "body", "--native-tool=false"})
+	if !errors.Is(err, context.DeadlineExceeded) || len(calls) != 1 || calls[0].Op != "resolve" || queueCalls != 0 || !strings.Contains(err.Error(), "request_id "+calls[0].ID) || !strings.Contains(err.Error(), "this invocation was not submitted") || strings.Contains(err.Error(), "status --id "+calls[0].ID) {
+		t.Fatalf("queue preflight timeout changed route or lost cancellation: err=%v calls=%#v queue=%d", err, calls, queueCalls)
 	}
 }
 
@@ -1440,7 +1462,7 @@ func TestTeamSendCodexNativeToolReplayNeverDispatches(t *testing.T) {
 				t.Fatal(err)
 			}
 			var calls []string
-			var dispatched int
+			var dispatched, preflights int
 			withTeamCLIFakes(t, home, func(_ context.Context, _ string, req team.Request) (team.Response, error) {
 				calls = append(calls, req.Op)
 				if req.Op == replayAt {
@@ -1452,7 +1474,7 @@ func TestTeamSendCodexNativeToolReplayNeverDispatches(t *testing.T) {
 				return team.Response{ID: "123e4567-e89b-42d3-a456-426614174021", Peer: "123e4567-e89b-42d3-a456-426614174022", State: "CLAIMED"}, nil
 			})
 			teamRunCodex = func(context.Context, string, string, string) error { dispatched++; return nil }
-			teamDesktopCodexCLI = func(context.Context) (string, error) { dispatched++; return "codex.exe", nil }
+			teamDesktopCodexCLI = func(context.Context) (string, error) { preflights++; return "codex.exe", nil }
 			t.Cleanup(func() { teamRunCodex, teamDesktopCodexCLI = runTeamCodex, desktopCodex })
 			var stdout strings.Builder
 			c := command{stdout: &stdout, stderr: &strings.Builder{}, getenv: func(key string) string {
@@ -1461,15 +1483,19 @@ func TestTeamSendCodexNativeToolReplayNeverDispatches(t *testing.T) {
 				}
 				return ""
 			}}
-			if err := c.run(context.Background(), []string{"team", "send", "--target", "@peer", "--text", "unique"}); err != nil {
+			if err := c.run(context.Background(), []string{"team", "send", "--target", "@peer", "--text", "unique", "--native-tool=false"}); err != nil {
 				t.Fatal(err)
 			}
 			wantCalls := []string{"resolve"}
 			if replayAt == "send" {
 				wantCalls = append(wantCalls, "send")
 			}
-			if strings.Join(calls, ",") != strings.Join(wantCalls, ",") || dispatched != 0 {
-				t.Fatalf("replay performed extra work: calls=%v dispatches=%d", calls, dispatched)
+			wantPreflights := 0
+			if replayAt == "send" {
+				wantPreflights = 1
+			}
+			if strings.Join(calls, ",") != strings.Join(wantCalls, ",") || dispatched != 0 || preflights != wantPreflights {
+				t.Fatalf("replay performed extra work: calls=%v dispatches=%d preflights=%d", calls, dispatched, preflights)
 			}
 		})
 	}

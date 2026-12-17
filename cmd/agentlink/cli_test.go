@@ -166,11 +166,16 @@ func startServeProcess(t *testing.T, exe, addr, adminPath, statePath string, res
 func waitServeReady(t *testing.T, cmd *exec.Cmd, done <-chan error, addr string) {
 	t.Helper()
 	deadline := time.Now().Add(5 * time.Second)
+	// The socket opens before credentials and persistent state are ready.
+	client := &http.Client{Timeout: 300 * time.Millisecond}
+	defer client.CloseIdleConnections()
 	for time.Now().Before(deadline) {
-		conn, err := net.DialTimeout("tcp", addr, 50*time.Millisecond)
+		response, err := client.Get("http://" + addr + "/")
 		if err == nil {
-			_ = conn.Close()
-			return
+			_ = response.Body.Close()
+			if response.StatusCode == http.StatusMethodNotAllowed {
+				return
+			}
 		}
 		select {
 		case processErr := <-done:

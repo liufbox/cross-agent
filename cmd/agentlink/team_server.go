@@ -20,7 +20,7 @@ import (
 )
 
 const (
-	teamProtocolVersion = 2
+	teamProtocolVersion = 3
 	teamPath            = "/v1/team"
 	teamMaxRequestBytes = 64 << 10
 	teamDiscoveryName   = "team-service.json"
@@ -92,7 +92,7 @@ func teamCall(ctx context.Context, home string, r team.Request) (team.Response, 
 		return team.Response{}, errors.New("team home must be absolute")
 	}
 	file := filepath.Join(home, teamDiscoveryName)
-	readOnlyDiagnostic := r.Op == "status-id" || r.Op == "status-unknown" || r.Op == "recover" || r.Op == "result-retry"
+	readOnlyDiagnostic := strings.HasPrefix(r.Op, "agy-") || r.Op == "status-id" || r.Op == "status-unknown" || r.Op == "recover" || r.Op == "result-retry"
 	discovery, err := readTeamDiscovery(file)
 	if err != nil {
 		if readOnlyDiagnostic {

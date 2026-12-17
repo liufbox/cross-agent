@@ -2,13 +2,16 @@ package team
 
 import (
 	"context"
+	"crypto/sha256"
 	"database/sql"
+	"encoding/hex"
 	"errors"
 	"strings"
 	"time"
 )
 
 type DashboardProject struct {
+	AGYSidecar           int64                   `json:"agy_sidecar"`
 	Project              string                  `json:"project"`
 	Name                 string                  `json:"name"`
 	Version              int64                   `json:"version"`
@@ -93,15 +96,15 @@ var dashboardDirections = []DashboardDirection{
 }
 
 const dashboardCommunicationsSQL = `
-SELECT a.platform,b.platform,CASE WHEN x.delivery_method IN ('codex_thread','codex_queue','claude_send','claude_channel') THEN x.delivery_method ELSE 'unknown' END,
+SELECT a.platform,b.platform,CASE WHEN x.delivery_method IN ('codex_thread','codex_queue','claude_send','claude_channel','agy_sidecar') THEN x.delivery_method ELSE 'unknown' END,
        COUNT(*),
        SUM(CASE WHEN x.unknown_at>0 OR x.state='UNKNOWN' THEN 1 ELSE 0 END),
        SUM(CASE WHEN x.state='UNKNOWN' AND x.consumed_at=0 THEN 1 ELSE 0 END),
        SUM(CASE WHEN x.state<>'CLOSED_UNKNOWN' AND x.unknown_at>0 AND
            ((x.acked_at>=x.unknown_at AND x.acked_at>0) OR (x.consumed_at>=x.unknown_at AND x.consumed_at>0)) THEN 1 ELSE 0 END),
        SUM(CASE WHEN x.result_retried>0 THEN 1 ELSE 0 END),
-       AVG(CASE WHEN x.route='center' AND x.claimed_at>=x.created_at AND x.claimed_at>0 THEN (x.claimed_at-x.created_at)*1000.0 END),
-       SUM(CASE WHEN x.route='center' AND x.claimed_at>=x.created_at AND x.claimed_at>0 THEN 1 ELSE 0 END),
+       AVG(CASE WHEN x.route IN ('center','agy_sidecar') AND x.claimed_at>=x.created_at AND x.claimed_at>0 THEN (x.claimed_at-x.created_at)*1000.0 END),
+       SUM(CASE WHEN x.route IN ('center','agy_sidecar') AND x.claimed_at>=x.created_at AND x.claimed_at>0 THEN 1 ELSE 0 END),
        AVG(CASE WHEN x.call_ms>=0 THEN x.call_ms END),
        SUM(CASE WHEN x.call_ms>=0 THEN 1 ELSE 0 END),
        AVG(CASE WHEN x.acked_at>=x.created_at AND x.acked_at>0 THEN (x.acked_at-x.created_at)*1.0 END),
@@ -120,10 +123,17 @@ FROM mail_messages x INDEXED BY mail_project_created
 JOIN members a ON a.id=x.sender_id AND a.project=x.project
 JOIN members b ON b.id=x.target_id AND b.project=x.project
 WHERE x.project=? AND x.created_at>=? AND x.created_at<=?
-  AND a.platform IN ('codex','claude') AND b.platform IN ('codex','claude')
-GROUP BY a.platform,b.platform,CASE WHEN x.delivery_method IN ('codex_thread','codex_queue','claude_send','claude_channel') THEN x.delivery_method ELSE 'unknown' END`
+  AND a.platform IN ('codex','claude','antigravity') AND b.platform IN ('codex','claude','antigravity')
+GROUP BY a.platform,b.platform,CASE WHEN x.delivery_method IN ('codex_thread','codex_queue','claude_send','claude_channel','agy_sidecar') THEN x.delivery_method ELSE 'unknown' END`
+
+// AGYObservationFile matches the private observer record without publishing a native ID.
+func AGYObservationFile(project, conversation string) string {
+	digest := sha256.Sum256([]byte(strings.ToLower(project) + "\x00" + strings.ToLower(conversation)))
+	return hex.EncodeToString(digest[:]) + ".json"
+}
 
 type DashboardMember struct {
+	AGYObservationFile               string           `json:"-"`
 	Alias                            string           `json:"alias"`
 	Platform                         string           `json:"platform"`
 	SessionName                      string           `json:"session_name,omitempty"`
@@ -159,7 +169,7 @@ type DashboardMember struct {
 
 const dashboardProjectActiveSQL = `
 SELECT
-  COALESCE(SUM(CASE WHEN state='QUEUED' AND route='center' THEN 1 ELSE 0 END),0),
+  COALESCE(SUM(CASE WHEN state='QUEUED' AND route IN ('center','agy_sidecar') THEN 1 ELSE 0 END),0),
   COALESCE(SUM(CASE WHEN state='UNKNOWN' THEN 1 ELSE 0 END),0),
   COUNT(*),
   COALESCE(SUM(CASE WHEN state='QUEUED' AND route='center' AND created_at<? THEN 1 ELSE 0 END),0),
@@ -171,7 +181,7 @@ const dashboardMemberActiveSQL = `
 SELECT target_id,
        COUNT(*) pending,
        SUM(CASE WHEN state='UNKNOWN' THEN 1 ELSE 0 END) unknown,
-       SUM(CASE WHEN state='QUEUED' AND route='center' THEN 1 ELSE 0 END) queued,
+       SUM(CASE WHEN state='QUEUED' AND route IN ('center','agy_sidecar') THEN 1 ELSE 0 END) queued,
        SUM(CASE WHEN state='QUEUED' AND route='center' AND created_at<? THEN 1 ELSE 0 END) stalled,
        SUM(CASE WHEN state IN ('CLAIMED','ATTEMPTED') AND claim_until>0 AND claim_until<=? THEN 1 ELSE 0 END) unconfirmed,
        SUM(CASE WHEN state='ACKED' THEN 1 ELSE 0 END) awaiting_consumption,
@@ -188,7 +198,7 @@ const dashboardMemberActiveLegacySQL = `
 SELECT target_id,
        COUNT(*) pending,
        SUM(CASE WHEN state='UNKNOWN' THEN 1 ELSE 0 END) unknown,
-       SUM(CASE WHEN state='QUEUED' AND route='center' THEN 1 ELSE 0 END) queued,
+       SUM(CASE WHEN state='QUEUED' AND route IN ('center','agy_sidecar') THEN 1 ELSE 0 END) queued,
        SUM(CASE WHEN state='QUEUED' AND route='center' AND created_at<? THEN 1 ELSE 0 END) stalled,
        SUM(CASE WHEN state IN ('CLAIMED','ATTEMPTED') AND claim_until>0 AND claim_until<=? THEN 1 ELSE 0 END) unconfirmed,
        SUM(CASE WHEN state='ACKED' THEN 1 ELSE 0 END) awaiting_consumption,
@@ -286,9 +296,17 @@ func ReadDashboardWithNames(ctx context.Context, path string, resolve func([]Das
 		return nil, err
 	}
 
+	var hasSidecar bool
+	if err := db.QueryRowContext(ctx, "SELECT EXISTS(SELECT 1 FROM pragma_table_info('mail_stats') WHERE name='agy_sidecar')").Scan(&hasSidecar); err != nil {
+		return nil, err
+	}
+	sidecar := "0"
+	if hasSidecar {
+		sidecar = "COALESCE(s.agy_sidecar,0)"
+	}
 	rows, err := db.QueryContext(ctx, `
 SELECT p.id,p.name,p.version,
-       COALESCE(s.sent,0),COALESCE(s.consumed,0),COALESCE(s.center,0),COALESCE(s.native,0),p.main_id
+       COALESCE(s.sent,0),COALESCE(s.consumed,0),COALESCE(s.center,0),COALESCE(s.native,0),`+sidecar+`,p.main_id
 FROM projects p LEFT JOIN mail_stats s ON s.project=p.id
 ORDER BY p.id`)
 	if err != nil {
@@ -298,7 +316,7 @@ ORDER BY p.id`)
 	for rows.Next() {
 		var p DashboardProject
 		var mainID string
-		if err := rows.Scan(&p.Project, &p.Name, &p.Version, &p.Sent, &p.Consumed, &p.Center, &p.Native, &mainID); err != nil {
+		if err := rows.Scan(&p.Project, &p.Name, &p.Version, &p.Sent, &p.Consumed, &p.Center, &p.Native, &p.AGYSidecar, &mainID); err != nil {
 			rows.Close()
 			return nil, err
 		}
@@ -482,7 +500,12 @@ func dashboardCommunications(ctx context.Context, db *sql.Tx, p *DashboardProjec
 		}
 		direction, ok := index[from+"/"+to]
 		if !ok {
-			continue
+			if from != "antigravity" && to != "antigravity" {
+				continue
+			}
+			direction = len(p.Communications.Directions)
+			index[from+"/"+to] = direction
+			p.Communications.Directions = append(p.Communications.Directions, DashboardDirection{Key: from + "_to_" + to, From: from, To: to})
 		}
 		m.Method = method
 		if m.MatureAckSamples > 0 {
@@ -656,7 +679,7 @@ ORDER BY m.alias,m.id`,
 		}
 		m.Main = main
 		m.Role, m.RoleSource = projectRole(rawRole, main)
-		m.RoleReminder = m.State == "READY" && !m.Handoff && m.Platform != "antigravity" && roleNeedsAttention(rawRole, main, m.RoleUpdatedAt, now)
+		m.RoleReminder = m.State == "READY" && !m.Handoff && roleNeedsAttention(rawRole, main, m.RoleUpdatedAt, now)
 		if m.RoleSource == "main_default" {
 			m.RoleUpdatedAt = 0
 		}
@@ -664,6 +687,9 @@ ORDER BY m.alias,m.id`,
 		m.Anomalies = anomaliesByMember[memberID]
 		if m.Anomalies == nil {
 			m.Anomalies = []AnomalySummary{}
+		}
+		if m.Platform == "antigravity" && uuidNative.MatchString(native) {
+			m.AGYObservationFile = AGYObservationFile(project, native)
 		}
 		if targets != nil && m.State == "READY" && uuidNative.MatchString(native) {
 			m.nativeID, m.peerID = native, peer

@@ -1,0 +1,309 @@
+package team
+
+import (
+	"database/sql"
+	"errors"
+	"fmt"
+	"strings"
+	"time"
+)
+
+const agyClaimLease = 120 * time.Second
+const agyAttemptLease = 600 * time.Second
+
+func migrateAGYMailSchema(db *sql.DB) error {
+	tx, err := db.Begin()
+	if err != nil {
+		return err
+	}
+	defer tx.Rollback()
+
+	for _, column := range []struct{ name, definition string }{
+		{"acked_at", `INTEGER NOT NULL DEFAULT 0`},
+		{"unknown_reason", `TEXT NOT NULL DEFAULT ''`},
+		{"unknown_at", `INTEGER NOT NULL DEFAULT 0`},
+		{"unknown_from", `TEXT NOT NULL DEFAULT ''`},
+		{"unknown_wait_seconds", `INTEGER NOT NULL DEFAULT 0`},
+		{"delivery_method", `TEXT NOT NULL DEFAULT ''`},
+		{"claimed_at", `INTEGER NOT NULL DEFAULT 0`},
+		{"call_ms", `INTEGER NOT NULL DEFAULT -1`},
+		{"result_retried", `INTEGER NOT NULL DEFAULT 0`},
+		{"duplicate_acks", `INTEGER NOT NULL DEFAULT 0`},
+		{"agy_attempt", `TEXT NOT NULL DEFAULT ''`},
+		{"agy_read_at", `INTEGER NOT NULL DEFAULT 0`},
+	} {
+		if err := ensureMailColumnTx(tx, column.name, column.definition); err != nil {
+			return err
+		}
+	}
+	if err := ensureStatsColumnTx(tx, "mail_stats", "agy_sidecar"); err != nil {
+		return err
+	}
+	if err := ensureStatsColumnTx(tx, "member_mail_stats", "agy_sidecar"); err != nil {
+		return err
+	}
+
+	var schema string
+	if err := tx.QueryRow(`SELECT sql FROM sqlite_master WHERE type='table' AND name='mail_messages'`).Scan(&schema); err != nil {
+		return err
+	}
+	if !strings.Contains(strings.ToLower(schema), "'agy_sidecar'") {
+		if _, err := tx.Exec(`CREATE TABLE mail_messages_agy_new (
+			id TEXT PRIMARY KEY,
+			project TEXT NOT NULL,
+			seq INTEGER NOT NULL,
+			sender_id TEXT NOT NULL,
+			target_id TEXT NOT NULL,
+			request_id TEXT NOT NULL,
+			target_address TEXT NOT NULL,
+			route TEXT NOT NULL CHECK(route IN ('native','center','agy_sidecar')),
+			digest TEXT NOT NULL DEFAULT '',
+			text TEXT NOT NULL DEFAULT '',
+			ref TEXT NOT NULL DEFAULT '',
+			state TEXT NOT NULL,
+			created_at INTEGER NOT NULL,
+			updated_at INTEGER NOT NULL,
+			claim_until INTEGER NOT NULL DEFAULT 0,
+			acked_at INTEGER NOT NULL DEFAULT 0,
+			unknown_reason TEXT NOT NULL DEFAULT '',
+			unknown_at INTEGER NOT NULL DEFAULT 0,
+			unknown_from TEXT NOT NULL DEFAULT '',
+			unknown_wait_seconds INTEGER NOT NULL DEFAULT 0,
+			consumed_at INTEGER NOT NULL DEFAULT 0,
+			expires_at INTEGER NOT NULL DEFAULT 0,
+			delivery_method TEXT NOT NULL DEFAULT '',
+			claimed_at INTEGER NOT NULL DEFAULT 0,
+			call_ms INTEGER NOT NULL DEFAULT -1,
+			result_retried INTEGER NOT NULL DEFAULT 0,
+			duplicate_acks INTEGER NOT NULL DEFAULT 0,
+			agy_attempt TEXT NOT NULL DEFAULT '',
+			agy_read_at INTEGER NOT NULL DEFAULT 0,
+			UNIQUE(project,sender_id,request_id),
+			UNIQUE(project,seq)
+		)`); err != nil {
+			return err
+		}
+		if _, err := tx.Exec(`INSERT INTO mail_messages_agy_new SELECT id,project,seq,sender_id,target_id,request_id,target_address,route,digest,text,ref,state,created_at,updated_at,claim_until,acked_at,unknown_reason,unknown_at,unknown_from,unknown_wait_seconds,consumed_at,expires_at,delivery_method,claimed_at,call_ms,result_retried,duplicate_acks,agy_attempt,agy_read_at FROM mail_messages`); err != nil {
+			return err
+		}
+		if _, err := tx.Exec(`DROP TABLE mail_messages`); err != nil {
+			return err
+		}
+		if _, err := tx.Exec(`ALTER TABLE mail_messages_agy_new RENAME TO mail_messages`); err != nil {
+			return err
+		}
+		for _, statement := range []string{
+			`CREATE INDEX mail_recipient_queue ON mail_messages(project,target_id,route,state,seq)`,
+			`CREATE INDEX mail_recipient_page ON mail_messages(project,target_id,consumed_at,seq)`,
+			`CREATE INDEX mail_sender_page ON mail_messages(project,sender_id,seq)`,
+			`CREATE INDEX mail_expiry ON mail_messages(expires_at) WHERE expires_at > 0`,
+			`CREATE INDEX mail_claim_expiry ON mail_messages(claim_until) WHERE claim_until > 0 AND state IN ('CLAIMED','ATTEMPTED')`,
+			`CREATE INDEX mail_project_created ON mail_messages(project,created_at)`,
+			`CREATE INDEX mail_status_active ON mail_messages(project,state,sender_id,target_id,seq) WHERE consumed_at=0 AND state<>'CLOSED_UNKNOWN'`,
+			`CREATE INDEX mail_status_closed ON mail_messages(project,sender_id,target_id,seq) WHERE state='CLOSED_UNKNOWN'`,
+		} {
+			if _, err := tx.Exec(statement); err != nil {
+				return err
+			}
+		}
+	}
+	return tx.Commit()
+}
+
+func ensureMailColumnTx(tx *sql.Tx, name, definition string) error {
+	var found bool
+	if err := tx.QueryRow(`SELECT EXISTS(SELECT 1 FROM pragma_table_info('mail_messages') WHERE name=?)`, name).Scan(&found); err != nil {
+		return err
+	}
+	if found {
+		return nil
+	}
+	_, err := tx.Exec(`ALTER TABLE mail_messages ADD COLUMN ` + name + ` ` + definition)
+	return err
+}
+
+func ensureStatsColumnTx(tx *sql.Tx, table, column string) error {
+	var found bool
+	query := `SELECT EXISTS(SELECT 1 FROM pragma_table_info('` + table + `') WHERE name=?)`
+	if err := tx.QueryRow(query, column).Scan(&found); err != nil {
+		return err
+	}
+	if found {
+		return nil
+	}
+	_, err := tx.Exec(`ALTER TABLE ` + table + ` ADD COLUMN ` + column + ` INTEGER NOT NULL DEFAULT 0`)
+	return err
+}
+
+func (s *Store) ClaimAGY(memberID, attempt string) (string, error) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if strings.TrimSpace(memberID) == "" || strings.TrimSpace(attempt) == "" || len(attempt) > 200 {
+		return "", errors.New("AGY claim requires member ID and bounded attempt ID")
+	}
+	tx, err := s.db.Begin()
+	if err != nil {
+		return "", err
+	}
+	defer tx.Rollback()
+	now := time.Now().Unix()
+	var project, memberState, native, exitState string
+	err = tx.QueryRow(`SELECT m.project,m.state,m.native,COALESCE(x.state,'') FROM members m LEFT JOIN member_exits x ON x.member_id=m.id WHERE m.id=? AND lower(m.platform)='antigravity'`, memberID).Scan(&project, &memberState, &native, &exitState)
+	if err != nil {
+		if errors.Is(err, sql.ErrNoRows) {
+			return "", errors.New("AGY member is not registered")
+		}
+		return "", err
+	}
+	if memberState != "READY" || strings.HasPrefix(native, "retired:") || (exitState != "" && exitState != "HANDOFF") {
+		return "", errors.New("AGY member is not active or is exited")
+	}
+	if err := mailHousekeeping(tx, now); err != nil {
+		return "", err
+	}
+	var id, state string
+	err = tx.QueryRow(`SELECT id,state FROM mail_messages WHERE project=? AND target_id=? AND route='agy_sidecar' AND consumed_at=0 AND state NOT IN ('CONSUMED','CLOSED_UNKNOWN','ACKED') ORDER BY seq LIMIT 1`, project, memberID).Scan(&id, &state)
+	if errors.Is(err, sql.ErrNoRows) {
+		if err := tx.Commit(); err != nil {
+			return "", err
+		}
+		return "", nil
+	}
+	if err != nil {
+		return "", err
+	}
+	if state != "QUEUED" {
+		if err := tx.Commit(); err != nil {
+			return "", err
+		}
+		return "", nil
+	}
+	res, err := tx.Exec(`UPDATE mail_messages SET state='CLAIMED',claim_until=?,claimed_at=?,updated_at=?,delivery_method='agy_sidecar',agy_attempt=? WHERE id=? AND state='QUEUED' AND consumed_at=0 AND agy_attempt=''`, now+int64(agyClaimLease.Seconds()), now, now, attempt, id)
+	if err != nil {
+		return "", err
+	}
+	changed, err := res.RowsAffected()
+	if err != nil {
+		return "", err
+	}
+	if changed != 1 {
+		return "", nil
+	}
+	if err := tx.Commit(); err != nil {
+		return "", err
+	}
+	return id, nil
+}
+
+// AGYGrantCurrent checks the durable recipient and receipt immediately before
+// dispatch. A recipient may have recovered the item since the worker claimed it.
+func (s *Store) AGYGrantCurrent(memberID, native, id, attempt string, control bool) (bool, error) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	var current bool
+	var err error
+	if control {
+		err = s.db.QueryRow(`SELECT EXISTS(SELECT 1 FROM join_challenges j JOIN members m ON m.id=j.member_id
+   WHERE m.id=? AND m.native=? AND m.platform='antigravity' AND m.state='PENDING'
+   AND j.pointer=? AND j.fetched=0 AND j.issued_at>=unixepoch()-300)`, memberID, native, id).Scan(&current)
+	} else {
+		err = s.db.QueryRow(`SELECT EXISTS(SELECT 1 FROM mail_messages x JOIN members m ON m.id=x.target_id AND m.project=x.project
+   LEFT JOIN member_exits e ON e.member_id=m.id
+   WHERE m.id=? AND m.native=? AND m.platform='antigravity' AND m.state='READY' AND COALESCE(e.state,'HANDOFF')='HANDOFF'
+    AND x.id=? AND x.agy_attempt=? AND x.route='agy_sidecar' AND x.state='CLAIMED'
+    AND x.claim_until>unixepoch() AND x.agy_read_at=0 AND x.acked_at=0 AND x.consumed_at=0
+    AND NOT EXISTS(SELECT 1 FROM mail_messages p WHERE p.project=x.project AND p.target_id=m.id
+     AND p.route='agy_sidecar' AND p.seq<x.seq AND p.consumed_at=0 AND p.state NOT IN ('CONSUMED','CLOSED_UNKNOWN','ACKED')))`, memberID, native, id, attempt).Scan(&current)
+	}
+	return current, err
+}
+
+func (s *Store) FinishAGY(memberID, id, attempt, state string, callMS int64) error {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if strings.TrimSpace(memberID) == "" || strings.TrimSpace(id) == "" || strings.TrimSpace(attempt) == "" || len(attempt) > 200 {
+		return errors.New("AGY result requires member, message, and bounded attempt IDs")
+	}
+	if state != "ATTEMPTED" && state != "UNKNOWN" && state != "QUEUED" {
+		return errors.New("AGY result state must be ATTEMPTED, UNKNOWN, or QUEUED")
+	}
+	if callMS < -1 || (state == "QUEUED" && callMS != -1 && callMS != 0) {
+		return errors.New("invalid AGY call duration")
+	}
+	tx, err := s.db.Begin()
+	if err != nil {
+		return err
+	}
+	defer tx.Rollback()
+	now := time.Now().Unix()
+	var project, memberState, native, exitState string
+	err = tx.QueryRow(`SELECT m.project,m.state,m.native,COALESCE(x.state,'') FROM members m LEFT JOIN member_exits x ON x.member_id=m.id WHERE m.id=? AND lower(m.platform)='antigravity'`, memberID).Scan(&project, &memberState, &native, &exitState)
+	if err != nil {
+		if errors.Is(err, sql.ErrNoRows) {
+			return errors.New("AGY member is not registered")
+		}
+		return err
+	}
+	if memberState != "READY" || strings.HasPrefix(native, "retired:") || (exitState != "" && exitState != "HANDOFF") {
+		return errors.New("AGY member is not active or is exited")
+	}
+	if err := mailHousekeeping(tx, now); err != nil {
+		return err
+	}
+	var target, route, currentState, storedAttempt string
+	var claimUntil, claimedAt, consumedAt int64
+	var acked bool
+	err = tx.QueryRow(`SELECT target_id,route,state,agy_attempt,claim_until,claimed_at,consumed_at,(acked_at>0) FROM mail_messages WHERE id=? AND project=?`, id, project).Scan(&target, &route, &currentState, &storedAttempt, &claimUntil, &claimedAt, &consumedAt, &acked)
+	if err != nil {
+		return err
+	}
+	if target != memberID || route != "agy_sidecar" || storedAttempt != attempt {
+		return errors.New("AGY result does not match the current target attempt")
+	}
+	if acked || consumedAt > 0 || currentState == "CONSUMED" || currentState == "CLOSED_UNKNOWN" || currentState == "UNKNOWN" {
+		if state == "QUEUED" {
+			if err := tx.Commit(); err != nil {
+				return err
+			}
+			return errors.New("only an unread, unacknowledged, unconsumed CLAIMED AGY message can be released")
+		}
+		return tx.Commit()
+	}
+	switch state {
+	case "ATTEMPTED":
+		if currentState != "CLAIMED" || claimUntil <= now || claimedAt <= 0 {
+			return fmt.Errorf("ATTEMPTED result requires an unexpired CLAIMED state, got %s", currentState)
+		}
+		_, err = tx.Exec(`UPDATE mail_messages SET state='ATTEMPTED',claim_until=?,updated_at=?,call_ms=CASE WHEN ?>=0 THEN ? ELSE call_ms END WHERE id=? AND state='CLAIMED' AND agy_attempt=? AND acked_at=0 AND consumed_at=0`, now+int64(agyAttemptLease.Seconds()), now, callMS, callMS, id, attempt)
+	case "UNKNOWN":
+		if currentState != "CLAIMED" || claimUntil <= now {
+			return fmt.Errorf("UNKNOWN result requires an unexpired CLAIMED AGY attempt, got %s", currentState)
+		}
+		_, err = tx.Exec(`UPDATE mail_messages SET state='UNKNOWN',claim_until=0,updated_at=?,unknown_reason='AGY_CALL_UNKNOWN',unknown_at=?,unknown_from='CLAIMED',unknown_wait_seconds=MAX(0,?-updated_at),call_ms=CASE WHEN ?>=0 THEN ? ELSE call_ms END WHERE id=? AND state='CLAIMED' AND agy_attempt=? AND acked_at=0 AND consumed_at=0`, now, now, now, callMS, callMS, id, attempt)
+	case "QUEUED":
+		res, updateErr := tx.Exec(`UPDATE mail_messages SET state='QUEUED',claim_until=0,claimed_at=0,updated_at=?,agy_attempt='',call_ms=-1 WHERE id=? AND state='CLAIMED' AND agy_attempt=? AND claimed_at>0 AND claim_until>unixepoch() AND acked_at=0 AND consumed_at=0 AND agy_read_at=0`, now, id, attempt)
+		if updateErr != nil {
+			return updateErr
+		}
+		changed, rowsErr := res.RowsAffected()
+		if rowsErr != nil {
+			return rowsErr
+		}
+		if changed != 1 {
+			if err := mailHousekeeping(tx, time.Now().Unix()); err != nil {
+				return err
+			}
+			if err := tx.Commit(); err != nil {
+				return err
+			}
+			return errors.New("only an unread, unacknowledged, unconsumed, unexpired CLAIMED AGY message can be released")
+		}
+	}
+	if err != nil {
+		return err
+	}
+	if err := tx.Commit(); err != nil {
+		return err
+	}
+	return nil
+}

@@ -271,21 +271,34 @@ func TestTeamChannelMessagePromptCarriesOnlyMessageIDAndSafeLookupSteps(t *testi
 
 func TestTeamDispatchRediscoversMissingCodexExecutable(t *testing.T) {
 	dir := t.TempDir()
-	newExe := filepath.Join(dir, "codex.exe")
+	newExe := filepath.Join(dir, "app", "resources", "codex.exe")
+	if err := os.MkdirAll(filepath.Dir(newExe), 0700); err != nil {
+		t.Fatal(err)
+	}
 	if err := os.WriteFile(newExe, []byte("test"), 0600); err != nil {
 		t.Fatal(err)
 	}
-	oldDesktop := teamDesktopCodexCLI
+	oldRoot, oldPreflight, oldCache, oldOS := desktopCodexPackageRoot, desktopCodexPreflight, desktopCodexCache, runtimeOS
+	runtimeOS = func() string { return "windows" }
+	desktopCodexCache = codexDiscoveryCache{}
+	desktopCodexPackageRoot = func(context.Context) (string, error) { return dir, nil }
 	calls := 0
-	teamDesktopCodexCLI = func(context.Context) (string, error) {
+	desktopCodexPreflight = func(context.Context, string) bool {
 		calls++
-		return newExe, nil
+		return true
 	}
-	t.Cleanup(func() { teamDesktopCodexCLI = oldDesktop })
-	d := &teamDispatch{codexExe: filepath.Join(dir, "removed-package", "codex.exe")}
+	t.Cleanup(func() {
+		desktopCodexPackageRoot, desktopCodexPreflight, desktopCodexCache = oldRoot, oldPreflight, oldCache
+		runtimeOS = oldOS
+	})
+	d := &teamDispatch{}
 	got, err := d.codexExecutable(context.Background())
-	if err != nil || got != newExe || calls != 1 || d.codexExe != newExe {
-		t.Fatalf("stale Codex path not refreshed: got=%q cached=%q calls=%d err=%v", got, d.codexExe, calls, err)
+	if err != nil || got != newExe || calls != 1 {
+		t.Fatalf("Codex discovery failed: got=%q calls=%d err=%v", got, calls, err)
+	}
+	desktopCodexCache.checked = time.Now().Add(-time.Minute)
+	if got, err = d.codexExecutable(context.Background()); err != nil || got != newExe || calls != 2 {
+		t.Fatalf("service entry did not revalidate expired cache: path=%q calls=%d err=%v", got, calls, err)
 	}
 }
 

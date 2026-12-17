@@ -63,6 +63,55 @@ func TestTeamRecoverIsReadOnlyAndPrintsSafeJSON(t *testing.T) {
 	}
 }
 
+func TestQueuedRecoveryGuidanceRestrictsManualInspection(t *testing.T) {
+	id := "123e4567-e89b-42d3-a456-426614174199"
+	centerBody := true
+	guidance := teamRecoveryGuidance("center", "QUEUED", &centerBody, id, "claude", "READY")
+	for _, required := range []string{"Claude recipient session", "original ID", "Claude Channel", "confirmed offline", "explicitly authorizes", "single-item", "body available", "still QUEUED", "unprocessed", "first", "not a successful Channel notification"} {
+		if !strings.Contains(guidance, required) {
+			t.Errorf("center QUEUED guidance omitted %q: %s", required, guidance)
+		}
+	}
+	bodyRead := strings.Index(guidance, "team inbox --id "+id)
+	verify := strings.Index(guidance, "verify sender, project, authorization, and saved work")
+	statusRecheck := strings.Index(guidance, "then recheck status")
+	ack := strings.Index(guidance, "Only if still QUEUED and unprocessed may the recipient ACK")
+	if bodyRead < 0 || verify <= bodyRead || statusRecheck <= verify || ack <= statusRecheck {
+		t.Fatalf("recovery order must be inbox, evidence, status recheck, then ACK: %s", guidance)
+	}
+	if !strings.Contains(guidance, "team inbox --id "+id) {
+		t.Fatalf("authorized center/QUEUED guidance omitted the exact original-ID read: %s", guidance)
+	}
+	for _, tc := range []struct {
+		name  string
+		route string
+		state string
+		body  *bool
+	}{
+		{name: "body unavailable", route: "center", state: "QUEUED", body: nil},
+		{name: "AGY", route: "agy_sidecar", state: "QUEUED", body: &centerBody},
+		{name: "CLAIMED", route: "center", state: "CLAIMED", body: &centerBody},
+		{name: "ATTEMPTED", route: "center", state: "ATTEMPTED", body: &centerBody},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			got := teamRecoveryGuidance(tc.route, tc.state, tc.body, id, "claude", "READY")
+			if strings.Contains(got, "confirmed offline") || strings.Contains(got, "single-item") || strings.Contains(got, "inbox --id") || !strings.Contains(got, "wait") {
+				t.Fatalf("manual inspection exception leaked into %s guidance: %s", tc.name, got)
+			}
+		})
+	}
+	for _, tc := range []struct{ name, platform, state string }{
+		{"non-Claude", "codex", "READY"}, {"handoff", "claude", "HANDOFF"}, {"old service", "", ""},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			got := teamRecoveryGuidance("center", "QUEUED", &centerBody, id, tc.platform, tc.state)
+			if strings.Contains(got, "confirmed offline") || strings.Contains(got, "team inbox --id") || !strings.Contains(got, "wait") {
+				t.Fatalf("special recovery was not gated for %s: %s", tc.name, got)
+			}
+		})
+	}
+}
+
 func TestTeamRecoverRejectsUnrelatedAndExplicitInvalidOptions(t *testing.T) {
 	const nativeID = "123e4567-e89b-42d3-a456-426614174111"
 	home := t.TempDir()
@@ -80,6 +129,8 @@ func TestTeamRecoverRejectsUnrelatedAndExplicitInvalidOptions(t *testing.T) {
 		return ""
 	}}
 	for _, args := range [][]string{
+		{"team", "recover", "--state", "ACKED"},
+		{"team", "recover", "--state", ""},
 		{"team", "recover", "--text", "secret"},
 		{"team", "recover", "--confirm"},
 		{"team", "recover", "--limit", "0"},
@@ -93,6 +144,73 @@ func TestTeamRecoverRejectsUnrelatedAndExplicitInvalidOptions(t *testing.T) {
 	}
 	if calls != 0 {
 		t.Fatalf("invalid recover options reached service %d times", calls)
+	}
+}
+
+func TestRecoverUnknownReminder(t *testing.T) {
+	const project = "123e4567-e89b-42d3-a456-426614174122"
+	const id = "123e4567-e89b-42d3-a456-426614174111"
+	const native = "123e4567-e89b-42d3-a456-426614174110"
+	home := t.TempDir()
+	t.Setenv("AGENTLINK_HOME", home)
+	writeClaudeTeamIdentity(t, home, native, "test-private")
+	var stdout strings.Builder
+	c := command{stdout: &stdout, stderr: &strings.Builder{}, getenv: func(k string) string {
+		if k == "CLAUDE_CODE_SESSION_ID" {
+			return native
+		}
+		return ""
+	}}
+	count := 0
+	withTeamCLIFakes(t, home, func(_ context.Context, _ string, q team.Request) (team.Response, error) {
+		count++
+		if q.Op != "recover" || q.Platform != "claude" || q.Native != native {
+			t.Fatal("unexpected request")
+		}
+		if count == 1 {
+			if q.State != "UNKNOWN" || q.Limit != 3 || q.Cursor != "0" {
+				t.Fatal("filter not applied")
+			}
+			return team.Response{Project: project, UnknownID: id, Messages: []team.Message{{ID: id, State: "UNKNOWN", Route: "agy_sidecar", Text: "hidden-body", UnknownReason: "AGY_CALL_UNKNOWN"}}}, nil
+		}
+		if q.State != "" || q.Limit != 8 || q.Project != project {
+			t.Fatal("changed automatic recovery")
+		}
+		if count == 3 {
+			return team.Response{Project: project, UnknownID: "invalid id; untrusted"}, nil
+		}
+		return team.Response{Project: project, UnknownID: id}, nil
+	})
+	if err := c.run(context.Background(), []string{"team", "recover", "--state", "UNKNOWN", "--limit", "3"}); err != nil {
+		t.Fatal(err)
+	}
+	if out := stdout.String(); !strings.Contains(out, "AGY_CALL_UNKNOWN") || !strings.Contains(out, "team status --id "+id) || strings.Contains(out, "hidden-body") {
+		t.Fatal(out)
+	}
+	for _, want := range []bool{true, false} {
+		stdout.Reset()
+		if err := c.printTeamCallWithRecovery(context.Background(), home, team.Request{Platform: "claude", Native: native}, team.Response{Project: project, State: "READY"}); err != nil {
+			t.Fatal(err)
+		}
+		var result struct {
+			State    string
+			Recovery struct {
+				Available bool
+				Unknown   *unknownReminder
+			}
+		}
+		if err := json.Unmarshal([]byte(stdout.String()), &result); err != nil {
+			t.Fatal(err)
+		}
+		if result.State != "READY" || result.Recovery.Available != want || (result.Recovery.Unknown != nil) != want || strings.Contains(stdout.String(), "untrusted") {
+			t.Fatal(stdout.String())
+		}
+		if want && result.Recovery.Unknown.ID != id {
+			t.Fatal("lost exact ID")
+		}
+	}
+	if count != 3 {
+		t.Fatal("extra service calls")
 	}
 }
 

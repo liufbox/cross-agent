@@ -179,6 +179,8 @@ func TestTeamDashboardR66MemberAnomalyAndDetectionContract(t *testing.T) {
 		`function createDetectionRound(p,pair)`,
 		`requestId`, `replyId`, `expires:at+900`,
 		`function detectionPrompt(round)`,
+		`const codexQueue=round.fromPlatform==='codex'&&round.toPlatform==='codex'`, `--native-tool=false`, `native / codex_queue`, `Codex 同平台必须核对 native / codex_queue`,
+		`不另调线程工具`, `正常登记后不再手工登记`, `仅程序明确报告登记失败`, `按原号核对并依 CLI 指引只补结果`, `不能仅凭 native / codex_queue 路径认定入队或实收`,
 		`roster_version=${round.version}`, `expiresMono:monoNow()+900`, `function roundExpired(round)`,
 		`d1Rounds:new Map()`, `state.d1Rounds.get(key)||null`, `state.d1Rounds.set(key,current)`, `state.d1Rounds.delete(key)`,
 		`本机工作记录检查规则：发送前先查本地工作记录`, `禁止拿 request_id 或 planned_reply_request_id 运行 team status`,
@@ -191,7 +193,8 @@ func TestTeamDashboardR66MemberAnomalyAndDetectionContract(t *testing.T) {
 		`planned_reply_request_id=${round.replyId}`, `--ref <实际原消息 UUID>`,
 		`REPLAY，停止，不调用原生工具`, `sender=@${round.to}、recipient=@${round.from}、roster_version=${round.version}`,
 		`expires_at=${round.expires}`, `team ack --id <PONG UUID>`, `终判前再次运行 team whoami 和 team members`,
-		`实际 UUID 分别运行 team status --id，记录 state 和 acked_at`, `仅原生路由要求 native_tool`, `正常 Claude Channel 按通知编号读件`, `人工补查`,
+		`实际 UUID 分别运行 team status --id，记录 state 和 acked_at`, `const routeEvidence=codexQueue?`, `Claude Code 直达核对原生工具调用及 team result`, `center 和 agy_sidecar 核对 QUEUED`, `正常 Claude Channel 按通知编号读件`, `人工补查`,
+		`--id ${round.replyId}${sendMode} --ref <实际原消息 UUID>`, `--id 使用 request_id${sendMode}`,
 		`已复制，请粘贴到 ${displayName(pair.from)}`, `提示已选中；请手动复制`,
 		`复制核对提示`,
 		`近 60 秒有轮询`,
@@ -204,6 +207,9 @@ func TestTeamDashboardR66MemberAnomalyAndDetectionContract(t *testing.T) {
 	}
 	if strings.Contains(source, `navigator.clipboard.writeText('/snapshot')`) {
 		t.Fatal("D1 must only copy a prompt, never send a dashboard request as a message")
+	}
+	if strings.Contains(source, `不补 team result`) || strings.Contains(source, `不调用 send_message_to_thread`) {
+		t.Fatal("Codex queue detection must allow CLI-directed result repair without naming a private thread tool")
 	}
 }
 
@@ -226,5 +232,27 @@ func TestTeamDashboardR66MemberEvidenceContract(t *testing.T) {
 		if !strings.Contains(source, fragment) {
 			t.Errorf("R6.6 member evidence contract is missing %q", fragment)
 		}
+	}
+}
+
+func TestDashboardOldMessageCheckKeepsQueuedInspectionNarrow(t *testing.T) {
+	html, err := os.ReadFile("dashboard.html")
+	if err != nil {
+		t.Fatal(err)
+	}
+	source := string(html)
+	for _, fragment := range []string{"function oldMessageCheckPrompt(p,m)", `const claudeReady=m.platform==='claude'&&registration(m)==='READY'&&!m.handoff`, "const queuedCheck=claudeReady?", "center/QUEUED", "正文可取", "READY 的原收件 Claude 会话", "Claude Channel 已确认离线", "用户明确授权单件补查", "team inbox --id <原消息 UUID> 读取本人原文", "核对发件人、项目、授权和已保存处理记录", "再运行 team status --id <原消息 UUID> 复查", "仍为 QUEUED 且没有处理过", "仅 disposition=first", "不算 Channel 通知成功", "此例外不适用 AGY、CLAIMED、ATTEMPTED"} {
+		if !strings.Contains(source, fragment) {
+			t.Errorf("old-message recovery prompt omitted %q", fragment)
+		}
+	}
+	if strings.Contains(source, "QUEUED 时运行 team inbox --id") || strings.Contains(source, "发件人会话执行人工补查") {
+		t.Fatal("old-message recovery prompt broadened inspection or directed the sender to receive")
+	}
+	bodyRead := strings.Index(source, "team inbox --id <原消息 UUID> 读取本人原文")
+	statusRecheck := strings.Index(source, "再运行 team status --id <原消息 UUID> 复查")
+	ack := strings.Index(source, "仍为 QUEUED 且没有处理过时才 ACK")
+	if bodyRead < 0 || statusRecheck <= bodyRead || ack <= statusRecheck {
+		t.Fatalf("authorized center/QUEUED recovery order must be inbox, status recheck, then ACK (indexes %d, %d, %d)", bodyRead, statusRecheck, ack)
 	}
 }

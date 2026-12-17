@@ -75,7 +75,7 @@ func localTeamNamedMembers(ctx context.Context, home string, roster team.Respons
 	result := make([]teamNamedMember, 0, len(identities))
 	for _, item := range identities {
 		member := item.Member
-		if member.Platform == "antigravity" {
+		if member.Platform == "antigravity" && !teamTitleUUID.MatchString(item.Native) {
 			continue
 		}
 		named := teamNamedMember{Member: member}

@@ -1,6 +1,8 @@
 package team
 
 type Request struct {
+	EventAt        int64  `json:"event_at,omitempty"`
+	Attempt        string `json:"attempt,omitempty"`
 	Op             string `json:"op,omitempty"`
 	Project        string `json:"project,omitempty"`
 	Platform       string `json:"platform,omitempty"`
@@ -40,27 +42,32 @@ type Member struct {
 }
 
 type Response struct {
-	Project       string           `json:"project,omitempty"`
-	Name          string           `json:"name,omitempty"`
-	ID            string           `json:"id,omitempty"`
-	Route         string           `json:"route,omitempty"`
-	State         string           `json:"state,omitempty"`
-	Target        string           `json:"target,omitempty"`
-	Peer          string           `json:"peer,omitempty"`
-	Challenge     string           `json:"challenge,omitempty"`
-	Cursor        string           `json:"cursor,omitempty"`
-	Version       int64            `json:"version,omitempty"`
-	Warning       string           `json:"warning,omitempty"`
-	NativeBody    bool             `json:"native_body,omitempty"`
-	Disposition   string           `json:"disposition,omitempty"`
-	RoleHint      string           `json:"role_hint,omitempty"`
-	Self          Member           `json:"self,omitempty"`
-	Members       []Member         `json:"members,omitempty"`
-	Messages      []Message        `json:"messages,omitempty"`
-	Counts        map[string]int64 `json:"counts,omitempty"`
-	Presence      []Presence       `json:"presence,omitempty"`
-	PendingEvents int64            `json:"pending_events"`
-	Events        []MemberEvent    `json:"events,omitempty"`
+	UnknownID         string           `json:"unknown_id,omitempty"`
+	RecipientPlatform string           `json:"recipient_platform,omitempty"`
+	RecipientState    string           `json:"recipient_state,omitempty"`
+	RecipientChecked  bool             `json:"recipient_checked,omitempty"`
+	Attempt           string           `json:"attempt,omitempty"`
+	Project           string           `json:"project,omitempty"`
+	Name              string           `json:"name,omitempty"`
+	ID                string           `json:"id,omitempty"`
+	Route             string           `json:"route,omitempty"`
+	State             string           `json:"state,omitempty"`
+	Target            string           `json:"target,omitempty"`
+	Peer              string           `json:"peer,omitempty"`
+	Challenge         string           `json:"challenge,omitempty"`
+	Cursor            string           `json:"cursor,omitempty"`
+	Version           int64            `json:"version,omitempty"`
+	Warning           string           `json:"warning,omitempty"`
+	NativeBody        bool             `json:"native_body,omitempty"`
+	Disposition       string           `json:"disposition,omitempty"`
+	RoleHint          string           `json:"role_hint,omitempty"`
+	Self              Member           `json:"self,omitempty"`
+	Members           []Member         `json:"members,omitempty"`
+	Messages          []Message        `json:"messages,omitempty"`
+	Counts            map[string]int64 `json:"counts,omitempty"`
+	Presence          []Presence       `json:"presence,omitempty"`
+	PendingEvents     int64            `json:"pending_events"`
+	Events            []MemberEvent    `json:"events,omitempty"`
 }
 
 type MemberEvent struct {
@@ -72,6 +79,7 @@ type MemberEvent struct {
 }
 
 type Presence struct {
+	AGYState    string `json:"agy_state,omitempty"`
 	Project     string `json:"project"`
 	Alias       string `json:"alias"`
 	LastContact int64  `json:"last_contact"`

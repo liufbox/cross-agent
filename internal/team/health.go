@@ -31,12 +31,12 @@ type HealthProject struct {
 
 const healthActiveCountsSQL = `
 SELECT
-	COALESCE(SUM(CASE WHEN route='center' AND state='QUEUED' THEN 1 ELSE 0 END),0),
+	COALESCE(SUM(CASE WHEN route IN ('center','agy_sidecar') AND state='QUEUED' THEN 1 ELSE 0 END),0),
 	COALESCE(SUM(CASE WHEN route='center' AND state='QUEUED' AND created_at<? THEN 1 ELSE 0 END),0),
 	COALESCE(SUM(CASE WHEN state IN ('CLAIMED','ATTEMPTED') AND claim_until>0 AND claim_until<=? THEN 1 ELSE 0 END),0),
 	COALESCE(SUM(CASE WHEN state='UNKNOWN' THEN 1 ELSE 0 END),0),
 	COALESCE(SUM(CASE WHEN state='ACKED' THEN 1 ELSE 0 END),0),
-	COALESCE(MIN(CASE WHEN route='center' AND state='QUEUED' THEN created_at END),0)
+	COALESCE(MIN(CASE WHEN route IN ('center','agy_sidecar') AND state='QUEUED' THEN created_at END),0)
 FROM mail_messages INDEXED BY mail_status_active
 WHERE project=? AND consumed_at=0 AND state<>'CLOSED_UNKNOWN' AND state<>'CONSUMED'`
 
@@ -119,7 +119,7 @@ FROM members m LEFT JOIN `+exitSource+` x ON x.member_id=m.id WHERE m.project=?`
 SELECT m.role,(m.id=p.main_id),`+roleUpdatedAt+`
 FROM members m JOIN projects p ON p.id=m.project
 LEFT JOIN `+exitSource+` x ON x.member_id=m.id
-			WHERE m.project=? AND m.state='READY' AND x.state IS NULL AND m.platform<>'antigravity'`, project.Project)
+			WHERE m.project=? AND m.state='READY' AND x.state IS NULL`, project.Project)
 		if err != nil {
 			return nil, err
 		}
