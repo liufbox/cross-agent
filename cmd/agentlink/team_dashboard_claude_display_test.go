@@ -256,3 +256,28 @@ func TestDashboardOldMessageCheckKeepsQueuedInspectionNarrow(t *testing.T) {
 		t.Fatalf("authorized center/QUEUED recovery order must be inbox, status recheck, then ACK (indexes %d, %d, %d)", bodyRead, statusRecheck, ack)
 	}
 }
+
+func TestDashboardDesktopPromptsIncludeNativeAndCrossAgentRule(t *testing.T) {
+	html, err := os.ReadFile("dashboard.html")
+	if err != nil {
+		t.Fatal(err)
+	}
+	source := string(html)
+	const rule = "同 Agent 会话协作优先使用原生方式，跨 Agent 协作使用 AgentLink"
+
+	joinStart := strings.Index(source, "function desktopJoinPrompt(p){")
+	resumeStart := strings.Index(source, "function desktopResumePrompt(p,m){")
+	resumeEnd := strings.Index(source, "async function copyPromptWithFallback(")
+	if joinStart < 0 || resumeStart <= joinStart || resumeEnd <= resumeStart {
+		t.Fatalf("could not locate desktop prompt functions (join=%d resume=%d end=%d)", joinStart, resumeStart, resumeEnd)
+	}
+	joinBody := source[joinStart:resumeStart]
+	resumeBody := source[resumeStart:resumeEnd]
+
+	if got := strings.Count(joinBody, rule); got != 1 {
+		t.Errorf("desktopJoinPrompt expected 1 occurrence of routing rule, got %d", got)
+	}
+	if got := strings.Count(resumeBody, rule); got != 2 {
+		t.Errorf("desktopResumePrompt expected 2 occurrences of routing rule (Antigravity + Codex), got %d", got)
+	}
+}
