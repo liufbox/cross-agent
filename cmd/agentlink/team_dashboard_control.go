@@ -39,6 +39,7 @@ type teamDashboardMemberControl struct {
 
 type teamDashboardControls struct {
 	CanStartService   bool                                   `json:"can_start_service"`
+	ExePath           string                                 `json:"exe_path,omitempty"`
 	ClaudeDefaultArgs []string                               `json:"claude_default_args,omitempty"`
 	Projects          map[string]teamDashboardProjectControl `json:"projects"`
 	Members           map[string]teamDashboardMemberControl  `json:"members"`
@@ -147,6 +148,7 @@ func buildTeamDashboardControls(ctx context.Context, home string, snap teamDashb
 	wsCfg := readTeamWorkspaceConfig(home)
 	controls := &teamDashboardControls{
 		CanStartService:   canStartExistingService(home, snap),
+		ExePath:           teamDashboardExePath(),
 		ClaudeDefaultArgs: wsCfg.ClaudeDefaultArgs,
 		Projects:          map[string]teamDashboardProjectControl{},
 		Members:           map[string]teamDashboardMemberControl{},

@@ -111,6 +111,9 @@ func TestTeamDashboardClaudeResumeNewAndNoSecretLeak(t *testing.T) {
 		t.Fatalf("snapshot status=%d body=%s", snapRR.Code, snapRR.Body.String())
 	}
 	body := snapRR.Body.String()
+	if !strings.Contains(body, `"exe_path"`) {
+		t.Fatalf("snapshot missing controls.exe_path for desktop prompt copy: %s", body)
+	}
 	for _, secret := range []string{claudeNative, joinResp.Self.ID, "top-secret-claude", "top-secret-main", "01234567890123456789012345678901"} {
 		if strings.Contains(body, secret) {
 			t.Fatalf("snapshot leaked sensitive value %q", secret)
