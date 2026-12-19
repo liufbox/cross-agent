@@ -862,6 +862,14 @@ func TestClaudeToClaudeAllowsCenterChannelRoute(t *testing.T) {
 		t.Fatal(err)
 	}
 	alice.Platform = "claude"
+	defaultResolved, err := s.mail(Request{Op: "resolve", Project: "p", Target: "@master"}, alice)
+	if err != nil || defaultResolved.Route != "center" || defaultResolved.Peer != "" {
+		t.Fatalf("default claude resolve=%+v err=%v, want center without peer", defaultResolved, err)
+	}
+	nativeResolved, err := s.mail(Request{Op: "resolve", Project: "p", Target: "@master", Route: "native"}, alice)
+	if err != nil || nativeResolved.Route != "native" || nativeResolved.Peer != "peer-m" {
+		t.Fatalf("explicit native claude resolve=%+v err=%v, want native peer-m", nativeResolved, err)
+	}
 	req := mailRequest("send", fmt.Sprintf("%d-claude-center", time.Now().Unix()))
 	req.Target, req.Query, req.Route, req.Text = "@master", "m", "center", "via claude_channel"
 	sent, err := s.mail(req, alice)

@@ -500,9 +500,13 @@ func (s *Store) mailResolve(r Request, me Member) (Response, error) {
 	if strings.EqualFold(target.Platform, "antigravity") {
 		route = "agy_sidecar"
 	} else if strings.EqualFold(target.Platform, me.Platform) {
-		route, peer = "native", target.Peer
-		if peer == "" {
-			return Response{}, errors.New("native target has no verified peer address")
+		if strings.EqualFold(me.Platform, "claude") && r.Route != "native" {
+			route, peer = "center", ""
+		} else {
+			route, peer = "native", target.Peer
+			if peer == "" {
+				return Response{}, errors.New("native target has no verified peer address")
+			}
 		}
 	}
 	return Response{Project: me.Project, Target: target.ID, Route: route, Peer: peer, NativeBody: route == "native", Self: self}, nil

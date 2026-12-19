@@ -22,6 +22,7 @@ const agyBackgroundStopReason = "ROOT_BACKGROUND_STOP"
 const agyHintCapability = "HINT_V1"
 const agySidecarLeaseTTL = 35 * time.Second
 const agyIdleTTL = 24 * time.Hour
+const agyBusyTTL = 15 * time.Minute
 const agyIdleStateFile = "agy-idle-state.json"
 const agyColdStartHintDelay = 60 * time.Second
 
@@ -176,6 +177,9 @@ func (d *teamDispatch) loadAGYIdleState() {
 				idleAt:  idleAt,
 			}
 		case "BUSY":
+			if ev <= 0 || now.Sub(time.Unix(0, ev)) >= agyBusyTTL {
+				continue
+			}
 			d.agy[key] = &agyEndpoint{
 				member:  m,
 				eventAt: ev,
@@ -347,6 +351,9 @@ func (d *teamDispatch) agyActivity(ctx context.Context, r team.Request) (team.Re
 func (e *agyEndpoint) idle(now time.Time) bool {
 	return !e.idleAt.IsZero() && !now.Before(e.idleAt) && now.Sub(e.idleAt) <= agyIdleTTL
 }
+func (e *agyEndpoint) activeBusy(now time.Time) bool {
+	return e != nil && e.busy && e.eventAt > 0 && now.Sub(time.Unix(0, e.eventAt)) < agyBusyTTL
+}
 func (d *teamDispatch) agyPresence(out *team.Response) {
 	d.bindingMu.Lock()
 	defer d.bindingMu.Unlock()
@@ -361,7 +368,7 @@ func (d *teamDispatch) agyPresence(out *team.Response) {
 			p.AGYState = "DELIVERING"
 		case e.idle(now):
 			p.AGYState = "IDLE"
-		case e.busy && now.Sub(time.Unix(0, e.eventAt)) < 15*time.Minute:
+		case e.activeBusy(now):
 			p.AGYState = "BUSY"
 		}
 		found := false
@@ -515,7 +522,7 @@ func (d *teamDispatch) agyClaimForSidecar(allowHints bool, sidecarID string) (te
 					}
 					e.hint = nil
 				}
-				if e.eventAt != 0 || e.idle(now) || e.busy || e.backgroundStop ||
+				if e.idle(now) || e.activeBusy(now) || e.backgroundStop ||
 					(e.flight != nil && now.Before(e.flight.deadline)) {
 					continue
 				}
@@ -551,7 +558,7 @@ func (d *teamDispatch) agyClaimForSidecar(allowHints bool, sidecarID string) (te
 				e = &agyEndpoint{member: m}
 				d.agy[native] = e
 			}
-			e.hint = &agyHint{id: id, attempt: token, eventAt: 0, deadline: now.Add(120 * time.Second), coldStart: true}
+			e.hint = &agyHint{id: id, attempt: token, eventAt: e.eventAt, deadline: now.Add(120 * time.Second), coldStart: true}
 			return team.Response{State: "HINT", ID: id, Attempt: token, Peer: native}, nil
 		}
 	}
@@ -733,7 +740,7 @@ func (d *teamDispatch) agyHintCheck(ctx context.Context, r team.Request) (team.R
 	var valid bool
 	if h.coldStart {
 		valid = current && d.agyBusyNotifyEnabled(e) && e.member.State == "READY" &&
-			e.eventAt == 0 && !e.idle(now) && !e.busy &&
+			e.eventAt == h.eventAt && !e.idle(now) && !e.activeBusy(now) &&
 			(e.flight == nil || !now.Before(e.flight.deadline)) && e.busyNoticeID != h.id
 	} else {
 		valid = current && e.backgroundStop && d.agyBusyNotifyEnabled(e) && e.member.State == "READY" &&

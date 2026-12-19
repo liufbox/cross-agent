@@ -624,3 +624,47 @@ func TestAGYColdStartHintAfter60sSingleShot(t *testing.T) {
 		t.Fatalf("conditional pull after cold-start hint=%+v err=%v", out, err)
 	}
 }
+
+func TestAGYStaleBusyOver15mAllowsSingleHintAndSkipsRestore(t *testing.T) {
+	d, _, target, sent := agyReleaseFixture(t)
+	rawDB, err := sql.Open("sqlite", filepath.Join(d.home, "team.db"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer rawDB.Close()
+	if _, err := rawDB.Exec(`UPDATE mail_messages SET created_at=? WHERE id=?`, time.Now().Add(-70*time.Second).Unix(), sent.ID); err != nil {
+		t.Fatal(err)
+	}
+	// Active BUSY (< 15m) must suppress the 60s fallback hint.
+	e := d.agy[target.Native]
+	e.idleAt = time.Time{}
+	e.busy = true
+	e.eventAt = time.Now().Add(-14 * time.Minute).UnixNano()
+	if out, err := d.agyClaimWithHints(true); err != nil || out.ID != "" {
+		t.Fatalf("active BUSY (<15m) emitted fallback hint: %+v err=%v", out, err)
+	}
+	// Stale BUSY (> 15m) must not be restored on restart.
+	e.eventAt = time.Now().Add(-16 * time.Minute).UnixNano()
+	d.bindingMu.Lock()
+	d.saveAGYIdleStateLocked()
+	d.bindingMu.Unlock()
+	restarted := newTeamDispatch(d.home, d.s)
+	if restored := restarted.agy[target.Native]; restored != nil && restored.busy {
+		t.Fatalf("stale BUSY (>15m) was restored across restart: %+v", restored)
+	}
+	// In-memory stale BUSY (> 15m) allows one bounded HINT without fabricating IDLE.
+	hint, err := d.agyClaimWithHints(true)
+	if err != nil || hint.State != "HINT" || hint.ID != sent.ID || hint.Peer != target.Native {
+		t.Fatalf("stale BUSY hint=%+v err=%v", hint, err)
+	}
+	if !e.idleAt.IsZero() {
+		t.Fatalf("stale BUSY hint fabricated IDLE: %+v", e)
+	}
+	check, err := d.handle(context.Background(), agyBackgroundCheck(target, hint))
+	if err != nil || check.State != "START" {
+		t.Fatalf("stale BUSY hint check=%+v err=%v", check, err)
+	}
+	if again, err := d.agyClaimWithHints(true); err != nil || again.ID != "" {
+		t.Fatalf("stale BUSY hint repeated for same ID: %+v err=%v", again, err)
+	}
+}

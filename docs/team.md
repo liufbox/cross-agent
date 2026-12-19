@@ -75,7 +75,7 @@
 
 **忙时提示（READY Antigravity 根会话默认开启，可控关闭）。** 仅限本人 READY Antigravity 根会话。用 `team busy-notify` 查询，默认 `ON`；需要关闭时执行 `team busy-notify --off` 或设置环境变量 `AGENTLINK_AGY_BUSY_NOTIFY=0`，重新开启执行 `team busy-notify --on`。开关只控制提示，不授予收件、ACK 或消费权限。服务重启、退出、更换绑定或重新 join 后会清理旧条件领取资格与定时窗口。
 
-开启后，合法根会话的下一次 PreInvocation 或后台任务等待期间的 `Stop(fullyIdle=false)`（`ROOT_BACKGROUND_STOP` / Sidecar `HINT_V1`）若本人最早未结队首仍为 QUEUED，且无在途调用和 guard 竞争，可收到一次固定单行提醒（含同轮核验并 `ack`、办完即 `consume` 引导）。提示只含原消息 UUID 和固定安全短句，不包含标题、正文、来源或挑战。同一绑定对同一队首最多提示一次；关闭后不重放。此外，服务端对 `agy-sidecar` 实行单活代次校验（防止残留孤儿进程抢单导致 `AGY_CALL_UNKNOWN`），并将 READY 会话最近 `IDLE`/`BUSY` 状态持久化到 `agy-idle-state.json`（空闲有效期 24 小时）；若服务重启后某会话尚无新事件且队首排队满 60 秒，新版 Sidecar 会补发 1 次冷启动安全提醒（不伪造 `IDLE`、同号最多 1 次）。
+开启后，合法根会话的下一次 PreInvocation 或后台任务等待期间的 `Stop(fullyIdle=false)`（`ROOT_BACKGROUND_STOP` / Sidecar `HINT_V1`）若本人最早未结队首仍为 QUEUED，且无在途调用和 guard 竞争，可收到一次固定单行提醒（含同轮核验并 `ack`、办完即 `consume` 引导）。提示只含原消息 UUID 和固定安全短句，不包含标题、正文、来源或挑战。同一绑定对同一队首最多提示一次；关闭后不重放。此外，服务端对 `agy-sidecar` 实行单活代次校验（防止残留孤儿进程抢单导致 `AGY_CALL_UNKNOWN`），并将 READY 会话最近 `IDLE`/`BUSY` 状态持久化到 `agy-idle-state.json`（空闲有效期 24 小时，`BUSY` 有效期 15 分钟且重启不恢复过期 `BUSY`）；若服务重启后某会话尚无新事件或 `BUSY` 已过期超 15 分钟，且队首排队满 60 秒，新版 Sidecar 会补发 1 次冷启动安全提醒（不伪造 `IDLE`、同号最多 1 次）。
 
 给原会话的一句话授权范例：
 
@@ -173,7 +173,7 @@ $exe = (Resolve-Path ./bin/team/agentlink.exe).Path
 | 路径 | 发送方应做什么 | 如何确认 |
 | --- | --- | --- |
 | Codex → Codex | 新提示和看板双向检测使用 `team send --native-tool=false`。原发件会话的程序核对桌面 CLI，调用一次公开的 `codex queue`，按原编号登记结果。为兼容旧脚本，省略该参数或显式 `--native-tool` 仍返回工具指令，只有这种模式才由本会话另行调用 `send_message_to_thread` 一次 | 队列调用最多 120 秒，程序正常登记后不再手动执行 `team result`。工具模式须自行登记。任一模式均以取件、首次 ACK 和消费为准 |
-| Claude → Claude | 经 AgentLink `team send` 默认直接走 `center/claude_channel`，自动推送到对方常驻通道并登记 `ATTEMPTED`；仅显式传 `--native-tool=true` 时才沿用内置 `ListAgents` / `SendMessage` 路径。 | 默认无需手工 `team result`；显式 `--native-tool=true` 时仍须登记 `team result`。 |
+| Claude → Claude | 服务端 `resolve` 与 `team send` 默认直接走 `center/claude_channel`（兼容旧会话窗口），自动推送到对方常驻通道并登记 `ATTEMPTED`；仅显式传 `--native-tool=true` 时才沿用内置 `ListAgents` / `SendMessage` 路径。 | 默认无需手工 `team result`；显式 `--native-tool=true` 时仍须登记 `team result`。 |
 | 发往 Antigravity（含同平台，隔离试验） | Team 保存原文。共享 Sidecar 等待目标会话空闲，向本人发送仅含编号的单行取信命令 | 收件人核对项目和授权，按 ID 取件，首次 ACK 后才开始工作。保存处理记录后再消费 |
 | 跨平台发往 Codex 或 Claude | `team send` 直接入库，服务向目标桌面线程投递或通过 Claude Channel 通知目标会话凭自己的身份取信 | 返回 `QUEUED` 后等待目标 ACK，禁止再用原生工具发第二份 |
 

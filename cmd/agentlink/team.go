@@ -1050,6 +1050,9 @@ func (c *command) teamSendWithMode(ctx context.Context, req team.Request, target
 	}
 	digest := sha256.Sum256([]byte(body))
 	resolve.Ref, resolve.Text, resolve.Route = ref, "", ""
+	if req.Platform == "claude" && nativeToolSet && nativeTool {
+		resolve.Route = "native"
+	}
 	resolve.Digest = hex.EncodeToString(digest[:])
 	route, err := teamCallCLI(ctx, home, resolve)
 	if err != nil {

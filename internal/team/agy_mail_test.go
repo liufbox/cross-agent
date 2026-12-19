@@ -406,7 +406,7 @@ func TestAGYNineDirectionIsolationSimulation(t *testing.T) {
 			want := "center"
 			if target.Platform == "antigravity" {
 				want = "agy_sidecar"
-			} else if source.Platform == target.Platform {
+			} else if source.Platform == "codex" && target.Platform == "codex" {
 				want = "native"
 			}
 			if resolved.Target != target.ID || resolved.Route != want {
@@ -465,7 +465,7 @@ func TestAGYNineDirectionIsolationSimulation(t *testing.T) {
 	if err := s.db.QueryRow(`SELECT sent,consumed,center,native,agy_sidecar FROM mail_stats WHERE project='p'`).Scan(&sentCount, &consumedCount, &centerCount, &nativeCount, &agyCount); err != nil {
 		t.Fatal(err)
 	}
-	if sentCount != 9 || consumedCount != 9 || centerCount != 4 || nativeCount != 2 || agyCount != 3 {
+	if sentCount != 9 || consumedCount != 9 || centerCount != 5 || nativeCount != 1 || agyCount != 3 {
 		t.Fatalf("project stats sent=%d consumed=%d center=%d native=%d agy_sidecar=%d", sentCount, consumedCount, centerCount, nativeCount, agyCount)
 	}
 	for _, source := range sources {
