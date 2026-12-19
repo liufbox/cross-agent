@@ -481,6 +481,10 @@
       const queuedCheck=claudeReady?'QUEUED、CLAIMED、ATTEMPTED 默认等待正常投递或确认。唯一人工例外仅限 center/QUEUED 且正文可取、Claude Channel 已确认离线并由用户明确授权单件补查：仅 READY 的原收件 Claude 会话可运行 team inbox --id <原消息 UUID> 读取本人原文，核对发件人、项目、授权和已保存处理记录，再运行 team status --id <原消息 UUID> 复查。仍为 QUEUED 且没有处理过时才 ACK；仅 disposition=first 开工，不算 Channel 通知成功。此例外不适用 AGY、CLAIMED、ATTEMPTED。':m.platform==='antigravity'&&registration(m)==='READY'&&!m.handoff?'在途件默认等待。仅本人已主动领取且核实方式为 agy_pull 的 ATTEMPTED 件，可在原授权内按原号 team inbox --id <原消息 UUID> 核对原文、来源、授权和处理记录。不得直接读取 QUEUED。':'QUEUED、CLAIMED、ATTEMPTED 默认等待正常投递或确认。';
       return `请在本人原接收会话核对 AgentLink 未结旧件，不要发探测消息或重发。先运行 team whoami，确认项目 ${p.project}、本人地址 @${m.alias} 和 READY 身份；不符或不能确认时停止。若 recovery.unknown 有编号或看板提示结果未知，优先用 team recover --state UNKNOWN 列出本人待核件。必要时用 team recover 检查全部未结来信，满页继续按原筛选和 --cursor 翻页。逐一用 team status --id <原消息 UUID> 复核。${queuedCheck} 不得自动补查或重发。另对 UNKNOWN 且正文可取的来件，才按原号运行 team inbox --id <原消息 UUID> 核对原文、来源、授权及处理记录。只有确认实际收件且授权充分时才 ACK；仅 disposition=first 才允许开始新工作。已确认先核实保存记录，已消费或核销即停止。正文缺失、权限不明、已有处理迹象却缺少工作记录或状态结果不明时报告阻塞，不重发、不重复执行。仅汇报必要原编号、状态、证据缺口和下一步，不转贴业务正文。`;
     }
+    function staleAckConsumePrompt(p,m){
+      const exe=dashboardExePath(),proj=String(p?.project||''),alias=String(m?.alias||'');
+      return `请在本人原接收会话核对并消费已收未结旧件，不要发探测消息或重发。先用 & '${exe}' team whoami 确认项目 ${proj}、本人地址 @${alias} 和 READY 身份；不符或不能确认时停止。再用 & '${exe}' team recover --state ACKED（满页继续按返回的 --cursor 翻页）列出全部已确认未消费旧件。逐条核对已保存工作记录：仅对确已完成或已可靠保存的记录执行 & '${exe}' team consume --id <原消息 UUID>；未完成的保留并继续推进，禁止重复执行已完成副作用，禁止代消费他人消息。完成后汇报已消费编号、仍待处理编号及阻塞项。`;
+    }
     function renderOldMessageCheck(p,m){
       if(!p||!m||isObserved(m)||registration(m)!=='READY'||m.handoff||!(/^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i.test(p.project||''))||!(/^[a-z0-9]+(?:-[a-z0-9]+)*$/.test(m.alias||'')))return null;
       const section=el('section','detection-box');
@@ -512,6 +516,19 @@
         }
       });
       section.append(button,el('p','detection-note','复制提示不发送消息、不读取原文；请在该成员原会话粘贴并按原 ID 核对。'));
+      if(Number(m.awaiting_consumption)>0){
+        const consumeNote=el('p','detection-note',`@${m.alias} 当前有 ${safeCount(m.awaiting_consumption)} 件已收待消费（ACKED 未 consume）。`);
+        const consumeBtn=el('button','refresh','复制核对并消费旧件提示');
+        consumeBtn.type='button';
+        consumeBtn.addEventListener('click',()=>{
+          if(snapshotUnavailable()||activeProject()!==p||!p.members?.includes(m)){
+            consumeBtn.textContent='数据已失效，请刷新';
+            return;
+          }
+          copyPromptWithFallback(p,'核对并消费已收旧件提示',staleAckConsumePrompt(p,m),'已复制核对并消费旧件提示，请粘贴到原接收会话。');
+        });
+        section.append(consumeNote,consumeBtn);
+      }
       return section;
     }
     function detectionReason(p,m){if(!p)return '请选择项目。';if(snapshotUnavailable())return state.freshness==='stale'?'快照已过期，请刷新后再复制。':'刷新或采样时间待核实，请刷新后再复制。';if(!state.snapshot?.service_ok)return '消息服务不可用，暂不能检测。';if(!detectionEligible(p,m))return '目标须为同项目已验证、未交接的正式会话。';if(!p.version||!/^\d+$/.test(String(p.version)))return '缺少有效名册版本，暂不能检测。';if(!membersHaveUniqueAliases(p))return '成员地址缺失或重复，暂不能检测。';return ''}

@@ -462,3 +462,28 @@ func (s *Store) FinishAGY(memberID, id, attempt, state string, callMS int64) err
 	}
 	return nil
 }
+
+// ReadyAGYMembers returns active, un-exited Antigravity bindings for restoring
+// dispatcher lifecycle metadata after a Team service restart.
+func (s *Store) ReadyAGYMembers() ([]Member, error) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	rows, err := s.db.Query(`SELECT m.id,m.project,m.platform,m.alias,m.native,m.state FROM members m LEFT JOIN member_exits x ON x.member_id=m.id WHERE lower(m.platform)='antigravity' AND m.state='READY' AND x.member_id IS NULL`)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	var out []Member
+	for rows.Next() {
+		var m Member
+		if err := rows.Scan(&m.ID, &m.Project, &m.Platform, &m.Alias, &m.Native, &m.State); err != nil {
+			return nil, err
+		}
+		if strings.HasPrefix(m.Native, "retired:") {
+			continue
+		}
+		m.Native = strings.ToLower(m.Native)
+		out = append(out, m)
+	}
+	return out, rows.Err()
+}

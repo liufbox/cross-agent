@@ -14,7 +14,7 @@ import (
 	"agentlink/internal/team"
 )
 
-const agyBusyNotifyWarning = "实验性提示默认关闭；服务重启或重新 join 后须由本人再次手动开启。开关不授予收件权限，关闭后不重放旧提示；旧提示失效时仍可显式执行无参 team pull。"
+const agyBusyNotifyWarning = "忙时提醒默认开启（仅限 READY Antigravity 根会话），可用 team busy-notify --off 或环境变量 AGENTLINK_AGY_BUSY_NOTIFY=0 关闭；服务重启或重新 join 后会清理旧条件领取资格与定时窗口。开关不授予收件权限，关闭后不重放旧提示；旧提示失效时仍可显式执行无参 team pull。"
 const agyBusyScheduleWarning = "服务仅创建本会话内存检查窗口，未调用 App、未创建原生任务。CLI 已按本次发起查询的同一程序和 Team 目录生成固定计划；仅在本人授权下执行一条 schedule_command，并确认 Scheduled Active；不得重复创建，过期、关闭、错误或完成时仅由本人取消，不自动续期。"
 const agyBusyScheduleExhausted = "本会话窗口已达到10次检查上限；不得创建或续期原生任务。若已创建，仅由本人取消；窗口到期或关闭后再明确请求新窗口。"
 const agyBusyScheduleStop = "busy schedule check is inactive, expired, or exhausted; cancel this native schedule and do not retry"
@@ -90,7 +90,7 @@ func (d *teamDispatch) agyBusyNotify(r team.Request) (team.Response, error) {
 		e = nil
 	}
 	if r.State == "" {
-		if e != nil && e.busyNotify {
+		if d.agyBusyNotifyEnabled(e) {
 			out.State = "ON"
 		}
 		return out, nil
@@ -99,8 +99,9 @@ func (d *teamDispatch) agyBusyNotify(r team.Request) (team.Response, error) {
 		e = &agyEndpoint{member: m}
 		d.agy[r.Native] = e
 	}
-	e.busyNotify = r.State == "ON"
-	if !e.busyNotify {
+	e.busyNotifyExplicit = true
+	e.busyNotifyOff = r.State == "OFF"
+	if e.busyNotifyOff {
 		e.invalidateBackground()
 		e.busyPullID = ""
 		e.schedule = nil
@@ -141,8 +142,12 @@ func (d *teamDispatch) agyBusySchedule(r team.Request) (team.Response, error) {
 		return team.Response{}, err
 	}
 	e := d.agy[r.Native]
-	if m.State != "READY" || e == nil || e.member.ID != m.ID || !e.busyNotify {
-		return team.Response{}, errors.New("busy-schedule requires an explicitly enabled READY Antigravity root binding")
+	if m.State != "READY" || !d.agyBusyNotifyEnabled(e) {
+		return team.Response{}, errors.New("busy-schedule requires an enabled READY Antigravity root binding")
+	}
+	if e == nil || e.member.ID != m.ID {
+		e = &agyEndpoint{member: m}
+		d.agy[r.Native] = e
 	}
 	now := d.now()
 	exists := e.schedule != nil && now.Before(e.schedule.expires)
@@ -173,7 +178,7 @@ func (d *teamDispatch) agyBusyCheck(ctx context.Context, r team.Request) (team.R
 	}
 	e := d.agy[r.Native]
 	now := d.now()
-	if m.State != "READY" || e == nil || e.member.ID != m.ID || !e.busyNotify || e.schedule == nil ||
+	if m.State != "READY" || e == nil || e.member.ID != m.ID || !d.agyBusyNotifyEnabled(e) || e.schedule == nil ||
 		!strings.EqualFold(e.schedule.id, r.Window) || !now.Before(e.schedule.expires) || e.schedule.checks >= 10 {
 		return team.Response{}, errors.New(agyBusyScheduleStop)
 	}
@@ -264,7 +269,7 @@ func (d *teamDispatch) agyPull(r team.Request) (team.Response, error) {
 		if e != nil && e.member.ID != m.ID {
 			e = nil
 		}
-		if e == nil || !e.busyNotify || e.busyPullID != r.ID {
+		if e == nil || !d.agyBusyNotifyEnabled(e) || e.busyPullID != r.ID {
 			return team.Response{State: "BLOCKED", Project: m.Project}, nil
 		}
 	}
@@ -289,6 +294,7 @@ func (d *teamDispatch) agyPull(r team.Request) (team.Response, error) {
 		if e.busyPullID == out.ID {
 			e.busyPullID = ""
 		}
+		d.saveAGYIdleStateLocked()
 	}
 	return out, err
 }

@@ -29,6 +29,8 @@ type Request struct {
 	DeliveryMethod string `json:"delivery_method,omitempty"`
 	CallMS         *int64 `json:"call_ms,omitempty"`
 	ResultAt       int64  `json:"result_at,omitempty"`
+	SidecarID      string `json:"sidecar_id,omitempty"`
+	SidecarStarted int64  `json:"sidecar_started,omitempty"`
 }
 
 type Member struct {

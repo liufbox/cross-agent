@@ -73,8 +73,14 @@ func TestAGYScheduleCLIWindowHookAndExactPull(t *testing.T) {
 		}
 		return response, output.String(), callErr
 	}
+	if response, _, err := runCLI("busy-notify"); err != nil || response.State != "ON" {
+		t.Fatalf("default state=%+v err=%v", response, err)
+	}
+	if _, _, err := runCLI("busy-notify", "--off"); err != nil {
+		t.Fatal(err)
+	}
 	if _, _, err := runCLI("busy-notify", "--schedule"); err == nil {
-		t.Fatal("schedule was allowed before explicit --on")
+		t.Fatal("schedule was allowed while busy-notify is OFF")
 	}
 	if _, _, err := runCLI("busy-notify", "--on", "--schedule"); err == nil {
 		t.Fatal("mutually exclusive modes were accepted")
@@ -84,9 +90,6 @@ func TestAGYScheduleCLIWindowHookAndExactPull(t *testing.T) {
 	}
 	if _, _, err := runCLI("busy-notify", "--check="); err == nil {
 		t.Fatal("empty --check degraded to a switch query")
-	}
-	if response, _, err := runCLI("busy-notify"); err != nil || response.State != "OFF" {
-		t.Fatalf("default state=%+v err=%v", response, err)
 	}
 	if _, _, err := runCLI("busy-notify", "--on"); err != nil {
 		t.Fatal(err)
@@ -406,8 +409,8 @@ func TestAGYScheduleStrictWireIdentityAndRejoin(t *testing.T) {
 	if _, err := dispatch.handle(ctx, join); err != nil {
 		t.Fatal(err)
 	}
-	if endpoint := dispatch.agy[target.Native]; endpoint.busyNotify || endpoint.schedule != nil {
-		t.Fatal("rejoin retained switch or window")
+	if endpoint := dispatch.agy[target.Native]; endpoint.busyNotifyExplicit || endpoint.busyNotifyOff || endpoint.schedule != nil {
+		t.Fatal("rejoin retained switch override or window")
 	}
 	check := agyScheduleIdentity(target, "busy-check")
 	check.Window = plan.Window

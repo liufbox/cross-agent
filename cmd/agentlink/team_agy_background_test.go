@@ -21,6 +21,10 @@ func agyBackgroundFixture(t *testing.T) (*teamDispatch, team.Request, team.Reque
 	e := d.agy[target.Native]
 	e.idleAt = time.Time{}
 	e.busy = true
+	// Keep default off inside this fixture until each test records background
+	// evidence and explicitly toggles ON, matching the original HINT test flow.
+	e.busyNotifyExplicit = true
+	e.busyNotifyOff = true
 	return d, target, sent
 }
 

@@ -281,3 +281,22 @@ func TestDashboardDesktopPromptsIncludeNativeAndCrossAgentRule(t *testing.T) {
 		t.Errorf("desktopResumePrompt expected 2 occurrences of routing rule (Antigravity + Codex), got %d", got)
 	}
 }
+
+func TestDashboardStaleAckConsumePrompt(t *testing.T) {
+	html, err := os.ReadFile("dashboard.html")
+	if err != nil {
+		t.Fatal(err)
+	}
+	source := string(html)
+	for _, want := range []string{
+		"function staleAckConsumePrompt(p,m)",
+		"team recover --state ACKED",
+		"team consume --id <原消息 UUID>",
+		"复制核对并消费旧件提示",
+		"Number(m.awaiting_consumption)>0",
+	} {
+		if !strings.Contains(source, want) {
+			t.Errorf("dashboard.html missing %q", want)
+		}
+	}
+}

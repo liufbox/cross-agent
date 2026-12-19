@@ -73,9 +73,9 @@
 
 业务推送仍待空闲。已授权的原收件会话可在工作间隙执行一次 `team pull`。EMPTY 表示无件，BLOCKED 表示在途或有前件待核对，均停止。返回 ATTEMPTED 和编号后，按原编号执行 `team inbox --id <编号>`，核实本人、项目、原文、来源、授权和工作记录，再按原号确认。仅首次确认才开工，完成或可靠保存后消费。若领取回包丢失，先用 `team recover` 和 `team status --id <编号>` 查明原号与领取方式。仅本人 `agy_pull` 的 ATTEMPTED 可沿此流程取回。已转 UNKNOWN 的按第 6 页核对。不得重复发送或循环领取。
 
-**实验性忙时提示（默认关闭，不是常规必做项）。** 仅限明确启用隔离试验的本人 READY Antigravity 根会话。用 `team busy-notify` 查询，`team busy-notify --on` 开启，`team busy-notify --off` 关闭。菜单、安装和加入不会自动开启；开关只控制提示，不授予收件、ACK 或消费权限。服务重启、退出、更换绑定或重新 join 后须本人重新开启。查询不制造活跃或空闲。
+**忙时提示（READY Antigravity 根会话默认开启，可控关闭）。** 仅限本人 READY Antigravity 根会话。用 `team busy-notify` 查询，默认 `ON`；需要关闭时执行 `team busy-notify --off` 或设置环境变量 `AGENTLINK_AGY_BUSY_NOTIFY=0`，重新开启执行 `team busy-notify --on`。开关只控制提示，不授予收件、ACK 或消费权限。服务重启、退出、更换绑定或重新 join 后会清理旧条件领取资格与定时窗口。
 
-开启后，合法根会话的下一次 PreInvocation 若本人最早未结队首仍为 QUEUED，且无在途调用和 guard 竞争，可收到一次固定系统提示。提示只含原消息 UUID 和固定安全短句，不包含标题、正文、来源或挑战。同一绑定进程对同一队首最多提示一次；关闭后不重放，Stop、旧 Hook、子代理、身份缺失和离线默认不提示。它不唤醒沉默窗口，只在下一次调用生效，也不增加后台常驻或轮询。
+开启后，合法根会话的下一次 PreInvocation 或后台任务等待期间的 `Stop(fullyIdle=false)`（`ROOT_BACKGROUND_STOP` / Sidecar `HINT_V1`）若本人最早未结队首仍为 QUEUED，且无在途调用和 guard 竞争，可收到一次固定单行提醒。提示只含原消息 UUID 和固定安全短句，不包含标题、正文、来源或挑战。同一绑定对同一队首最多提示一次；关闭后不重放。此外，服务端对 `agy-sidecar` 实行单活代次校验（防止残留孤儿进程抢单导致 `AGY_CALL_UNKNOWN`），并将 READY 会话最近 `IDLE`/`BUSY` 状态持久化到 `agy-idle-state.json`（空闲有效期 24 小时），避免服务重启或静默超过 15 分钟后丢失投递。
 
 给原会话的一句话授权范例：
 

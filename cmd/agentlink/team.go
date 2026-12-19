@@ -1654,9 +1654,9 @@ func teamRecoveryState(state string) bool {
 func teamAckGuidance(disposition string) string {
 	switch disposition {
 	case "first":
-		return "First ACK only records receipt. Verify project, sender, exact body, and ID before starting work; save a work record before continuing."
+		return "First ACK only records receipt. Verify project, sender, exact body, and ID before starting work; save a work record before continuing. Run `agentlink team consume --id <ID>` once the work is finished or reliably saved so it does not stay pending."
 	case "already_acked":
-		return "This ID was already acknowledged. Check its saved work record; continue only unfinished work and do not repeat completed side effects."
+		return "This ID was already acknowledged. Check its saved work record; continue only unfinished work and do not repeat completed side effects. Once finished or reliably saved, run `agentlink team consume --id <ID>`."
 	case "consumed":
 		return "This ID is already consumed. Stop and do not start or repeat work."
 	case "closed":
@@ -1675,7 +1675,7 @@ func teamRecoveryGuidance(route, state string, bodyAvailable *bool, id, recipien
 		}
 		return "In flight: wait and check this same ID with `" + check + "`; do not resend."
 	case "ACKED":
-		return "Check the saved work record; if missing, stop and verify with the sender. Continue unfinished work without repeating completed side effects."
+		return "Check the saved work record; if missing, stop and verify with the sender. Continue unfinished work without repeating completed side effects. If already finished or reliably saved, run `agentlink team consume --id " + id + "`."
 	case "UNKNOWN":
 		if bodyAvailable != nil && *bodyAvailable {
 			return "Read this exact body with `agentlink team inbox --id " + id + "`; verify project and sender, then check status and saved work. If unprocessed, only disposition `first` may begin work; otherwise follow the returned disposition. Do not resend."

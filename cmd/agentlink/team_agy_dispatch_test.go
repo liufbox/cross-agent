@@ -226,7 +226,11 @@ func TestTeamAGYChallengeAndOrderedDelivery(t *testing.T) {
 		return call(r).ID
 	}
 	first, second := send("first"), send("second")
-	d.agy[b.Native].idleAt = time.Now().Add(-16 * time.Minute)
+	d.agy[b.Native].idleAt = time.Now().Add(-30 * time.Minute)
+	if !d.agy[b.Native].idle(time.Now()) {
+		t.Fatal("30 minute idle should remain eligible for delivery")
+	}
+	d.agy[b.Native].idleAt = time.Now().Add(-(agyIdleTTL + time.Minute))
 	if next().ID != "" {
 		t.Fatal("expired idle admitted a new delivery")
 	}
@@ -514,18 +518,73 @@ func TestTeamAGYRestartRequiresFreshBusyIdle(t *testing.T) {
 		t.Fatalf("busy old scheduler claimed queued work: id=%s err=%v", got.ID, err)
 	}
 
-	// Restart drops the old BUSY evidence. An isolated Stop/IDLE cannot make
-	// the scheduler dispatch, and whoami is deliberately not called here.
+	// Restart preserves the last known BUSY state so queued mail is not pushed mid-turn.
 	restarted := newTeamDispatch(home, st)
-	sendAGYRestartSignal(t, restarted, agy, "IDLE", call)
 	if got, err := restarted.agyClaim(); err != nil || got.ID != "" {
-		t.Fatalf("isolated IDLE dispatched: id=%s err=%v", got.ID, err)
+		t.Fatalf("restarted BUSY endpoint dispatched: id=%s err=%v", got.ID, err)
 	}
-	sendAGYRestartSignal(t, restarted, agy, "BUSY", call)
+	// A fresh Stop/IDLE after restart can establish IDLE directly without waiting for a prior BUSY.
 	sendAGYRestartSignal(t, restarted, agy, "IDLE", call)
-	claimed, err := restarted.agyClaim()
+	// Restart from persisted IDLE recovers immediately without needing any new Hook signal.
+	restartedIdle := newTeamDispatch(home, st)
+	claimed, err := restartedIdle.agyClaim()
 	if err != nil || claimed.ID != queued.ID {
-		t.Fatalf("fresh BUSY→IDLE did not release queue: got %s want %s err=%v", claimed.ID, queued.ID, err)
+		t.Fatalf("persisted IDLE after restart did not release queue: got %s want %s err=%v", claimed.ID, queued.ID, err)
+	}
+}
+
+func TestAGYSidecarSingleActiveFencingAndFailureEviction(t *testing.T) {
+	d, _, target, sent := agyReleaseFixture(t)
+	d.agy[target.Native].idleAt = time.Now()
+	now := time.Now().UnixNano()
+	const cred = "test-secret"
+	// Newer sidecar takes the lease and fences both an older SidecarID and a legacy empty-ID caller.
+	older := team.Request{Op: "agy-wait", Secret: cred, SidecarID: "old-sidecar", SidecarStarted: now - 10_000}
+	newer := team.Request{Op: "agy-wait", Secret: cred, SidecarID: "new-sidecar", SidecarStarted: now}
+	legacy := team.Request{Op: "agy-wait", Secret: cred}
+	claimed, err := d.agyTransport(context.Background(), newer)
+	if err != nil || claimed.ID != sent.ID {
+		t.Fatalf("newer sidecar claim=%+v err=%v", claimed, err)
+	}
+	if _, err := d.agyTransport(context.Background(), older); err == nil || !strings.Contains(err.Error(), "superseded Sidecar") {
+		t.Fatalf("older sidecar was not fenced: %v", err)
+	}
+	if _, err := d.agyTransport(context.Background(), legacy); err == nil || !strings.Contains(err.Error(), "superseded Sidecar") {
+		t.Fatalf("legacy empty-ID sidecar was not fenced: %v", err)
+	}
+	// Start and report UNKNOWN twice -> lease is cleared so a healthy replacement can take over.
+	check := team.Request{Op: "agy-check", Secret: cred, Native: target.Native, ID: claimed.ID, Attempt: claimed.Attempt, SidecarID: newer.SidecarID, SidecarStarted: newer.SidecarStarted}
+	if out, err := d.agyTransport(context.Background(), check); err != nil || out.State != "START" {
+		t.Fatalf("check=%+v err=%v", out, err)
+	}
+	ms := int64(50)
+	finish := check
+	finish.Op, finish.CallMS, finish.State = "agy-finish", &ms, "UNKNOWN"
+	if _, err := d.agyTransport(context.Background(), finish); err != nil {
+		t.Fatalf("first finish=%v", err)
+	}
+	d.bindingMu.Lock()
+	d.agySidecarFails = 1
+	d.bindingMu.Unlock()
+	if _, err := d.agyTransport(context.Background(), finish); err == nil {
+		t.Fatal("reused finished attempt succeeded")
+	}
+	// Verify two consecutive UNKNOWN finishes clear agySidecarSeen.
+	d.bindingMu.Lock()
+	d.agy[target.Native].flight = &agyFlight{id: "ctrl-2", attempt: "att-2", sidecarID: newer.SidecarID, control: true, started: true, deadline: time.Now().Add(time.Minute)}
+	d.agySidecarID = newer.SidecarID
+	d.agySidecarSeen = time.Now()
+	d.agySidecarFails = 1
+	d.bindingMu.Unlock()
+	finish.ID, finish.Attempt = "ctrl-2", "att-2"
+	if _, err := d.agyTransport(context.Background(), finish); err != nil {
+		t.Fatalf("second finish err=%v", err)
+	}
+	d.bindingMu.Lock()
+	evicted := d.agySidecarSeen.IsZero()
+	d.bindingMu.Unlock()
+	if !evicted {
+		t.Fatal("two consecutive UNKNOWN results did not clear the sidecar lease")
 	}
 }
 

@@ -84,9 +84,14 @@ func TestAGYBusyNotifyConcurrentDedupAndBindingInvalidation(t *testing.T) {
 	e := d.agy[target.Native]
 	beforeEvent, beforeIdle := e.eventAt, e.idleAt
 	out, err := d.handle(ctx, switchRequest)
-	if err != nil || out.State != "OFF" || !strings.Contains(out.Warning, "重启") {
+	if err != nil || out.State != "ON" || !strings.Contains(out.Warning, "重启") {
 		t.Fatalf("default switch=%+v err=%v", out, err)
 	}
+	t.Setenv("AGENTLINK_AGY_BUSY_NOTIFY", "0")
+	if envOut, envErr := d.handle(ctx, switchRequest); envErr != nil || envOut.State != "OFF" {
+		t.Fatalf("env-disabled default switch=%+v err=%v", envOut, envErr)
+	}
+	t.Setenv("AGENTLINK_AGY_BUSY_NOTIFY", "")
 	if e.eventAt != beforeEvent || !e.idleAt.Equal(beforeIdle) {
 		t.Fatal("switch query manufactured activity or idle evidence")
 	}
@@ -154,26 +159,23 @@ func TestAGYBusyNotifyConcurrentDedupAndBindingInvalidation(t *testing.T) {
 	restarted := newTeamDispatch(d.home, d.s)
 	switchRequest.State = ""
 	out, err = restarted.handle(ctx, switchRequest)
-	if err != nil || out.State != "OFF" {
-		t.Fatalf("restart retained switch=%+v err=%v", out, err)
+	if err != nil || out.State != "ON" {
+		t.Fatalf("restart default switch=%+v err=%v", out, err)
 	}
 	out, err = restarted.handle(ctx, conditional)
 	if err != nil || out.State != "BLOCKED" || out.ID != "" {
 		t.Fatalf("restart retained conditional grant=%+v err=%v", out, err)
 	}
-	switchRequest.State = "ON"
-	if _, err = restarted.handle(ctx, switchRequest); err != nil {
-		t.Fatal(err)
-	}
 	restartedEndpoint := restarted.agy[target.Native]
-	if restartedEndpoint.busy || !restartedEndpoint.idleAt.IsZero() || restartedEndpoint.eventAt != 0 {
-		t.Fatal("manual enable after restart manufactured presence")
+	if restartedEndpoint != nil && (restartedEndpoint.busyNoticeID != "" || restartedEndpoint.busyPullID != "") {
+		t.Fatal("restart retained old notice or pull state")
 	}
 	join := team.Request{Op: "join", Platform: target.Platform, Native: target.Native, Secret: target.Secret, Alias: "worker", Project: target.Project}
 	if _, err = restarted.handle(ctx, join); err != nil {
 		t.Fatal(err)
 	}
-	if restartedEndpoint.busyNotify || restartedEndpoint.busyNoticeID != "" || restartedEndpoint.busyPullID != "" {
+	restartedEndpoint = restarted.agy[target.Native]
+	if restartedEndpoint.busyNotifyExplicit || restartedEndpoint.busyNotifyOff || restartedEndpoint.busyNoticeID != "" || restartedEndpoint.busyPullID != "" {
 		t.Fatal("rejoin retained the old switch or notice")
 	}
 }
@@ -276,8 +278,13 @@ func TestAGYBusyNotifyCLIHookConditionalLifecycle(t *testing.T) {
 	}
 	output, err := runCLI("busy-notify")
 	var switchState team.Response
-	if err != nil || json.Unmarshal([]byte(output), &switchState) != nil || switchState.State != "OFF" || !strings.Contains(switchState.Warning, "重启") {
+	if err != nil || json.Unmarshal([]byte(output), &switchState) != nil || switchState.State != "ON" || !strings.Contains(switchState.Warning, "重启") {
 		t.Fatalf("query switch output=%s err=%v", output, err)
+	}
+	output, err = runCLI("busy-notify", "--off")
+	switchState = team.Response{}
+	if err != nil || json.Unmarshal([]byte(output), &switchState) != nil || switchState.State != "OFF" {
+		t.Fatalf("disable output=%s err=%v", output, err)
 	}
 	output, err = runCLI("busy-notify", "--on")
 	switchState = team.Response{}

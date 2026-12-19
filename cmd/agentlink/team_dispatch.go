@@ -33,10 +33,14 @@ type teamDispatch struct {
 	s    *team.Store
 	now  func() time.Time
 
-	bindingMu  sync.Mutex
-	agy        map[string]*agyEndpoint
-	agyPoll    time.Time
-	mu         sync.Mutex
+	bindingMu         sync.Mutex
+	agy               map[string]*agyEndpoint
+	agyPoll           time.Time
+	agySidecarID      string
+	agySidecarStarted int64
+	agySidecarSeen    time.Time
+	agySidecarFails   int
+	mu                sync.Mutex
 	challenges map[teamNativeID]teamChallenge
 	presence   map[teamPresenceKey]team.Presence
 	wake       chan struct{}
@@ -46,7 +50,11 @@ type teamDispatch struct {
 }
 
 func newTeamDispatch(home string, s *team.Store) *teamDispatch {
-	return &teamDispatch{home: home, s: s, now: time.Now, agy: make(map[string]*agyEndpoint), challenges: make(map[teamNativeID]teamChallenge), presence: make(map[teamPresenceKey]team.Presence), wake: make(chan struct{}), locks: make(map[teamNativeID]*sync.Mutex)}
+	d := &teamDispatch{home: home, s: s, now: time.Now, agy: make(map[string]*agyEndpoint), challenges: make(map[teamNativeID]teamChallenge), presence: make(map[teamPresenceKey]team.Presence), wake: make(chan struct{}), locks: make(map[teamNativeID]*sync.Mutex)}
+	if home != "" && s != nil {
+		d.loadAGYIdleState()
+	}
+	return d
 }
 
 func (d *teamDispatch) signal() {
@@ -216,6 +224,7 @@ func (d *teamDispatch) handle(ctx context.Context, r team.Request) (team.Respons
 			}
 			if platform == "antigravity" {
 				delete(d.agy, native)
+				d.saveAGYIdleStateLocked()
 			}
 			d.mu.Lock()
 			delete(d.presence, teamPresenceKey{project: response.Project, alias: response.Self.Alias})
