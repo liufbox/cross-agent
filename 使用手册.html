@@ -102,7 +102,7 @@ blockquote,.note{margin:12px 0;padding:13px 17px;background:#eaf5f2;border-left:
 <h3>是否需要人判断通道？</h3>
 <table><thead><tr><th>双方</th><th>程序和发件会话的动作</th></tr></thead><tbody>
 <tr><th>Codex 内部</th><td>新提示用 <code>team send --native-tool=false</code>，程序调用公开队列并登记。旧脚本省略参数时仍返回工具指令。</td></tr>
-<tr><th>Claude 内部</th><td>服务端 <code>resolve</code> 与 <code>team send</code> 默认直走 <code>center/claude_channel</code> 自动投递（兼容旧窗口），无需手工补 <code>team result</code>（仅显式 <code>--native-tool=true</code> 时走内置 SendMessage）。</td></tr>
+<tr><th>Claude 内部</th><td>经 <code>agentlink team send</code>（含 <code>--native-tool=true</code>）及服务端统一走 <code>center/claude_channel</code> 自动投递（兼容旧窗口），无需手工补 <code>team result</code>；原生协作请直接用客户端原生方式。</td></tr>
 <tr><th>发往 Antigravity</th><td>隔离试验中，同平台也走共享 Sidecar。通知仅含按编号取信的命令。排队不代表收件，先取信并核对授权，首次 ACK 后才开工。</td></tr>
 <tr><th>其他跨平台</th><td>中心持久排队，向收件端发送通知，收件会话查原消息并确认。普通成员可直发，主控无需中转。</td></tr>
 </tbody></table>

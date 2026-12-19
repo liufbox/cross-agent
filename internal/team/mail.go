@@ -499,14 +499,10 @@ func (s *Store) mailResolve(r Request, me Member) (Response, error) {
 	route, peer := "center", ""
 	if strings.EqualFold(target.Platform, "antigravity") {
 		route = "agy_sidecar"
-	} else if strings.EqualFold(target.Platform, me.Platform) {
-		if strings.EqualFold(me.Platform, "claude") && r.Route != "native" {
-			route, peer = "center", ""
-		} else {
-			route, peer = "native", target.Peer
-			if peer == "" {
-				return Response{}, errors.New("native target has no verified peer address")
-			}
+	} else if strings.EqualFold(target.Platform, me.Platform) && !strings.EqualFold(me.Platform, "claude") {
+		route, peer = "native", target.Peer
+		if peer == "" {
+			return Response{}, errors.New("native target has no verified peer address")
 		}
 	}
 	return Response{Project: me.Project, Target: target.ID, Route: route, Peer: peer, NativeBody: route == "native", Self: self}, nil
@@ -610,12 +606,8 @@ func mailSend(tx *sql.Tx, r Request, me Member, now int64) (Response, error) {
 	route := "center"
 	if strings.EqualFold(target.Platform, "antigravity") {
 		route = "agy_sidecar"
-	} else if strings.EqualFold(target.Platform, me.Platform) {
-		if strings.EqualFold(me.Platform, "claude") && r.Route == "center" {
-			route = "center"
-		} else {
-			route = "native"
-		}
+	} else if strings.EqualFold(target.Platform, me.Platform) && !strings.EqualFold(me.Platform, "claude") {
+		route = "native"
 	}
 	if r.Route != route {
 		return Response{}, errors.New("route does not match target platform; resolve the address again")

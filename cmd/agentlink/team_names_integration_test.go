@@ -253,33 +253,33 @@ func TestTeamNamedSessionFindAndSendIntegration(t *testing.T) {
 		t.Fatalf("Claude default send did not use center/claude_channel: target=%s address=%s route=%s method=%s state=%s", centerMailTarget, centerMailAddress, centerMailRoute, centerMailMethod, centerMailState)
 	}
 
-	// Explicit --native-tool=true preserves SendMessage + native route compatibility.
+	// Explicit --native-tool=true also routes Claude-to-Claude via center/claude_channel.
 	claudeToClaudeID := integrationRequestID(t)
 	claudeToClaude, err := run("send", "--native-tool=true", "--target", claudePeer, "--text", "Claude native startup-name delivery", "--id", claudeToClaudeID)
 	if err != nil {
-		t.Fatalf("Claude-to-Claude named native send: %v; output=%s", err, claudeToClaude)
+		t.Fatalf("Claude-to-Claude --native-tool=true send: %v; output=%s", err, claudeToClaude)
 	}
-	var claudePayload map[string]any
-	if err := json.Unmarshal([]byte(claudeToClaude), &claudePayload); err != nil {
-		t.Fatalf("decode Claude SendMessage instruction %q: %v", claudeToClaude, err)
+	var claudeResp team.Response
+	if err := json.Unmarshal([]byte(claudeToClaude), &claudeResp); err != nil {
+		t.Fatalf("decode Claude --native-tool=true center response %q: %v", claudeToClaude, err)
 	}
-	if claudePayload["native_tool"] != "SendMessage" || claudePayload["peer"] != claudePeer {
-		t.Fatalf("Claude send did not target verified SendMessage peer: %s", claudeToClaude)
+	if claudeResp.Route != "center" || claudeResp.State != "QUEUED" {
+		t.Fatalf("Claude --native-tool=true send did not return center/QUEUED: %+v", claudeResp)
 	}
-	var claudeMailID, claudeMailTarget, claudeMailAddress, claudeMailRoute, claudeMailState string
-	if err := queryDB.QueryRow(`SELECT id,target_id,target_address,route,state FROM mail_messages WHERE project=? AND sender_id=? AND request_id=?`, main.Project, main.Self.ID, claudeToClaudeID).
-		Scan(&claudeMailID, &claudeMailTarget, &claudeMailAddress, &claudeMailRoute, &claudeMailState); err != nil {
-		t.Fatalf("read Claude native route: %v", err)
+	var claudeMailID, claudeMailTarget, claudeMailAddress, claudeMailRoute, claudeMailMethod, claudeMailState string
+	if err := queryDB.QueryRow(`SELECT id,target_id,target_address,route,delivery_method,state FROM mail_messages WHERE project=? AND sender_id=? AND request_id=?`, main.Project, main.Self.ID, claudeToClaudeID).
+		Scan(&claudeMailID, &claudeMailTarget, &claudeMailAddress, &claudeMailRoute, &claudeMailMethod, &claudeMailState); err != nil {
+		t.Fatalf("read Claude --native-tool=true route: %v", err)
 	}
-	if claudeMailTarget != claudeTarget.Self.ID || claudeMailAddress != "@reviewer" || claudeMailRoute != "native" || claudeMailState != "CLAIMED" {
-		t.Fatalf("Claude native message was not pinned to selected member: id=%s target=%s address=%s route=%s state=%s", claudeMailID, claudeMailTarget, claudeMailAddress, claudeMailRoute, claudeMailState)
+	if claudeMailTarget != claudeTarget.Self.ID || claudeMailAddress != "@reviewer" || claudeMailRoute != "center" || claudeMailMethod != "claude_channel" || claudeMailState != "QUEUED" {
+		t.Fatalf("Claude --native-tool=true message did not use center/claude_channel: id=%s target=%s address=%s route=%s method=%s state=%s", claudeMailID, claudeMailTarget, claudeMailAddress, claudeMailRoute, claudeMailMethod, claudeMailState)
 	}
 	claudeInbox, err = store.Do(team.Request{Op: "inbox", Project: main.Project, Platform: "claude", Native: claudeTargetID, Secret: claudeSecret})
 	if err != nil {
 		t.Fatal(err)
 	}
-	if got := integrationFindInboxMessage(claudeInbox.Messages, claudeMailID); got == nil || got.To != "reviewer" || got.Route != "native" || got.State != "CLAIMED" {
-		t.Fatalf("Claude native message was not retained for the selected member: %+v", claudeInbox.Messages)
+	if got := integrationFindInboxMessage(claudeInbox.Messages, claudeMailID); got == nil || got.To != "reviewer" || got.Route != "center" || got.State != "QUEUED" {
+		t.Fatalf("Claude --native-tool=true message was not retained for the selected member: %+v", claudeInbox.Messages)
 	}
 
 	// The service idempotency key must remain bound to the original resolved

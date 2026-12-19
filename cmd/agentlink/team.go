@@ -172,7 +172,7 @@ func (c *command) teamOperation(ctx context.Context, op string, args []string) e
 	challenge := fs.String("challenge", "", "verification challenge")
 	cursor := fs.String("cursor", "", "page cursor")
 	limit := fs.Int("limit", 0, "page size")
-	nativeTool := fs.Bool("native-tool", true, "request native tool delivery; Claude defaults to claude_channel unless --native-tool=true is passed; Codex uses --native-tool=false for queue")
+	nativeTool := fs.Bool("native-tool", true, "request native tool delivery; Codex uses --native-tool=false for queue; Claude always routes via center/claude_channel")
 	version := fs.Int("version", 0, "expected main role version")
 	confirm := fs.Bool("confirm", false, "explicitly acknowledge one team event (events only)")
 	verifyNow := fs.Bool("verify-now", false, "request an immediate Antigravity validation notification")
@@ -183,13 +183,9 @@ func (c *command) teamOperation(ctx context.Context, op string, args []string) e
 		return errors.New(teamUsage)
 	}
 	fileUsed := false
-	nativeToolSet := false
 	fs.Visit(func(f *flag.Flag) {
 		if f.Name == "file" {
 			fileUsed = true
-		}
-		if f.Name == "native-tool" {
-			nativeToolSet = true
 		}
 	})
 	if fileUsed && op != "send" {
@@ -412,7 +408,7 @@ func (c *command) teamOperation(ctx context.Context, op string, args []string) e
 				return err
 			}
 		}
-		return c.teamSendWithMode(ctx, req, *target, *targetName, body, *id, *ref, *nativeTool, nativeToolSet)
+		return c.teamSend(ctx, req, *target, *targetName, body, *id, *ref, *nativeTool)
 	default:
 		return fmt.Errorf("unknown team operation %q", op)
 	}
@@ -977,10 +973,6 @@ func (c *command) teamRuntimeIdentity(platformFlag string) (string, string, erro
 }
 
 func (c *command) teamSend(ctx context.Context, req team.Request, target, targetName, body, requestID, ref string, nativeTool bool) error {
-	return c.teamSendWithMode(ctx, req, target, targetName, body, requestID, ref, nativeTool, false)
-}
-
-func (c *command) teamSendWithMode(ctx context.Context, req team.Request, target, targetName, body, requestID, ref string, nativeTool, nativeToolSet bool) error {
 	target = strings.TrimSpace(target)
 	targetName = strings.TrimSpace(targetName)
 	if (target != "" && targetName != "") || body == "" {
@@ -1050,9 +1042,6 @@ func (c *command) teamSendWithMode(ctx context.Context, req team.Request, target
 	}
 	digest := sha256.Sum256([]byte(body))
 	resolve.Ref, resolve.Text, resolve.Route = ref, "", ""
-	if req.Platform == "claude" && nativeToolSet && nativeTool {
-		resolve.Route = "native"
-	}
 	resolve.Digest = hex.EncodeToString(digest[:])
 	route, err := teamCallCLI(ctx, home, resolve)
 	if err != nil {
@@ -1067,7 +1056,7 @@ func (c *command) teamSendWithMode(ctx context.Context, req team.Request, target
 	if route.Target == "" || (route.Route != "center" && route.Route != "native" && route.Route != "agy_sidecar") {
 		return errors.New("team resolve returned an invalid target or route")
 	}
-	if req.Platform == "claude" && route.Route == "native" && (!nativeToolSet || !nativeTool) {
+	if req.Platform == "claude" && route.Route == "native" {
 		route.Route = "center"
 		route.NativeBody = false
 		route.Peer = ""
@@ -1118,14 +1107,6 @@ func (c *command) teamSendWithMode(ctx context.Context, req team.Request, target
 	}
 	if response.State != "CLAIMED" || response.Peer == "" || response.Peer != route.Peer {
 		return errors.New("team native send was not claimed by the service")
-	}
-	if req.Platform == "claude" {
-		payload := map[string]string{
-			"native_tool": "SendMessage", "peer": response.Peer, "id": response.ID, "request_id": requestID,
-			"instructions": teamNativeSendInstructions("Locate the exact peer with ListAgents and call SendMessage exactly once.", requestID, response.ID),
-			"content":      nativeTeamContent(response.ID, route.Self.Alias, body),
-		}
-		return printTeamValue(c.stdout, payload)
 	}
 	if req.Platform != "codex" {
 		return errors.New("native direct send is unavailable for this platform")

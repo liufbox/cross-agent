@@ -173,7 +173,7 @@ $exe = (Resolve-Path ./bin/team/agentlink.exe).Path
 | 路径 | 发送方应做什么 | 如何确认 |
 | --- | --- | --- |
 | Codex → Codex | 新提示和看板双向检测使用 `team send --native-tool=false`。原发件会话的程序核对桌面 CLI，调用一次公开的 `codex queue`，按原编号登记结果。为兼容旧脚本，省略该参数或显式 `--native-tool` 仍返回工具指令，只有这种模式才由本会话另行调用 `send_message_to_thread` 一次 | 队列调用最多 120 秒，程序正常登记后不再手动执行 `team result`。工具模式须自行登记。任一模式均以取件、首次 ACK 和消费为准 |
-| Claude → Claude | 服务端 `resolve` 与 `team send` 默认直接走 `center/claude_channel`（兼容旧会话窗口），自动推送到对方常驻通道并登记 `ATTEMPTED`；仅显式传 `--native-tool=true` 时才沿用内置 `ListAgents` / `SendMessage` 路径。 | 默认无需手工 `team result`；显式 `--native-tool=true` 时仍须登记 `team result`。 |
+| Claude → Claude | `agentlink team send`（含 `--native-tool=true`）以及服务端 `resolve` / `send` 统一走 `center/claude_channel`（兼容旧会话窗口），自动推送到对方常驻通道并登记 `ATTEMPTED`；如需 Claude 原生协作请直接使用客户端原生方式，不经 `agentlink team send`。 | 自动推送，无需手工 `team result`。 |
 | 发往 Antigravity（含同平台，隔离试验） | Team 保存原文。共享 Sidecar 等待目标会话空闲，向本人发送仅含编号的单行取信命令 | 收件人核对项目和授权，按 ID 取件，首次 ACK 后才开始工作。保存处理记录后再消费 |
 | 跨平台发往 Codex 或 Claude | `team send` 直接入库，服务向目标桌面线程投递或通过 Claude Channel 通知目标会话凭自己的身份取信 | 返回 `QUEUED` 后等待目标 ACK，禁止再用原生工具发第二份 |
 

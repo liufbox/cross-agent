@@ -867,8 +867,13 @@ func TestClaudeToClaudeAllowsCenterChannelRoute(t *testing.T) {
 		t.Fatalf("default claude resolve=%+v err=%v, want center without peer", defaultResolved, err)
 	}
 	nativeResolved, err := s.mail(Request{Op: "resolve", Project: "p", Target: "@master", Route: "native"}, alice)
-	if err != nil || nativeResolved.Route != "native" || nativeResolved.Peer != "peer-m" {
-		t.Fatalf("explicit native claude resolve=%+v err=%v, want native peer-m", nativeResolved, err)
+	if err != nil || nativeResolved.Route != "center" || nativeResolved.Peer != "" {
+		t.Fatalf("explicit native claude resolve=%+v err=%v, want center without peer", nativeResolved, err)
+	}
+	nativeReq := mailRequest("send", fmt.Sprintf("%d-claude-native-rejected", time.Now().Unix()))
+	nativeReq.Target, nativeReq.Query, nativeReq.Route, nativeReq.Digest = "@master", "m", "native", strings.Repeat("a", 64)
+	if _, err := s.mail(nativeReq, alice); err == nil || !strings.Contains(err.Error(), "route does not match target platform") {
+		t.Fatalf("claude native send err=%v, want route mismatch", err)
 	}
 	req := mailRequest("send", fmt.Sprintf("%d-claude-center", time.Now().Unix()))
 	req.Target, req.Query, req.Route, req.Text = "@master", "m", "center", "via claude_channel"
