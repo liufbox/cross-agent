@@ -89,8 +89,9 @@ func TestBuildStartTeamClaudePSCommand(t *testing.T) {
 		`F:\code\cross-agent\bin\team\agentlink.exe`,
 		`F:\code\CrossSure`,
 		"11111111-1111-4111-8111-111111111111",
-		"AgentLink · CrossSure · @dev",
+		"AgentLink · CrossSure · PM (@dev)",
 		"22222222-2222-4222-8222-222222222222",
+		"PM",
 		[]string{"--model", "opus", "--permission-mode", "auto"},
 		true,
 	)
@@ -99,14 +100,30 @@ func TestBuildStartTeamClaudePSCommand(t *testing.T) {
 		`-Exe 'F:\code\cross-agent\bin\team\agentlink.exe'`,
 		`-Directory 'F:\code\CrossSure'`,
 		`-Project '11111111-1111-4111-8111-111111111111'`,
-		`-WindowTitle 'AgentLink · CrossSure · @dev'`,
+		`-WindowTitle 'AgentLink · CrossSure · PM (@dev)'`,
 		`-Session '22222222-2222-4222-8222-222222222222'`,
+		`-SessionName 'PM'`,
 		`-ExtraClaudeArgs @('--model','opus','--permission-mode','auto')`,
 		`Read-Host '启动失败，按回车关闭窗口'`,
 	} {
 		if !strings.Contains(resumeCmd, want) {
 			t.Errorf("resume command missing %q:\n%s", want, resumeCmd)
 		}
+	}
+
+	launchCodeNameCmd := buildStartTeamClaudePSCommand(
+		`F:\code\cross-agent\scripts\Start-TeamClaude.ps1`,
+		`F:\code\cross-agent\bin\team\agentlink.exe`,
+		`F:\code\CrossSure`,
+		"11111111-1111-4111-8111-111111111111",
+		"AgentLink · CrossSure · @dev",
+		"22222222-2222-4222-8222-222222222222",
+		"al-222222222222",
+		nil,
+		true,
+	)
+	if strings.Contains(launchCodeNameCmd, "-SessionName") {
+		t.Errorf("resume command must not pass al- launch code as -SessionName:\n%s", launchCodeNameCmd)
 	}
 
 	newCmd := buildStartTeamClaudePSCommand(
@@ -116,6 +133,7 @@ func TestBuildStartTeamClaudePSCommand(t *testing.T) {
 		"11111111-1111-4111-8111-111111111111",
 		"AgentLink · CrossSure · 新会话",
 		"22222222-2222-4222-8222-222222222222",
+		"",
 		nil,
 		false,
 	)

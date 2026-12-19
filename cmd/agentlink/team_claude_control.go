@@ -190,7 +190,7 @@ func psSingleQuote(s string) string {
 	return "'" + strings.ReplaceAll(s, "'", "''") + "'"
 }
 
-func buildStartTeamClaudePSCommand(scriptPath, exePath, cleanedDir, projectID, title, sessionUUID string, validArgs []string, isResume bool) string {
+func buildStartTeamClaudePSCommand(scriptPath, exePath, cleanedDir, projectID, title, sessionUUID, sessionName string, validArgs []string, isResume bool) string {
 	parts := []string{
 		"&", psSingleQuote(scriptPath),
 		"-Exe", psSingleQuote(exePath),
@@ -205,6 +205,9 @@ func buildStartTeamClaudePSCommand(scriptPath, exePath, cleanedDir, projectID, t
 	if isResume && uuidPattern.MatchString(sessionUUID) {
 		parts = append(parts, "-Session", psSingleQuote(strings.ToLower(sessionUUID)))
 	}
+	if cleanName := cleanWindowTitle(sessionName); cleanName != "" && !teamClaudeMetadataLaunchName.MatchString(cleanName) {
+		parts = append(parts, "-SessionName", psSingleQuote(cleanName))
+	}
 	if len(validArgs) > 0 {
 		quoted := make([]string, 0, len(validArgs))
 		for _, a := range validArgs {
@@ -215,7 +218,7 @@ func buildStartTeamClaudePSCommand(scriptPath, exePath, cleanedDir, projectID, t
 	return "try { " + strings.Join(parts, " ") + " } catch { Write-Host $_ -ForegroundColor Red; Read-Host '启动失败，按回车关闭窗口'; exit 1 }"
 }
 
-func launchClaudeViaStartScript(home, exePath, projectID, projectName, sessionUUID, dir, displayName string, extraArgs []string, isResume bool) error {
+func launchClaudeViaStartScript(home, exePath, projectID, projectName, sessionUUID, dir, displayName, sessionName string, extraArgs []string, isResume bool) error {
 	cleanedDir, ok := cleanOrdinaryLocalDir(dir)
 	if !ok {
 		return errors.New("valid local project directory is required")
@@ -229,16 +232,28 @@ func launchClaudeViaStartScript(home, exePath, projectID, projectName, sessionUU
 		return err
 	}
 	recordTeamWorkspace(home, projectID, "claude", sessionUUID, cleanedDir)
+	cleanName := cleanWindowTitle(sessionName)
+	if teamClaudeMetadataLaunchName.MatchString(cleanName) {
+		cleanName = ""
+	}
+	label := cleanWindowTitle(displayName)
+	if cleanName != "" {
+		if label != "" && label != cleanName && !strings.Contains(label, cleanName) {
+			label = cleanName + " (" + label + ")"
+		} else {
+			label = cleanName
+		}
+	}
 	titleParts := []string{"AgentLink"}
 	if t := cleanWindowTitle(projectName); t != "" {
 		titleParts = append(titleParts, t)
 	}
-	if t := cleanWindowTitle(displayName); t != "" {
-		titleParts = append(titleParts, t)
+	if label != "" {
+		titleParts = append(titleParts, label)
 	}
 	title := strings.Join(titleParts, " · ")
 
-	psScript := buildStartTeamClaudePSCommand(scriptPath, exePath, cleanedDir, projectID, title, sessionUUID, validArgs, isResume)
+	psScript := buildStartTeamClaudePSCommand(scriptPath, exePath, cleanedDir, projectID, title, sessionUUID, cleanName, validArgs, isResume)
 	psArgs := []string{
 		"-NoProfile",
 		"-ExecutionPolicy", "Bypass",

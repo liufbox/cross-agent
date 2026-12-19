@@ -150,6 +150,15 @@ func TestClaudeTitleHookRequiresExpectedEventAndSession(t *testing.T) {
 	if got := readTeamClaudeTitle(home, id); got != "" {
 		t.Fatalf("explicit empty prompt title was not cleared: %q", got)
 	}
+	if err := processTeamClaudeTitle(strings.NewReader(`{"hook_event_name":"UserPromptSubmit","session_id":"12345678-1234-4234-8234-123456789abc","session_title":"PM"}`), home, id); err != nil {
+		t.Fatal(err)
+	}
+	if err := processTeamClaudeTitle(strings.NewReader(`{"hook_event_name":"SessionStart","session_id":"12345678-1234-4234-8234-123456789abc","session_title":"al-123456781234"}`), home, id); err != nil {
+		t.Fatal(err)
+	}
+	if got := readTeamClaudeTitle(home, id); got != "PM" {
+		t.Fatalf("SessionStart launch code overwrote readable title: %q", got)
+	}
 	if err := saveTeamClaudeTitle(home, id, "safe"); err != nil {
 		t.Fatal(err)
 	}

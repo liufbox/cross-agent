@@ -95,8 +95,10 @@ func TestTeamDashboardClaudeResumeNewAndNoSecretLeak(t *testing.T) {
 	// Running locally blocks resume.
 	teamDashboardInspectClaude = func(string) claudeLocalSessionInfo { return claudeLocalSessionInfo{Running: true, PID: 4321} }
 	var launched int
-	teamDashboardLaunchClaude = func(home, exePath, projectID, projectName, sessionUUID, dir, displayName string, extraArgs []string, isResume bool) error {
+	var lastSessionName string
+	teamDashboardLaunchClaude = func(home, exePath, projectID, projectName, sessionUUID, dir, displayName, sessionName string, extraArgs []string, isResume bool) error {
 		launched++
+		lastSessionName = sessionName
 		return nil
 	}
 
@@ -141,15 +143,22 @@ func TestTeamDashboardClaudeResumeNewAndNoSecretLeak(t *testing.T) {
 		t.Fatalf("expected DIR_REQUIRED, got %s", rr.Body.String())
 	}
 
-	// Save project dir once -> resume and new both succeed without asking for dir!
+	// Save project dir once and registered readable title -> resume passes readable name, not al- code!
 	recordTeamWorkspace(home, createResp.Project, "claude", claudeNative, projDir)
+	titleDir := filepath.Join(home, "claude-sessions", claudeNative)
+	if err := os.MkdirAll(titleDir, 0700); err != nil {
+		t.Fatal(err)
+	}
+	if err := saveTeamClaudeTitle(home, claudeNative, "PM助理"); err != nil {
+		t.Fatal(err)
+	}
 	rr = httptest.NewRecorder()
 	h.ServeHTTP(rr, postDashboardAPI("http://127.0.0.1:43127/tok/api/claude/resume", "127.0.0.1:43127", "http://127.0.0.1:43127", true, map[string]any{
 		"project": createResp.Project,
 		"aliases": []string{"dev1"},
 	}))
-	if launched != 1 || !strings.Contains(rr.Body.String(), `"ok":true`) {
-		t.Fatalf("expected resume success, got %s (launched=%d)", rr.Body.String(), launched)
+	if launched != 1 || !strings.Contains(rr.Body.String(), `"ok":true`) || lastSessionName != "PM助理" {
+		t.Fatalf("expected resume success with session_name=PM助理, got %s (launched=%d name=%q)", rr.Body.String(), launched, lastSessionName)
 	}
 
 	// Cooldown prevents immediate duplicate resume.

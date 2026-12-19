@@ -5,7 +5,8 @@
     [string]$Directory = '',
     [string[]]$ExtraClaudeArgs = @(),
     [string]$WindowTitle = '',
-    [string]$Project = ''
+    [string]$Project = '',
+    [string]$SessionName = ''
 )
 
 $ErrorActionPreference = 'Stop'
@@ -131,13 +132,31 @@ try {
     [Environment]::SetEnvironmentVariable('AGENTLINK_CLAUDE_PEER', $peerName, 'Process')
     [Environment]::SetEnvironmentVariable('AGENTLINK_CLAUDE_TITLE_EXE', $agentLinkExe, 'Process')
     if ($Directory) { Push-Location -LiteralPath $Directory }
+    $isResume = $PSBoundParameters.ContainsKey('Session') -and $PSBoundParameters['Session'] -ne ''
+    $cleanSessionName = ($SessionName -replace '[\x00-\x1f\x7f]', '').Trim()
+    if ($cleanSessionName -match '^al-[0-9a-f]{12}$') { $cleanSessionName = '' }
+    if ($isResume -and -not $cleanSessionName) {
+        $titleFile = Join-Path $sessionDir 'title.json'
+        if (Test-Path -LiteralPath $titleFile -PathType Leaf) {
+            try {
+                $titleObj = [System.IO.File]::ReadAllText($titleFile, (New-Object System.Text.UTF8Encoding($false))) | ConvertFrom-Json
+                $savedTitle = ([string]$titleObj.title -replace '[\x00-\x1f\x7f]', '').Trim()
+                if ($savedTitle -and $savedTitle -notmatch '^al-[0-9a-f]{12}$') { $cleanSessionName = $savedTitle }
+            } catch {}
+        }
+    }
     $claudeArgs = @()
-    if ($PSBoundParameters.ContainsKey('Session') -and $PSBoundParameters['Session'] -ne '') {
+    if ($isResume) {
         $claudeArgs += @('--resume', $Session)
     } else {
         $claudeArgs += @('--session-id', $Session)
     }
-    $claudeArgs += @('--name', $peerName, '--mcp-config', $mcpPath, '--settings', $settingsPath, '--dangerously-load-development-channels', 'server:agentlink')
+    if ($cleanSessionName) {
+        $claudeArgs += @('--name', $cleanSessionName)
+    } elseif (-not $isResume) {
+        $claudeArgs += @('--name', $peerName)
+    }
+    $claudeArgs += @('--mcp-config', $mcpPath, '--settings', $settingsPath, '--dangerously-load-development-channels', 'server:agentlink')
     if ($ExtraClaudeArgs -cnotcontains '--allow-dangerously-skip-permissions') {
         $claudeArgs += '--allow-dangerously-skip-permissions'
     }

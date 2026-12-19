@@ -48,7 +48,13 @@ func processTeamClaudeTitle(input io.Reader, home, session string) error {
 	if event.SessionTitle != nil {
 		title = *event.SessionTitle
 	}
-	return saveTeamClaudeTitle(home, strings.ToLower(session), title)
+	lowerSession := strings.ToLower(session)
+	if event.HookEventName == "SessionStart" && teamClaudeMetadataLaunchName.MatchString(strings.TrimSpace(title)) {
+		if existing := cleanTeamSessionName(readTeamClaudeTitle(home, lowerSession)); existing != "" && !teamClaudeMetadataLaunchName.MatchString(existing) {
+			return nil
+		}
+	}
+	return saveTeamClaudeTitle(home, lowerSession, title)
 }
 
 func claudeTitlePath(home, nativeID string) (string, bool) {

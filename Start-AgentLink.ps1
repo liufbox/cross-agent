@@ -323,7 +323,11 @@ function Start-AgentLinkClaudeMenu {
             $latestLocal = Get-AgentLinkClaudeLocal $choice
             if ([guid]$latestLocal.Session -ne [guid]$session) { throw '本机 Claude 会话映射已变化；已停止恢复。' }
             if ($latestLocal.Running) { throw '原 Claude Code 会话仍在运行；已停止恢复。' }
-            $launchArgs = @{ Exe = $script:AgentLinkExe; Directory = $directory; Session = $session; Project = ([string]$choice.project); WindowTitle = ("AgentLink · {0} · @{1}" -f $safeName, $safeAlias) }
+            $sessionName = Get-AgentLinkSafeDisplay ([string]$choice.title)
+            if (-not $sessionName -or $sessionName -match '^al-[0-9a-f]{12}$') { $sessionName = $safeAlias }
+            $titleText = if ($sessionName -and $sessionName -ne $safeAlias) { "{0} (@{1})" -f $sessionName, $safeAlias } else { "@{0}" -f $safeAlias }
+            $launchArgs = @{ Exe = $script:AgentLinkExe; Directory = $directory; Session = $session; Project = ([string]$choice.project); WindowTitle = ("AgentLink · {0} · {1}" -f $safeName, $titleText) }
+            if ($sessionName -and $sessionName -notmatch '^al-[0-9a-f]{12}$') { $launchArgs.SessionName = $sessionName }
             Invoke-AgentLinkClaudeStart $launchArgs
             return
         }

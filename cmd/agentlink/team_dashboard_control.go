@@ -328,6 +328,24 @@ func handleDashboardProjectSettings(w http.ResponseWriter, r *http.Request, home
 	writeDashboardJSON(w, http.StatusOK, map[string]any{"ok": true, "default_dir": projectDir})
 }
 
+func resolveRegisteredClaudeSessionName(home, nativeUUID, alias string) string {
+	key := strings.ToLower(strings.TrimSpace(nativeUUID))
+	if key != "" && uuidPattern.MatchString(key) {
+		if titles := readTeamClaudeCustomTitles(map[string]struct{}{key: {}}); titles != nil {
+			if name := cleanTeamSessionName(titles[key]); name != "" && !teamClaudeMetadataLaunchName.MatchString(name) {
+				return name
+			}
+		}
+		if name := cleanTeamSessionName(readTeamClaudeTitle(home, key)); name != "" && !teamClaudeMetadataLaunchName.MatchString(name) {
+			return name
+		}
+	}
+	if cleanAlias := cleanWindowTitle(alias); cleanAlias != "" && !teamClaudeMetadataLaunchName.MatchString(cleanAlias) {
+		return cleanAlias
+	}
+	return ""
+}
+
 func handleDashboardClaudeResume(w http.ResponseWriter, r *http.Request, home string) {
 	var req struct {
 		Project string   `json:"project"`
@@ -406,8 +424,9 @@ func handleDashboardClaudeResume(w http.ResponseWriter, r *http.Request, home st
 		if launched > 0 {
 			time.Sleep(1500 * time.Millisecond)
 		}
+		sessionName := resolveRegisteredClaudeSessionName(home, native.Native, native.Alias)
 		display := "@" + native.Alias
-		if err := teamDashboardLaunchClaude(home, exePath, req.Project, projName, native.Native, dir, display, extraArgs, true); err != nil {
+		if err := teamDashboardLaunchClaude(home, exePath, req.Project, projName, native.Native, dir, display, sessionName, extraArgs, true); err != nil {
 			res.Code, res.Message = "LAUNCH_FAILED", err.Error()
 			results = append(results, res)
 			continue
@@ -454,14 +473,15 @@ func handleDashboardClaudeNew(w http.ResponseWriter, r *http.Request, home strin
 	wsCfg := readTeamWorkspaceConfig(home)
 	extraArgs := effectiveClaudeDefaultArgs(wsCfg, req.Project)
 	exePath := teamDashboardExePath()
-	display := cleanWindowTitle(req.SessionName)
+	reqName := cleanWindowTitle(req.SessionName)
+	display := reqName
 	if display == "" {
 		display = cleanWindowTitle(req.Role)
 	}
 	if display == "" {
 		display = "新会话"
 	}
-	if err := teamDashboardLaunchClaude(home, exePath, req.Project, projName, "", dir, display, extraArgs, false); err != nil {
+	if err := teamDashboardLaunchClaude(home, exePath, req.Project, projName, "", dir, display, reqName, extraArgs, false); err != nil {
 		writeDashboardJSON(w, http.StatusBadRequest, map[string]any{"ok": false, "error": err.Error()})
 		return
 	}
