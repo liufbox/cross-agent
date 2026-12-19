@@ -231,14 +231,33 @@ func TestTeamNamedSessionFindAndSendIntegration(t *testing.T) {
 		t.Fatalf("Codex-to-Claude message missed selected Claude inbox: %+v", claudeInbox.Messages)
 	}
 
-	// Claude to Claude resolves that same native launch name to SendMessage's
-	// verified peer and persists a native route instead of a center delivery.
+	// Claude to Claude now defaults to center/claude_channel so independent
+	// terminals do not stall in CLAIMED waiting for manual team result.
 	t.Setenv("CODEX_THREAD_ID", "")
 	t.Setenv("CLAUDE_CODE_SESSION_ID", claudeMainID)
-	claudeToClaudeID := integrationRequestID(t)
-	claudeToClaude, err := run("send", "--target", claudePeer, "--text", "Claude native startup-name delivery", "--id", claudeToClaudeID)
+	claudeCenterID := integrationRequestID(t)
+	claudeCenterOut, err := run("send", "--target", claudePeer, "--text", "Claude center channel startup-name delivery", "--id", claudeCenterID)
 	if err != nil {
-		t.Fatalf("Claude-to-Claude named send: %v; output=%s", err, claudeToClaude)
+		t.Fatalf("Claude-to-Claude default center send: %v; output=%s", err, claudeCenterOut)
+	}
+	var centerResp team.Response
+	if err := json.Unmarshal([]byte(claudeCenterOut), &centerResp); err != nil {
+		t.Fatalf("decode Claude default center response %q: %v", claudeCenterOut, err)
+	}
+	var centerMailTarget, centerMailAddress, centerMailRoute, centerMailMethod, centerMailState string
+	if err := queryDB.QueryRow(`SELECT target_id,target_address,route,delivery_method,state FROM mail_messages WHERE project=? AND sender_id=? AND request_id=?`, main.Project, main.Self.ID, claudeCenterID).
+		Scan(&centerMailTarget, &centerMailAddress, &centerMailRoute, &centerMailMethod, &centerMailState); err != nil {
+		t.Fatalf("read Claude default center route: %v", err)
+	}
+	if centerMailTarget != claudeTarget.Self.ID || centerMailAddress != "@reviewer" || centerMailRoute != "center" || centerMailMethod != "claude_channel" || centerMailState != "QUEUED" {
+		t.Fatalf("Claude default send did not use center/claude_channel: target=%s address=%s route=%s method=%s state=%s", centerMailTarget, centerMailAddress, centerMailRoute, centerMailMethod, centerMailState)
+	}
+
+	// Explicit --native-tool=true preserves SendMessage + native route compatibility.
+	claudeToClaudeID := integrationRequestID(t)
+	claudeToClaude, err := run("send", "--native-tool=true", "--target", claudePeer, "--text", "Claude native startup-name delivery", "--id", claudeToClaudeID)
+	if err != nil {
+		t.Fatalf("Claude-to-Claude named native send: %v; output=%s", err, claudeToClaude)
 	}
 	var claudePayload map[string]any
 	if err := json.Unmarshal([]byte(claudeToClaude), &claudePayload); err != nil {

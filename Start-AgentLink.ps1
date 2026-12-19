@@ -117,6 +117,15 @@ function Show-AgentLinkHealthSummary($Health) {
         if ($project.anomaly_detail_limited) { Write-Host '  异常明细仅汇总；本次未保留逐件差异。' -ForegroundColor DarkYellow }
     }
     if ($Health.checked_at_utc) { Write-Host ("健康检查采样时间（UTC）：{0}" -f $Health.checked_at_utc) }
+    if ($null -ne $Health.PSObject.Properties['active_healthy'] -or $null -ne $Health.PSObject.Properties['historical_unknown']) {
+        $histUnknown = if ($Health.historical_unknown) { [int64]$Health.historical_unknown } else { 0 }
+        $activeIssueCount = @($Health.active_issues).Count
+        if ($Health.active_healthy) {
+            Write-Host ("近期活跃状态：正常（另有历史遗留 UNKNOWN {0} 条）" -f $histUnknown) -ForegroundColor Green
+        } else {
+            Write-Host ("近期活跃异常：{0} 项（另有历史遗留 UNKNOWN {1} 条）" -f $activeIssueCount, $histUnknown) -ForegroundColor Yellow
+        }
+    }
     foreach ($issue in $issues) {
         $code = if ($issue -is [string]) { $issue } else { $issue.Code }
         $countText = if ($issue -isnot [string] -and $issue.Count -gt 0) { "（数量 $($issue.Count)）" } else { '' }

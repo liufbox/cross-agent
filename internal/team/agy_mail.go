@@ -147,6 +147,28 @@ func (s *Store) AGYQueueHead(ctx context.Context, memberID string) (string, stri
 	return id, state, err
 }
 
+// AGYQueueHeadWithAge returns the queue head ID, state, and created_at epoch
+// seconds without claiming the message or reading its body.
+func (s *Store) AGYQueueHeadWithAge(ctx context.Context, memberID string) (string, string, int64, error) {
+	if strings.TrimSpace(memberID) == "" || len(memberID) > 200 {
+		return "", "", 0, errors.New("invalid Antigravity member")
+	}
+	var id, state string
+	var createdAt int64
+	err := s.db.QueryRowContext(ctx, `SELECT x.id,x.state,x.created_at FROM mail_messages x
+		JOIN members m ON m.id=x.target_id AND m.project=x.project
+		LEFT JOIN member_exits e ON e.member_id=m.id
+		WHERE m.id=? AND lower(m.platform)='antigravity' AND m.state='READY'
+		AND m.native NOT LIKE 'retired:%' AND COALESCE(e.state,'')=''
+		AND x.route='agy_sidecar' AND x.consumed_at=0
+		AND x.state NOT IN ('CONSUMED','CLOSED_UNKNOWN','ACKED')
+		ORDER BY x.seq LIMIT 1`, memberID).Scan(&id, &state, &createdAt)
+	if errors.Is(err, sql.ErrNoRows) {
+		return "", "", 0, nil
+	}
+	return id, state, createdAt, err
+}
+
 // AGYBackgroundHead rechecks the exact queue head and durable binding without
 // claiming the message or reading its body.
 func (s *Store) AGYBackgroundHead(ctx context.Context, memberID, native, id string) (bool, error) {

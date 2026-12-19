@@ -492,6 +492,34 @@ func TestTeamMonitorLegacyPendingAlertIsNotReplayedAfterHealthyProbe(t *testing.
 	}
 }
 
+func TestTeamMonitorFinalizeSeparatesActiveAndHistoricalUnknown(t *testing.T) {
+	report := teamMonitorReport{
+		Projects: []team.HealthProject{
+			{
+				Project: "p1",
+				Unknown: 5,
+				Anomalies: []team.AnomalySummary{
+					{Alias: "old-member", Stage: "UNKNOWN", Recent: 0, Historical: 5, Undated: 0},
+				},
+			},
+		},
+		Issues: []teamMonitorIssue{
+			{Code: "UNKNOWN", Project: "p1", Count: 5},
+		},
+	}
+	finalizeTeamMonitorHealth(&report)
+	if report.Healthy || !report.ActiveHealthy || report.HistoricalUnknown != 5 || len(report.ActiveIssues) != 0 {
+		t.Fatalf("historical-only unknown mismatch: %+v", report)
+	}
+	report.Projects[0].Anomalies = append(report.Projects[0].Anomalies, team.AnomalySummary{Alias: "live-member", Stage: "UNKNOWN", Recent: 1, Historical: 0, Undated: 0})
+	report.Projects[0].Unknown = 6
+	report.Issues[0].Count = 6
+	finalizeTeamMonitorHealth(&report)
+	if report.ActiveHealthy || len(report.ActiveIssues) != 1 || report.ActiveIssues[0].Count != 1 {
+		t.Fatalf("active unknown mismatch: %+v", report)
+	}
+}
+
 func TestTeamMonitorLogPendingFIFOIsBoundedAndPreservesAlertRecovery(t *testing.T) {
 	const limit = 512
 	state := &teamMonitorChannelState{path: filepath.Join(t.TempDir(), "channel.json")}

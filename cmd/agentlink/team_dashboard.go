@@ -27,9 +27,9 @@ import (
 var teamDashboardFS embed.FS
 
 const (
-	teamDashboardIdle            = 4 * time.Minute
+	teamDashboardIdle            = 30 * time.Minute
 	teamDashboardCheckTimeout    = 4 * time.Second
-	teamDashboardPresenceTimeout = 700 * time.Millisecond
+	teamDashboardPresenceTimeout = 2500 * time.Millisecond
 )
 
 type teamDashboardSnapshot struct {

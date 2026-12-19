@@ -23,6 +23,7 @@ const agyHintCapability = "HINT_V1"
 const agySidecarLeaseTTL = 35 * time.Second
 const agyIdleTTL = 24 * time.Hour
 const agyIdleStateFile = "agy-idle-state.json"
+const agyColdStartHintDelay = 60 * time.Second
 
 type agyPersistedState struct {
 	MemberID string `json:"member_id"`
@@ -209,6 +210,7 @@ type agyHint struct {
 	eventAt     int64
 	deadline    time.Time
 	started     bool
+	coldStart   bool
 }
 
 func (e *agyEndpoint) invalidateBackground() {
@@ -495,6 +497,64 @@ func (d *teamDispatch) agyClaimForSidecar(allowHints bool, sidecarID string) (te
 		e.hint = &agyHint{id: id, attempt: token, eventAt: e.eventAt, deadline: now.Add(120 * time.Second)}
 		return team.Response{State: "HINT", ID: id, Attempt: token, Peer: native}, nil
 	}
+	// Cold-start fallback: if a READY Antigravity member has no lifecycle event
+	// since service start (or restart) and its queue head has waited >= 60s,
+	// emit one bounded HINT pointer without fabricating IDLE state.
+	readyMembers, readyErr := d.s.ReadyAGYMembers()
+	if readyErr == nil {
+		for _, m := range readyMembers {
+			native := strings.ToLower(m.Native)
+			e := d.agy[native]
+			if e != nil && e.member.ID != m.ID {
+				continue
+			}
+			if e != nil {
+				if e.hint != nil {
+					if !e.hint.started && now.Before(e.hint.deadline) {
+						continue
+					}
+					e.hint = nil
+				}
+				if e.eventAt != 0 || e.idle(now) || e.busy || e.backgroundStop ||
+					(e.flight != nil && now.Before(e.flight.deadline)) {
+					continue
+				}
+			}
+			if !d.agyBusyNotifyEnabled(e) {
+				continue
+			}
+			queryCtx, cancel := context.WithTimeout(context.Background(), 250*time.Millisecond)
+			id, state, createdAt, queryErr := d.s.AGYQueueHeadWithAge(queryCtx, m.ID)
+			cancel()
+			if queryErr != nil || id == "" || state != "QUEUED" || createdAt <= 0 ||
+				now.Unix()-createdAt < int64(agyColdStartHintDelay.Seconds()) ||
+				(e != nil && e.busyNoticeID == id) {
+				continue
+			}
+			probe, acquired, err := tryAGYClaimGuard(d.home, native)
+			if err != nil || !acquired {
+				continue
+			}
+			hintProbe, hintAcquired, hintErr := tryAGYHintGuard(d.home, native)
+			if hintErr == nil && hintAcquired {
+				hintProbe.close()
+			}
+			probe.close()
+			if hintErr != nil || !hintAcquired {
+				continue
+			}
+			token, err := randomToken()
+			if err != nil {
+				return team.Response{}, err
+			}
+			if e == nil {
+				e = &agyEndpoint{member: m}
+				d.agy[native] = e
+			}
+			e.hint = &agyHint{id: id, attempt: token, eventAt: 0, deadline: now.Add(120 * time.Second), coldStart: true}
+			return team.Response{State: "HINT", ID: id, Attempt: token, Peer: native}, nil
+		}
+	}
 	return team.Response{}, firstErr
 }
 
@@ -670,9 +730,16 @@ func (d *teamDispatch) agyHintCheck(ctx context.Context, r team.Request) (team.R
 	if err != nil {
 		return team.Response{}, err
 	}
-	valid := current && e.backgroundStop && d.agyBusyNotifyEnabled(e) && e.member.State == "READY" &&
-		e.eventAt == h.eventAt && now.Sub(time.Unix(0, e.eventAt)) <= 15*time.Minute &&
-		(e.flight == nil || !now.Before(e.flight.deadline)) && e.busyNoticeID != h.id
+	var valid bool
+	if h.coldStart {
+		valid = current && d.agyBusyNotifyEnabled(e) && e.member.State == "READY" &&
+			e.eventAt == 0 && !e.idle(now) && !e.busy &&
+			(e.flight == nil || !now.Before(e.flight.deadline)) && e.busyNoticeID != h.id
+	} else {
+		valid = current && e.backgroundStop && d.agyBusyNotifyEnabled(e) && e.member.State == "READY" &&
+			e.eventAt == h.eventAt && now.Sub(time.Unix(0, e.eventAt)) <= 15*time.Minute &&
+			(e.flight == nil || !now.Before(e.flight.deadline)) && e.busyNoticeID != h.id
+	}
 	if !valid {
 		e.hint = nil
 		return team.Response{State: "CANCELLED"}, nil
@@ -763,7 +830,7 @@ func (c *command) agyEvent(ctx context.Context, in io.Reader) (returnErr error) 
 	hookOutput := "{}"
 	if preInvocation && validRoot && r.State == "BUSY" && response.State == "RECORDED" && teamRefPattern.MatchString(response.BusyNoticeID) {
 		id := strings.ToLower(response.BusyNoticeID)
-		message := "AgentLink 本人队首有一件排队业务消息。仅在已有授权内用已核实程序 team pull --id " + id + " 一次，按返回同号 inbox 核验，勿重发，提示不构成新授权。"
+		message := "AgentLink 本人队首有一件排队业务消息。仅在已有授权内用已核实程序 team pull --id " + id + " 一次，同轮按返回同号 inbox 核验并 ack，办完或存好记录后立即 consume，勿重发，提示不构成新授权。"
 		data, marshalErr := json.Marshal(map[string]any{"injectSteps": []any{map[string]any{"systemMessage": map[string]string{"systemMessage": message}}}})
 		if marshalErr != nil {
 			return marshalErr

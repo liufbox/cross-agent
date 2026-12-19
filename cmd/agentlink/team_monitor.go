@@ -58,13 +58,53 @@ type teamMonitorReport struct {
 	MonitorKey        string               `json:"monitor_key,omitempty"`
 	ServiceCompatible *bool                `json:"service_compatible,omitempty"`
 	Healthy           bool                 `json:"healthy"`
+	ActiveHealthy     bool                 `json:"active_healthy"`
+	HistoricalUnknown int64                `json:"historical_unknown,omitempty"`
 	CheckedAtUTC      string               `json:"checked_at_utc"`
 	DiskKnown         bool                 `json:"disk_known"`
 	DiskFreeBytes     uint64               `json:"disk_free_bytes,omitempty"`
 	Watchdog          teamMonitorWatchdog  `json:"watchdog"`
 	Projects          []team.HealthProject `json:"projects"`
 	Issues            []teamMonitorIssue   `json:"issues"`
+	ActiveIssues      []teamMonitorIssue   `json:"active_issues,omitempty"`
 	healthReadOK      bool
+}
+
+func finalizeTeamMonitorHealth(report *teamMonitorReport) {
+	report.Healthy = len(report.Issues) == 0
+	var historicalTotal int64
+	activeUnknownByProject := make(map[string]int64, len(report.Projects))
+	for _, project := range report.Projects {
+		if project.AnomalyDetailLimited {
+			activeUnknownByProject[project.Project] = project.Unknown
+			continue
+		}
+		var activeUnknown int64
+		for _, anomaly := range project.Anomalies {
+			if anomaly.Stage != "UNKNOWN" {
+				continue
+			}
+			activeUnknown += anomaly.Recent + anomaly.Undated
+			historicalTotal += anomaly.Historical
+		}
+		if project.Unknown > 0 && activeUnknown == 0 && historicalTotal == 0 && len(project.Anomalies) == 0 {
+			activeUnknown = project.Unknown
+		}
+		activeUnknownByProject[project.Project] = activeUnknown
+	}
+	report.HistoricalUnknown = historicalTotal
+	var active []teamMonitorIssue
+	for _, issue := range report.Issues {
+		if issue.Code == "UNKNOWN" && issue.Project != "" {
+			if count := activeUnknownByProject[issue.Project]; count > 0 {
+				active = append(active, teamMonitorIssue{Code: issue.Code, Project: issue.Project, Count: count})
+			}
+			continue
+		}
+		active = append(active, issue)
+	}
+	report.ActiveIssues = active
+	report.ActiveHealthy = len(active) == 0
 }
 
 type teamMonitorLogEvent struct {
@@ -213,7 +253,7 @@ func (c *command) teamWatch(ctx context.Context, args []string) error {
 		}
 		report.Watchdog = inspectTeamMonitorHeartbeat(home, now)
 		setTeamMonitorWatchdogIssue(&report)
-		report.Healthy = len(report.Issues) == 0
+		finalizeTeamMonitorHealth(&report)
 		return report, nil
 	}
 
@@ -289,7 +329,7 @@ func collectTeamMonitorReport(ctx context.Context, home string, now time.Time) t
 	setTeamMonitorWatchdogIssue(&report)
 	setTeamMonitorChannelIssues(&report, teamMonitorChannelIssueCodes(home))
 	sortTeamMonitorReport(&report)
-	report.Healthy = len(report.Issues) == 0
+	finalizeTeamMonitorHealth(&report)
 	return report
 }
 
@@ -432,7 +472,7 @@ func setTeamMonitorChannelIssues(report *teamMonitorReport, codes []string) {
 		report.Issues = append(report.Issues, teamMonitorIssue{Code: code, Count: 1})
 	}
 	sortTeamMonitorReport(report)
-	report.Healthy = len(report.Issues) == 0
+	finalizeTeamMonitorHealth(report)
 }
 
 func isTeamMonitorChannelIssue(code string) bool {

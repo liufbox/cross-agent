@@ -5,6 +5,7 @@ package main
 import (
 	"bytes"
 	"context"
+	"database/sql"
 	"os"
 	"path/filepath"
 	"strings"
@@ -579,5 +580,47 @@ func TestAGYBackgroundConcurrentFinalCheckAndPointer(t *testing.T) {
 	pointer, err := agyPullPointer(filepath.Join(t.TempDir(), "path with 'space", "agentlink.exe"), sent.ID)
 	if err != nil || strings.ContainsAny(pointer, "\r\n") || !strings.HasSuffix(pointer, " team pull --id "+sent.ID) || strings.Contains(pointer, "inbox") || strings.Contains(pointer, "payload") || strings.Contains(pointer, "challenge") || !strings.Contains(pointer, "''space") {
 		t.Fatalf("unsafe hint pointer %q err=%v", pointer, err)
+	}
+}
+
+func TestAGYColdStartHintAfter60sSingleShot(t *testing.T) {
+	d, _, target, sent := agyReleaseFixture(t)
+	// Simulate service restart where endpoint has no lifecycle event recorded.
+	delete(d.agy, target.Native)
+	if out, err := d.agyClaimWithHints(true); err != nil || out.ID != "" {
+		t.Fatalf("fresh QUEUED (<60s) must not trigger cold-start hint: %+v err=%v", out, err)
+	}
+	// Age message beyond 60s and confirm default-ON triggers exactly one HINT.
+	rawDB, err := sql.Open("sqlite", filepath.Join(d.home, "team.db"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer rawDB.Close()
+	if _, err := rawDB.Exec(`UPDATE mail_messages SET created_at=? WHERE id=?`, time.Now().Add(-70*time.Second).Unix(), sent.ID); err != nil {
+		t.Fatal(err)
+	}
+	t.Setenv("AGENTLINK_AGY_BUSY_NOTIFY", "0")
+	if out, err := d.agyClaimWithHints(true); err != nil || out.ID != "" {
+		t.Fatalf("env-disabled cold-start emitted hint: %+v err=%v", out, err)
+	}
+	t.Setenv("AGENTLINK_AGY_BUSY_NOTIFY", "")
+	hint, err := d.agyClaimWithHints(true)
+	if err != nil || hint.State != "HINT" || hint.ID != sent.ID || hint.Peer != target.Native {
+		t.Fatalf("cold-start hint=%+v err=%v", hint, err)
+	}
+	e := d.agy[target.Native]
+	if e == nil || e.eventAt != 0 || !e.idleAt.IsZero() || e.busy {
+		t.Fatalf("cold-start fabricated presence: %+v", e)
+	}
+	check, err := d.handle(context.Background(), agyBackgroundCheck(target, hint))
+	if err != nil || check.State != "START" {
+		t.Fatalf("cold-start check=%+v err=%v", check, err)
+	}
+	if again, err := d.agyClaimWithHints(true); err != nil || again.ID != "" {
+		t.Fatalf("cold-start hint repeated for same ID: %+v err=%v", again, err)
+	}
+	pull := team.Request{Op: "pull-id", Platform: target.Platform, Native: target.Native, Secret: target.Secret, ID: sent.ID}
+	if out, err := d.handle(context.Background(), pull); err != nil || out.State != "ATTEMPTED" || out.ID != sent.ID {
+		t.Fatalf("conditional pull after cold-start hint=%+v err=%v", out, err)
 	}
 }

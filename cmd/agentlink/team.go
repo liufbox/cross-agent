@@ -172,7 +172,7 @@ func (c *command) teamOperation(ctx context.Context, op string, args []string) e
 	challenge := fs.String("challenge", "", "verification challenge")
 	cursor := fs.String("cursor", "", "page cursor")
 	limit := fs.Int("limit", 0, "page size")
-	nativeTool := fs.Bool("native-tool", true, "request native tool delivery; use --native-tool=false to use Codex queue")
+	nativeTool := fs.Bool("native-tool", true, "request native tool delivery; Claude defaults to claude_channel unless --native-tool=true is passed; Codex uses --native-tool=false for queue")
 	version := fs.Int("version", 0, "expected main role version")
 	confirm := fs.Bool("confirm", false, "explicitly acknowledge one team event (events only)")
 	verifyNow := fs.Bool("verify-now", false, "request an immediate Antigravity validation notification")
@@ -183,9 +183,13 @@ func (c *command) teamOperation(ctx context.Context, op string, args []string) e
 		return errors.New(teamUsage)
 	}
 	fileUsed := false
+	nativeToolSet := false
 	fs.Visit(func(f *flag.Flag) {
 		if f.Name == "file" {
 			fileUsed = true
+		}
+		if f.Name == "native-tool" {
+			nativeToolSet = true
 		}
 	})
 	if fileUsed && op != "send" {
@@ -408,7 +412,7 @@ func (c *command) teamOperation(ctx context.Context, op string, args []string) e
 				return err
 			}
 		}
-		return c.teamSend(ctx, req, *target, *targetName, body, *id, *ref, *nativeTool)
+		return c.teamSendWithMode(ctx, req, *target, *targetName, body, *id, *ref, *nativeTool, nativeToolSet)
 	default:
 		return fmt.Errorf("unknown team operation %q", op)
 	}
@@ -973,6 +977,10 @@ func (c *command) teamRuntimeIdentity(platformFlag string) (string, string, erro
 }
 
 func (c *command) teamSend(ctx context.Context, req team.Request, target, targetName, body, requestID, ref string, nativeTool bool) error {
+	return c.teamSendWithMode(ctx, req, target, targetName, body, requestID, ref, nativeTool, false)
+}
+
+func (c *command) teamSendWithMode(ctx context.Context, req team.Request, target, targetName, body, requestID, ref string, nativeTool, nativeToolSet bool) error {
 	target = strings.TrimSpace(target)
 	targetName = strings.TrimSpace(targetName)
 	if (target != "" && targetName != "") || body == "" {
@@ -1055,6 +1063,11 @@ func (c *command) teamSend(ctx context.Context, req team.Request, target, target
 	}
 	if route.Target == "" || (route.Route != "center" && route.Route != "native" && route.Route != "agy_sidecar") {
 		return errors.New("team resolve returned an invalid target or route")
+	}
+	if req.Platform == "claude" && route.Route == "native" && (!nativeToolSet || !nativeTool) {
+		route.Route = "center"
+		route.NativeBody = false
+		route.Peer = ""
 	}
 	if route.Route == "native" && !route.NativeBody {
 		return fmt.Errorf("request_id %s: native message bodies require a newer Team service; upgrade the service and retry only after checking this request ID", requestID)
@@ -1155,7 +1168,7 @@ func nativeTeamContent(messageID, from, body string) string {
 }
 
 func teamReceiveRules() string {
-	return "下列 `<ID>` 指上方编号，执行时替换。核实项目、收件地址、发件人、授权、原文和工作记录。按 ID 取件返回 recipient_checked=true 且编号、项目、本人地址和在途状态均匹配时，已完成本次身份和状态核对，无需重复查 whoami 和 status。缺证据、状态变化或恢复旧件时先用 `agentlink team status --id <ID>` 查状态。已消费或核销停止；已 ACK 仅续未完工作，缺记录或状态不明先核实。实收后用 `agentlink team ack --id <ID>`；仅 disposition=`first` 可开始新工作，其他判定按返回指引，缺失或非法停止。完成或可靠保存后用 `agentlink team consume --id <ID>`。勿重投或重复执行。"
+	return "下列 `<ID>` 指上方编号，执行时替换。核实项目、收件地址、发件人、授权、原文和工作记录。按 ID 取件返回 recipient_checked=true 且编号、项目、本人地址和在途状态均匹配时，已完成本次身份和状态核对，无需重复查 whoami 和 status。缺证据、状态变化或恢复旧件时先用 `agentlink team status --id <ID>` 查状态。已消费或核销停止；已 ACK 仅续未完工作，缺记录或状态不明先核实。实收后同轮顺手用 `agentlink team ack --id <ID>`；仅 disposition=`first` 可开始新工作，其他判定按返回指引，缺失或非法停止。完成或可靠保存后立即用 `agentlink team consume --id <ID>`。勿重投或重复执行。"
 }
 
 func teamNativeSendInstructions(action, requestID, messageID string) string {
@@ -1402,7 +1415,7 @@ func safeTeamReason(reason string) string {
 }
 
 func agyPullRecoveryGuidance(id string) string {
-	return "本人 READY Antigravity 会话可按原编号 `agentlink team inbox --id " + id + "` 查取本人已拉取的正文，核验原编号、发件人、项目及是否已处理；仅首次 `agentlink team ack --id " + id + "` 可开工，保存或完成后 `agentlink team consume --id " + id + "`。不得重复开工或重投。"
+	return "本人 READY Antigravity 会话可按原编号 `agentlink team inbox --id " + id + "` 查取本人已拉取的正文，核验原编号、发件人、项目及是否已处理；核验无误后同轮顺手执行 `agentlink team ack --id " + id + "`（仅首次可开工），保存或完成后立即执行 `agentlink team consume --id " + id + "`。不得重复开工或重投。"
 }
 
 func (c *command) teamDiagnosticCallPrint(ctx context.Context, req team.Request) error {

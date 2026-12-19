@@ -71,7 +71,7 @@ blockquote,.note{margin:12px 0;padding:13px 17px;background:#eaf5f2;border-left:
 <ol><li>打开 <kbd>9</kbd>，选项目和成员，按原生名称和个人地址核对窗口。在详情点<b>复制职责同步提示</b>，粘贴给原会话。可补一句“改为负责接口验收，订单模块，DF-02”。无需退组或重建。</li>
 <li>会话核对身份、更新自己的职责并读回。刷新看板，核对职责、来源和时间。旧记录时间未知会保留，重复提交相同职责不会刷新时间。若身份不符，请回到原窗口；旧版不支持时按第 8 页升级。</li></ol>
 <p><b>Antigravity 正式成员</b>　已验证的原会话可用 <code>team session-name --name "购买流程前端"</code> 设置手工对照名，<code>team session-name --clear</code> 清除。客户端提供标题时优先显示。都没有时显示可用的职责摘要。摘要仅用于查找，发信请用 @地址。无需退组。</p>
-<p><b>忙时提示与状态保持（READY 根会话默认开启，定时查信仍需显式申请）</b>　<code>team busy-notify</code> 查询当前状态（默认 <code>ON</code>），如需关闭执行 <code>--off</code> 或设置环境变量 <code>AGENTLINK_AGY_BUSY_NOTIFY=0</code>。服务重启、退出、更换绑定或重新 join 后会清理旧条件领取资格与定时窗口，关闭不重放。派子代理期间可经 <code>PreInvocation</code> 或 Sidecar <code>HINT_V1</code> 收到一次单行提醒，仅在已有授权内用已核实程序做一次 <code>team pull --id 消息UUID</code> 和同号 inbox 核验，勿重发；条件不符不领下一件，丢回包查 recover/status。服务端已启用 Sidecar 单活代次校验（防止残留孤儿抢单）并将 READY 会话 <code>IDLE</code>/<code>BUSY</code> 状态持久化到 <code>agy-idle-state.json</code>（空闲窗口 24 小时），避免重启或静默后丢失投递。若看板显示成员有“已收待消费（ACKED）”积压，可在详情页点<b>复制核对并消费旧件提示</b>交回原会话核对消费。</p>
+<p><b>忙时提示与状态保持（READY 根会话默认开启，定时查信仍需显式申请）</b>　<code>team busy-notify</code> 查询当前状态（默认 <code>ON</code>），如需关闭执行 <code>--off</code> 或设置环境变量 <code>AGENTLINK_AGY_BUSY_NOTIFY=0</code>。服务重启、退出、更换绑定或重新 join 后会清理旧条件领取资格与定时窗口，关闭不重放。派子代理期间可经 <code>PreInvocation</code> 或 Sidecar <code>HINT_V1</code> 收到一次单行提醒，仅在已有授权内用已核实程序做一次 <code>team pull --id 消息UUID</code>，同轮核验并 <code>ack</code>、办完或存好记录后立即 <code>consume</code>，勿重发；条件不符不领下一件，丢回包查 recover/status。服务端已启用 Sidecar 单活代次校验（防止残留孤儿抢单）并将 READY 会话 <code>IDLE</code>/<code>BUSY</code> 状态持久化到 <code>agy-idle-state.json</code>（空闲窗口 24 小时）；若服务重启后尚无新事件且队首排队满 60 秒，新版 Sidecar 会补发 1 次冷启动提醒（不伪造空闲）。若看板显示成员有“已收待消费（ACKED）”积压，可在详情页点<b>复制核对并消费旧件提示</b>交回原会话核对消费。</p>
 <p><b>子代理等待期可选补查</b>　开启后执行 <code>team busy-notify --schedule</code>，服务只给最长 12 分钟、最多 10 次检查的窗口数据；CLI 用同一程序和 <code>AGENTLINK_HOME</code> 本地生成一条 <code>/schedule</code>，不创建原生任务，路径不明即停止。仅复制此条，核对五字段 <code>* * * * *</code>、<code>MaxIterations=10</code>、<code>IsDaemon=false</code>，确认原生 <b>Scheduled Active</b>，不得重复创建；不承诺每分钟必达。重复请求不延时，无件安静结束；有号仍按上述授权领取。过期、关闭、错误或任务结束时仅由本人取消；耗尽不再给创建指令，旧服务拒绝则停止并在安全点升级，不改无参 pull。<br><b>一句话授权范例</b>　“仅限本人在本次隔离试验开启，并按返回指令创建这一项非守护定时查信；有号时只在已有授权内按原号做一次条件 pull 和同号 inbox 核验，勿重发、勿自动 ACK/consume，结束即取消。”</p>
 <p>以后接手任务、范围变化或完工时，让会话主动同步名片。仅在聊天里讨论不会自动改名册。明确回到“待分配”可清除原分工。主控移交和任务交接仍需分别办理。</p>
 <table><thead><tr><th>地址</th><th>客户端</th><th>职责示例</th></tr></thead><tbody>
@@ -102,7 +102,7 @@ blockquote,.note{margin:12px 0;padding:13px 17px;background:#eaf5f2;border-left:
 <h3>是否需要人判断通道？</h3>
 <table><thead><tr><th>双方</th><th>程序和发件会话的动作</th></tr></thead><tbody>
 <tr><th>Codex 内部</th><td>新提示用 <code>team send --native-tool=false</code>，程序调用公开队列并登记。旧脚本省略参数时仍返回工具指令。</td></tr>
-<tr><th>Claude 内部</th><td>发件会话核对唯一原生目标，通过 SendMessage 传递原信封一次并登记结果。</td></tr>
+<tr><th>Claude 内部</th><td>经 <code>team send</code> 默认直走 <code>center/claude_channel</code> 自动投递，无需手工补 <code>team result</code>（仅显式 <code>--native-tool=true</code> 时走内置 SendMessage）。</td></tr>
 <tr><th>发往 Antigravity</th><td>隔离试验中，同平台也走共享 Sidecar。通知仅含按编号取信的命令。排队不代表收件，先取信并核对授权，首次 ACK 后才开工。</td></tr>
 <tr><th>其他跨平台</th><td>中心持久排队，向收件端发送通知，收件会话查原消息并确认。普通成员可直发，主控无需中转。</td></tr>
 </tbody></table>

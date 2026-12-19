@@ -855,3 +855,27 @@ func TestMailMasterReplaySurvivesTransferAndNewSendChecksTargetID(t *testing.T) 
 		t.Fatalf("new message target=%q err=%v, want current main c", currentTarget, err)
 	}
 }
+
+func TestClaudeToClaudeAllowsCenterChannelRoute(t *testing.T) {
+	s, alice, _ := mailTestStore(t)
+	if _, err := s.db.Exec(`UPDATE members SET platform='claude' WHERE id IN ('a','m')`); err != nil {
+		t.Fatal(err)
+	}
+	alice.Platform = "claude"
+	req := mailRequest("send", fmt.Sprintf("%d-claude-center", time.Now().Unix()))
+	req.Target, req.Query, req.Route, req.Text = "@master", "m", "center", "via claude_channel"
+	sent, err := s.mail(req, alice)
+	if err != nil {
+		t.Fatalf("claude center send failed: %v", err)
+	}
+	if sent.Route != "center" || sent.State != "QUEUED" {
+		t.Fatalf("unexpected claude center response: %+v", sent)
+	}
+	var method, state string
+	if err := s.db.QueryRow(`SELECT delivery_method,state FROM mail_messages WHERE id=?`, sent.ID).Scan(&method, &state); err != nil {
+		t.Fatal(err)
+	}
+	if method != "claude_channel" || state != "QUEUED" {
+		t.Fatalf("got method=%q state=%q, want claude_channel/QUEUED", method, state)
+	}
+}

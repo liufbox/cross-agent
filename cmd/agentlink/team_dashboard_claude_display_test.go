@@ -300,3 +300,28 @@ func TestDashboardStaleAckConsumePrompt(t *testing.T) {
 		}
 	}
 }
+
+func TestDashboardDisconnectAndAGYQueueDiagnostics(t *testing.T) {
+	html, err := os.ReadFile("dashboard.html")
+	if err != nil {
+		t.Fatal(err)
+	}
+	source := string(html)
+	for _, want := range []string{
+		"['IDLE','本轮空闲','channel']",
+		"看板已断开（共 ",
+		"状态未知（共 ",
+		"近15分活动",
+		"仅看板本地进程已退出或连接中断，不影响底层服务与现役会话；请在启动器菜单 9 重新打开看板；看板不会自动启动服务。",
+		"function agyQueueDiagnostic(m)",
+		"Antigravity 排队诊断：未见共享 Sidecar 近 60 秒轮询",
+		"Antigravity 排队诊断：存在未核清 UNKNOWN 旧件",
+		"Antigravity 排队诊断：服务端尚未收到该会话空闲信号",
+		"addBtn.disabled=unavailable",
+		"batchBtn.disabled=unavailable",
+	} {
+		if !strings.Contains(source, want) {
+			t.Errorf("dashboard.html missing %q", want)
+		}
+	}
+}

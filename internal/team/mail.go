@@ -607,7 +607,11 @@ func mailSend(tx *sql.Tx, r Request, me Member, now int64) (Response, error) {
 	if strings.EqualFold(target.Platform, "antigravity") {
 		route = "agy_sidecar"
 	} else if strings.EqualFold(target.Platform, me.Platform) {
-		route = "native"
+		if strings.EqualFold(me.Platform, "claude") && r.Route == "center" {
+			route = "center"
+		} else {
+			route = "native"
+		}
 	}
 	if r.Route != route {
 		return Response{}, errors.New("route does not match target platform; resolve the address again")
