@@ -82,3 +82,47 @@ func TestClaudeLaunchCooldownAndJoinPrompt(t *testing.T) {
 		}
 	}
 }
+
+func TestBuildStartTeamClaudePSCommand(t *testing.T) {
+	resumeCmd := buildStartTeamClaudePSCommand(
+		`F:\code\O'Reilly\Start-TeamClaude.ps1`,
+		`F:\code\cross-agent\bin\team\agentlink.exe`,
+		`F:\code\CrossSure`,
+		"11111111-1111-4111-8111-111111111111",
+		"AgentLink · CrossSure · @dev",
+		"22222222-2222-4222-8222-222222222222",
+		[]string{"--model", "opus", "--permission-mode", "auto"},
+		true,
+	)
+	for _, want := range []string{
+		`try { & 'F:\code\O''Reilly\Start-TeamClaude.ps1'`,
+		`-Exe 'F:\code\cross-agent\bin\team\agentlink.exe'`,
+		`-Directory 'F:\code\CrossSure'`,
+		`-Project '11111111-1111-4111-8111-111111111111'`,
+		`-WindowTitle 'AgentLink · CrossSure · @dev'`,
+		`-Session '22222222-2222-4222-8222-222222222222'`,
+		`-ExtraClaudeArgs @('--model','opus','--permission-mode','auto')`,
+		`Read-Host '启动失败，按回车关闭窗口'`,
+	} {
+		if !strings.Contains(resumeCmd, want) {
+			t.Errorf("resume command missing %q:\n%s", want, resumeCmd)
+		}
+	}
+
+	newCmd := buildStartTeamClaudePSCommand(
+		`F:\code\cross-agent\scripts\Start-TeamClaude.ps1`,
+		`F:\code\cross-agent\bin\team\agentlink.exe`,
+		`F:\code\CrossSure`,
+		"11111111-1111-4111-8111-111111111111",
+		"AgentLink · CrossSure · 新会话",
+		"22222222-2222-4222-8222-222222222222",
+		nil,
+		false,
+	)
+	if strings.Contains(newCmd, "-Session ") {
+		t.Errorf("new session command must not pass -Session:\n%s", newCmd)
+	}
+	if strings.Contains(newCmd, "-ExtraClaudeArgs") {
+		t.Errorf("new session command without extra args must not pass -ExtraClaudeArgs:\n%s", newCmd)
+	}
+}

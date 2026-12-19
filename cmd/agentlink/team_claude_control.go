@@ -1,6 +1,7 @@
 package main
 
 import (
+	"encoding/base64"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -13,6 +14,7 @@ import (
 	"strings"
 	"sync"
 	"time"
+	"unicode/utf16"
 )
 
 const (
@@ -174,6 +176,45 @@ func cleanWindowTitle(s string) string {
 	return out
 }
 
+func encodePSUTF16(script string) string {
+	u := utf16.Encode([]rune(script))
+	b := make([]byte, len(u)*2)
+	for i, v := range u {
+		b[i*2] = byte(v)
+		b[i*2+1] = byte(v >> 8)
+	}
+	return base64.StdEncoding.EncodeToString(b)
+}
+
+func psSingleQuote(s string) string {
+	return "'" + strings.ReplaceAll(s, "'", "''") + "'"
+}
+
+func buildStartTeamClaudePSCommand(scriptPath, exePath, cleanedDir, projectID, title, sessionUUID string, validArgs []string, isResume bool) string {
+	parts := []string{
+		"&", psSingleQuote(scriptPath),
+		"-Exe", psSingleQuote(exePath),
+		"-Directory", psSingleQuote(cleanedDir),
+	}
+	if uuidPattern.MatchString(projectID) {
+		parts = append(parts, "-Project", psSingleQuote(strings.ToLower(projectID)))
+	}
+	if title != "" {
+		parts = append(parts, "-WindowTitle", psSingleQuote(title))
+	}
+	if isResume && uuidPattern.MatchString(sessionUUID) {
+		parts = append(parts, "-Session", psSingleQuote(strings.ToLower(sessionUUID)))
+	}
+	if len(validArgs) > 0 {
+		quoted := make([]string, 0, len(validArgs))
+		for _, a := range validArgs {
+			quoted = append(quoted, psSingleQuote(a))
+		}
+		parts = append(parts, "-ExtraClaudeArgs", "@("+strings.Join(quoted, ",")+")")
+	}
+	return "try { " + strings.Join(parts, " ") + " } catch { Write-Host $_ -ForegroundColor Red; Read-Host '启动失败，按回车关闭窗口'; exit 1 }"
+}
+
 func launchClaudeViaStartScript(home, exePath, projectID, projectName, sessionUUID, dir, displayName string, extraArgs []string, isResume bool) error {
 	cleanedDir, ok := cleanOrdinaryLocalDir(dir)
 	if !ok {
@@ -197,30 +238,13 @@ func launchClaudeViaStartScript(home, exePath, projectID, projectName, sessionUU
 	}
 	title := strings.Join(titleParts, " · ")
 
+	psScript := buildStartTeamClaudePSCommand(scriptPath, exePath, cleanedDir, projectID, title, sessionUUID, validArgs, isResume)
 	psArgs := []string{
 		"-NoProfile",
 		"-ExecutionPolicy", "Bypass",
-		"-File", scriptPath,
-		"-Exe", exePath,
-		"-Directory", cleanedDir,
+		"-EncodedCommand", encodePSUTF16(psScript),
 	}
-	if uuidPattern.MatchString(projectID) {
-		psArgs = append(psArgs, "-Project", strings.ToLower(projectID))
-	}
-	if title != "" {
-		psArgs = append(psArgs, "-WindowTitle", title)
-	}
-	if isResume && uuidPattern.MatchString(sessionUUID) {
-		psArgs = append(psArgs, "-Session", strings.ToLower(sessionUUID))
-	}
-	if len(validArgs) > 0 {
-		psArgs = append(psArgs, "-ExtraClaudeArgs")
-		psArgs = append(psArgs, validArgs...)
-	}
-	cmd := exec.Command(windowsPowerShellPath(), psArgs...)
-	cmd.Env = replaceEnvVar(os.Environ(), "AGENTLINK_HOME", home)
-	applyNewConsoleSysProcAttr(cmd)
-	return cmd.Start()
+	return startVisibleConsoleProcess(windowsPowerShellPath(), psArgs, replaceEnvVar(os.Environ(), "AGENTLINK_HOME", home), cleanedDir)
 }
 
 func replaceEnvVar(env []string, key, value string) []string {

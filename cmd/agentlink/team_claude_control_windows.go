@@ -4,7 +4,6 @@ package main
 
 import (
 	"bytes"
-	"encoding/base64"
 	"errors"
 	"fmt"
 	"math"
@@ -14,7 +13,7 @@ import (
 	"strings"
 	"syscall"
 	"time"
-	"unicode/utf16"
+	"unsafe"
 
 	"golang.org/x/sys/windows"
 )
@@ -59,9 +58,62 @@ func isLiveClaudeProcess(pid int, startedAtMillis int64) bool {
 	return math.Abs(procStart.Sub(recStart).Seconds()) <= 120
 }
 
-func applyNewConsoleSysProcAttr(cmd *exec.Cmd) {
-	const createNewConsole = 0x00000010
-	cmd.SysProcAttr = &syscall.SysProcAttr{CreationFlags: createNewConsole}
+func createUTF16EnvBlock(env []string) []uint16 {
+	if len(env) == 0 {
+		return nil
+	}
+	var block []uint16
+	for _, entry := range env {
+		if entry == "" || strings.IndexByte(entry, 0) >= 0 {
+			continue
+		}
+		u, err := windows.UTF16FromString(entry)
+		if err != nil {
+			continue
+		}
+		block = append(block, u...)
+	}
+	block = append(block, 0)
+	return block
+}
+
+func startVisibleConsoleProcess(app string, args []string, env []string, dir string) error {
+	appPtr, err := windows.UTF16PtrFromString(app)
+	if err != nil {
+		return err
+	}
+	cmdLine := windows.ComposeCommandLine(append([]string{app}, args...))
+	cmdLinePtr, err := windows.UTF16PtrFromString(cmdLine)
+	if err != nil {
+		return err
+	}
+	var dirPtr *uint16
+	if dir != "" {
+		dirPtr, err = windows.UTF16PtrFromString(dir)
+		if err != nil {
+			return err
+		}
+	}
+	var envPtr *uint16
+	var flags uint32 = windows.CREATE_NEW_CONSOLE
+	if envBlock := createUTF16EnvBlock(env); len(envBlock) > 0 {
+		envPtr = &envBlock[0]
+		flags |= windows.CREATE_UNICODE_ENVIRONMENT
+	}
+	var si windows.StartupInfo
+	si.Cb = uint32(unsafe.Sizeof(si))
+	si.Flags = windows.STARTF_USESHOWWINDOW
+	si.ShowWindow = windows.SW_SHOWNORMAL
+	var pi windows.ProcessInformation
+	// Do NOT set STARTF_USESTDHANDLES and pass inheritHandles=false so the new
+	// console process attaches its stdin/stdout/stderr directly to its visible
+	// console rather than NUL handles inherited from a hidden dashboard daemon.
+	if err := windows.CreateProcess(appPtr, cmdLinePtr, nil, nil, false, flags, envPtr, dirPtr, &si, &pi); err != nil {
+		return err
+	}
+	_ = windows.CloseHandle(pi.Thread)
+	_ = windows.CloseHandle(pi.Process)
+	return nil
 }
 
 func applyDetachedHiddenSysProcAttr(cmd *exec.Cmd) {
@@ -84,16 +136,6 @@ func confirmTeamAdminRemove(projectName, alias, memberID string, version int64, 
 		)
 	}
 	return confirmTeamDesktop(title, msg, "admin member removal")
-}
-
-func encodePSUTF16(script string) string {
-	u := utf16.Encode([]rune(script))
-	b := make([]byte, len(u)*2)
-	for i, v := range u {
-		b[i*2] = byte(v)
-		b[i*2+1] = byte(v >> 8)
-	}
-	return base64.StdEncoding.EncodeToString(b)
 }
 
 func pickWindowsFolderDialog(description string) (string, error) {

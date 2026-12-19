@@ -11,7 +11,9 @@ func windowsPowerShellPath() string { return "powershell" }
 
 func isLiveClaudeProcess(pid int, startedAtMillis int64) bool { return false }
 
-func applyNewConsoleSysProcAttr(cmd *exec.Cmd) {}
+func startVisibleConsoleProcess(app string, args []string, env []string, dir string) error {
+	return errors.New("interactive Claude console launch is only supported on Windows")
+}
 
 func applyDetachedHiddenSysProcAttr(cmd *exec.Cmd) {}
 
