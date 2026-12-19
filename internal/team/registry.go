@@ -18,8 +18,9 @@ import (
 )
 
 type Store struct {
-	db *sql.DB
-	mu sync.Mutex
+	db   *sql.DB
+	path string
+	mu   sync.Mutex
 }
 
 func Open(path string) (*Store, error) {
@@ -42,6 +43,9 @@ func Open(path string) (*Store, error) {
 		return closeOnError(err)
 	}
 	if _, err = db.Exec(`PRAGMA synchronous=FULL`); err != nil {
+		return closeOnError(err)
+	}
+	if _, err = db.Exec(`PRAGMA journal_size_limit=16777216`); err != nil {
 		return closeOnError(err)
 	}
 	if _, err = db.Exec(`
@@ -88,7 +92,7 @@ func Open(path string) (*Store, error) {
 	if err = migrateLegacyMasterAliases(db); err != nil {
 		return closeOnError(err)
 	}
-	return &Store{db: db}, nil
+	return &Store{db: db, path: path}, nil
 }
 
 func ensureRoleTimestamp(db *sql.DB) error {
@@ -180,6 +184,18 @@ func (s *Store) do(r Request) (Response, error) {
 			return Response{}, err
 		}
 		return s.leave(r, me)
+	case "remove":
+		me, err := s.authenticate(r)
+		if err != nil {
+			return Response{}, err
+		}
+		return s.remove(r, me)
+	case "departures":
+		me, err := s.authenticate(r)
+		if err != nil {
+			return Response{}, err
+		}
+		return s.departures(r, me)
 	case "events":
 		me, err := s.authenticate(r)
 		if err != nil {

@@ -3,7 +3,9 @@
     [string]$Exe = '',
     [string[]]$AllowedTools = @(),
     [string]$Directory = '',
-    [string[]]$ExtraClaudeArgs = @()
+    [string[]]$ExtraClaudeArgs = @(),
+    [string]$WindowTitle = '',
+    [string]$Project = ''
 )
 
 $ErrorActionPreference = 'Stop'
@@ -70,6 +72,29 @@ if ($oldHome) {
     if (-not $env:APPDATA) { throw 'APPDATA is unavailable; set AGENTLINK_HOME to a private absolute directory.' }
     $teamHome = [System.IO.Path]::GetFullPath((Join-Path $env:APPDATA 'AgentLink\team'))
 }
+if ($Directory) {
+    try {
+        $wsPath = Join-Path $teamHome 'local-workspaces.json'
+        $wsObj = @{ projects = @{}; sessions = @{}; project_claude_args = @{} }
+        if (Test-Path -LiteralPath $wsPath -PathType Leaf) {
+            $rawWs = [System.IO.File]::ReadAllText($wsPath, (New-Object System.Text.UTF8Encoding($false))) | ConvertFrom-Json
+            if ($rawWs.projects) { foreach ($p in $rawWs.projects.PSObject.Properties) { $wsObj.projects[$p.Name] = [string]$p.Value } }
+            if ($rawWs.sessions) { foreach ($p in $rawWs.sessions.PSObject.Properties) { $wsObj.sessions[$p.Name] = [string]$p.Value } }
+            if ($rawWs.claude_default_args) { $wsObj.claude_default_args = @($rawWs.claude_default_args) }
+            if ($rawWs.project_claude_args) { foreach ($p in $rawWs.project_claude_args.PSObject.Properties) { $wsObj.project_claude_args[$p.Name] = @($p.Value) } }
+        }
+        $wsObj.sessions[$Session] = $Directory
+        if ($Project -and $Project -match $uuidPattern) { $wsObj.projects[$Project.ToLowerInvariant()] = $Directory }
+        if (-not (Test-Path -LiteralPath $teamHome -PathType Container)) { [void][System.IO.Directory]::CreateDirectory($teamHome) }
+        $wsTmp = Join-Path $teamHome ('.local-workspaces-' + [Guid]::NewGuid().ToString('N') + '.tmp')
+        [System.IO.File]::WriteAllText($wsTmp, (ConvertTo-Json -InputObject $wsObj -Depth 6) + [Environment]::NewLine, (New-Object System.Text.UTF8Encoding($false)))
+        if (Test-Path -LiteralPath $wsPath -PathType Leaf) { [System.IO.File]::Replace($wsTmp, $wsPath, $null) } else { [System.IO.File]::Move($wsTmp, $wsPath) }
+    } catch {}
+}
+if ($WindowTitle) {
+    try { $Host.UI.RawUI.WindowTitle = ($WindowTitle -replace '[\x00-\x1f\x7f]', '') } catch {}
+}
+Write-Host '提示：启动首屏 10-20 秒内若短暂出现 "server:agentlink · no MCP server configured with that name"，属 MCP 预热时序现象，可输入 /mcp 确认已连接。' -ForegroundColor DarkCyan
 $peerName = 'al-' + $Session.Replace('-', '').Substring(0, 12)
 $sessionDir = Join-Path (Join-Path $teamHome 'claude-sessions') $Session
 if (-not (Test-Path -LiteralPath $sessionDir -PathType Container)) {

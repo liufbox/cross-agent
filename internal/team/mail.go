@@ -1,12 +1,14 @@
 package team
 
 import (
+	"context"
 	"crypto/sha256"
 	"database/sql"
 	"encoding/hex"
 	"encoding/json"
 	"errors"
 	"fmt"
+	"os"
 	"strconv"
 	"strings"
 	"time"
@@ -400,6 +402,41 @@ func mailHousekeeping(tx *sql.Tx, now int64) error {
 	return err
 }
 
+const walTruncateThresholdBytes int64 = 4 << 20
+
+func (s *Store) checkpointWAL() {
+	bg := context.Background()
+	conn, err := s.db.Conn(bg)
+	if err != nil {
+		return
+	}
+	defer conn.Close()
+	var busy, logFrames, ckptFrames int
+	if err := conn.QueryRowContext(bg, `PRAGMA wal_checkpoint(PASSIVE)`).Scan(&busy, &logFrames, &ckptFrames); err != nil {
+		return
+	}
+	if busy != 0 || ckptFrames < logFrames {
+		return
+	}
+	needTruncate := logFrames >= 1000
+	if !needTruncate && s.path != "" {
+		if st, err := os.Stat(s.path + "-wal"); err == nil && st.Size() > walTruncateThresholdBytes {
+			needTruncate = true
+		}
+	}
+	if !needTruncate {
+		return
+	}
+	if _, err := conn.ExecContext(bg, `PRAGMA busy_timeout=0`); err != nil {
+		return
+	}
+	defer func() {
+		_, _ = conn.ExecContext(bg, `PRAGMA busy_timeout=5000`)
+	}()
+	var tBusy, tLog, tCkpt int
+	_ = conn.QueryRowContext(bg, `PRAGMA wal_checkpoint(TRUNCATE)`).Scan(&tBusy, &tLog, &tCkpt)
+}
+
 func (s *Store) Cleanup() error {
 	tx, err := s.db.Begin()
 	if err != nil {
@@ -412,7 +449,11 @@ func (s *Store) Cleanup() error {
 	if _, err := tx.Exec(`DELETE FROM member_events WHERE id IN (SELECT id FROM member_events WHERE confirmed_at>0 AND confirmed_at<=? ORDER BY confirmed_at,id LIMIT 100)`, time.Now().Unix()-int64((48*time.Hour+5*time.Minute).Seconds())); err != nil {
 		return err
 	}
-	return tx.Commit()
+	if err := tx.Commit(); err != nil {
+		return err
+	}
+	s.checkpointWAL()
+	return nil
 }
 
 func (s *Store) mailResolve(r Request, me Member) (Response, error) {

@@ -29,6 +29,8 @@ type HealthProject struct {
 	AnomalyDetailLimited bool `json:"anomaly_detail_limited"`
 }
 
+const departedTargetExclusionSQL = ` AND NOT EXISTS (SELECT 1 FROM member_exits departed WHERE departed.member_id=mail_messages.target_id AND departed.state IN ('LEFT','WITHDRAWN'))`
+
 const healthActiveCountsSQL = `
 SELECT
 	COALESCE(SUM(CASE WHEN route IN ('center','agy_sidecar') AND state='QUEUED' THEN 1 ELSE 0 END),0),
@@ -38,7 +40,7 @@ SELECT
 	COALESCE(SUM(CASE WHEN state='ACKED' THEN 1 ELSE 0 END),0),
 	COALESCE(MIN(CASE WHEN route IN ('center','agy_sidecar') AND state='QUEUED' THEN created_at END),0)
 FROM mail_messages INDEXED BY mail_status_active
-WHERE project=? AND consumed_at=0 AND state<>'CLOSED_UNKNOWN' AND state<>'CONSUMED'`
+WHERE project=? AND consumed_at=0 AND state<>'CLOSED_UNKNOWN' AND state<>'CONSUMED'` + departedTargetExclusionSQL
 
 // ReadHealth reads only counts and timestamps from a project database. It does
 // not use Store.Open because the monitor must never initialize or mutate state.
@@ -46,23 +48,37 @@ func ReadHealth(ctx context.Context, path string, now time.Time) ([]HealthProjec
 	if path == "" {
 		return nil, errors.New("team database path is required")
 	}
+	if err := ctx.Err(); err != nil {
+		return nil, err
+	}
 	dsn, err := healthReadOnlyDSN(path)
 	if err != nil {
 		return nil, err
 	}
+	// modernc.org/sqlite v1.34.5 leaks prepared statements (leaving zombie
+	// connections holding WAL read locks) if a cancellable ctx expires in
+	// stmt.query after newRows(). Check ctx manually and keep driver calls
+	// non-cancellable.
+	bg := context.Background()
 	db, err := sql.Open("sqlite", dsn)
 	if err != nil {
 		return nil, err
 	}
 	defer db.Close()
 	db.SetMaxOpenConns(1)
-	if err := db.PingContext(ctx); err != nil {
+	if err := db.PingContext(bg); err != nil {
 		return nil, err
 	}
-	if _, err := db.ExecContext(ctx, `PRAGMA query_only=ON`); err != nil {
+	if err := ctx.Err(); err != nil {
 		return nil, err
 	}
-	tx, err := db.BeginTx(ctx, &sql.TxOptions{ReadOnly: true})
+	if _, err := db.ExecContext(bg, `PRAGMA query_only=ON`); err != nil {
+		return nil, err
+	}
+	if err := ctx.Err(); err != nil {
+		return nil, err
+	}
+	tx, err := db.BeginTx(bg, &sql.TxOptions{ReadOnly: true})
 	if err != nil {
 		return nil, err
 	}
@@ -72,12 +88,19 @@ func ReadHealth(ctx context.Context, path string, now time.Time) ([]HealthProjec
 		return nil, err
 	}
 
-	rows, err := tx.QueryContext(ctx, `SELECT id,name FROM projects ORDER BY id`)
+	if err := ctx.Err(); err != nil {
+		return nil, err
+	}
+	rows, err := tx.QueryContext(bg, `SELECT id,name FROM projects ORDER BY id`)
 	if err != nil {
 		return nil, err
 	}
 	projects := make([]HealthProject, 0)
 	for rows.Next() {
+		if err := ctx.Err(); err != nil {
+			rows.Close()
+			return nil, err
+		}
 		var project HealthProject
 		if err := rows.Scan(&project.Project, &project.Name); err != nil {
 			rows.Close()
@@ -107,7 +130,7 @@ func ReadHealth(ctx context.Context, path string, now time.Time) ([]HealthProjec
 			return nil, err
 		}
 		project := &projects[i]
-		if err := tx.QueryRowContext(ctx, `
+		if err := tx.QueryRowContext(bg, `
 SELECT
 	COALESCE(SUM(CASE WHEN m.state='READY' AND x.state IS NULL THEN 1 ELSE 0 END),0),
 	COALESCE(SUM(CASE WHEN m.state='PENDING' AND x.state IS NULL THEN 1 ELSE 0 END),0),
@@ -115,7 +138,10 @@ SELECT
 FROM members m LEFT JOIN `+exitSource+` x ON x.member_id=m.id WHERE m.project=?`, project.Project).Scan(&project.Ready, &project.Joining, &project.Handoff); err != nil {
 			return nil, err
 		}
-		roleRows, err := tx.QueryContext(ctx, `
+		if err := ctx.Err(); err != nil {
+			return nil, err
+		}
+		roleRows, err := tx.QueryContext(bg, `
 SELECT m.role,(m.id=p.main_id),`+roleUpdatedAt+`
 FROM members m JOIN projects p ON p.id=m.project
 LEFT JOIN `+exitSource+` x ON x.member_id=m.id
@@ -124,6 +150,10 @@ LEFT JOIN `+exitSource+` x ON x.member_id=m.id
 			return nil, err
 		}
 		for roleRows.Next() {
+			if err := ctx.Err(); err != nil {
+				roleRows.Close()
+				return nil, err
+			}
 			var rawRole string
 			var main bool
 			var updatedAt int64
@@ -142,8 +172,15 @@ LEFT JOIN `+exitSource+` x ON x.member_id=m.id
 		if err := roleRows.Close(); err != nil {
 			return nil, err
 		}
+		if err := ctx.Err(); err != nil {
+			return nil, err
+		}
 		var oldestCreated int64
-		if err := tx.QueryRowContext(ctx, healthActiveCountsSQL, nowUnix-120, nowUnix, project.Project).Scan(
+		activeCountsSQL := healthActiveCountsSQL
+		if exitSource != "member_exits" {
+			activeCountsSQL = strings.TrimSuffix(activeCountsSQL, departedTargetExclusionSQL)
+		}
+		if err := tx.QueryRowContext(bg, activeCountsSQL, nowUnix-120, nowUnix, project.Project).Scan(
 			&project.Queued,
 			&project.Stalled,
 			&project.Unconfirmed,
@@ -156,11 +193,11 @@ LEFT JOIN `+exitSource+` x ON x.member_id=m.id
 		if project.Queued > 0 && oldestCreated > 0 && nowUnix > oldestCreated {
 			project.OldestQueuedSeconds = nowUnix - oldestCreated
 		}
-		project.Anomalies, err = readAnomalySummaries(ctx, tx, project.Project, nowUnix, true, unknownAt)
+		project.Anomalies, err = readAnomalySummaries(ctx, tx, project.Project, nowUnix, true, unknownAt, exitSource)
 		if err != nil {
 			return nil, err
 		}
-		project.anomalyIDs, err = readHealthAnomalyIDs(ctx, tx, project.Project, nowUnix, unknownAt)
+		project.anomalyIDs, err = readHealthAnomalyIDs(ctx, tx, project.Project, nowUnix, unknownAt, exitSource)
 		if err != nil {
 			return nil, err
 		}
@@ -177,8 +214,11 @@ LEFT JOIN `+exitSource+` x ON x.member_id=m.id
 func memberRoleUpdatedAtColumn(ctx context.Context, db interface {
 	QueryRowContext(context.Context, string, ...any) *sql.Row
 }) (string, error) {
+	if err := ctx.Err(); err != nil {
+		return "", err
+	}
 	var found bool
-	if err := db.QueryRowContext(ctx, `SELECT EXISTS(SELECT 1 FROM pragma_table_info('members') WHERE name='role_updated_at')`).Scan(&found); err != nil {
+	if err := db.QueryRowContext(context.Background(), `SELECT EXISTS(SELECT 1 FROM pragma_table_info('members') WHERE name='role_updated_at')`).Scan(&found); err != nil {
 		return "", err
 	}
 	if found {
@@ -191,8 +231,11 @@ func memberRoleUpdatedAtColumn(ctx context.Context, db interface {
 func memberExitSource(ctx context.Context, db interface {
 	QueryRowContext(context.Context, string, ...any) *sql.Row
 }) (string, error) {
+	if err := ctx.Err(); err != nil {
+		return "", err
+	}
 	var found bool
-	if err := db.QueryRowContext(ctx, "SELECT EXISTS(SELECT 1 FROM sqlite_master WHERE type='table' AND name='member_exits')").Scan(&found); err != nil {
+	if err := db.QueryRowContext(context.Background(), "SELECT EXISTS(SELECT 1 FROM sqlite_master WHERE type='table' AND name='member_exits')").Scan(&found); err != nil {
 		return "", err
 	}
 	if !found {
@@ -202,8 +245,11 @@ func memberExitSource(ctx context.Context, db interface {
 }
 
 func (s *Store) PingHealth(ctx context.Context) error {
+	if err := ctx.Err(); err != nil {
+		return err
+	}
 	var one int
-	err := s.db.QueryRowContext(ctx, `SELECT 1 FROM projects LIMIT 1`).Scan(&one)
+	err := s.db.QueryRowContext(context.Background(), `SELECT 1 FROM projects LIMIT 1`).Scan(&one)
 	if errors.Is(err, sql.ErrNoRows) {
 		return nil
 	}

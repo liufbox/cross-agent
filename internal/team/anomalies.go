@@ -60,6 +60,7 @@ WITH anomalies AS (
    AND ((x.state='QUEUED' AND x.route='center' AND x.created_at<?)
      OR (x.state IN ('CLAIMED','ATTEMPTED') AND x.claim_until>0 AND x.claim_until<=?)
      OR x.state='UNKNOWN')
+   {{departed_filter}}
 )
 SELECT member_id,alias,stage,
        SUM(CASE WHEN started_at>0 AND started_at>=? THEN 1 ELSE 0 END),
@@ -69,12 +70,18 @@ SELECT member_id,alias,stage,
 FROM anomalies GROUP BY member_id,alias,stage ORDER BY member_id,stage`
 
 func anomalyUnknownAtExpression(ctx context.Context, db anomalyQueryer) (string, error) {
-	rows, err := db.QueryContext(ctx, `PRAGMA table_info(mail_messages)`)
+	if err := ctx.Err(); err != nil {
+		return "", err
+	}
+	rows, err := db.QueryContext(context.Background(), `PRAGMA table_info(mail_messages)`)
 	if err != nil {
 		return "", err
 	}
 	defer rows.Close()
 	for rows.Next() {
+		if err := ctx.Err(); err != nil {
+			return "", err
+		}
 		var cid, notnull, pk int
 		var name, columnType string
 		var defaultValue any
@@ -91,18 +98,25 @@ func anomalyUnknownAtExpression(ctx context.Context, db anomalyQueryer) (string,
 	return "0", nil
 }
 
-func readAnomalySummaries(ctx context.Context, db anomalyQueryer, project string, now int64, includeAlias bool, unknownAt string) ([]AnomalySummary, error) {
+func readAnomalySummaries(ctx context.Context, db anomalyQueryer, project string, now int64, includeAlias bool, unknownAt, exitSource string) ([]AnomalySummary, error) {
+	if err := ctx.Err(); err != nil {
+		return nil, err
+	}
 	query := anomalySummarySQL
+	query = strings.Replace(query, "{{departed_filter}}", anomalyDepartedTargetFilter(exitSource), 1)
 	if unknownAt != "x.unknown_at" {
 		query = strings.ReplaceAll(query, "x.unknown_at", unknownAt)
 	}
-	rows, err := db.QueryContext(ctx, query, project, now-120, now, now-anomalyRecentSeconds, now-anomalyRecentSeconds)
+	rows, err := db.QueryContext(context.Background(), query, project, now-120, now, now-anomalyRecentSeconds, now-anomalyRecentSeconds)
 	if err != nil {
 		return nil, err
 	}
 	defer rows.Close()
 	out := make([]AnomalySummary, 0)
 	for rows.Next() {
+		if err := ctx.Err(); err != nil {
+			return nil, err
+		}
 		var memberID, alias, stage string
 		var minStarted sql.NullInt64
 		var item AnomalySummary
@@ -135,20 +149,35 @@ WHERE x.project=? AND x.consumed_at=0 AND x.state<>'CLOSED_UNKNOWN' AND x.state<
  AND ((x.state='QUEUED' AND x.route='center' AND x.created_at<?)
    OR (x.state IN ('CLAIMED','ATTEMPTED') AND x.claim_until>0 AND x.claim_until<=?)
    OR x.state='UNKNOWN')
+ {{departed_filter}}
 ORDER BY m.id,x.id LIMIT 257`
 
-func readHealthAnomalyIDs(ctx context.Context, db anomalyQueryer, project string, now int64, unknownAt string) ([]HealthAnomalyID, error) {
+func anomalyDepartedTargetFilter(exitSource string) string {
+	if exitSource != "member_exits" {
+		return ""
+	}
+	return `AND NOT EXISTS (SELECT 1 FROM member_exits departed WHERE departed.member_id=x.target_id AND departed.state IN ('LEFT','WITHDRAWN'))`
+}
+
+func readHealthAnomalyIDs(ctx context.Context, db anomalyQueryer, project string, now int64, unknownAt, exitSource string) ([]HealthAnomalyID, error) {
+	if err := ctx.Err(); err != nil {
+		return nil, err
+	}
 	query := anomalyIDsSQL
+	query = strings.Replace(query, "{{departed_filter}}", anomalyDepartedTargetFilter(exitSource), 1)
 	if unknownAt != "x.unknown_at" {
 		query = strings.ReplaceAll(query, "x.unknown_at", unknownAt)
 	}
-	rows, err := db.QueryContext(ctx, query, project, now-120, now)
+	rows, err := db.QueryContext(context.Background(), query, project, now-120, now)
 	if err != nil {
 		return nil, err
 	}
 	defer rows.Close()
 	ids := make([]HealthAnomalyID, 0)
 	for rows.Next() {
+		if err := ctx.Err(); err != nil {
+			return nil, err
+		}
 		var id HealthAnomalyID
 		if err := rows.Scan(&id.MemberID, &id.MessageID, &id.Stage, &id.StartedAt); err != nil {
 			return nil, err

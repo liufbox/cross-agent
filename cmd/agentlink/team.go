@@ -21,7 +21,7 @@ import (
 	"agentlink/internal/team"
 )
 
-const teamUsage = "usage: agentlink team <create|join|verify|whoami|members|find|profile|inbox|pull|busy-notify|status|recover|ack|consume|close-unknown|send|result|main|leave|events|health|watch|dashboard|claude-choices|serve|channel|agy-presence|agy-event|agy-sidecar|session-name>"
+const teamUsage = "usage: agentlink team <create|join|verify|whoami|members|find|profile|inbox|pull|busy-notify|status|recover|ack|consume|close-unknown|send|result|main|leave|remove|departures|events|health|watch|dashboard|claude-choices|serve|channel|agy-presence|agy-event|agy-sidecar|session-name>"
 
 const teamHelpExamples = `Examples:
   agentlink team create --project "Orders"
@@ -29,7 +29,7 @@ const teamHelpExamples = `Examples:
   agentlink team join --project "Orders" --verify-now
   agentlink team pull
   agentlink team pull --id <UUID>
-  agentlink team busy-notify [--on|--off]
+  agentlink team busy-notify [--on|--off|--schedule|--check <窗口UUID>]
   agentlink team inbox --id <UUID>
   agentlink team recover --state UNKNOWN [--cursor <cursor>] [--limit N]
   agentlink team ack --id <UUID>
@@ -45,7 +45,10 @@ const teamHelpExamples = `Examples:
   agentlink team send --target '@address' --text "..."
     The native_tool request is output by default. Call it exactly once, then report with team result. UNKNOWN means do not retry.
   agentlink team leave
-  agentlink team leave --state begin|cancel|finish|withdraw --project <UUID> --id <memberUUID> --version N
+  agentlink team leave --state begin|cancel|finish|transfer|withdraw --project <UUID> --id <memberUUID> --version N
+  agentlink team remove --project <UUID> --target '@address'
+  agentlink team remove --project <UUID> --target '@address' --id <memberUUID> --version N
+  agentlink team departures [--project <UUID>] [--id <memberUUID>] [--cursor N] [--limit N]
   agentlink team events [--project <UUID>] [--cursor <event-number>] [--limit N]
   agentlink team events --confirm --id <event-number>`
 
@@ -54,6 +57,7 @@ var teamHomeCLI = teamHome
 var teamDesktopCodexCLI = desktopCodex
 var teamRunCodex = runTeamCodex
 var teamConfirmMainCLI = confirmTeamMain
+var teamConfirmRemoveCLI = confirmTeamRemove
 
 var teamMessageIDPattern = regexp.MustCompile(`^[0-9]+-[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$`)
 var teamRefPattern = regexp.MustCompile(`(?i)^[0-9a-f]{8}-[0-9a-f]{4}-[1-8][0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$`)
@@ -248,6 +252,12 @@ func (c *command) teamOperation(ctx context.Context, op string, args []string) e
 	if op == "leave" {
 		return c.teamLeave(ctx, *state, *project, *id, *version)
 	}
+	if op == "remove" {
+		return c.teamRemove(ctx, fs, *project, *target, *id, *version)
+	}
+	if op == "departures" {
+		return c.teamDepartures(ctx, fs, *project, *id, *cursor, *limit)
+	}
 	if op == "events" {
 		allowed := map[string]bool{"project": true, "cursor": true, "limit": true, "id": true, "confirm": true}
 		var unrelated string
@@ -412,9 +422,9 @@ func (c *command) teamLeave(ctx context.Context, state, project, id string, vers
 		}
 	} else {
 		switch state {
-		case "begin", "cancel", "finish", "withdraw":
+		case "begin", "cancel", "finish", "transfer", "withdraw":
 		default:
-			return errors.New("team leave --state must be begin|cancel|finish|withdraw")
+			return errors.New("team leave --state must be begin|cancel|finish|transfer|withdraw")
 		}
 		if !teamRefPattern.MatchString(project) || !teamRefPattern.MatchString(id) || version < 1 {
 			return errors.New("team leave --state requires --project UUID --id memberUUID --version N")
@@ -449,14 +459,126 @@ func (c *command) teamLeave(ctx context.Context, state, project, id string, vers
 	if err != nil {
 		return err
 	}
+	if cwd, wdErr := os.Getwd(); wdErr == nil {
+		recordTeamWorkspace(home, response.Project, platform, nativeID, cwd)
+	}
 	response.Challenge = ""
 	if err := printTeamResponse(c.stdout, response); err != nil {
 		return err
 	}
-	if strings.EqualFold(response.State, "BLOCKED") && (response.Counts["incoming"] != 0 || response.Counts["outgoing"] != 0) {
-		return errors.New("unsettled messages block exit; inspect team inbox and status, resolve or hand off outstanding work, then preview again")
+	if strings.EqualFold(response.State, "BLOCKED") {
+		if response.Counts["active_leases"] != 0 && state == "transfer" {
+			return errors.New("an unexpired CLAIMED/ATTEMPTED lease blocks transfer; wait for its lease, then preview again without resending")
+		}
+		if response.Counts["incoming"] != 0 || response.Counts["outgoing"] != 0 {
+			return errors.New("unsettled messages block finish; use transfer only after explicit handoff confirmation, or resolve the original records and preview again")
+		}
 	}
 	return nil
+}
+
+func rejectUnexpectedTeamFlags(fs *flag.FlagSet, op string, allowed map[string]bool) error {
+	var unexpected string
+	fs.Visit(func(f *flag.Flag) {
+		if !allowed[f.Name] && unexpected == "" {
+			unexpected = f.Name
+		}
+	})
+	if unexpected != "" {
+		return fmt.Errorf("team %s does not accept --%s", op, unexpected)
+	}
+	return nil
+}
+
+func (c *command) teamRemove(ctx context.Context, fs *flag.FlagSet, project, target, id string, version int) error {
+	if err := rejectUnexpectedTeamFlags(fs, "remove", map[string]bool{"project": true, "target": true, "id": true, "version": true}); err != nil {
+		return err
+	}
+	if !teamRefPattern.MatchString(project) || !strings.HasPrefix(target, "@") || len(target) < 2 || strings.ContainsAny(target, " \t\r\n") {
+		return errors.New("team remove requires --project UUID and --target @address")
+	}
+	if (id == "") != (version == 0) || id != "" && (!teamRefPattern.MatchString(id) || version < 1) {
+		return errors.New("team remove target --id UUID and positive --version N must be supplied together")
+	}
+	platform, nativeID, err := c.teamRuntimeIdentity("")
+	if err != nil {
+		return err
+	}
+	home, err := teamHomeCLI()
+	if err != nil {
+		return err
+	}
+	path, err := teamCredentialPath(home, platform, nativeID)
+	if err != nil {
+		return err
+	}
+	unlock, err := lockTeamIdentity(ctx, path)
+	if err != nil {
+		return err
+	}
+	defer unlock()
+	req, err := teamIdentity(home, platform, nativeID)
+	if err != nil {
+		return err
+	}
+	req.Op, req.Project, req.Target, req.ID, req.Limit = "remove", project, target, id, version
+	if id != "" {
+		if err := teamConfirmRemoveCLI(project, target, id, version); err != nil {
+			return err
+		}
+		req.AdminSecret, err = readToken(filepath.Join(home, teamMainAdminName))
+		if err != nil {
+			return fmt.Errorf("read main administrator key: %w", err)
+		}
+	}
+	response, err := teamCallCLI(ctx, home, req)
+	if err != nil {
+		return err
+	}
+	response.Challenge = ""
+	if err := printTeamResponse(c.stdout, response); err != nil {
+		return err
+	}
+	if strings.EqualFold(response.State, "BLOCKED") {
+		return errors.New("an unexpired CLAIMED/ATTEMPTED lease blocks removal; preview again later")
+	}
+	return nil
+}
+
+func (c *command) teamDepartures(ctx context.Context, fs *flag.FlagSet, project, id, cursor string, limit int) error {
+	if err := rejectUnexpectedTeamFlags(fs, "departures", map[string]bool{"project": true, "id": true, "cursor": true, "limit": true}); err != nil {
+		return err
+	}
+	if project != "" && !teamRefPattern.MatchString(project) || id != "" && !teamRefPattern.MatchString(id) {
+		return errors.New("team departures --project and --id require UUID values")
+	}
+	if id != "" && project == "" {
+		return errors.New("team departures --id also requires --project UUID")
+	}
+	if limit < 0 || limit > 100 {
+		return errors.New("team departures --limit must be between 0 and 100")
+	}
+	if cursor != "" {
+		offset, err := strconv.ParseUint(cursor, 10, 63)
+		if err != nil || offset > uint64(^uint64(0)>>1) {
+			return errors.New("team departures --cursor requires a nonnegative decimal offset")
+		}
+	}
+	req, err := c.teamCurrentIdentity()
+	if err != nil {
+		return err
+	}
+	home, err := teamHomeCLI()
+	if err != nil {
+		return err
+	}
+	req.Op, req.Project, req.ID, req.Cursor, req.Limit = "departures", project, id, cursor, limit
+	response, err := teamCallCLI(ctx, home, req)
+	if err != nil {
+		return err
+	}
+	response.Challenge = ""
+	return printTeamResponse(c.stdout, response)
 }
 
 func (c *command) teamEvents(ctx context.Context, project, cursor string, limit int, id string) error {
@@ -553,6 +675,9 @@ func (c *command) teamJoin(ctx context.Context, op, platformFlag, project, alias
 	}
 	// Challenges are sent to the session by the receiver; never expose them in CLI output.
 	response.Challenge = ""
+	if cwd, wdErr := os.Getwd(); wdErr == nil {
+		recordTeamWorkspace(home, response.Project, platform, nativeID, cwd)
+	}
 	if verifyNow && (strings.EqualFold(response.State, "PENDING") || strings.EqualFold(response.Self.State, "PENDING")) {
 		response.RoleHint = "PENDING：已请求快速验证通知；当前工作可以继续。请等待本人 Antigravity 会话收到验证通知后按 ID 取件并 verify。授权仅在本次请求后 90 秒内有效。"
 	}
@@ -1359,8 +1484,30 @@ func (c *command) teamCallPrint(ctx context.Context, req team.Request) error {
 	if err != nil {
 		return err
 	}
+	if cwd, wdErr := os.Getwd(); wdErr == nil {
+		switch req.Op {
+		case "whoami", "profile", "profile-bound":
+			recordTeamWorkspace(home, response.Project, req.Platform, req.Native, cwd)
+		}
+	}
 	if req.Platform == "antigravity" && req.Op == "inbox" && req.ID != "" && response.ID == req.ID && response.State == "PENDING" && teamRefPattern.MatchString(response.Challenge) {
 		return printTeamValue(c.stdout, map[string]string{"id": response.ID, "project": response.Project, "state": "PENDING", "verify": teamChallengePrompt("antigravity", response.Challenge)})
+	}
+	if req.Op == "busy-schedule" || req.Op == "busy-check" {
+		if err := validateAGYBusyScheduleResponse(req, response); err != nil {
+			return err
+		}
+		if req.Op == "busy-schedule" && response.State == "AUTHORIZED" {
+			executable, executableErr := agyExecutableCLI()
+			if executableErr != nil {
+				return executableErr
+			}
+			command, commandErr := agyBusyScheduleCommand(executable, home, response)
+			if commandErr != nil {
+				return commandErr
+			}
+			response.ScheduleCommand = command
+		}
 	}
 	response.Challenge, response.Peer = "", ""
 	if req.Op == "pull-id" {

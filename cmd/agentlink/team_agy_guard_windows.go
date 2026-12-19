@@ -22,11 +22,19 @@ type agyGuard struct {
 	once   sync.Once
 }
 
-func tryAGYClaimGuard(home, native string) (*agyGuard, bool, error) { return tryAGYGuard(home, native) }
-
-// tryAGYGuard reserves one native Antigravity session across Team processes.
-// The lock file is only a stable name; Windows handle sharing enforces ownership.
+func tryAGYClaimGuard(home, native string) (*agyGuard, bool, error) {
+	return tryAGYGuardAt(home, native, "agy-guards")
+}
+func tryAGYHintGuard(home, native string) (*agyGuard, bool, error) {
+	return tryAGYGuardAt(home, native, "agy-hint-guards")
+}
 func tryAGYGuard(home, native string) (*agyGuard, bool, error) {
+	return tryAGYGuardAt(home, native, "agy-guards")
+}
+
+// tryAGYGuardAt reserves one native Antigravity session across Team processes.
+// The lock file is only a stable name; Windows handle sharing enforces ownership.
+func tryAGYGuardAt(home, native, guardDir string) (*agyGuard, bool, error) {
 	id, err := uuid.Parse(native)
 	if err != nil {
 		return nil, false, fmt.Errorf("invalid Antigravity session UUID: %w", err)
@@ -35,7 +43,7 @@ func tryAGYGuard(home, native string) (*agyGuard, bool, error) {
 	if err != nil {
 		return nil, false, err
 	}
-	dir := filepath.Join(home, "agy-guards")
+	dir := filepath.Join(home, guardDir)
 	if err := os.MkdirAll(dir, 0700); err != nil {
 		return nil, false, err
 	}

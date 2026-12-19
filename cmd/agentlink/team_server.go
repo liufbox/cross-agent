@@ -93,12 +93,21 @@ func teamCall(ctx context.Context, home string, r team.Request) (team.Response, 
 	}
 	file := filepath.Join(home, teamDiscoveryName)
 	agyRegistration := r.Op == "agy-create-now" || r.Op == "agy-join-now"
-	readOnlyDiagnostic := (strings.HasPrefix(r.Op, "agy-") && !agyRegistration) || r.Op == "status-id" || r.Op == "status-unknown" || r.Op == "recover" || r.Op == "result-retry"
+	readOnlyDiagnostic := (strings.HasPrefix(r.Op, "agy-") && !agyRegistration) || r.Op == "status-id" || r.Op == "status-unknown" || r.Op == "recover" || r.Op == "result-retry" || r.Op == "busy-schedule" || r.Op == "busy-check" || r.Op == "departures" || (r.Op == "remove" && r.ID == "")
+	// Long-poll wait must not spawn a Team service during a planned restart or
+	// upgrade window; otherwise an older Claude Channel can restart its old exe.
+	noAutoStart := readOnlyDiagnostic || r.Op == "wait"
 	discovery, err := readTeamDiscovery(file)
 	if err != nil {
-		if readOnlyDiagnostic {
+		if noAutoStart {
 			if os.IsNotExist(err) {
+				if r.Op == "wait" {
+					return team.Response{}, errors.New("team service is not running")
+				}
 				return team.Response{}, errors.New("team service is not running; start it explicitly before querying message status")
+			}
+			if r.Op == "wait" {
+				return team.Response{}, errors.New("team service discovery is invalid")
 			}
 			return team.Response{}, errors.New("team service discovery is invalid; repair it explicitly before querying message status")
 		}
@@ -122,7 +131,10 @@ func teamCall(ctx context.Context, home string, r team.Request) (team.Response, 
 		if !isConnectionFailure(err) {
 			return team.Response{}, err
 		}
-		if readOnlyDiagnostic {
+		if noAutoStart {
+			if r.Op == "wait" {
+				return team.Response{}, errors.New("team service is not responding")
+			}
 			return team.Response{}, errors.New("team service is not responding; restart it explicitly before querying message status")
 		}
 		old := discovery
@@ -292,6 +304,8 @@ func teamHTTPStatusError(status int, body []byte) error {
 			return errors.New("team request ID has expired; check its status before creating a new request")
 		case "request_id_invalid":
 			return errors.New("team request ID is invalid; check its status before retrying")
+		case "schedule_inactive":
+			return errors.New(agyBusyScheduleStop)
 		case "unauthorized":
 			return errors.New("team request was rejected")
 		}
@@ -608,6 +622,19 @@ func teamAdminHandler(s *team.Store, adminKey string, handle func(context.Contex
 			}
 			return s.SetMain(r.Project, r.Target, int64(r.Limit))
 		}
+		if r.Op == "remove" && r.ID != "" {
+			allowed := team.Request{Op: r.Op, Project: r.Project, Platform: r.Platform, Native: r.Native, Secret: r.Secret, AdminSecret: r.AdminSecret, Target: r.Target, ID: r.ID, Limit: r.Limit}
+			if r != allowed || r.Platform == "" || r.Native == "" || r.Secret == "" || r.Limit < 1 || !hmac.Equal([]byte(r.AdminSecret), []byte(adminKey)) {
+				return team.Response{}, errors.New("unauthorized member removal")
+			}
+			return handle(ctx, r)
+		}
+		if r.Op == "admin-remove-preview" || r.Op == "admin-remove" {
+			if r.Platform != "" || r.Native != "" || r.Secret != "" || !hmac.Equal([]byte(r.AdminSecret), []byte(adminKey)) {
+				return team.Response{}, errors.New("unauthorized member removal")
+			}
+			return s.AdminRemove(r.Project, r.ID, int64(r.Limit), r.Op == "admin-remove-preview")
+		}
 		return handle(ctx, r)
 	}
 }
@@ -741,6 +768,8 @@ func publicTeamErrorCode(err error) string {
 		return "invalid_reference"
 	}
 	switch err.Error() {
+	case agyBusyScheduleStop:
+		return "schedule_inactive"
 	case "project and member ID must match authenticated member":
 		return "leave_identity_mismatch"
 	case "member is not in handoff":
@@ -751,7 +780,7 @@ func publicTeamErrorCode(err error) string {
 		return "event_not_found"
 	case "event ID must be numeric":
 		return "event_id_invalid"
-	case "current main must transfer first":
+	case "current main must transfer first", "cannot remove the current main; transfer main first":
 		return "main_transfer_required"
 	case "unsettled messages block exit":
 		return "unsettled_messages"
@@ -769,8 +798,10 @@ func publicTeamErrorCode(err error) string {
 		return "native_peer_unavailable"
 	case "stale project version":
 		return "stale_version"
-	case "unauthorized main change":
+	case "unauthorized main change", "unauthorized member removal", "not authorized to remove members":
 		return "unauthorized"
+	case "stale project version or target member ID":
+		return "stale_version"
 	case "request ID was already used with different content":
 		return "request_id_conflict"
 	case "request ID is expired or has an invalid timestamp":

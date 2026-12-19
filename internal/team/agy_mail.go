@@ -147,6 +147,25 @@ func (s *Store) AGYQueueHead(ctx context.Context, memberID string) (string, stri
 	return id, state, err
 }
 
+// AGYBackgroundHead rechecks the exact queue head and durable binding without
+// claiming the message or reading its body.
+func (s *Store) AGYBackgroundHead(ctx context.Context, memberID, native, id string) (bool, error) {
+	if strings.TrimSpace(memberID) == "" || len(memberID) > 200 || !uuidNative.MatchString(native) || !uuidNative.MatchString(id) {
+		return false, errors.New("invalid Antigravity background hint")
+	}
+	var current bool
+	err := s.db.QueryRowContext(ctx, `SELECT EXISTS(SELECT 1 FROM mail_messages x
+		JOIN members m ON m.id=x.target_id AND m.project=x.project
+		LEFT JOIN member_exits e ON e.member_id=m.id
+		WHERE m.id=? AND lower(m.native)=lower(?) AND lower(m.platform)='antigravity'
+		AND m.state='READY' AND m.native NOT LIKE 'retired:%' AND COALESCE(e.state,'')=''
+		AND x.id=? AND x.route='agy_sidecar' AND x.state='QUEUED' AND x.consumed_at=0
+		AND NOT EXISTS(SELECT 1 FROM mail_messages p WHERE p.project=x.project AND p.target_id=m.id
+			AND p.route='agy_sidecar' AND p.seq<x.seq AND p.consumed_at=0
+			AND p.state NOT IN ('CONSUMED','CLOSED_UNKNOWN','ACKED')))`, memberID, native, id).Scan(&current)
+	return current, err
+}
+
 func migrateAGYMailSchema(db *sql.DB) error {
 	tx, err := db.Begin()
 	if err != nil {

@@ -15,6 +15,7 @@ type claudeTitleHook struct {
 	HookEventName string  `json:"hook_event_name"`
 	SessionID     string  `json:"session_id"`
 	SessionTitle  *string `json:"session_title"`
+	Cwd           string  `json:"cwd"`
 }
 
 func (c *command) teamClaudeTitle(args []string) error {
@@ -36,6 +37,9 @@ func processTeamClaudeTitle(input io.Reader, home, session string) error {
 	decoder := json.NewDecoder(io.LimitReader(input, 64<<10))
 	if decoder.Decode(&event) != nil || (event.HookEventName != "SessionStart" && event.HookEventName != "UserPromptSubmit") || !strings.EqualFold(event.SessionID, session) {
 		return nil
+	}
+	if event.Cwd != "" {
+		recordTeamWorkspace(home, "", "claude", strings.ToLower(session), event.Cwd)
 	}
 	if event.SessionTitle == nil && event.HookEventName == "UserPromptSubmit" {
 		return nil

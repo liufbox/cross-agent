@@ -31,6 +31,7 @@ type teamChallenge struct {
 type teamDispatch struct {
 	home string
 	s    *team.Store
+	now  func() time.Time
 
 	bindingMu  sync.Mutex
 	agy        map[string]*agyEndpoint
@@ -45,7 +46,7 @@ type teamDispatch struct {
 }
 
 func newTeamDispatch(home string, s *team.Store) *teamDispatch {
-	return &teamDispatch{home: home, s: s, agy: make(map[string]*agyEndpoint), challenges: make(map[teamNativeID]teamChallenge), presence: make(map[teamPresenceKey]team.Presence), wake: make(chan struct{}), locks: make(map[teamNativeID]*sync.Mutex)}
+	return &teamDispatch{home: home, s: s, now: time.Now, agy: make(map[string]*agyEndpoint), challenges: make(map[teamNativeID]teamChallenge), presence: make(map[teamPresenceKey]team.Presence), wake: make(chan struct{}), locks: make(map[teamNativeID]*sync.Mutex)}
 }
 
 func (d *teamDispatch) signal() {
@@ -142,19 +143,23 @@ func (d *teamDispatch) handle(ctx context.Context, r team.Request) (team.Respons
 	// Binding changes and their challenge cache changes must be ordered together.
 	// Neither a long poll nor a native subprocess runs under this lock.
 	switch r.Op {
-	case "create", "join", "agy-create-now", "agy-join-now", "verify", "leave", "inbox", "ack", "consume", "close-unknown", "whoami", "pull", "pull-id", "busy-notify":
+	case "create", "join", "agy-create-now", "agy-join-now", "verify", "leave", "remove", "inbox", "ack", "consume", "close-unknown", "whoami", "pull", "pull-id", "busy-notify", "busy-schedule", "busy-check":
 		d.bindingMu.Lock()
 		defer d.bindingMu.Unlock()
 	}
 	switch r.Op {
 	case "agy-event":
 		return d.agyActivity(ctx, r)
-	case "agy-wait", "agy-check", "agy-finish", "agy-release":
+	case "agy-wait", "agy-check", "agy-finish", "agy-release", "agy-hint-check":
 		return d.agyTransport(ctx, r)
 	case "pull", "pull-id":
 		return d.agyPull(r)
 	case "busy-notify":
 		return d.agyBusyNotify(r)
+	case "busy-schedule":
+		return d.agyBusySchedule(r)
+	case "busy-check":
+		return d.agyBusyCheck(ctx, r)
 	case "dashboard-presence":
 		out, err := d.dashboardPresence()
 		if err == nil {
@@ -199,12 +204,18 @@ func (d *teamDispatch) handle(ctx context.Context, r team.Request) (team.Respons
 		d.signal()
 		d.recordPresence(response, false)
 		return response, nil
-	case "leave":
+	case "leave", "remove":
 		response, err := d.s.Do(r)
 		if err == nil && (response.State == "WITHDRAWN" || response.State == "LEFT") {
-			d.takeChallengeFor(r.Platform, r.Native, r.Secret)
-			if r.Platform == "antigravity" {
-				delete(d.agy, r.Native)
+			platform, native := r.Platform, r.Native
+			if r.Op == "remove" {
+				d.takeChallenge(response.ExitPlatform, response.ExitNative)
+				platform, native = response.ExitPlatform, response.ExitNative
+			} else {
+				d.takeChallengeFor(platform, native, r.Secret)
+			}
+			if platform == "antigravity" {
+				delete(d.agy, native)
 			}
 			d.mu.Lock()
 			delete(d.presence, teamPresenceKey{project: response.Project, alias: response.Self.Alias})
@@ -606,6 +617,14 @@ func verifiedDesktopCodex(ctx context.Context) (string, error) {
 			return cached.path, nil
 		}
 	}
+	// The file cache serves cold processes only (short-lived CLI runs). Once this
+	// process has held a memory entry, the existing 30s revalidation contract stays.
+	if desktopCodexCache.path == "" {
+		if path, info := readCodexPathCache(); path != "" {
+			desktopCodexCache = codexDiscoveryCache{path, info.Size(), info.ModTime(), time.Now()}
+			return path, nil
+		}
+	}
 	root, err := desktopCodexPackageRoot(ctx)
 	if err != nil {
 		return "", err
@@ -639,7 +658,95 @@ func verifiedDesktopCodex(ctx context.Context) (string, error) {
 		return "", errors.New("packaged Codex does not support the required queue options (--thread and --message)")
 	}
 	desktopCodexCache = codexDiscoveryCache{candidate, info.Size(), info.ModTime(), time.Now()}
+	writeCodexPathCache(candidate, info)
 	return candidate, nil
+}
+
+const codexPathCacheName = "codex-path-cache.json"
+
+// codexPathCacheTTL bounds how long a cross-process verified path may be reused.
+const codexPathCacheTTL = 10 * time.Minute
+
+type codexPathCacheEntry struct {
+	Path        string `json:"path"`
+	Size        int64  `json:"size"`
+	ModUnixNano int64  `json:"mod_unix_nano"`
+	CheckedUnix int64  `json:"checked_unix"`
+}
+
+// readCodexPathCache returns the cached executable and its current stat when the
+// on-disk entry parses, is recent, names codex.exe, and still matches the file.
+// Every cache problem reads as a miss so discovery never fails because of the cache.
+func readCodexPathCache() (string, os.FileInfo) {
+	home, err := teamHomePath()
+	if err != nil {
+		return "", nil
+	}
+	data, err := os.ReadFile(filepath.Join(home, codexPathCacheName))
+	if err != nil {
+		return "", nil
+	}
+	var entry codexPathCacheEntry
+	if err := json.Unmarshal(data, &entry); err != nil {
+		return "", nil
+	}
+	if entry.Path == "" || !filepath.IsAbs(entry.Path) || isUNCPath(entry.Path) {
+		return "", nil
+	}
+	if !strings.EqualFold(filepath.Base(entry.Path), "codex.exe") {
+		return "", nil
+	}
+	if age := time.Now().Unix() - entry.CheckedUnix; age < 0 || age > int64(codexPathCacheTTL/time.Second) {
+		return "", nil
+	}
+	info, err := os.Stat(entry.Path)
+	if err != nil || info.IsDir() {
+		return "", nil
+	}
+	if info.Size() != entry.Size || info.ModTime().UnixNano() != entry.ModUnixNano {
+		return "", nil
+	}
+	return entry.Path, info
+}
+
+// writeCodexPathCache stores a freshly verified executable for other processes via
+// a temp file plus rename. The entry holds only path and stat facts, never secrets.
+// All failures are ignored; the next call simply rediscovers.
+func writeCodexPathCache(path string, info os.FileInfo) {
+	home, err := teamHomePath()
+	if err != nil {
+		return
+	}
+	if err := os.MkdirAll(home, 0700); err != nil {
+		return
+	}
+	data, err := json.Marshal(codexPathCacheEntry{path, info.Size(), info.ModTime().UnixNano(), time.Now().Unix()})
+	if err != nil {
+		return
+	}
+	target := filepath.Join(home, codexPathCacheName)
+	tmp, err := os.CreateTemp(home, ".codex-path-cache-*")
+	if err != nil {
+		return
+	}
+	name := tmp.Name()
+	defer os.Remove(name)
+	if err := tmp.Chmod(0600); err != nil {
+		tmp.Close()
+		return
+	}
+	if _, err := tmp.Write(append(data, '\n')); err != nil {
+		tmp.Close()
+		return
+	}
+	if err := tmp.Sync(); err != nil {
+		tmp.Close()
+		return
+	}
+	if err := tmp.Close(); err != nil {
+		return
+	}
+	_ = os.Rename(name, target)
 }
 
 func isUNCPath(path string) bool {
@@ -835,8 +942,9 @@ func (c *command) pollTeamChannel(ctx context.Context, home, platform, native st
 	if identity, err := teamIdentity(home, "claude", native); err == nil {
 		if err := resumePendingClaude(ctx, home, identity); err != nil {
 			c.reportClaudeResumeFailure()
+		} else {
+			resumeAttempted = true
 		}
-		resumeAttempted = true
 	}
 	for ctx.Err() == nil {
 		identity, err := teamIdentity(home, platform, native)
@@ -849,8 +957,9 @@ func (c *command) pollTeamChannel(ctx context.Context, home, platform, native st
 		if !resumeAttempted {
 			if err := resumePendingClaude(ctx, home, identity); err != nil {
 				c.reportClaudeResumeFailure()
+			} else {
+				resumeAttempted = true
 			}
-			resumeAttempted = true
 		}
 		req := identity
 		req.Op = "wait"

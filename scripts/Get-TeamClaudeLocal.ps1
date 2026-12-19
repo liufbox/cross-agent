@@ -2,7 +2,8 @@
     [CmdletBinding()]
     param(
         [Parameter(Mandatory = $true)][Alias('Home')][string]$TeamHome,
-        [Parameter(Mandatory = $true)][string]$SessionKey
+        [Parameter(Mandatory = $true)][string]$SessionKey,
+        [string]$Project = ''
     )
 
     if ($SessionKey -cnotmatch '^[0-9a-f]{64}$') { throw '会话标识无效，请重新选择。' }
@@ -92,6 +93,52 @@
                 }
             } catch { $directory = '' }
         }
+    }
+
+    if (-not $directory) {
+        try {
+            $wsPath = Join-Path $homePath 'local-workspaces.json'
+            if (Test-Path -LiteralPath $wsPath -PathType Leaf) {
+                $ws = [System.IO.File]::ReadAllText($wsPath, (New-Object System.Text.UTF8Encoding($false))) | ConvertFrom-Json
+                if ($ws.sessions -and $ws.sessions.PSObject.Properties[$session]) {
+                    $cand = [string]$ws.sessions.PSObject.Properties[$session].Value
+                    if ($cand -match '^[A-Za-z]:\\' -and (Test-Path -LiteralPath $cand -PathType Container)) { $directory = [IO.Path]::GetFullPath($cand) }
+                }
+                if (-not $directory -and $Project -and $ws.projects -and $ws.projects.PSObject.Properties[$Project.ToLowerInvariant()]) {
+                    $cand = [string]$ws.projects.PSObject.Properties[$Project.ToLowerInvariant()].Value
+                    if ($cand -match '^[A-Za-z]:\\' -and (Test-Path -LiteralPath $cand -PathType Container)) { $directory = [IO.Path]::GetFullPath($cand) }
+                }
+            }
+        } catch {}
+    }
+    if (-not $directory) {
+        try {
+            $projectsRoot = Join-Path $configRoot 'projects'
+            if (Test-Path -LiteralPath $projectsRoot -PathType Container) {
+                $targetFile = "$session.jsonl"
+                foreach ($bucket in @(Get-ChildItem -LiteralPath $projectsRoot -Directory -ErrorAction SilentlyContinue)) {
+                    $jsonlPath = Join-Path $bucket.FullName $targetFile
+                    if (-not (Test-Path -LiteralPath $jsonlPath -PathType Leaf)) { continue }
+                    $fs = [IO.File]::Open($jsonlPath, [IO.FileMode]::Open, [IO.FileAccess]::Read, [IO.FileShare]::ReadWrite)
+                    try {
+                        $sr = New-Object System.IO.StreamReader($fs, [Text.Encoding]::UTF8)
+                        for ($lineIdx = 0; $lineIdx -lt 12 -and -not $sr.EndOfStream; $lineIdx++) {
+                            $line = $sr.ReadLine()
+                            if (-not $line -or $line.Length -gt 16384) { continue }
+                            if ($line -notmatch '"cwd"') { continue }
+                            try {
+                                $hdr = $line | ConvertFrom-Json -ErrorAction Stop
+                                if ($hdr.cwd -and [string]$hdr.cwd -match '^[A-Za-z]:\\' -and (Test-Path -LiteralPath ([string]$hdr.cwd) -PathType Container)) {
+                                    $directory = [IO.Path]::GetFullPath([string]$hdr.cwd)
+                                    break
+                                }
+                            } catch {}
+                        }
+                    } finally { $fs.Dispose() }
+                    if ($directory) { break }
+                }
+            }
+        } catch {}
     }
 
     return [pscustomobject]@{ Session = $session; Directory = $directory; Running = [bool]$running; RunningProcess = $runningProcess }

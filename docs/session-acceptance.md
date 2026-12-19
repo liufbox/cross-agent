@@ -2,6 +2,30 @@
 
 依据 [功能规格](spec.md) 和 [技术方案](design.md)。2026-12-14 的实施范围是 Windows x64 单机。多台物理机之间的通信留待后续版本。
 
+## R6.6 通讯可靠性专项隔离验证（候选）
+
+**Claude Code 日常可用性与看板控制面板（候选，隔离自动化）**　2026-12-19，在独立工作树新增本机 `local-workspaces.json` 四层目录记忆与自动回填（`cmd/agentlink/team_workspaces.go`）、`pollTeamChannel` 瞬时失败重试修复、`Store.AdminRemove` 本地管理员移出与待验证撤回（保留全部历史消息与交接元数据）、Go 原生 Claude 进程检测与安全启动器（`cmd/agentlink/team_claude_control*.go`）、看板控制面板 API 与按 Agent 分组无 `innerHTML` 前端（`cmd/agentlink/team_dashboard_control.go`、`cmd/agentlink/dashboard.html`，保持 `DashboardMember.ID` 为 `json:"-"` 并以 `(project, alias)` 定位、`teamDashboardIdle=4m`、`sessionNameDisplay(m)` 保持 3 处调用），并同步更新 `scripts/Start-TeamClaude.ps1`（终端标题、首屏 MCP 预热说明、目录持久化）、`scripts/Get-TeamClaudeLocal.ps1`（离线目录回退）和 `Start-AgentLink.ps1`（菜单 7 免选目录）。新增单测覆盖目录持久化与校验、旧历史首行 `cwd` 回填、默认参数白名单（拒收 `--dangerously-skip-permissions`）、`PENDING` 重试、`AdminRemove` 预览/版本冲突/在途租约阻塞/重入/撤回、`Origin` 与自定义头 CSRF 防护、敏感字段零泄露、防双开冷却与弹窗确认门禁。验证结果：`gofmt -l`（本轮改动 LF Go 文件）为空、`go vet ./...` 退出码 0、全量 Go 7 个包通过（`cmd/agentlink`、`cmd/labcheck`、`examples/depotflow`、`examples/stockflow`、`internal/native`、`internal/probe`、`internal/team`，其中 `admin_remove_test.go` 修正后复跑 `internal/team` 通过）、`bin\team\agentlink.exe` 已重编（17,806,336 字节）；Windows PowerShell 5.1（`5.1.26100.10248`）三项门禁 `Test-PortableScripts.ps1`（Join 提示 `actual=798; path-normalized=670`）、`Test-Install-TeamStartMenu.ps1`、`Test-BuildPortable.ps1` 全部退出码 0。真实 Claude Code 窗口 + 看板端到端（一键新增、一键/批量恢复、机器重启后起服恢复、弹窗移出）与 Edge 窄屏/打印实看均为 **`NOT_VERIFIED`**，待用户复验。
+
+2026-12-19，Windows x64，基线 HEAD `40f5bd6` 与 `codex/r6-antigravity` 工作树未提交候选改动，协议 3，`go1.25.6 windows/amd64`。全过程仅在独立工作树及临时目录中验证，未改动 `F:\code\cross-agent`、现役 `%APPDATA%\AgentLink\team`、CrossSure/R7 或用户 `profile.ps1`。本轮未改变用户操作入口、菜单或可执行步骤，未修订 `使用手册.html`。
+
+**P0-1 异常耗时分阶段定位与修复（隔离实测）**　本机 loopback `handshake + pull`（n=50）P50 `2.75 ms`、P95 `17.56 ms`、Max `27.55 ms`；服务端空库 `PullAGY`（n=128）P50 `0.53 ms`、Max `3.14 ms`，4 路并发 `agy-wait` 与事件风暴下 `bindingMu`/`Store.mu` 锁等待 `0 ms`；Go 进程 `main->exit`（n=20）P50 `9.60 ms`、P95 `81.21 ms`；直接 OS 拉起 17.4 MB 可执行文件 P50 `282–356 ms`、P95 `2.34 s`、Max `7.34 s`（`MsMpEng` CPU 增量 `0.0 s`）。主要外部瓶颈为默认 `powershell.exe -Command` 加载用户 `profile.ps1` 并执行 `conda.exe shell.powershell hook`（单次实测 `31.3 s`），导致单次默认 PowerShell 调用耗时 `9.5–13.7 s` 或超时 `>25–35 s`（高负载曾达 `76 s`）；已在对话临时目录准备懒加载方案供用户审阅，未改动用户配置。另实测 `team send --native-tool=false` 冷启动探测 `Get-AppxPackage`（`1.21–2.08 s`）与 `codex.exe queue --help`（`0.33–1.94 s`）。已合入产品修复：跨进程 Codex 路径缓存（`codex-path-cache.json`，10 分钟 TTL、文件大小与修改时间校验、原子写入，6 项单测见 `cmd/agentlink/team_codex_cache_test.go`）；`agy-sidecar` 监听父进程退出（`OpenProcess(SYNCHRONIZE)` + `WaitForSingleObject`，零轮询，2 项单测见 `cmd/agentlink/team_agy_parent_windows_test.go`）。`PullAGY` 只读预检实验对照基准未见稳态收益（HTTP 中位 `9.1 ms` vs `13.9 ms`），已完整回滚。
+
+**P0-2 Antigravity 忙时提醒（默认关闭候选，隔离模拟）**　合入 `r66-bgtrial` 隔离原型：`Stop(fullyIdle=false)` + `HINT_V1` + 独立 `agy-hint-guards`，默认关闭（无信或关闭时零额外模型调用），相关单测 `cmd/agentlink/team_agy_background_test.go` 通过。未默认开启，未写入手册可执行步骤。
+
+**P1-1 Team 服务重启后 Claude Channel 恢复（隔离黑盒与单测）**　根因为 `cmd/agentlink/team_server.go` 中 `wait` 请求未排除出自动启动 `team serve` 分支，在重启/升级空窗或残余发现文件场景下旧通道可能自行拉起服务并抢占锁。修复后 `wait` 不再自启 `team serve`，改由通道按 1 秒周期重试等待外部重启。证据包括 3 项单测（`cmd/agentlink/team_channel_reconnect_test.go`）与 4 项隔离黑盒探针（模拟 Claude Channel，`real_client=false`，全部通过 `all_passed=true`）：`1A` 同版本立即重启 `0.171 s` 就绪、`1.015 s` 恢复送达；`1B` 6 秒重启空窗旧通道零自启且外部新服务独占端口；`2` v2 通道对 v3 服务隔离（未投递）、同 UUID v3 恢复排队件；`3` 强停残余发现文件下零自启且外部重启后 `2.468 s` 恢复送达。
+
+**自动化与交付门禁**　`gofmt -l`（本轮改动 LF 文件零差异）、`go vet ./...` 退出码 0、隔离环境（清空 `ANTIGRAVITY_*`、`CLAUDE_CODE_SESSION_ID`、`CODEX_THREAD_ID`、`CLAUDECODE`）全量串行 `go test -count=1 -p 1 ./...` 全部 7 个包通过。Windows PowerShell 5.1（`5.1.26100.10248`，`-NoProfile` 干净环境，显式加载系统 `Microsoft.PowerShell.Utility`）门禁脚本顺序通过：`scripts/Test-PortableScripts.ps1`（仓库 Join 提示实长 798、归一化 670）、`scripts/Test-Install-TeamStartMenu.ps1`、`scripts/Test-BuildPortable.ps1`（解压包 Join 提示实长 898、归一化 670）。
+
+**SQLite WAL 增长与僵尸读锁修复（隔离复现与单测）**　现役目录只读元数据与头解码显示 `team.db` 为 3,014,656 字节、`team.db-wal` 为 129,780,032 字节（`mxFrame=31500`）、`team.db-shm` 为 262,144 字节（`nBackfill=14983`、`nBackfillAttempted=14983`、`readMarks=(0, 14983, 26018, 31500, 26481)`），RestartManager 连续 3 次采样仅见 `PID 1496`（`team watch`）与 `PID 23416`（`team serve --existing`）持续持有句柄。隔离复现确认上游 `modernc.org/sqlite@v1.34.5/sqlite.go:639-640` 在 `stmt.query` 遇到可取消 `ctx` 超时时会丢弃已创建的 `r` 而不调用 `r.Close()`，后续 `sqlite3_close_v2` 留下持续占用文件与 WAL 读锁的僵尸连接（独立复现中 `TRUNCATE` 返回 `busy=1` 且 `os.Remove` 报文件被占用）；同时 `Store.Open` 未设置 `journal_size_limit`、`Store.Cleanup()` 未执行 `wal_checkpoint(TRUNCATE)`，导致 WAL 峰值后不会收缩。已在工作树修复：只读查询文件（`health.go`、`anomalies.go`、`dashboard.go`、`directory_names.go`、`claude_choices.go`）手动检查 `ctx.Err()` 并向 SQLite 驱动传非取消 `context.Background()`；`registry.go` 设置 `PRAGMA journal_size_limit=16777216`（16 MiB）；`mail.go` 在 `Store.Cleanup()` 事务提交后通过固定连接非阻塞执行 `PASSIVE` 检查并在满足阈值且无读者阻塞时临时置 `busy_timeout=0` 执行 `TRUNCATE`。新增 `internal/team/wal_checkpoint_test.go` 两项单测（200 次紧超时并发只读零泄漏、`Cleanup` 在读者锁定时 `< 1 s` 返回且释放后将超 4 MiB WAL 截断为 0 字节）均通过。未重启或改动现役 `PID 1496` / `PID 23416`。
+
+**未验证项（`NOT_VERIFIED`）**　Antigravity 真实客户端 `T0->T7` 调度等待、真实子代理运行期间忙时提示 `HINT_V1` + `pull --id` 端到端闭环、真实 App 退出后孤儿 `agy-sidecar` 自动退出；Claude Code 真实原窗口跨越 Team 服务重启的自动恢复；Codex / Claude Code / Antigravity 三平台九方向真实客户端通讯回归（本轮未触达真实客户端或业务项目）；用户 `profile.ps1` 切换 conda 懒加载前后的真实 Antigravity `team pull` 端到端耗时对照。
+
+## R6.6 一次加入、移交退出与主控移除（候选）
+
+2026-12-18 候选改动沿用协议 3 和菜单 2 一次粘贴，基于 R6.6 HEAD `40f5bd6` 与当前未提交工作。定向自动化使用临时库、虚构身份及 stub 授权框，覆盖 Codex 空目录首次 join、三端加入提示关键保护、PENDING 主控拒绝 transfer、有效主控正控制、退出目标健康/看板一致性、旧库降级、transfer/remove 后旧身份失效与重入隔离、单成员消息游标从 0 开始及主控权限。本轮相关 `internal/team` 与 `cmd/agentlink` 定向 Go 用例通过，含 AGY 控制件 inbox 验证和重入隔离；PowerShell 5.1 语法、提示硬门及含空格路径断言通过。Join 的 800 字预算按两处实际程序绝对路径统一替换为固定标记后的正文计算，归一化为 670 字；短、长安装路径正控制必须得到相同正文。本轮仓库与解压包生成的提示实长分别为 798、898 字，归一化均为 670 字；监督链既有较长路径解压包曾实测 976 字，实长随安装路径变化，不与归一化口径混记。手册静态 8 节均不少于 200 字。
+
+隔离模拟不等于真实客户端验收；Codex 气泡、Claude Channel、Antigravity 原生通知和 Windows 真实授权框均为 **NOT_VERIFIED**，未向现役项目或会话发消息。受影响的 `Test-PortableScripts.ps1` 与 `Test-BuildPortable.ps1` 已在 Windows PowerShell 5.1 通过，后者从实际解压包调用包内启动器并核对上述两种长度口径。首次打包复验因当前会话自动加载不匹配的 Utility 模块而缺少 `Get-FileHash`，尚未进入新增断言；显式加载系统 Windows PowerShell 5.1 Utility 模块后重跑通过，未改打包或门禁。本轮未重复运行全量 Go、`Test-Install-TeamStartMenu.ps1`、手册复制及 Edge 窄屏/打印，实际打印 8–9 页与无空白页仍为 **NOT_VERIFIED**，留待既有监督链执行。
+
 ## R6.6 原生客户端通讯实测
 
 2026-12-15，Windows x64，时间为新加坡时间。SignalLab66 独立测试库，两个 Codex 桌面线程与两个 Claude Code 2.1.347 终端。测试从 R6.5.3 隔离服务迁移到 R6.6 开发版，保留原有通道进程、成员和目录。在途为零时先备份，第一次旧通道自动拉起旧服务，确认后切换成功。以下为原会话操作，不能外推为所有客户端或持续可达。
@@ -783,3 +807,11 @@ READY 后由新会话发一件隔离业务信：消息 `cd185131-6546-46b3-8e1b-
 | Antigravity 忙时提示 | 上述真实 App 机制实验与隔离 Go 回归分栏；正式 Team 条件领取实机仍为 `NOT_VERIFIED`。 |
 
 **当前候选未验证项。** 正式 Team 上真实 `pull --id`、同号 inbox、ACK、consume 为 `NOT_VERIFIED`。最终全量 Go、Windows PowerShell 5.1 三项脚本、实际解压包、Edge DOM、窄屏及 A4 8 页打印验收均由既有监督流程执行；上一监督轮次的 Go、三项脚本、解压包与清单检查通过，但布局检查因手册 9 页失败，后续 Edge DOM 未执行。本次已将忙时提示整段移至第 3 页并复用紧凑打印样式，源手册定向复验 360px 窄屏、6 个复制提示和 A4 8 页通过。本修订的最终全量与打包、Edge 复验尚未完成，仍为 `NOT_VERIFIED`。未提交凭据、私密聊天、原生身份文件或用户信息。
+
+## Antigravity 每会话定时查信（2026-12-18）
+
+**范围。** 新增本人显式 `team busy-notify --schedule` 内存窗口及 `--check <窗口UUID>` 单次只读队首检查，沿用既有 busy-notify、Hook 去重和条件 pull；不操作 App、不创建原生任务、不改数据库、客户端配置或全局调度。新增 `TestAGYSchedule` 定向用例走真实 CLI、loopback HTTP 与隔离 Team，覆盖默认关闭、身份和 wire 白名单、指令参数、防重不延时、过期／重启／重加／OFF 失效、10 次并发上限、Hook 去重、单号领取、在途与非队首、只读及不自动 ACK/consume。首轮测试发现窗口误用带时间前缀的消息 ID，已改为独立真随机 UUID；另收紧显式空 `--check=` 不得降级、停止服务不得自动拉起及挑战响应不得清洗后接受。复核修订由 CLI 绑定本地程序和同一 `AGENTLINK_HOME`，覆盖客户端／服务端路径不同、拒绝服务端命令、OFF→ON 与 Sidecar 重排队首不得重授权，以及 CLI 在 10 次耗尽后不再返回创建指令。
+
+**定向结果。** 当前工作树执行 `go test ./cmd/agentlink -run '^(TestAGYSchedule|TestAGYBusyNotify|TestAGYPull)' -count=1 -timeout=120s -v`，通过 14 个顶层用例，其中新增 7 个、既有 busy-notify／pull 7 个；`go test ./internal/team -run '^(TestPullAGY|TestAGYQueueHead)' -count=1 -timeout=120s -v` 通过 6 个顶层用例。均为临时数据库、合成身份及模拟服务时钟，无长 sleep，不触碰现役数据或真实 App；测试前核对了相关 PID、进程名、完整命令行和父链，没有并行相同 Go 测试。
+
+**未验证。** 没有创建或执行真实 `/schedule`，真实 App 的 Scheduled Active、每分钟触发、本人取消及原号收件 E2E 均由控制器后验，当前为 `NOT_VERIFIED`。完整 Go、Windows PowerShell 5.1 三项、实际解压包校验、Edge 窄屏复制及 A4 8 页打印同样留待既有监督流程，当前为 `NOT_VERIFIED`，不以历史通过替代。

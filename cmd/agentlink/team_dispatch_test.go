@@ -270,6 +270,7 @@ func TestTeamChannelMessagePromptCarriesOnlyMessageIDAndSafeLookupSteps(t *testi
 }
 
 func TestTeamDispatchRediscoversMissingCodexExecutable(t *testing.T) {
+	t.Setenv("AGENTLINK_HOME", t.TempDir())
 	dir := t.TempDir()
 	newExe := filepath.Join(dir, "app", "resources", "codex.exe")
 	if err := os.MkdirAll(filepath.Dir(newExe), 0700); err != nil {

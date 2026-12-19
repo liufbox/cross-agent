@@ -3,7 +3,6 @@
 package main
 
 import (
-	"errors"
 	"fmt"
 	"syscall"
 	"unsafe"
@@ -16,25 +15,35 @@ type teamUserObjectFlags struct {
 }
 
 func confirmTeamMain(project, target string, version int) error {
+	message := fmt.Sprintf("指定主控\n\n项目：%s\n目标：%s\n当前主控版本：%d\n\n确认将此目标设为主控？", project, target, version)
+	return confirmTeamDesktop("AgentLink 主控授权", message, "main change")
+}
+
+func confirmTeamRemove(project, target, memberID string, version int) error {
+	message := fmt.Sprintf("移除项目成员\n\n项目：%s\n目标：%s\n成员 UUID：%s\n名册版本：%d\n\n后果：目标旧身份立即失效，不能再收件；未结原信及原始双方保留，由当前主控接手跟进元数据，不自动重发、改投或消费。此操作不能移除主控或本人。\n\n确认移除该成员？", project, target, memberID, version)
+	return confirmTeamDesktop("AgentLink 成员移除确认", message, "member removal")
+}
+
+func confirmTeamDesktop(title, message, action string) error {
 	user32 := syscall.NewLazyDLL("user32.dll")
 	getStation := user32.NewProc("GetProcessWindowStation")
 	station, _, _ := getStation.Call()
 	if station == 0 {
-		return errors.New("main change requires an interactive Windows desktop")
+		return fmt.Errorf("%s requires an interactive Windows desktop", action)
 	}
 	getFlags := user32.NewProc("GetUserObjectInformationW")
 	var flags teamUserObjectFlags
 	var needed uint32
 	result, _, _ := getFlags.Call(station, 1, uintptr(unsafe.Pointer(&flags)), uintptr(unsafe.Sizeof(flags)), uintptr(unsafe.Pointer(&needed)))
 	if result == 0 || flags.Flags&1 == 0 {
-		return errors.New("main change requires an interactive Windows desktop")
+		return fmt.Errorf("%s requires an interactive Windows desktop", action)
 	}
 
-	message, err := syscall.UTF16PtrFromString(fmt.Sprintf("指定主控\n\n项目：%s\n目标：%s\n当前主控版本：%d\n\n确认将此目标设为主控？", project, target, version))
+	messagePointer, err := syscall.UTF16PtrFromString(message)
 	if err != nil {
 		return err
 	}
-	title, err := syscall.UTF16PtrFromString("AgentLink 主控授权")
+	titlePointer, err := syscall.UTF16PtrFromString(title)
 	if err != nil {
 		return err
 	}
@@ -46,15 +55,15 @@ func confirmTeamMain(project, target string, version int) error {
 		mbTaskModal    = 0x00002000
 		idYes          = 6
 	)
-	result, _, callErr := messageBox.Call(0, uintptr(unsafe.Pointer(message)), uintptr(unsafe.Pointer(title)), mbYesNo|mbIconQuestion|mbDefButton2|mbTaskModal)
+	result, _, callErr := messageBox.Call(0, uintptr(unsafe.Pointer(messagePointer)), uintptr(unsafe.Pointer(titlePointer)), mbYesNo|mbIconQuestion|mbDefButton2|mbTaskModal)
 	if result == 0 {
 		if callErr != nil && callErr != syscall.Errno(0) {
-			return fmt.Errorf("show main approval dialog: %w", callErr)
+			return fmt.Errorf("show %s approval dialog: %w", action, callErr)
 		}
-		return errors.New("could not show main approval dialog")
+		return fmt.Errorf("could not show %s approval dialog", action)
 	}
 	if result != idYes {
-		return errors.New("main change was not approved")
+		return fmt.Errorf("%s was not approved", action)
 	}
 	return nil
 }

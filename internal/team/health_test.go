@@ -3,6 +3,7 @@ package team
 import (
 	"bytes"
 	"context"
+	"database/sql"
 	"encoding/json"
 	"fmt"
 	"os"
@@ -193,6 +194,66 @@ func TestReadHealthCountsAndLeavesStateUnchangedAcrossProjects(t *testing.T) {
 	}
 	if statesBefore != statesAfter {
 		t.Fatalf("ReadHealth changed delivery states: before=%q after=%q", statesBefore, statesAfter)
+	}
+}
+
+func TestReadHealthDepartedTargetMatchesDashboardAndLegacyRead(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "health-departed.db")
+	store := healthTestStore(t, path)
+	healthAddProject(t, store, "p", "Project", "active")
+	healthAddMember(t, store, "active", "p", "READY")
+	healthAddMember(t, store, "departed", "p", "READY")
+	now := time.Now().Unix()
+	healthAddMessage(t, store, "p", "left-incoming", "active", "departed", "center", "QUEUED", now-180, 0, 0)
+	healthAddMessage(t, store, "p", "left-outgoing", "departed", "active", "center", "QUEUED", now-170, 0, 0)
+	healthAddMessage(t, store, "p", "left-unknown", "active", "departed", "center", "UNKNOWN", now-160, 0, 0)
+	healthAddMessage(t, store, "p", "left-outgoing-acked", "departed", "active", "center", "ACKED", now-150, 0, 0)
+	if _, err := store.db.Exec(`INSERT INTO member_exits(member_id,project,state,started_at,ended_at) VALUES('departed','p','LEFT',?,?)`, now-10, now-10); err != nil {
+		t.Fatal(err)
+	}
+	health, err := ReadHealth(context.Background(), path, time.Unix(now, 0))
+	if err != nil || len(health) != 1 {
+		t.Fatalf("health=%+v %v", health, err)
+	}
+	got := health[0]
+	if got.Queued != 1 || got.Stalled != 1 || got.Unconfirmed != 0 || got.Unknown != 0 || got.AwaitingConsumption != 1 || got.OldestQueuedSeconds != 170 {
+		t.Fatalf("departed target remained active or valid outgoing mail was lost: %+v", got)
+	}
+	if len(got.Anomalies) != 1 || got.Anomalies[0].Alias != "active" || len(got.AnomalyIDsForWatch()) != 1 || got.AnomalyIDsForWatch()[0].MemberID != "active" {
+		t.Fatalf("departed target remained in health anomalies or monitor IDs: %+v", got)
+	}
+	dashboard, err := ReadDashboard(context.Background(), path)
+	if err != nil || len(dashboard) != 1 {
+		t.Fatalf("dashboard=%+v %v", dashboard, err)
+	}
+	project := dashboard[0]
+	if project.Queued != got.Queued || project.Stalled != got.Stalled || project.Unconfirmed != got.Unconfirmed || project.Unknown != got.Unknown || project.Pending != 2 || len(project.Members) != 1 || project.Members[0].Alias != "active" {
+		t.Fatalf("health and dashboard disagree: health=%+v dashboard=%+v", got, project)
+	}
+	var sender, target, state string
+	if err := store.db.QueryRow(`SELECT sender_id,target_id,state FROM mail_messages WHERE id='left-outgoing'`).Scan(&sender, &target, &state); err != nil {
+		t.Fatal(err)
+	}
+	if sender != "departed" || target != "active" || state != "QUEUED" {
+		t.Fatalf("read-only counters rewrote old outgoing mail: %s %s %s", sender, target, state)
+	}
+	if err := store.Close(); err != nil {
+		t.Fatal(err)
+	}
+	legacy, err := sql.Open("sqlite", path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := legacy.Exec(`DROP TABLE member_exits`); err != nil {
+		legacy.Close()
+		t.Fatal(err)
+	}
+	if err := legacy.Close(); err != nil {
+		t.Fatal(err)
+	}
+	legacyHealth, err := ReadHealth(context.Background(), path, time.Unix(now, 0))
+	if err != nil || len(legacyHealth) != 1 || legacyHealth[0].Queued != 2 || legacyHealth[0].Unknown != 1 {
+		t.Fatalf("database without member_exits did not use legacy read fallback: %+v %v", legacyHealth, err)
 	}
 }
 

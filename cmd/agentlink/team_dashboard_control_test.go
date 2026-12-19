@@ -1,0 +1,253 @@
+package main
+
+import (
+	"bytes"
+	"context"
+	"encoding/json"
+	"errors"
+	"net/http"
+	"net/http/httptest"
+	"os"
+	"path/filepath"
+	"strings"
+	"sync/atomic"
+	"testing"
+	"time"
+
+	"agentlink/internal/team"
+)
+
+func postDashboardAPI(url, host, origin string, withHeader bool, payload any) *http.Request {
+	data, _ := json.Marshal(payload)
+	req := httptest.NewRequest(http.MethodPost, url, bytes.NewReader(data))
+	req.Host = host
+	if origin != "" {
+		req.Header.Set("Origin", origin)
+	}
+	if withHeader {
+		req.Header.Set("X-AgentLink-Dashboard", "1")
+	}
+	req.Header.Set("Content-Type", "application/json")
+	return req
+}
+
+func TestTeamDashboardAPIStrictOriginAndHeaderChecks(t *testing.T) {
+	home := t.TempDir()
+	var last atomic.Int64
+	h := teamDashboardHandler("tok", "127.0.0.1:43127", home, &last)
+
+	for name, req := range map[string]*http.Request{
+		"empty origin":   postDashboardAPI("http://127.0.0.1:43127/tok/api/service/start", "127.0.0.1:43127", "", true, map[string]any{}),
+		"evil origin":    postDashboardAPI("http://127.0.0.1:43127/tok/api/service/start", "127.0.0.1:43127", "http://evil.example", true, map[string]any{}),
+		"missing header": postDashboardAPI("http://127.0.0.1:43127/tok/api/service/start", "127.0.0.1:43127", "http://127.0.0.1:43127", false, map[string]any{}),
+		"root post":      postDashboardAPI("http://127.0.0.1:43127/tok/", "127.0.0.1:43127", "http://127.0.0.1:43127", true, map[string]any{}),
+	} {
+		rr := httptest.NewRecorder()
+		h.ServeHTTP(rr, req)
+		if rr.Code == http.StatusOK {
+			t.Errorf("%s unexpectedly succeeded", name)
+		}
+	}
+	if last.Load() != 0 {
+		t.Fatal("rejected POST extended dashboard lifetime")
+	}
+}
+
+func TestTeamDashboardClaudeResumeNewAndNoSecretLeak(t *testing.T) {
+	oldInspect, oldLaunch, oldNow := teamDashboardInspectClaude, teamDashboardLaunchClaude, teamDashboardNow
+	t.Cleanup(func() {
+		teamDashboardInspectClaude, teamDashboardLaunchClaude, teamDashboardNow = oldInspect, oldLaunch, oldNow
+	})
+	now := time.Unix(1_900_000_000, 0)
+	teamDashboardNow = func() time.Time { return now }
+
+	home := t.TempDir()
+	projDir := t.TempDir()
+	s, err := team.Open(filepath.Join(home, "team.db"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	createResp, err := s.Do(team.Request{Op: "create", Project: "CtrlProj", Platform: "codex", Native: "11111111-1111-4111-8111-111111111111", Secret: "top-secret-main", Alias: "lead", Role: "lead"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	_, _ = s.Do(team.Request{Op: "verify", Platform: "codex", Native: "11111111-1111-4111-8111-111111111111", Secret: "top-secret-main", Challenge: createResp.Challenge})
+	claudeNative := "22222222-2222-4222-8222-222222222222"
+	joinResp, err := s.Do(team.Request{Op: "join", Project: createResp.Project, Platform: "claude", Native: claudeNative, Secret: "top-secret-claude", Alias: "dev1", Role: "dev", Peer: "al-222222222222"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	_, _ = s.Do(team.Request{Op: "verify", Platform: "claude", Native: claudeNative, Secret: "top-secret-claude", Challenge: joinResp.Challenge})
+	_ = s.Close()
+
+	// Create local credential file.
+	credPath, _ := teamCredentialPath(home, "claude", claudeNative)
+	if err := os.MkdirAll(filepath.Dir(credPath), 0700); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(credPath, []byte(`{"secret":"top-secret-claude"}`), 0600); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(home, teamMainAdminName), []byte("01234567890123456789012345678901\n"), 0600); err != nil {
+		t.Fatal(err)
+	}
+
+	// Running locally blocks resume.
+	teamDashboardInspectClaude = func(string) claudeLocalSessionInfo { return claudeLocalSessionInfo{Running: true, PID: 4321} }
+	var launched int
+	teamDashboardLaunchClaude = func(home, exePath, projectID, projectName, sessionUUID, dir, displayName string, extraArgs []string, isResume bool) error {
+		launched++
+		return nil
+	}
+
+	var last atomic.Int64
+	h := teamDashboardHandler("tok", "127.0.0.1:43127", home, &last)
+
+	// Verify snapshot omits raw native UUID and secrets.
+	snapReq := request("GET", "http://127.0.0.1:43127/tok/snapshot", "127.0.0.1:43127", "", true)
+	snapRR := httptest.NewRecorder()
+	h.ServeHTTP(snapRR, snapReq)
+	if snapRR.Code != http.StatusOK {
+		t.Fatalf("snapshot status=%d body=%s", snapRR.Code, snapRR.Body.String())
+	}
+	body := snapRR.Body.String()
+	for _, secret := range []string{claudeNative, joinResp.Self.ID, "top-secret-claude", "top-secret-main", "01234567890123456789012345678901"} {
+		if strings.Contains(body, secret) {
+			t.Fatalf("snapshot leaked sensitive value %q", secret)
+		}
+	}
+
+	// Resume while running returns ALREADY_RUNNING.
+	rr := httptest.NewRecorder()
+	h.ServeHTTP(rr, postDashboardAPI("http://127.0.0.1:43127/tok/api/claude/resume", "127.0.0.1:43127", "http://127.0.0.1:43127", true, map[string]any{
+		"project": createResp.Project,
+		"aliases": []string{"dev1"},
+	}))
+	if !strings.Contains(rr.Body.String(), "ALREADY_RUNNING") || launched != 0 {
+		t.Fatalf("expected ALREADY_RUNNING, got %s (launched=%d)", rr.Body.String(), launched)
+	}
+
+	// Stopped but no saved dir returns DIR_REQUIRED.
+	teamDashboardInspectClaude = func(string) claudeLocalSessionInfo { return claudeLocalSessionInfo{} }
+	rr = httptest.NewRecorder()
+	h.ServeHTTP(rr, postDashboardAPI("http://127.0.0.1:43127/tok/api/claude/resume", "127.0.0.1:43127", "http://127.0.0.1:43127", true, map[string]any{
+		"project": createResp.Project,
+		"aliases": []string{"dev1"},
+	}))
+	if !strings.Contains(rr.Body.String(), "DIR_REQUIRED") || launched != 0 {
+		t.Fatalf("expected DIR_REQUIRED, got %s", rr.Body.String())
+	}
+
+	// Save project dir once -> resume and new both succeed without asking for dir!
+	recordTeamWorkspace(home, createResp.Project, "claude", claudeNative, projDir)
+	rr = httptest.NewRecorder()
+	h.ServeHTTP(rr, postDashboardAPI("http://127.0.0.1:43127/tok/api/claude/resume", "127.0.0.1:43127", "http://127.0.0.1:43127", true, map[string]any{
+		"project": createResp.Project,
+		"aliases": []string{"dev1"},
+	}))
+	if launched != 1 || !strings.Contains(rr.Body.String(), `"ok":true`) {
+		t.Fatalf("expected resume success, got %s (launched=%d)", rr.Body.String(), launched)
+	}
+
+	// Cooldown prevents immediate duplicate resume.
+	rr = httptest.NewRecorder()
+	h.ServeHTTP(rr, postDashboardAPI("http://127.0.0.1:43127/tok/api/claude/resume", "127.0.0.1:43127", "http://127.0.0.1:43127", true, map[string]any{
+		"project": createResp.Project,
+		"aliases": []string{"dev1"},
+	}))
+	if launched != 1 || !strings.Contains(rr.Body.String(), "COOLDOWN") {
+		t.Fatalf("expected COOLDOWN, got %s (launched=%d)", rr.Body.String(), launched)
+	}
+
+	// New Claude session uses saved project dir and returns join_prompt.
+	rr = httptest.NewRecorder()
+	h.ServeHTTP(rr, postDashboardAPI("http://127.0.0.1:43127/tok/api/claude/new", "127.0.0.1:43127", "http://127.0.0.1:43127", true, map[string]any{
+		"project":      createResp.Project,
+		"session_name": "发布验收",
+		"role":         "release",
+	}))
+	if launched != 2 || !strings.Contains(rr.Body.String(), "join_prompt") {
+		t.Fatalf("expected claude/new success with join_prompt, got %s (launched=%d)", rr.Body.String(), launched)
+	}
+}
+
+func TestTeamDashboardMemberRemoveRequiresNativeConfirmation(t *testing.T) {
+	oldConfirm := teamDashboardConfirmAdminRemove
+	t.Cleanup(func() { teamDashboardConfirmAdminRemove = oldConfirm })
+
+	home := t.TempDir()
+	adminKey := "admin-secret-key-01234567890123456789"
+	if err := os.WriteFile(filepath.Join(home, teamMainAdminName), []byte(adminKey+"\n"), 0600); err != nil {
+		t.Fatal(err)
+	}
+	s, err := team.Open(filepath.Join(home, "team.db"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer s.Close()
+	cResp, err := s.Do(team.Request{Op: "create", Project: "RemProj", Platform: "codex", Native: "11111111-1111-4111-8111-111111111111", Secret: "s1", Alias: "lead", Role: "lead"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	_, _ = s.Do(team.Request{Op: "verify", Platform: "codex", Native: "11111111-1111-4111-8111-111111111111", Secret: "s1", Challenge: cResp.Challenge})
+	jResp, err := s.Do(team.Request{Op: "join", Project: cResp.Project, Platform: "claude", Native: "22222222-2222-4222-8222-222222222222", Secret: "s2", Alias: "old", Role: "dev", Peer: "al-222222222222"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	_, _ = s.Do(team.Request{Op: "verify", Platform: "claude", Native: "22222222-2222-4222-8222-222222222222", Secret: "s2", Challenge: jResp.Challenge})
+
+	handler := teamHTTPHandler("disc-secret", teamAdminHandler(s, adminKey, func(ctx context.Context, r team.Request) (team.Response, error) {
+		return s.Do(r)
+	}))
+	srv := httptest.NewServer(handler)
+	defer srv.Close()
+	addr := strings.TrimPrefix(srv.URL, "http://")
+	if err := writeTeamDiscovery(filepath.Join(home, teamDiscoveryName), teamDiscovery{Address: addr, Secret: "disc-secret"}); err != nil {
+		t.Fatal(err)
+	}
+
+	var last atomic.Int64
+	dash := teamDashboardHandler("tok", "127.0.0.1:43127", home, &last)
+
+	// Preview succeeds.
+	pr := httptest.NewRecorder()
+	dash.ServeHTTP(pr, postDashboardAPI("http://127.0.0.1:43127/tok/api/member/remove-preview", "127.0.0.1:43127", "http://127.0.0.1:43127", true, map[string]any{
+		"project": cResp.Project,
+		"alias":   "old",
+	}))
+	var preview struct {
+		OK      bool  `json:"ok"`
+		Version int64 `json:"version"`
+	}
+	if err := json.Unmarshal(pr.Body.Bytes(), &preview); err != nil || !preview.OK {
+		t.Fatalf("preview failed: %s", pr.Body.String())
+	}
+
+	// Cancel in native dialog aborts removal.
+	teamDashboardConfirmAdminRemove = func(string, string, string, int64, int64, int64, bool) error {
+		return errors.New("cancelled")
+	}
+	rr := httptest.NewRecorder()
+	dash.ServeHTTP(rr, postDashboardAPI("http://127.0.0.1:43127/tok/api/member/remove", "127.0.0.1:43127", "http://127.0.0.1:43127", true, map[string]any{
+		"project": cResp.Project,
+		"alias":   "old",
+		"version": preview.Version,
+	}))
+	if !strings.Contains(rr.Body.String(), `"cancelled":true`) {
+		t.Fatalf("expected cancelled response, got %s", rr.Body.String())
+	}
+
+	// Confirm in native dialog executes removal.
+	teamDashboardConfirmAdminRemove = func(string, string, string, int64, int64, int64, bool) error {
+		return nil
+	}
+	rr = httptest.NewRecorder()
+	dash.ServeHTTP(rr, postDashboardAPI("http://127.0.0.1:43127/tok/api/member/remove", "127.0.0.1:43127", "http://127.0.0.1:43127", true, map[string]any{
+		"project": cResp.Project,
+		"alias":   "old",
+		"version": preview.Version,
+	}))
+	if !strings.Contains(rr.Body.String(), `"state":"LEFT"`) {
+		t.Fatalf("expected LEFT state after confirmed remove, got %s", rr.Body.String())
+	}
+}

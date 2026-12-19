@@ -28,6 +28,7 @@ type DashboardProject struct {
 	Members              []DashboardMember       `json:"members"`
 	PendingEvents        int64                   `json:"pending_events"`
 	Events               []MemberEvent           `json:"events,omitempty"`
+	HasDepartures        bool                    `json:"has_departures"`
 	Communications       DashboardCommunications `json:"communications"`
 }
 
@@ -134,6 +135,7 @@ func AGYObservationFile(project, conversation string) string {
 
 type DashboardMember struct {
 	AGYObservationFile               string           `json:"-"`
+	ID                               string           `json:"-"`
 	Alias                            string           `json:"alias"`
 	Platform                         string           `json:"platform"`
 	SessionName                      string           `json:"session_name,omitempty"`
@@ -150,6 +152,8 @@ type DashboardMember struct {
 	Center                           int64            `json:"center"`
 	Native                           int64            `json:"native"`
 	Pending                          int64            `json:"pending"`
+	OutgoingUnsettled                int64            `json:"outgoing_unsettled"`
+	TransferBlocked                  int64            `json:"transfer_blocked"`
 	Unknown                          int64            `json:"unknown"`
 	Queued                           int64            `json:"queued"`
 	Stalled                          int64            `json:"stalled"`
@@ -209,6 +213,20 @@ FROM mail_messages INDEXED BY mail_status_active
 WHERE project=? AND consumed_at=0 AND state<>'CLOSED_UNKNOWN' AND state<>'CONSUMED'
 GROUP BY target_id`
 
+const dashboardMemberTransferSQL = `
+WITH active_mail AS (
+  SELECT sender_id,target_id,state,claim_until FROM mail_messages INDEXED BY mail_status_active
+  WHERE project=? AND consumed_at=0 AND state<>'CLOSED_UNKNOWN' AND state<>'CONSUMED'
+)
+SELECT member_id,
+       SUM(CASE WHEN outgoing=1 THEN 1 ELSE 0 END),
+       SUM(CASE WHEN state IN ('CLAIMED','ATTEMPTED') AND claim_until>? THEN 1 ELSE 0 END)
+FROM (
+  SELECT sender_id member_id,state,claim_until,1 outgoing FROM active_mail
+  UNION ALL
+  SELECT target_id,state,claim_until,0 FROM active_mail
+) GROUP BY member_id`
+
 const dashboardActivitySQL = `
 SELECT project,member_id,MAX(activity_at) last_activity FROM (
   SELECT project,sender_id member_id,created_at activity_at
@@ -255,17 +273,23 @@ func ReadDashboardWithNames(ctx context.Context, path string, resolve func([]Das
 	if path == "" {
 		return nil, errors.New("team database path is required")
 	}
+	if err := ctx.Err(); err != nil {
+		return nil, err
+	}
 	dsn, err := healthReadOnlyDSN(path)
 	if err != nil {
 		return nil, err
 	}
+	// Keep driver calls non-cancellable to avoid modernc.org/sqlite v1.34.5
+	// leaking prepared statements (and zombie WAL readers) on ctx expiry.
+	bg := context.Background()
 	conn, err := sql.Open("sqlite", dsn)
 	if err != nil {
 		return nil, err
 	}
 	defer conn.Close()
 	conn.SetMaxOpenConns(1)
-	if _, err := conn.ExecContext(ctx, `PRAGMA query_only=ON`); err != nil {
+	if _, err := conn.ExecContext(bg, `PRAGMA query_only=ON`); err != nil {
 		return nil, err
 	}
 	exitSource, err := memberExitSource(ctx, conn)
@@ -288,8 +312,11 @@ func ReadDashboardWithNames(ctx context.Context, path string, resolve func([]Das
 	if err != nil {
 		return nil, err
 	}
+	if err := ctx.Err(); err != nil {
+		return nil, err
+	}
 	// Directory version, event badges and recipient counts must be one snapshot.
-	db, err := conn.BeginTx(ctx, &sql.TxOptions{ReadOnly: true})
+	db, err := conn.BeginTx(bg, &sql.TxOptions{ReadOnly: true})
 	if err != nil {
 		return nil, err
 	}
@@ -299,15 +326,21 @@ func ReadDashboardWithNames(ctx context.Context, path string, resolve func([]Das
 		return nil, err
 	}
 
+	if err := ctx.Err(); err != nil {
+		return nil, err
+	}
 	var hasSidecar bool
-	if err := db.QueryRowContext(ctx, "SELECT EXISTS(SELECT 1 FROM pragma_table_info('mail_stats') WHERE name='agy_sidecar')").Scan(&hasSidecar); err != nil {
+	if err := db.QueryRowContext(bg, "SELECT EXISTS(SELECT 1 FROM pragma_table_info('mail_stats') WHERE name='agy_sidecar')").Scan(&hasSidecar); err != nil {
 		return nil, err
 	}
 	sidecar := "0"
 	if hasSidecar {
 		sidecar = "COALESCE(s.agy_sidecar,0)"
 	}
-	rows, err := db.QueryContext(ctx, `
+	if err := ctx.Err(); err != nil {
+		return nil, err
+	}
+	rows, err := db.QueryContext(bg, `
 SELECT p.id,p.name,p.version,
        COALESCE(s.sent,0),COALESCE(s.consumed,0),COALESCE(s.center,0),COALESCE(s.native,0),`+sidecar+`,p.main_id
 FROM projects p LEFT JOIN mail_stats s ON s.project=p.id
@@ -317,6 +350,10 @@ ORDER BY p.id`)
 	}
 	projects := make([]DashboardProject, 0)
 	for rows.Next() {
+		if err := ctx.Err(); err != nil {
+			rows.Close()
+			return nil, err
+		}
 		var p DashboardProject
 		var mainID string
 		if err := rows.Scan(&p.Project, &p.Name, &p.Version, &p.Sent, &p.Consumed, &p.Center, &p.Native, &p.AGYSidecar, &mainID); err != nil {
@@ -358,12 +395,19 @@ ORDER BY p.id`)
 				return nil, err
 			}
 		}
-		if err := db.QueryRowContext(ctx, dashboardProjectActiveSQL, now-120, now, p.Project).Scan(
+		projectActiveSQL := dashboardProjectActiveSQL
+		if exitSource == "member_exits" {
+			projectActiveSQL += departedTargetExclusionSQL
+		}
+		if err := ctx.Err(); err != nil {
+			return nil, err
+		}
+		if err := db.QueryRowContext(bg, projectActiveSQL, now-120, now, p.Project).Scan(
 			&p.Queued, &p.Unknown, &p.Pending, &p.Stalled, &p.Unconfirmed,
 		); err != nil {
 			return nil, err
 		}
-		anomalySummaries, err := readAnomalySummaries(ctx, db, p.Project, now, false, unknownAt)
+		anomalySummaries, err := readAnomalySummaries(ctx, db, p.Project, now, false, unknownAt, exitSource)
 		if err != nil {
 			return nil, err
 		}
@@ -380,6 +424,12 @@ ORDER BY p.id`)
 		}
 		p.Members = members
 		if exitSource == "member_exits" {
+			if err := ctx.Err(); err != nil {
+				return nil, err
+			}
+			if err := db.QueryRowContext(bg, `SELECT EXISTS(SELECT 1 FROM member_exits WHERE project=? AND state IN ('LEFT','WITHDRAWN'))`, p.Project).Scan(&p.HasDepartures); err != nil {
+				return nil, err
+			}
 			if err := dashboardEvents(ctx, db, p); err != nil {
 				return nil, err
 			}
@@ -405,12 +455,18 @@ ORDER BY p.id`)
 }
 
 func dashboardHasDuplicateAcksColumn(ctx context.Context, db *sql.DB) (bool, error) {
-	rows, err := db.QueryContext(ctx, `PRAGMA table_info(mail_messages)`)
+	if err := ctx.Err(); err != nil {
+		return false, err
+	}
+	rows, err := db.QueryContext(context.Background(), `PRAGMA table_info(mail_messages)`)
 	if err != nil {
 		return false, err
 	}
 	defer rows.Close()
 	for rows.Next() {
+		if err := ctx.Err(); err != nil {
+			return false, err
+		}
 		var cid, notnull, pk int
 		var name, columnType string
 		var defaultValue any
@@ -434,12 +490,19 @@ func emptyDashboardDirections() []DashboardDirection {
 }
 
 func dashboardHasCommunicationsSchema(ctx context.Context, db *sql.DB) (bool, error) {
+	if err := ctx.Err(); err != nil {
+		return false, err
+	}
 	columns := map[string]bool{}
-	rows, err := db.QueryContext(ctx, `PRAGMA table_info(mail_messages)`)
+	rows, err := db.QueryContext(context.Background(), `PRAGMA table_info(mail_messages)`)
 	if err != nil {
 		return false, err
 	}
 	for rows.Next() {
+		if err := ctx.Err(); err != nil {
+			rows.Close()
+			return false, err
+		}
 		var cid, notnull, pk int
 		var name, columnType string
 		var defaultValue any
@@ -461,12 +524,18 @@ func dashboardHasCommunicationsSchema(ctx context.Context, db *sql.DB) (bool, er
 			return false, nil
 		}
 	}
-	indexes, err := db.QueryContext(ctx, `PRAGMA index_list(mail_messages)`)
+	if err := ctx.Err(); err != nil {
+		return false, err
+	}
+	indexes, err := db.QueryContext(context.Background(), `PRAGMA index_list(mail_messages)`)
 	if err != nil {
 		return false, err
 	}
 	defer indexes.Close()
 	for indexes.Next() {
+		if err := ctx.Err(); err != nil {
+			return false, err
+		}
 		var seq, unique, partial int
 		var name, origin string
 		if err := indexes.Scan(&seq, &name, &unique, &origin, &partial); err != nil {
@@ -480,12 +549,15 @@ func dashboardHasCommunicationsSchema(ctx context.Context, db *sql.DB) (bool, er
 }
 
 func dashboardCommunications(ctx context.Context, db *sql.Tx, p *DashboardProject, cutoff, now int64, duplicateAcksAvailable bool) error {
+	if err := ctx.Err(); err != nil {
+		return err
+	}
 	duplicateExpression := "0"
 	if duplicateAcksAvailable {
 		duplicateExpression = "CASE WHEN x.duplicate_acks>0 THEN x.duplicate_acks ELSE 0 END"
 	}
 	query := strings.ReplaceAll(dashboardCommunicationsSQL, "{{duplicate_acks}}", duplicateExpression)
-	rows, err := db.QueryContext(ctx, query, now-300, now-300, p.Project, cutoff, now)
+	rows, err := db.QueryContext(context.Background(), query, now-300, now-300, p.Project, cutoff, now)
 	if err != nil {
 		return err
 	}
@@ -495,6 +567,9 @@ func dashboardCommunications(ctx context.Context, db *sql.Tx, p *DashboardProjec
 		index[p.Communications.Directions[i].From+"/"+p.Communications.Directions[i].To] = i
 	}
 	for rows.Next() {
+		if err := ctx.Err(); err != nil {
+			return err
+		}
 		var from, to, method string
 		var m DashboardDeliveryMethod
 		var claimMean, callMean, ackMean, confirmMean sql.NullFloat64
@@ -585,16 +660,30 @@ type dashboardMemberKey struct {
 	member  string
 }
 
+type dashboardTransferCount struct {
+	outgoing int64
+	active   int64
+}
+
 func dashboardEvents(ctx context.Context, db *sql.Tx, p *DashboardProject) error {
-	if err := db.QueryRowContext(ctx, `SELECT COUNT(*) FROM member_events WHERE project=? AND confirmed_at=0`, p.Project).Scan(&p.PendingEvents); err != nil {
+	if err := ctx.Err(); err != nil {
 		return err
 	}
-	rows, err := db.QueryContext(ctx, `SELECT id,kind,alias,at,version FROM member_events WHERE project=? ORDER BY id DESC LIMIT 12`, p.Project)
+	if err := db.QueryRowContext(context.Background(), `SELECT COUNT(*) FROM member_events WHERE project=? AND confirmed_at=0`, p.Project).Scan(&p.PendingEvents); err != nil {
+		return err
+	}
+	if err := ctx.Err(); err != nil {
+		return err
+	}
+	rows, err := db.QueryContext(context.Background(), `SELECT id,kind,alias,at,version FROM member_events WHERE project=? ORDER BY id DESC LIMIT 12`, p.Project)
 	if err != nil {
 		return err
 	}
 	defer rows.Close()
 	for rows.Next() {
+		if err := ctx.Err(); err != nil {
+			return err
+		}
 		var ev MemberEvent
 		if err := rows.Scan(&ev.ID, &ev.Kind, &ev.Alias, &ev.At, &ev.Version); err != nil {
 			return err
@@ -605,7 +694,10 @@ func dashboardEvents(ctx context.Context, db *sql.Tx, p *DashboardProject) error
 }
 
 func dashboardActivity(ctx context.Context, db *sql.Tx, cutoff, now, receiptMin, receiptMax int64) (map[dashboardMemberKey]int64, error) {
-	rows, err := db.QueryContext(ctx, dashboardActivitySQL,
+	if err := ctx.Err(); err != nil {
+		return nil, err
+	}
+	rows, err := db.QueryContext(context.Background(), dashboardActivitySQL,
 		cutoff, now,
 		receiptMin, receiptMax, cutoff, now,
 		cutoff, now,
@@ -617,6 +709,9 @@ func dashboardActivity(ctx context.Context, db *sql.Tx, cutoff, now, receiptMin,
 	defer rows.Close()
 	activity := make(map[dashboardMemberKey]int64)
 	for rows.Next() {
+		if err := ctx.Err(); err != nil {
+			return nil, err
+		}
 		var key dashboardMemberKey
 		var at int64
 		if err := rows.Scan(&key.project, &key.member, &at); err != nil {
@@ -631,11 +726,42 @@ func dashboardActivity(ctx context.Context, db *sql.Tx, cutoff, now, receiptMin,
 }
 
 func dashboardMembers(ctx context.Context, db *sql.Tx, project, exitSource, roleUpdatedAt string, stalledCutoff, now int64, activity map[dashboardMemberKey]int64, targets *[]DashboardNameTarget, ackedAtAvailable bool, anomaliesByMember map[string][]AnomalySummary) ([]DashboardMember, error) {
+	if err := ctx.Err(); err != nil {
+		return nil, err
+	}
 	activeSQL := dashboardMemberActiveSQL
 	if !ackedAtAvailable {
 		activeSQL = dashboardMemberActiveLegacySQL
 	}
-	rows, err := db.QueryContext(ctx, `
+	transferCounts := make(map[string]dashboardTransferCount)
+	transferRows, err := db.QueryContext(context.Background(), dashboardMemberTransferSQL, project, now)
+	if err != nil {
+		return nil, err
+	}
+	for transferRows.Next() {
+		if err := ctx.Err(); err != nil {
+			transferRows.Close()
+			return nil, err
+		}
+		var memberID string
+		var count dashboardTransferCount
+		if err := transferRows.Scan(&memberID, &count.outgoing, &count.active); err != nil {
+			transferRows.Close()
+			return nil, err
+		}
+		transferCounts[memberID] = count
+	}
+	if err := transferRows.Err(); err != nil {
+		transferRows.Close()
+		return nil, err
+	}
+	if err := transferRows.Close(); err != nil {
+		return nil, err
+	}
+	if err := ctx.Err(); err != nil {
+		return nil, err
+	}
+	rows, err := db.QueryContext(context.Background(), `
 SELECT m.id,m.alias,m.platform,m.role,`+roleUpdatedAt+`,m.state,(m.id=p.main_id),(x.state IS NOT NULL),m.native,m.peer,
        COALESCE(st.sent,0),COALESCE(st.consumed,0),COALESCE(st.center,0),COALESCE(st.native,0),
        COALESCE(a.pending,0),COALESCE(a.unknown,0),COALESCE(a.queued,0),COALESCE(a.stalled,0),COALESCE(a.unconfirmed,0),
@@ -655,6 +781,9 @@ ORDER BY m.alias,m.id`,
 	defer rows.Close()
 	members := make([]DashboardMember, 0)
 	for rows.Next() {
+		if err := ctx.Err(); err != nil {
+			return nil, err
+		}
 		var m DashboardMember
 		var memberID string
 		var native, peer string
@@ -667,6 +796,9 @@ ORDER BY m.alias,m.id`,
 			&m.AwaitingConsumption, &oldestAwaiting, &awaitingAgeUnknown, &oldestUnacked); err != nil {
 			return nil, err
 		}
+		m.ID = memberID
+		transfer := transferCounts[memberID]
+		m.OutgoingUnsettled, m.TransferBlocked = transfer.outgoing, transfer.active
 		m.OldestAwaitingConsumptionUnknown = m.AwaitingConsumption > 0 && awaitingAgeUnknown > 0
 		if m.AwaitingConsumption > 0 && !m.OldestAwaitingConsumptionUnknown && oldestAwaiting.Valid {
 			age := now - oldestAwaiting.Int64
@@ -716,12 +848,18 @@ ORDER BY m.alias,m.id`,
 }
 
 func dashboardHasAckedAt(ctx context.Context, db *sql.DB) (bool, error) {
-	rows, err := db.QueryContext(ctx, `PRAGMA table_info(mail_messages)`)
+	if err := ctx.Err(); err != nil {
+		return false, err
+	}
+	rows, err := db.QueryContext(context.Background(), `PRAGMA table_info(mail_messages)`)
 	if err != nil {
 		return false, err
 	}
 	defer rows.Close()
 	for rows.Next() {
+		if err := ctx.Err(); err != nil {
+			return false, err
+		}
 		var cid, notnull, pk int
 		var name, columnType string
 		var defaultValue any

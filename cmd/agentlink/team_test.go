@@ -53,7 +53,7 @@ func TestTeamHelpAliasesWorkWithoutIdentityOrService(t *testing.T) {
 			t.Fatalf("%v wrote errors: %s", helpArgs, stderr.String())
 		}
 	}
-	for _, phrase := range []string{"create|join", "agentlink team inbox --id <UUID>", "agentlink team ack --id <UUID>", "agentlink team consume --id <UUID>", "--ref <UUID>", "original sender", "'@address'", "native_tool request is output by default", "exactly once", "UNKNOWN", "do not retry"} {
+	for _, phrase := range []string{"create|join", "agentlink team inbox --id <UUID>", "agentlink team ack --id <UUID>", "agentlink team consume --id <UUID>", "--ref <UUID>", "original sender", "'@address'", "native_tool request is output by default", "exactly once", "UNKNOWN", "do not retry", "transfer", "remove", "departures"} {
 		if !strings.Contains(expected, phrase) {
 			t.Fatalf("team help omitted %q:\n%s", phrase, expected)
 		}
@@ -689,7 +689,7 @@ func TestTeamLeaveBlockedPrintsCountsAndActionableError(t *testing.T) {
 		return ""
 	}}
 	err := c.run(context.Background(), []string{"team", "leave"})
-	if err == nil || !strings.Contains(err.Error(), "inspect team inbox and status") || !strings.Contains(stdout.String(), `"incoming": 1`) {
+	if err == nil || !strings.Contains(err.Error(), "use transfer only after explicit handoff confirmation") || !strings.Contains(err.Error(), "preview again") || !strings.Contains(stdout.String(), `"incoming": 1`) {
 		t.Fatalf("blocked leave output=%q err=%v", stdout.String(), err)
 	}
 }

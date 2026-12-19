@@ -3,12 +3,14 @@ package team
 type Request struct {
 	EventAt        int64  `json:"event_at,omitempty"`
 	BusyNotify     bool   `json:"busy_notify,omitempty"`
+	Window         string `json:"window,omitempty"`
 	Attempt        string `json:"attempt,omitempty"`
 	Op             string `json:"op,omitempty"`
 	Project        string `json:"project,omitempty"`
 	Platform       string `json:"platform,omitempty"`
 	Native         string `json:"native,omitempty"`
 	Secret         string `json:"secret,omitempty"`
+	AdminSecret    string `json:"admin_secret,omitempty"`
 	Alias          string `json:"alias,omitempty"`
 	Role           string `json:"role,omitempty"`
 	Peer           string `json:"peer,omitempty"`
@@ -30,6 +32,7 @@ type Request struct {
 }
 
 type Member struct {
+	Native        string `json:"-"`
 	ID            string `json:"id,omitempty"`
 	Project       string `json:"project,omitempty"`
 	Platform      string `json:"platform,omitempty"`
@@ -44,6 +47,13 @@ type Member struct {
 
 type Response struct {
 	BusyNoticeID      string           `json:"busy_notice_id,omitempty"`
+	ExitPlatform      string           `json:"-"`
+	ExitNative        string           `json:"-"`
+	Window            string           `json:"window,omitempty"`
+	ExpiresAt         int64            `json:"expires_at,omitempty"`
+	ChecksRemaining   int              `json:"checks_remaining,omitempty"`
+	ScheduleExists    bool             `json:"schedule_exists,omitempty"`
+	ScheduleCommand   string           `json:"schedule_command,omitempty"`
 	UnknownID         string           `json:"unknown_id,omitempty"`
 	RecipientPlatform string           `json:"recipient_platform,omitempty"`
 	RecipientState    string           `json:"recipient_state,omitempty"`
@@ -70,6 +80,34 @@ type Response struct {
 	Presence          []Presence       `json:"presence,omitempty"`
 	PendingEvents     int64            `json:"pending_events"`
 	Events            []MemberEvent    `json:"events,omitempty"`
+	Departures        []Departure      `json:"departures,omitempty"`
+}
+
+type Departure struct {
+	MemberID          string             `json:"member_id"`
+	Alias             string             `json:"alias"`
+	Project           string             `json:"project"`
+	Version           int64              `json:"version"`
+	Kind              string             `json:"kind"`
+	ActorID           string             `json:"actor_id,omitempty"`
+	ActorAlias        string             `json:"actor_alias,omitempty"`
+	StartedAt         int64              `json:"started_at"`
+	EndedAt           int64              `json:"ended_at"`
+	MainID            string             `json:"main_id"`
+	MainAlias         string             `json:"main_alias"`
+	Incoming          int64              `json:"incoming"`
+	Outgoing          int64              `json:"outgoing"`
+	Messages          []DepartureMessage `json:"messages"`
+	MessagesTruncated bool               `json:"messages_truncated,omitempty"`
+	MessageCursor     string             `json:"message_cursor,omitempty"`
+}
+
+type DepartureMessage struct {
+	MessageID string `json:"message_id"`
+	Direction string `json:"direction"`
+	State     string `json:"state"`
+	PeerID    string `json:"peer_id"`
+	PeerAlias string `json:"peer_alias"`
 }
 
 type MemberEvent struct {

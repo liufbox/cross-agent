@@ -25,27 +25,39 @@ func ReadClaudeChoices(ctx context.Context, path string) ([]ClaudeChoice, error)
 	if path == "" {
 		return nil, errors.New("team database path is required")
 	}
+	if err := ctx.Err(); err != nil {
+		return nil, err
+	}
 	dsn, err := healthReadOnlyDSN(path)
 	if err != nil {
 		return nil, err
 	}
+	// Keep driver calls non-cancellable to avoid modernc.org/sqlite v1.34.5
+	// leaking prepared statements (and zombie WAL readers) on ctx expiry.
+	bg := context.Background()
 	db, err := sql.Open("sqlite", dsn)
 	if err != nil {
 		return nil, err
 	}
 	defer db.Close()
 	db.SetMaxOpenConns(1)
-	if err := db.PingContext(ctx); err != nil {
+	if err := db.PingContext(bg); err != nil {
 		return nil, err
 	}
-	if _, err := db.ExecContext(ctx, `PRAGMA query_only=ON`); err != nil {
+	if err := ctx.Err(); err != nil {
+		return nil, err
+	}
+	if _, err := db.ExecContext(bg, `PRAGMA query_only=ON`); err != nil {
 		return nil, err
 	}
 	exitSource, err := memberExitSource(ctx, db)
 	if err != nil {
 		return nil, err
 	}
-	rows, err := db.QueryContext(ctx, `
+	if err := ctx.Err(); err != nil {
+		return nil, err
+	}
+	rows, err := db.QueryContext(bg, `
 SELECT p.id,p.name,m.alias,m.id,m.native,m.peer,
 	CASE WHEN x.state='HANDOFF' THEN 'HANDOFF' ELSE m.state END
 FROM projects p
@@ -62,6 +74,10 @@ ORDER BY p.id,m.alias COLLATE BINARY,m.id`,
 	}
 	choices := make([]ClaudeChoice, 0)
 	for rows.Next() {
+		if err := ctx.Err(); err != nil {
+			rows.Close()
+			return nil, err
+		}
 		var item ClaudeChoice
 		if err := rows.Scan(&item.Project, &item.Name, &item.Alias, &item.Member, &item.Native, &item.Peer, &item.State); err != nil {
 			rows.Close()

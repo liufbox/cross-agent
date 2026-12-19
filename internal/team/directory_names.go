@@ -23,33 +23,48 @@ func ReadVerifiedDirectoryNames(ctx context.Context, path string, roster Respons
 		roster.Self.Project != roster.Project || roster.Self.State != "READY" {
 		return nil, changed
 	}
+	if err := ctx.Err(); err != nil {
+		return nil, err
+	}
 	dsn, err := healthReadOnlyDSN(path)
 	if err != nil {
 		return nil, err
 	}
+	// Keep driver calls non-cancellable to avoid modernc.org/sqlite v1.34.5
+	// leaking prepared statements (and zombie WAL readers) on ctx expiry.
+	bg := context.Background()
 	db, err := sql.Open("sqlite", dsn)
 	if err != nil {
 		return nil, err
 	}
 	defer db.Close()
 	db.SetMaxOpenConns(1)
-	if err := db.PingContext(ctx); err != nil {
+	if err := db.PingContext(bg); err != nil {
 		return nil, err
 	}
-	if _, err := db.ExecContext(ctx, `PRAGMA query_only=ON`); err != nil {
+	if err := ctx.Err(); err != nil {
+		return nil, err
+	}
+	if _, err := db.ExecContext(bg, `PRAGMA query_only=ON`); err != nil {
 		return nil, err
 	}
 	exitSource, err := memberExitSource(ctx, db)
 	if err != nil {
 		return nil, err
 	}
-	tx, err := db.BeginTx(ctx, &sql.TxOptions{ReadOnly: true})
+	if err := ctx.Err(); err != nil {
+		return nil, err
+	}
+	tx, err := db.BeginTx(bg, &sql.TxOptions{ReadOnly: true})
 	if err != nil {
 		return nil, err
 	}
 	defer tx.Rollback()
+	if err := ctx.Err(); err != nil {
+		return nil, err
+	}
 	var version int64
-	if err := tx.QueryRowContext(ctx, `SELECT version FROM projects WHERE id=?`, roster.Project).Scan(&version); err != nil {
+	if err := tx.QueryRowContext(bg, `SELECT version FROM projects WHERE id=?`, roster.Project).Scan(&version); err != nil {
 		if errors.Is(err, sql.ErrNoRows) {
 			return nil, changed
 		}
@@ -58,7 +73,10 @@ func ReadVerifiedDirectoryNames(ctx context.Context, path string, roster Respons
 	if version != roster.Version {
 		return nil, changed
 	}
-	rows, err := tx.QueryContext(ctx, `SELECT m.id,m.project,m.platform,m.alias,m.state,m.native,m.peer
+	if err := ctx.Err(); err != nil {
+		return nil, err
+	}
+	rows, err := tx.QueryContext(bg, `SELECT m.id,m.project,m.platform,m.alias,m.state,m.native,m.peer
 FROM members m
 LEFT JOIN `+exitSource+` x ON x.member_id=m.id
 WHERE m.project=? AND m.state='READY' AND m.native NOT LIKE 'retired:%' AND x.member_id IS NULL`, roster.Project)
@@ -67,6 +85,10 @@ WHERE m.project=? AND m.state='READY' AND m.native NOT LIKE 'retired:%' AND x.me
 	}
 	current := make(map[string]DirectoryNameMember, len(roster.Members))
 	for rows.Next() {
+		if err := ctx.Err(); err != nil {
+			rows.Close()
+			return nil, err
+		}
 		var item DirectoryNameMember
 		if err := rows.Scan(&item.Member.ID, &item.Member.Project, &item.Member.Platform, &item.Member.Alias, &item.Member.State, &item.Native, &item.Peer); err != nil {
 			rows.Close()

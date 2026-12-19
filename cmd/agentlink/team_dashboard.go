@@ -40,6 +40,7 @@ type teamDashboardSnapshot struct {
 	DiskFreeBytes int64                   `json:"disk_free_bytes"`
 	Issues        []string                `json:"issues"`
 	Projects      []team.DashboardProject `json:"projects"`
+	Controls      *teamDashboardControls  `json:"controls,omitempty"`
 }
 
 var (
@@ -125,9 +126,23 @@ func teamDashboardHandler(token, host, home string, lastAccess *atomic.Int64) ht
 	page, _ := teamDashboardFS.ReadFile("dashboard.html")
 	rootPath := "/" + token + "/"
 	snapshotPath := rootPath + "snapshot"
+	apiPrefix := rootPath + "api/"
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		setTeamDashboardHeaders(w)
-		if r.Host != host || (r.Method != http.MethodGet) || !teamDashboardOriginOK(r.Header.Get("Origin"), host) {
+		if r.Host != host {
+			http.Error(w, "not found", http.StatusNotFound)
+			return
+		}
+		if r.Method == http.MethodPost && strings.HasPrefix(r.URL.Path, apiPrefix) {
+			if r.Header.Get("Origin") != "http://"+host || r.Header.Get("X-AgentLink-Dashboard") != "1" {
+				http.Error(w, "forbidden", http.StatusForbidden)
+				return
+			}
+			lastAccess.Store(teamDashboardNow().UnixNano())
+			handleTeamDashboardAPI(w, r, strings.TrimPrefix(r.URL.Path, apiPrefix), home)
+			return
+		}
+		if r.Method != http.MethodGet || !teamDashboardOriginOK(r.Header.Get("Origin"), host) {
 			http.Error(w, "not found", http.StatusNotFound)
 			return
 		}
@@ -209,6 +224,7 @@ func readTeamDashboardSnapshot(ctx context.Context, home string, now time.Time) 
 		snapshot.Issues = append(snapshot.Issues, "AGY_PRESENCE_UNAVAILABLE")
 	}
 	snapshot.Issues = append(snapshot.Issues, teamMonitorChannelIssueCodes(home)...)
+	snapshot.Controls = buildTeamDashboardControls(ctx, home, snapshot)
 	return snapshot, nil
 }
 
