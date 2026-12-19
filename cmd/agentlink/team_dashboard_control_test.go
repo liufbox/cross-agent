@@ -96,9 +96,11 @@ func TestTeamDashboardClaudeResumeNewAndNoSecretLeak(t *testing.T) {
 	teamDashboardInspectClaude = func(string) claudeLocalSessionInfo { return claudeLocalSessionInfo{Running: true, PID: 4321} }
 	var launched int
 	var lastSessionName string
-	teamDashboardLaunchClaude = func(home, exePath, projectID, projectName, sessionUUID, dir, displayName, sessionName string, extraArgs []string, isResume bool) error {
+	var lastInitialPrompt string
+	teamDashboardLaunchClaude = func(home, exePath, projectID, projectName, sessionUUID, dir, displayName, sessionName, initialPrompt string, extraArgs []string, isResume bool) error {
 		launched++
 		lastSessionName = sessionName
+		lastInitialPrompt = initialPrompt
 		return nil
 	}
 
@@ -157,8 +159,8 @@ func TestTeamDashboardClaudeResumeNewAndNoSecretLeak(t *testing.T) {
 		"project": createResp.Project,
 		"aliases": []string{"dev1"},
 	}))
-	if launched != 1 || !strings.Contains(rr.Body.String(), `"ok":true`) || lastSessionName != "PM助理" {
-		t.Fatalf("expected resume success with session_name=PM助理, got %s (launched=%d name=%q)", rr.Body.String(), launched, lastSessionName)
+	if launched != 1 || !strings.Contains(rr.Body.String(), `"ok":true`) || lastSessionName != "PM助理" || lastInitialPrompt != "" {
+		t.Fatalf("expected resume success with session_name=PM助理 and empty prompt, got %s (launched=%d name=%q prompt=%q)", rr.Body.String(), launched, lastSessionName, lastInitialPrompt)
 	}
 
 	// Cooldown prevents immediate duplicate resume.
@@ -178,8 +180,8 @@ func TestTeamDashboardClaudeResumeNewAndNoSecretLeak(t *testing.T) {
 		"session_name": "发布验收",
 		"role":         "release",
 	}))
-	if launched != 2 || !strings.Contains(rr.Body.String(), "join_prompt") {
-		t.Fatalf("expected claude/new success with join_prompt, got %s (launched=%d)", rr.Body.String(), launched)
+	if launched != 2 || !strings.Contains(rr.Body.String(), "join_prompt") || !strings.Contains(lastInitialPrompt, "team join --project "+createResp.Project) {
+		t.Fatalf("expected claude/new success with auto initial join_prompt, got %s (launched=%d prompt=%q)", rr.Body.String(), launched, lastInitialPrompt)
 	}
 }
 

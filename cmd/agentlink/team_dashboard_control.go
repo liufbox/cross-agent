@@ -426,7 +426,7 @@ func handleDashboardClaudeResume(w http.ResponseWriter, r *http.Request, home st
 		}
 		sessionName := resolveRegisteredClaudeSessionName(home, native.Native, native.Alias)
 		display := "@" + native.Alias
-		if err := teamDashboardLaunchClaude(home, exePath, req.Project, projName, native.Native, dir, display, sessionName, extraArgs, true); err != nil {
+		if err := teamDashboardLaunchClaude(home, exePath, req.Project, projName, native.Native, dir, display, sessionName, "", extraArgs, true); err != nil {
 			res.Code, res.Message = "LAUNCH_FAILED", err.Error()
 			results = append(results, res)
 			continue
@@ -481,11 +481,11 @@ func handleDashboardClaudeNew(w http.ResponseWriter, r *http.Request, home strin
 	if display == "" {
 		display = "新会话"
 	}
-	if err := teamDashboardLaunchClaude(home, exePath, req.Project, projName, "", dir, display, reqName, extraArgs, false); err != nil {
+	joinPrompt := buildDashboardJoinPrompt(exePath, req.Project, req.Role)
+	if err := teamDashboardLaunchClaude(home, exePath, req.Project, projName, "", dir, display, reqName, joinPrompt, extraArgs, false); err != nil {
 		writeDashboardJSON(w, http.StatusBadRequest, map[string]any{"ok": false, "error": err.Error()})
 		return
 	}
-	joinPrompt := buildDashboardJoinPrompt(exePath, req.Project, req.Role)
 	title := strings.TrimSpace("AgentLink · " + projName + " · " + display)
 	writeDashboardJSON(w, http.StatusOK, map[string]any{
 		"ok":           true,

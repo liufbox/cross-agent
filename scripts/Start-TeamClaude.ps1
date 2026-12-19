@@ -6,7 +6,8 @@
     [string[]]$ExtraClaudeArgs = @(),
     [string]$WindowTitle = '',
     [string]$Project = '',
-    [string]$SessionName = ''
+    [string]$SessionName = '',
+    [string]$InitialPrompt = ''
 )
 
 $ErrorActionPreference = 'Stop'
@@ -74,6 +75,7 @@ if ($oldHome) {
     $teamHome = [System.IO.Path]::GetFullPath((Join-Path $env:APPDATA 'AgentLink\team'))
 }
 if ($Directory) {
+    $wsTmp = ''
     try {
         $wsPath = Join-Path $teamHome 'local-workspaces.json'
         $wsObj = @{ projects = @{}; sessions = @{}; project_claude_args = @{} }
@@ -90,7 +92,13 @@ if ($Directory) {
         $wsTmp = Join-Path $teamHome ('.local-workspaces-' + [Guid]::NewGuid().ToString('N') + '.tmp')
         [System.IO.File]::WriteAllText($wsTmp, (ConvertTo-Json -InputObject $wsObj -Depth 6) + [Environment]::NewLine, (New-Object System.Text.UTF8Encoding($false)))
         if (Test-Path -LiteralPath $wsPath -PathType Leaf) { [System.IO.File]::Replace($wsTmp, $wsPath, $null) } else { [System.IO.File]::Move($wsTmp, $wsPath) }
-    } catch {}
+        $wsTmp = ''
+    } catch {
+    } finally {
+        if ($wsTmp -and (Test-Path -LiteralPath $wsTmp -PathType Leaf)) {
+            Remove-Item -LiteralPath $wsTmp -Force -ErrorAction SilentlyContinue
+        }
+    }
 }
 if ($WindowTitle) {
     try { $Host.UI.RawUI.WindowTitle = ($WindowTitle -replace '[\x00-\x1f\x7f]', '') } catch {}
@@ -166,6 +174,12 @@ try {
     }
     if ($ExtraClaudeArgs.Count -gt 0) {
         $claudeArgs += $ExtraClaudeArgs
+    }
+    if (-not $isResume -and $InitialPrompt) {
+        $cleanPrompt = ((($InitialPrompt -replace '[\r\n]+', ' ') -replace '[\x00-\x1f\x7f"]', ' ') -replace '\s+', ' ').Trim()
+        if ($cleanPrompt) {
+            $claudeArgs += @('--', $cleanPrompt)
+        }
     }
     & $claude.Source @claudeArgs
     $result = $LASTEXITCODE

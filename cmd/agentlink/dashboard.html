@@ -812,7 +812,7 @@
           setDir.addEventListener('click',async()=>{if(await pickProjectDirectory(p))renderCtrlPanel(p)});
           actions.append(setDir);
         }
-        const launch=el('button','ctrl-btn primary','启动新会话并复制加入提示');
+        const launch=el('button','ctrl-btn primary','启动新会话并自动加入');
         launch.type='button';
         launch.disabled=!pc?.default_dir;
         launch.addEventListener('click',async()=>{
@@ -820,21 +820,21 @@
           launch.textContent='启动中…';
           try{
             const {data}=await postControlAPI('claude/new',{project:p.project,session_name:nameInput.value,role:roleInput.value});
-            if(!data.ok){showCtrlToast(data.error||'启动新会话失败。','err');launch.disabled=false;launch.textContent='启动新会话并复制加入提示';return}
+            if(!data.ok){showCtrlToast(data.error||'启动新会话失败。','err');launch.disabled=false;launch.textContent='启动新会话并自动加入';return}
             state.lastJoinPrompt=data.join_prompt||'';
             let copied=false;
             try{if(navigator.clipboard?.writeText&&state.lastJoinPrompt){await navigator.clipboard.writeText(state.lastJoinPrompt);copied=true}}catch{}
-            showCtrlToast(copied?'已启动新 Claude 窗口并复制加入提示；确认信任 agentlink Channel 后直接 Ctrl+V 粘贴即可。':'已启动新 Claude 窗口；请复制下方加入提示并粘贴到新窗口。','ok');
+            showCtrlToast(copied?'已启动新 Claude 窗口并自动带入加入提示（确认信任 agentlink Channel 后会自动执行加入；同时已备用复制到剪贴板）。':'已启动新 Claude 窗口并自动带入加入提示（确认信任 agentlink Channel 后会自动执行加入；下方也保留了备用文本）。','ok');
             renderCtrlPanel(p);
-          }catch{showCtrlToast('启动新会话请求失败。','err');launch.disabled=false;launch.textContent='启动新会话并复制加入提示'}
+          }catch{showCtrlToast('启动新会话请求失败。','err');launch.disabled=false;launch.textContent='启动新会话并自动加入'}
         });
         actions.append(launch,closeBtn);
         panel.append(actions);
         if(state.lastJoinPrompt){
           const box=el('textarea','role-sync-text');box.readOnly=true;box.value=state.lastJoinPrompt;box.setAttribute('aria-label','新会话加入提示');
-          const copyBtn=el('button','ctrl-btn','再次复制加入提示');copyBtn.type='button';
+          const copyBtn=el('button','ctrl-btn','备用复制加入提示');copyBtn.type='button';
           copyBtn.addEventListener('click',async()=>{try{await navigator.clipboard.writeText(box.value);copyBtn.textContent='已复制'}catch{box.select();copyBtn.textContent='已选中，请手动复制'}});
-          panel.append(el('p','detection-note','在新窗口确认信任本地 agentlink Channel 后，直接 Ctrl+V 粘贴以下加入提示即可：'),box,copyBtn);
+          panel.append(el('p','detection-note','加入提示已自动作为首条消息传入新窗口（确认信任本地 agentlink Channel 后会自动执行）；如需重发可复制以下备用文本：'),box,copyBtn);
         }
         return;
       }

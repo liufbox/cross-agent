@@ -190,7 +190,19 @@ func psSingleQuote(s string) string {
 	return "'" + strings.ReplaceAll(s, "'", "''") + "'"
 }
 
-func buildStartTeamClaudePSCommand(scriptPath, exePath, cleanedDir, projectID, title, sessionUUID, sessionName string, validArgs []string, isResume bool) string {
+func cleanInitialPromptArg(s string) string {
+	var b strings.Builder
+	for _, r := range s {
+		if r == '\r' || r == '\n' || r == '\t' || r == '"' || r < 0x20 || r == 0x7f {
+			b.WriteByte(' ')
+			continue
+		}
+		b.WriteRune(r)
+	}
+	return strings.Join(strings.Fields(b.String()), " ")
+}
+
+func buildStartTeamClaudePSCommand(scriptPath, exePath, cleanedDir, projectID, title, sessionUUID, sessionName, initialPrompt string, validArgs []string, isResume bool) string {
 	parts := []string{
 		"&", psSingleQuote(scriptPath),
 		"-Exe", psSingleQuote(exePath),
@@ -208,6 +220,11 @@ func buildStartTeamClaudePSCommand(scriptPath, exePath, cleanedDir, projectID, t
 	if cleanName := cleanWindowTitle(sessionName); cleanName != "" && !teamClaudeMetadataLaunchName.MatchString(cleanName) {
 		parts = append(parts, "-SessionName", psSingleQuote(cleanName))
 	}
+	if !isResume {
+		if cleanPrompt := cleanInitialPromptArg(initialPrompt); cleanPrompt != "" {
+			parts = append(parts, "-InitialPrompt", psSingleQuote(cleanPrompt))
+		}
+	}
 	if len(validArgs) > 0 {
 		quoted := make([]string, 0, len(validArgs))
 		for _, a := range validArgs {
@@ -218,7 +235,7 @@ func buildStartTeamClaudePSCommand(scriptPath, exePath, cleanedDir, projectID, t
 	return "try { " + strings.Join(parts, " ") + " } catch { Write-Host $_ -ForegroundColor Red; Read-Host '启动失败，按回车关闭窗口'; exit 1 }"
 }
 
-func launchClaudeViaStartScript(home, exePath, projectID, projectName, sessionUUID, dir, displayName, sessionName string, extraArgs []string, isResume bool) error {
+func launchClaudeViaStartScript(home, exePath, projectID, projectName, sessionUUID, dir, displayName, sessionName, initialPrompt string, extraArgs []string, isResume bool) error {
 	cleanedDir, ok := cleanOrdinaryLocalDir(dir)
 	if !ok {
 		return errors.New("valid local project directory is required")
@@ -253,7 +270,7 @@ func launchClaudeViaStartScript(home, exePath, projectID, projectName, sessionUU
 	}
 	title := strings.Join(titleParts, " · ")
 
-	psScript := buildStartTeamClaudePSCommand(scriptPath, exePath, cleanedDir, projectID, title, sessionUUID, cleanName, validArgs, isResume)
+	psScript := buildStartTeamClaudePSCommand(scriptPath, exePath, cleanedDir, projectID, title, sessionUUID, cleanName, initialPrompt, validArgs, isResume)
 	psArgs := []string{
 		"-NoProfile",
 		"-ExecutionPolicy", "Bypass",
@@ -294,8 +311,8 @@ func buildDashboardJoinPrompt(exePath, projectID, role string) string {
 	roleClause := "职责明确才加 --role"
 	cleanedRole := strings.TrimSpace(role)
 	if cleanedRole != "" {
-		safeRole := strings.ReplaceAll(strings.ReplaceAll(cleanedRole, "\"", ""), "\n", " ")
-		roleClause = fmt.Sprintf(`加上 --role "%s"`, safeRole)
+		safeRole := strings.ReplaceAll(strings.ReplaceAll(strings.ReplaceAll(cleanedRole, "\"", ""), "'", ""), "\n", " ")
+		roleClause = fmt.Sprintf(`加上 --role '%s'`, safeRole)
 	}
 	return fmt.Sprintf(
 		"我授权本会话执行 & '%s' team join --project %s，%s；自动识别平台，勿填身份、抄码。\n"+

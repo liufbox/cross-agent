@@ -73,7 +73,7 @@ func TestClaudeLaunchCooldownAndJoinPrompt(t *testing.T) {
 	for _, want := range []string{
 		`C:\AgentLink\bin\team\agentlink.exe`,
 		"11111111-1111-4111-8111-111111111111",
-		`--role "发布验收"`,
+		`--role '发布验收'`,
 		"agentlink Channel",
 		"不展示挑战",
 	} {
@@ -92,6 +92,7 @@ func TestBuildStartTeamClaudePSCommand(t *testing.T) {
 		"AgentLink · CrossSure · PM (@dev)",
 		"22222222-2222-4222-8222-222222222222",
 		"PM",
+		"should not be sent on resume",
 		[]string{"--model", "opus", "--permission-mode", "auto"},
 		true,
 	)
@@ -110,6 +111,9 @@ func TestBuildStartTeamClaudePSCommand(t *testing.T) {
 			t.Errorf("resume command missing %q:\n%s", want, resumeCmd)
 		}
 	}
+	if strings.Contains(resumeCmd, "-InitialPrompt") {
+		t.Errorf("resume command must not pass -InitialPrompt:\n%s", resumeCmd)
+	}
 
 	launchCodeNameCmd := buildStartTeamClaudePSCommand(
 		`F:\code\cross-agent\scripts\Start-TeamClaude.ps1`,
@@ -119,6 +123,7 @@ func TestBuildStartTeamClaudePSCommand(t *testing.T) {
 		"AgentLink · CrossSure · @dev",
 		"22222222-2222-4222-8222-222222222222",
 		"al-222222222222",
+		"",
 		nil,
 		true,
 	)
@@ -134,6 +139,7 @@ func TestBuildStartTeamClaudePSCommand(t *testing.T) {
 		"AgentLink · CrossSure · 新会话",
 		"22222222-2222-4222-8222-222222222222",
 		"",
+		"line1\nline2 'ok'",
 		nil,
 		false,
 	)
@@ -142,5 +148,8 @@ func TestBuildStartTeamClaudePSCommand(t *testing.T) {
 	}
 	if strings.Contains(newCmd, "-ExtraClaudeArgs") {
 		t.Errorf("new session command without extra args must not pass -ExtraClaudeArgs:\n%s", newCmd)
+	}
+	if !strings.Contains(newCmd, `-InitialPrompt 'line1 line2 ''ok'''`) {
+		t.Errorf("new session command missing sanitized -InitialPrompt:\n%s", newCmd)
 	}
 }
