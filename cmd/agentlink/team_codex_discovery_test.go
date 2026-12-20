@@ -80,7 +80,7 @@ func TestDesktopCodexUsesPackagePathAndBoundsCacheRefresh(t *testing.T) {
 	if _, err := verifiedDesktopCodex(context.Background()); err != nil || calls != 1 {
 		t.Fatalf("short cache failed: calls=%d err=%v", calls, err)
 	}
-	desktopCodexCache.checked = time.Now().Add(-time.Minute)
+	desktopCodexCache.checked = time.Now().Add(-(desktopCodexMemoryTTL + time.Second))
 	if _, err := verifiedDesktopCodex(context.Background()); err != nil || calls != 2 {
 		t.Fatalf("expired cache was not revalidated: calls=%d err=%v", calls, err)
 	}

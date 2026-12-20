@@ -50,9 +50,10 @@ type teamDispatch struct {
 	challengeFailures map[teamNativeID]teamChallengeFailure
 	presence          map[teamPresenceKey]team.Presence
 	wake       chan struct{}
-	locksMu    sync.Mutex
-	locks      map[teamNativeID]*sync.Mutex
-	heartbeat  atomic.Int64
+	locksMu      sync.Mutex
+	locks        map[teamNativeID]*sync.Mutex
+	codexQueueMu sync.Mutex
+	heartbeat    atomic.Int64
 }
 
 func newTeamDispatch(home string, s *team.Store) *teamDispatch {
@@ -445,14 +446,15 @@ func (d *teamDispatch) run(ctx context.Context) {
 		native string
 		worked bool
 	}
-	sem := make(chan struct{}, 4)
-	done := make(chan finished, 4)
+	sem := make(chan struct{}, 1)
+	done := make(chan finished, 1)
 	active := make(map[string]bool)
 	retryAfter := make(map[string]time.Time)
 	cleanupTicker := time.NewTicker(time.Minute)
 	defer cleanupTicker.Stop()
 	for ctx.Err() == nil {
 		wake := d.wakeChannel()
+		var nextRetry time.Time
 		ids, err := d.s.QueuedCodex()
 		if err == nil {
 			d.heartbeat.Store(time.Now().UnixNano())
@@ -465,11 +467,15 @@ func (d *teamDispatch) run(ctx context.Context) {
 					ids = append(ids, id)
 				}
 			}
+			now := time.Now()
 			for _, nativeID := range ids {
 				if active[nativeID] {
 					continue
 				}
-				if time.Now().Before(retryAfter[nativeID]) {
+				if until := retryAfter[nativeID]; now.Before(until) {
+					if nextRetry.IsZero() || until.Before(nextRetry) {
+						nextRetry = until
+					}
 					continue
 				}
 				select {
@@ -488,7 +494,16 @@ func (d *teamDispatch) run(ctx context.Context) {
 				}(nativeID)
 			}
 		}
-		timer := time.NewTimer(20 * time.Second)
+		wait := 20 * time.Second
+		if !nextRetry.IsZero() {
+			if rem := time.Until(nextRetry); rem < wait {
+				if rem < 10*time.Millisecond {
+					rem = 10 * time.Millisecond
+				}
+				wait = rem
+			}
+		}
+		timer := time.NewTimer(wait)
 		select {
 		case <-ctx.Done():
 			timer.Stop()
@@ -529,7 +544,9 @@ func (d *teamDispatch) dispatchCodex(ctx context.Context, nativeID string) bool 
 			return false
 		}
 		callStarted := time.Now()
+		d.codexQueueMu.Lock()
 		err = teamRunCodex(ctx, exe, nativeID, teamChallengePrompt("codex", challenge))
+		d.codexQueueMu.Unlock()
 		callMS := time.Since(callStarted).Milliseconds()
 		if err != nil {
 			// A failed invocation has an ambiguous outcome; never replay the one-time challenge.
@@ -558,7 +575,9 @@ func (d *teamDispatch) dispatchCodex(ctx context.Context, nativeID string) bool 
 	state := "UNKNOWN"
 	reason := "CODEX_QUEUE_FAILED"
 	callStarted := time.Now()
+	d.codexQueueMu.Lock()
 	err = teamRunCodex(ctx, exe, nativeID, nativeTeamContent(msg.ID, msg.From, msg.Text))
+	d.codexQueueMu.Unlock()
 	callMS := time.Since(callStarted).Milliseconds()
 	callDone := time.Now()
 	if err == nil {
@@ -660,9 +679,12 @@ var desktopCodexCacheMu sync.Mutex
 var desktopCodexPackageRoot = appxCodexRoot
 var desktopCodexPreflight = preflightCodexQueue
 
+const desktopCodexMemoryTTL = codexPathCacheTTL
+const desktopCodexStaleRetryBackoff = time.Minute
+
 func appxCodexRoot(ctx context.Context) (string, error) {
 	command := `$p = @(Get-AppxPackage -Name OpenAI.Codex); if ($p.Count -ne 1) { exit 1 }; $p[0].InstallLocation`
-	callCtx, cancel := context.WithTimeout(ctx, 15*time.Second)
+	callCtx, cancel := context.WithTimeout(ctx, 25*time.Second)
 	defer cancel()
 	var out boundedOutput
 	cmd := exec.CommandContext(callCtx, "powershell.exe", "-NoProfile", "-NonInteractive", "-Command", command)
@@ -681,14 +703,27 @@ func appxCodexRoot(ctx context.Context) (string, error) {
 func verifiedDesktopCodex(ctx context.Context) (string, error) {
 	desktopCodexCacheMu.Lock()
 	defer desktopCodexCacheMu.Unlock()
-	if cached := desktopCodexCache; cached.path != "" && time.Since(cached.checked) < 30*time.Second {
+	cached := desktopCodexCache
+	staleValid := false
+	if cached.path != "" {
 		if info, err := os.Stat(cached.path); err == nil && !info.IsDir() && info.Size() == cached.size && info.ModTime().Equal(cached.modified) {
-			return cached.path, nil
+			staleValid = true
+			if time.Since(cached.checked) < desktopCodexMemoryTTL {
+				return cached.path, nil
+			}
 		}
 	}
+	reuseStale := func(err error) (string, error) {
+		if staleValid {
+			desktopCodexCache.checked = time.Now().Add(-desktopCodexMemoryTTL + desktopCodexStaleRetryBackoff)
+			fmt.Fprintln(os.Stderr, "agentlink team delivery: codex path revalidation failed, reusing verified binary")
+			return cached.path, nil
+		}
+		return "", err
+	}
 	// The file cache serves cold processes only (short-lived CLI runs). Once this
-	// process has held a memory entry, the existing 30s revalidation contract stays.
-	if desktopCodexCache.path == "" {
+	// process has held a memory entry, the in-memory revalidation contract stays.
+	if cached.path == "" {
 		if path, info := readCodexPathCache(); path != "" {
 			desktopCodexCache = codexDiscoveryCache{path, info.Size(), info.ModTime(), time.Now()}
 			return path, nil
@@ -696,11 +731,11 @@ func verifiedDesktopCodex(ctx context.Context) (string, error) {
 	}
 	root, err := desktopCodexPackageRoot(ctx)
 	if err != nil {
-		return "", err
+		return reuseStale(err)
 	}
 	root, err = canonicalLocalPath(root)
 	if err != nil {
-		return "", fmt.Errorf("invalid desktop Codex package root: %w", err)
+		return reuseStale(fmt.Errorf("invalid desktop Codex package root: %w", err))
 	}
 	var candidates []string
 	for _, dir := range filepath.SplitList(os.Getenv("PATH")) {
@@ -717,14 +752,14 @@ func verifiedDesktopCodex(ctx context.Context) (string, error) {
 		}
 	}
 	if candidate == "" {
-		return "", errors.New("desktop Codex executable was not found inside its Appx package")
+		return reuseStale(errors.New("desktop Codex executable was not found inside its Appx package"))
 	}
 	info, err := os.Stat(candidate)
 	if err != nil || info.IsDir() {
-		return "", errors.New("desktop Codex executable disappeared")
+		return reuseStale(errors.New("desktop Codex executable disappeared"))
 	}
 	if !desktopCodexPreflight(ctx, candidate) {
-		return "", errors.New("packaged Codex does not support the required queue options (--thread and --message)")
+		return reuseStale(errors.New("packaged Codex does not support the required queue options (--thread and --message)"))
 	}
 	desktopCodexCache = codexDiscoveryCache{candidate, info.Size(), info.ModTime(), time.Now()}
 	writeCodexPathCache(candidate, info)

@@ -9,6 +9,7 @@ import (
 	"path/filepath"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -298,8 +299,114 @@ func TestTeamDispatchRediscoversMissingCodexExecutable(t *testing.T) {
 		t.Fatalf("Codex discovery failed: got=%q calls=%d err=%v", got, calls, err)
 	}
 	desktopCodexCache.checked = time.Now().Add(-time.Minute)
+	if got, err = d.codexExecutable(context.Background()); err != nil || got != newExe || calls != 1 {
+		t.Fatalf("service entry did not reuse fresh memory cache: path=%q calls=%d err=%v", got, calls, err)
+	}
+	desktopCodexCache.checked = time.Now().Add(-(desktopCodexMemoryTTL + time.Second))
 	if got, err = d.codexExecutable(context.Background()); err != nil || got != newExe || calls != 2 {
 		t.Fatalf("service entry did not revalidate expired cache: path=%q calls=%d err=%v", got, calls, err)
+	}
+}
+
+func TestVerifiedDesktopCodexReusesUnchangedBinaryOnRevalidationError(t *testing.T) {
+	t.Setenv("AGENTLINK_HOME", t.TempDir())
+	dir := t.TempDir()
+	newExe := filepath.Join(dir, "app", "resources", "codex.exe")
+	if err := os.MkdirAll(filepath.Dir(newExe), 0700); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(newExe, []byte("test"), 0600); err != nil {
+		t.Fatal(err)
+	}
+	oldRoot, oldPreflight, oldCache, oldOS := desktopCodexPackageRoot, desktopCodexPreflight, desktopCodexCache, runtimeOS
+	runtimeOS = func() string { return "windows" }
+	desktopCodexCache = codexDiscoveryCache{}
+	desktopCodexPackageRoot = func(context.Context) (string, error) { return dir, nil }
+	desktopCodexPreflight = func(context.Context, string) bool { return true }
+	t.Cleanup(func() {
+		desktopCodexPackageRoot, desktopCodexPreflight, desktopCodexCache = oldRoot, oldPreflight, oldCache
+		runtimeOS = oldOS
+	})
+	d := &teamDispatch{}
+	got, err := d.codexExecutable(context.Background())
+	if err != nil || got != newExe {
+		t.Fatalf("initial discovery failed: got=%q err=%v", got, err)
+	}
+	desktopCodexCache.checked = time.Now().Add(-(desktopCodexMemoryTTL + time.Second))
+	desktopCodexPackageRoot = func(context.Context) (string, error) { return "", context.DeadlineExceeded }
+	got, err = d.codexExecutable(context.Background())
+	if err != nil || got != newExe {
+		t.Fatalf("unchanged binary was not reused after timeout: got=%q err=%v", got, err)
+	}
+	if err := os.WriteFile(newExe, []byte("upgraded-binary"), 0600); err != nil {
+		t.Fatal(err)
+	}
+	desktopCodexCache.checked = time.Now().Add(-(desktopCodexMemoryTTL + time.Second))
+	if got, err = d.codexExecutable(context.Background()); err == nil {
+		t.Fatalf("modified binary must not be reused on revalidation error: got=%q", got)
+	}
+}
+
+func TestTeamDispatchSerializesCodexQueueCalls(t *testing.T) {
+	home := t.TempDir()
+	s, err := team.Open(filepath.Join(home, "team.db"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer s.Close()
+	d := newTeamDispatch(home, s)
+	ctx := context.Background()
+
+	oldDesktop, oldRun := teamDesktopCodexCLI, teamRunCodex
+	t.Cleanup(func() { teamDesktopCodexCLI, teamRunCodex = oldDesktop, oldRun })
+	teamDesktopCodexCLI = func(context.Context) (string, error) { return `C:\mock\codex.exe`, nil }
+
+	main, err := d.handle(ctx, team.Request{Op: "create", Project: "serial", Platform: "claude", Native: "creator-serial", Secret: "creator-sec"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	const nativeA = "123e4567-e89b-42d3-a456-426614174091"
+	const nativeB = "123e4567-e89b-42d3-a456-426614174092"
+	for _, id := range []string{nativeA, nativeB} {
+		credPath, err := teamCredentialPath(home, "codex", id)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if err := writePrivateFile(credPath, []byte(`{"secret":"sec-`+id+`"}`)); err != nil {
+			t.Fatal(err)
+		}
+		if _, err := d.handle(ctx, team.Request{Op: "join", Project: main.Project, Alias: "c-" + id[len(id)-2:], Platform: "codex", Native: id, Secret: "sec-" + id}); err != nil {
+			t.Fatal(err)
+		}
+	}
+
+	var active, maxActive atomic.Int32
+	teamRunCodex = func(context.Context, string, string, string) error {
+		cur := active.Add(1)
+		for {
+			prev := maxActive.Load()
+			if cur <= prev || maxActive.CompareAndSwap(prev, cur) {
+				break
+			}
+		}
+		time.Sleep(40 * time.Millisecond)
+		active.Add(-1)
+		return nil
+	}
+
+	var wg sync.WaitGroup
+	wg.Add(2)
+	go func() {
+		defer wg.Done()
+		d.dispatchCodex(ctx, nativeA)
+	}()
+	go func() {
+		defer wg.Done()
+		d.dispatchCodex(ctx, nativeB)
+	}()
+	wg.Wait()
+	if got := maxActive.Load(); got != 1 {
+		t.Fatalf("teamRunCodex max concurrency = %d, want 1", got)
 	}
 }
 
