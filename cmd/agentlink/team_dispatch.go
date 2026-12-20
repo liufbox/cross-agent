@@ -27,6 +27,11 @@ type teamChallenge struct {
 	value       string
 	fingerprint [32]byte
 }
+type teamChallengeFailure struct {
+	reason      string
+	callMS      int64
+	fingerprint [32]byte
+}
 
 type teamDispatch struct {
 	home string
@@ -41,8 +46,9 @@ type teamDispatch struct {
 	agySidecarSeen    time.Time
 	agySidecarFails   int
 	mu                sync.Mutex
-	challenges map[teamNativeID]teamChallenge
-	presence   map[teamPresenceKey]team.Presence
+	challenges        map[teamNativeID]teamChallenge
+	challengeFailures map[teamNativeID]teamChallengeFailure
+	presence          map[teamPresenceKey]team.Presence
 	wake       chan struct{}
 	locksMu    sync.Mutex
 	locks      map[teamNativeID]*sync.Mutex
@@ -50,7 +56,7 @@ type teamDispatch struct {
 }
 
 func newTeamDispatch(home string, s *team.Store) *teamDispatch {
-	d := &teamDispatch{home: home, s: s, now: time.Now, agy: make(map[string]*agyEndpoint), challenges: make(map[teamNativeID]teamChallenge), presence: make(map[teamPresenceKey]team.Presence), wake: make(chan struct{}), locks: make(map[teamNativeID]*sync.Mutex)}
+	d := &teamDispatch{home: home, s: s, now: time.Now, agy: make(map[string]*agyEndpoint), challenges: make(map[teamNativeID]teamChallenge), challengeFailures: make(map[teamNativeID]teamChallengeFailure), presence: make(map[teamPresenceKey]team.Presence), wake: make(chan struct{}), locks: make(map[teamNativeID]*sync.Mutex)}
 	if home != "" && s != nil {
 		d.loadAGYIdleState()
 	}
@@ -91,9 +97,40 @@ func (d *teamDispatch) putChallenge(platform, native, value string) {
 
 func (d *teamDispatch) putChallengeFor(platform, native, value, secret string) {
 	d.mu.Lock()
-	d.challenges[teamNativeID{platform, native}] = teamChallenge{value: value, fingerprint: sha256.Sum256([]byte(secret))}
+	id := teamNativeID{platform, native}
+	d.challenges[id] = teamChallenge{value: value, fingerprint: sha256.Sum256([]byte(secret))}
+	delete(d.challengeFailures, id)
 	d.mu.Unlock()
 	d.signal()
+}
+
+func (d *teamDispatch) recordChallengeFailure(platform, native, secret, reason string, callMS int64) {
+	d.mu.Lock()
+	if d.challengeFailures == nil {
+		d.challengeFailures = make(map[teamNativeID]teamChallengeFailure)
+	}
+	d.challengeFailures[teamNativeID{platform, native}] = teamChallengeFailure{
+		reason:      reason,
+		callMS:      callMS,
+		fingerprint: sha256.Sum256([]byte(secret)),
+	}
+	d.mu.Unlock()
+}
+
+func (d *teamDispatch) clearChallengeFailure(platform, native string) {
+	d.mu.Lock()
+	delete(d.challengeFailures, teamNativeID{platform, native})
+	d.mu.Unlock()
+}
+
+func (d *teamDispatch) challengeFailureFor(platform, native, secret string) (teamChallengeFailure, bool) {
+	d.mu.Lock()
+	defer d.mu.Unlock()
+	fail, ok := d.challengeFailures[teamNativeID{platform, native}]
+	if !ok || fail.fingerprint != sha256.Sum256([]byte(secret)) {
+		return teamChallengeFailure{}, false
+	}
+	return fail, true
 }
 
 func (d *teamDispatch) challengeFor(platform, native, secret string) string {
@@ -218,9 +255,11 @@ func (d *teamDispatch) handle(ctx context.Context, r team.Request) (team.Respons
 			platform, native := r.Platform, r.Native
 			if r.Op == "remove" {
 				d.takeChallenge(response.ExitPlatform, response.ExitNative)
+				d.clearChallengeFailure(response.ExitPlatform, response.ExitNative)
 				platform, native = response.ExitPlatform, response.ExitNative
 			} else {
 				d.takeChallengeFor(platform, native, r.Secret)
+				d.clearChallengeFailure(platform, native)
 			}
 			if platform == "antigravity" {
 				delete(d.agy, native)
@@ -237,6 +276,7 @@ func (d *teamDispatch) handle(ctx context.Context, r team.Request) (team.Respons
 		if err == nil {
 			if r.Op == "verify" {
 				d.clearChallengeFor(r.Platform, r.Native, r.Secret, r.Challenge)
+				d.clearChallengeFailure(r.Platform, r.Native)
 				if r.Platform == "antigravity" {
 					d.agyVerified(r.Native, response.Self)
 				}
@@ -260,6 +300,15 @@ func (d *teamDispatch) handle(ctx context.Context, r team.Request) (team.Respons
 		if err == nil && clientPresenceOperation(r.Op) {
 			if r.Op == "whoami" && r.Platform == "antigravity" && response.Self.State == "READY" && d.agy[r.Native] == nil {
 				d.agyJoined(r.Native, response.Self)
+			}
+			if r.Op == "whoami" && response.Self.State == "PENDING" {
+				if fail, ok := d.challengeFailureFor(r.Platform, r.Native, r.Secret); ok && response.Warning == "" {
+					if fail.reason == "CODEX_CHALLENGE_TIMEOUT" {
+						response.Warning = fmt.Sprintf("Codex 验证挑战投递超时（CODEX_CHALLENGE_TIMEOUT，耗时 %dms），请检查 Codex Desktop 队列延迟或 ~/.codex 历史体积后重新执行 team join。", fail.callMS)
+					} else {
+						response.Warning = fmt.Sprintf("Codex 验证挑战投递失败（%s，耗时 %dms），请检查 Codex Desktop 状态后重新执行 team join。", fail.reason, fail.callMS)
+					}
+				}
 			}
 			d.recordPresence(response, false)
 			if r.Op == "inbox" && r.ID != "" && response.Self.State == "READY" && response.Project == response.Self.Project && len(response.Messages) == 1 {
@@ -479,8 +528,19 @@ func (d *teamDispatch) dispatchCodex(ctx context.Context, nativeID string) bool 
 		if !d.claimCodexChallenge(req, challenge) {
 			return false
 		}
-		if teamRunCodex(ctx, exe, nativeID, teamChallengePrompt("codex", challenge)) != nil {
+		callStarted := time.Now()
+		err = teamRunCodex(ctx, exe, nativeID, teamChallengePrompt("codex", challenge))
+		callMS := time.Since(callStarted).Milliseconds()
+		if err != nil {
 			// A failed invocation has an ambiguous outcome; never replay the one-time challenge.
+			reason := "CODEX_CHALLENGE_FAILED"
+			if errors.Is(err, errTeamCodexQueueTimeout) {
+				reason = "CODEX_CHALLENGE_TIMEOUT"
+			}
+			d.recordChallengeFailure("codex", nativeID, req.Secret, reason, callMS)
+			fmt.Fprintf(os.Stderr, "agentlink team delivery: challenge path=codex_queue error=%s call_ms=%d\n", reason, callMS)
+		} else {
+			d.clearChallengeFailure("codex", nativeID)
 		}
 		return true
 	}

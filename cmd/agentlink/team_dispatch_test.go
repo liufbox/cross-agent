@@ -359,3 +359,86 @@ func TestTeamWithdrawAndRejoinChallengeIsolation(t *testing.T) {
 		t.Fatal("replacement could not claim own challenge")
 	}
 }
+
+func TestCodexChallengeFailureSurfacesRedactedWarningOnWhoami(t *testing.T) {
+	home := t.TempDir()
+	s, err := team.Open(filepath.Join(home, "team.db"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer s.Close()
+	d := newTeamDispatch(home, s)
+	ctx := context.Background()
+
+	oldDesktop, oldRun := teamDesktopCodexCLI, teamRunCodex
+	t.Cleanup(func() { teamDesktopCodexCLI, teamRunCodex = oldDesktop, oldRun })
+	teamDesktopCodexCLI = func(context.Context) (string, error) { return `C:\private\secret-path\codex.exe`, nil }
+
+	main, err := d.handle(ctx, team.Request{Op: "create", Project: "diag", Platform: "codex", Native: "creator-diag", Secret: "creator-sec"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	const nativeID = "123e4567-e89b-42d3-a456-426614174088"
+	const secret = "member-secret-value"
+	credPath, err := teamCredentialPath(home, "codex", nativeID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := writePrivateFile(credPath, []byte(`{"secret":"`+secret+`"}`)); err != nil {
+		t.Fatal(err)
+	}
+	joinReq := team.Request{Op: "join", Project: main.Project, Alias: "pending-codex", Platform: "codex", Native: nativeID, Secret: secret}
+	whoamiReq := team.Request{Op: "whoami", Project: main.Project, Platform: "codex", Native: nativeID, Secret: secret}
+
+	for _, tc := range []struct {
+		name     string
+		runErr   error
+		wantCode string
+	}{
+		{name: "timeout", runErr: errTeamCodexQueueTimeout, wantCode: "CODEX_CHALLENGE_TIMEOUT"},
+		{name: "failed", runErr: errors.New(`exec: "C:\private\secret-path\codex.exe": failed`), wantCode: "CODEX_CHALLENGE_FAILED"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			if _, err := d.handle(ctx, joinReq); err != nil {
+				t.Fatal(err)
+			}
+			challenge := d.challengeFor("codex", nativeID, secret)
+			if challenge == "" {
+				t.Fatal("missing challenge after join")
+			}
+			teamRunCodex = func(context.Context, string, string, string) error { return tc.runErr }
+			if !d.dispatchCodex(ctx, nativeID) {
+				t.Fatal("dispatchCodex did not attempt pending challenge")
+			}
+			who, err := d.handle(ctx, whoamiReq)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if who.Self.State != "PENDING" || !strings.Contains(who.Warning, tc.wantCode) {
+				t.Fatalf("whoami state=%q warning=%q, want PENDING with %s", who.Self.State, who.Warning, tc.wantCode)
+			}
+			for _, forbidden := range []string{challenge, secret, `C:\private\secret-path`, "secret-path"} {
+				if strings.Contains(who.Warning, forbidden) {
+					t.Fatalf("whoami warning leaked sensitive value %q: %q", forbidden, who.Warning)
+				}
+			}
+			// Wrong secret must not see the failure warning.
+			wrongWho := whoamiReq
+			wrongWho.Secret = "wrong-secret"
+			if _, ok := d.challengeFailureFor("codex", nativeID, wrongWho.Secret); ok {
+				t.Fatal("wrong secret retrieved challenge failure diagnostic")
+			}
+			// Re-joining clears the stale warning.
+			if _, err := d.handle(ctx, joinReq); err != nil {
+				t.Fatal(err)
+			}
+			whoAfterRejoin, err := d.handle(ctx, whoamiReq)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if whoAfterRejoin.Warning != "" {
+				t.Fatalf("rejoin did not clear stale challenge failure warning: %q", whoAfterRejoin.Warning)
+			}
+		})
+	}
+}
