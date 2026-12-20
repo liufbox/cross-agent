@@ -267,6 +267,14 @@ func TestTeamDashboardSnapshotRequiresHeaderAndServesEmbeddedPage(t *testing.T) 
 	if page.Code != http.StatusOK || !strings.Contains(page.Body.String(), "AgentLink") || !strings.Contains(page.Header().Get("Content-Security-Policy"), "frame-ancestors 'none'") {
 		t.Fatalf("embedded page status=%d headers=%#v", page.Code, page.Header())
 	}
+	if teamDashboardIdle != 24*time.Hour {
+		t.Fatalf("teamDashboardIdle = %v, want 24h", teamDashboardIdle)
+	}
+	for _, want := range []string{"24 小时无访问", "重试连接", "AgentLink 项目看板"} {
+		if !strings.Contains(page.Body.String(), want) {
+			t.Fatalf("embedded dashboard page missing %q", want)
+		}
+	}
 	base := time.Unix(2000, 0)
 	if !teamDashboardExpired(base.Add(teamDashboardIdle), base.UnixNano()) || teamDashboardExpired(base.Add(teamDashboardIdle-time.Nanosecond), base.UnixNano()) {
 		t.Fatal("dashboard idle expiry boundary is incorrect")

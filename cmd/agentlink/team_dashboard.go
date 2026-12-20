@@ -27,7 +27,7 @@ import (
 var teamDashboardFS embed.FS
 
 const (
-	teamDashboardIdle            = 30 * time.Minute
+	teamDashboardIdle            = 24 * time.Hour
 	teamDashboardCheckTimeout    = 4 * time.Second
 	teamDashboardPresenceTimeout = 2500 * time.Millisecond
 )

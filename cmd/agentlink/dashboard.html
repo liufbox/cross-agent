@@ -940,7 +940,7 @@
         const unavailable=snapshotUnavailable();
         if(m.platform==='claude'&&mc){
           if(mc.can_resume){
-            const rb=el('button','ctrl-btn primary','一键恢复');rb.type='button';rb.disabled=unavailable;
+            const rb=el('button','ctrl-btn primary','一键恢复');rb.type='button';rb.disabled=unavailable;if(unavailable)rb.title='看板已断开，请通过开始菜单「AgentLink 项目看板」或启动器菜单 9 重新打开看板。';
             rb.addEventListener('click',ev=>{ev.stopPropagation();if(rb.disabled)return;triggerClaudeResume(p,[m.alias])});
             rActions.append(rb);
           }else if(mc.running_local&&sessionCode(m)!=='CHANNEL'){
@@ -958,7 +958,7 @@
           rActions.append(rp);
         }
         if(mc?.can_admin_remove){
-          const rm=el('button','ctrl-btn danger','移出');rm.type='button';rm.disabled=unavailable;
+          const rm=el('button','ctrl-btn danger','移出');rm.type='button';rm.disabled=unavailable;if(unavailable)rm.title='看板已断开，请通过开始菜单「AgentLink 项目看板」或启动器菜单 9 重新打开看板。';
           rm.addEventListener('click',async ev=>{
             ev.stopPropagation();if(rm.disabled)return;rm.disabled=true;state.memberId=key;state.memberByProject.set(state.projectId,key);
             try{
@@ -1012,11 +1012,11 @@
           gTitle.append(el('span','group-count',countLabel),fold);
           const gActions=el('div','group-actions');
           if(plat==='claude'){
-            const addBtn=el('button','ctrl-btn primary','+ 新增 Claude 会话');addBtn.type='button';addBtn.disabled=unavailable;
+            const addBtn=el('button','ctrl-btn primary','+ 新增 Claude 会话');addBtn.type='button';addBtn.disabled=unavailable;if(unavailable)addBtn.title='看板已断开，请通过开始菜单「AgentLink 项目看板」或启动器菜单 9 重新打开看板。';
             addBtn.addEventListener('click',()=>{if(addBtn.disabled)return;state.ctrlPanel=state.ctrlPanel==='new'?'':'new';renderCtrlPanel(p)});
             gActions.append(addBtn);
             if(resumable.length>0){
-              const batchBtn=el('button','ctrl-btn',`一键恢复离线 (${resumable.length})`);batchBtn.type='button';batchBtn.disabled=unavailable;
+              const batchBtn=el('button','ctrl-btn',`一键恢复离线 (${resumable.length})`);batchBtn.type='button';batchBtn.disabled=unavailable;if(unavailable)batchBtn.title='看板已断开，请通过开始菜单「AgentLink 项目看板」或启动器菜单 9 重新打开看板。';
               batchBtn.addEventListener('click',()=>{if(batchBtn.disabled)return;state.ctrlPanel=state.ctrlPanel==='batch'?'':'batch';renderCtrlPanel(p)});
               gActions.append(batchBtn);
             }
@@ -1043,7 +1043,7 @@
       const actions=el('div','detection-actions');
       const unavailable=snapshotUnavailable();
       if(m.platform==='claude'&&mc.can_resume){
-        const r=el('button','ctrl-btn primary','一键恢复');r.type='button';r.disabled=unavailable;
+        const r=el('button','ctrl-btn primary','一键恢复');r.type='button';r.disabled=unavailable;if(unavailable)r.title='看板已断开，请通过开始菜单「AgentLink 项目看板」或启动器菜单 9 重新打开看板。';
         r.addEventListener('click',()=>{if(r.disabled)return;triggerClaudeResume(p,[m.alias])});
         actions.append(r);
       }
@@ -1066,7 +1066,7 @@
         actions.append(lp);
       }
       if(mc.can_admin_remove){
-        const rm=el('button','ctrl-btn danger','移出项目');rm.type='button';rm.disabled=unavailable;
+        const rm=el('button','ctrl-btn danger','移出项目');rm.type='button';rm.disabled=unavailable;if(unavailable)rm.title='看板已断开，请通过开始菜单「AgentLink 项目看板」或启动器菜单 9 重新打开看板。';
         rm.addEventListener('click',async()=>{
           if(rm.disabled)return;rm.disabled=true;
           try{
@@ -1156,7 +1156,7 @@
       else banner.textContent='';
       return freshness;
     }
-    function render(){const snap=state.snapshot;const hasProjects=!!snap?.projects?.length;projectOptions();const p=activeProject();$('#error-banner').classList.toggle('show',!!state.error);$('#error-banner').textContent=state.error?`${state.error}${state.lastSuccess?' 当前为上次成功快照。':''} 仅看板本地进程已退出或连接中断，不影响底层服务与现役会话；请在启动器菜单 9 重新打开看板；看板不会自动启动服务。`:'';const freshness=renderFreshness();const serviceOK=!!snap&&hasProjects&&snap.service_ok&&!state.error&&freshness==='fresh';const watchOK=!!snap&&hasProjects&&snap.watch_ok&&!state.error&&freshness==='fresh';$('#service-dot').className='dot '+(serviceOK?'ok':snap?'warn':'');$('#service-label').textContent=state.error?'连接失败':!snap?'服务未知':freshness!=='fresh'?(freshness==='stale'?'快照过期':'时间待核实'):!hasProjects?'暂无项目':snap.service_ok?'服务正常':'服务不可用';$('#watch-dot').className='dot '+(watchOK?'ok':snap?'warn':'');$('#watch-label').textContent=state.error?'监控状态未知':!snap?'监控未知':freshness!=='fresh'?(freshness==='stale'?'快照过期':'时间待核实'):!hasProjects?'暂无数据':snap.watch_ok?'监控正常':snap.service_ok?'监控未就绪':'监控不可用';$('#project-title').textContent=p?.name||'团队总览';$('#project-subtitle').textContent=p?`${p.members?.length||0} 个会话 · 名册版本 ${safeCount(p.version)}`:snap?(hasProjects?'请选择一个项目查看统计':'本地目录中暂无项目'):'正在读取本地状态…';const id=$('#project-id');id.hidden=!p;id.textContent=p?`项目 ${shortId(p.project)}`:'';updateMetrics(p);renderServiceAndProjectBars(p);renderChanges(p);renderCommunications(p);renderMembers(p);const issues=$('#issues');issues.replaceChildren();const alertItems=(snap?.issues||[]).map(issueMessage);if(p){if(Number(p.unknown)>0&&freshness==='fresh'){
+    function render(){const snap=state.snapshot;const hasProjects=!!snap?.projects?.length;projectOptions();const p=activeProject();const errorBanner=$('#error-banner');errorBanner.classList.toggle('show',!!state.error);errorBanner.replaceChildren();if(state.error){errorBanner.append(document.createTextNode(`${state.error}${state.lastSuccess?' 当前为上次成功快照。':''} 仅看板本地进程已退出或连接中断，不影响底层服务与现役会话；请在启动器菜单 9 重新打开看板；看板不会自动启动服务。也可从开始菜单/桌面打开「AgentLink 项目看板」（看板 24 小时无访问后会自动退出，断开期间新增/恢复/移出按钮将置灰）。 `));const retryBtn=el('button','ctrl-btn','重试连接');retryBtn.type='button';retryBtn.addEventListener('click',()=>refresh());errorBanner.append(retryBtn)}const freshness=renderFreshness();const serviceOK=!!snap&&hasProjects&&snap.service_ok&&!state.error&&freshness==='fresh';const watchOK=!!snap&&hasProjects&&snap.watch_ok&&!state.error&&freshness==='fresh';$('#service-dot').className='dot '+(serviceOK?'ok':snap?'warn':'');$('#service-label').textContent=state.error?'连接失败':!snap?'服务未知':freshness!=='fresh'?(freshness==='stale'?'快照过期':'时间待核实'):!hasProjects?'暂无项目':snap.service_ok?'服务正常':'服务不可用';$('#watch-dot').className='dot '+(watchOK?'ok':snap?'warn':'');$('#watch-label').textContent=state.error?'监控状态未知':!snap?'监控未知':freshness!=='fresh'?(freshness==='stale'?'快照过期':'时间待核实'):!hasProjects?'暂无数据':snap.watch_ok?'监控正常':snap.service_ok?'监控未就绪':'监控不可用';$('#project-title').textContent=p?.name||'团队总览';$('#project-subtitle').textContent=p?`${p.members?.length||0} 个会话 · 名册版本 ${safeCount(p.version)}`:snap?(hasProjects?'请选择一个项目查看统计':'本地目录中暂无项目'):'正在读取本地状态…';const id=$('#project-id');id.hidden=!p;id.textContent=p?`项目 ${shortId(p.project)}`:'';updateMetrics(p);renderServiceAndProjectBars(p);renderChanges(p);renderCommunications(p);renderMembers(p);const issues=$('#issues');issues.replaceChildren();const alertItems=(snap?.issues||[]).map(issueMessage);if(p){if(Number(p.unknown)>0&&freshness==='fresh'){
         const targets=(p.members||[]).filter(m=>!isObserved(m)&&Number(m.unknown)>0);
         if(targets.length)alertItems.push(`请 ${targets.slice(0,4).map(memberLabel).join('、')}${targets.length>4?' 等收件人':''} 在原会话按原编号核对。选中成员复制核对提示，勿重发。`);
       }if(p.anomaly_detail_limited)alertItems.push('异常明细超过展示上限；仅显示成员汇总，逐件核对请使用原会话。');for(const key of ['unknown','stalled','unconfirmed']){const count=Number(p[key])||0;if(count>0){const label={unknown:'消息结果未知',stalled:'消息投递超时',unconfirmed:'消息尚未得到投递确认'}[key];alertItems.push(`${label}：${safeCount(count)} 条`)}}}if(alertItems.length){issues.classList.add('show');issues.append(el('strong','','需要关注'));const list=el('ul');for(const issue of alertItems)list.append(el('li','',issue));issues.append(list)}else issues.classList.remove('show');if(state.lastSuccess){$('#updated-at').textContent=freshness==='stale'?`数据已过期 · ${new Date(state.lastSuccess*1000).toLocaleTimeString('zh-CN',{hour:'2-digit',minute:'2-digit'})}`:freshness!=='fresh'?'时间待核实':`更新于 ${new Date(state.lastSuccess*1000).toLocaleTimeString('zh-CN',{hour:'2-digit',minute:'2-digit',second:'2-digit'})}`}else $('#updated-at').textContent='尚未刷新';state.displaySignature=displaySignature();}
