@@ -153,20 +153,13 @@ func TestTeamNamedSessionFindAndSendIntegration(t *testing.T) {
 		t.Fatalf("find matched the main or a foreign/incorrect session: %+v; output=%s", found, findJSON)
 	}
 
-	// A Codex sender to a Codex title target gets a native-tool instruction.
+	// A Codex sender to a Codex title target is refused and told the native threadId.
 	t.Setenv("CLAUDE_CODE_SESSION_ID", "")
 	t.Setenv("CODEX_THREAD_ID", codexWriterID)
 	nativeRequestID := integrationRequestID(t)
 	nativeOutput, err := run("send", "--target", "PM", "--text", "same-platform named delivery", "--id", nativeRequestID)
-	if err != nil {
-		t.Fatalf("same-platform named send: %v; output=%s", err, nativeOutput)
-	}
-	var nativePayload map[string]any
-	if err := json.Unmarshal([]byte(nativeOutput), &nativePayload); err != nil {
-		t.Fatalf("decode native tool request %q: %v", nativeOutput, err)
-	}
-	if nativePayload["native_tool"] != "mcp__codex_app__send_message_to_thread" || nativePayload["threadId"] != codexPMID {
-		t.Fatalf("same-platform name did not produce a Codex native tool request for PM: %s", nativeOutput)
+	if err == nil || !strings.Contains(err.Error(), "same-machine same-agent") || !strings.Contains(err.Error(), codexPMID) {
+		t.Fatalf("same-platform Codex named send was not refused with native threadId: err=%v output=%s", err, nativeOutput)
 	}
 
 	// The Claude sender is cross-platform; the addressed Codex member receives it
@@ -231,60 +224,24 @@ func TestTeamNamedSessionFindAndSendIntegration(t *testing.T) {
 		t.Fatalf("Codex-to-Claude message missed selected Claude inbox: %+v", claudeInbox.Messages)
 	}
 
-	// Claude to Claude now defaults to center/claude_channel so independent
-	// terminals do not stall in CLAIMED waiting for manual team result.
+	// Claude to Claude is refused on both default and explicit --native-tool=true.
 	t.Setenv("CODEX_THREAD_ID", "")
 	t.Setenv("CLAUDE_CODE_SESSION_ID", claudeMainID)
 	claudeCenterID := integrationRequestID(t)
-	claudeCenterOut, err := run("send", "--target", claudePeer, "--text", "Claude center channel startup-name delivery", "--id", claudeCenterID)
-	if err != nil {
-		t.Fatalf("Claude-to-Claude default center send: %v; output=%s", err, claudeCenterOut)
+	claudeCenterOut, err := run("send", "--target", claudePeer, "--text", "Claude default same-platform refusal", "--id", claudeCenterID)
+	if err == nil || !strings.Contains(err.Error(), "same-machine same-agent") || !strings.Contains(err.Error(), claudePeer) {
+		t.Fatalf("Claude-to-Claude default send was not refused with peer: err=%v output=%s", err, claudeCenterOut)
 	}
-	var centerResp team.Response
-	if err := json.Unmarshal([]byte(claudeCenterOut), &centerResp); err != nil {
-		t.Fatalf("decode Claude default center response %q: %v", claudeCenterOut, err)
-	}
-	var centerMailTarget, centerMailAddress, centerMailRoute, centerMailMethod, centerMailState string
-	if err := queryDB.QueryRow(`SELECT target_id,target_address,route,delivery_method,state FROM mail_messages WHERE project=? AND sender_id=? AND request_id=?`, main.Project, main.Self.ID, claudeCenterID).
-		Scan(&centerMailTarget, &centerMailAddress, &centerMailRoute, &centerMailMethod, &centerMailState); err != nil {
-		t.Fatalf("read Claude default center route: %v", err)
-	}
-	if centerMailTarget != claudeTarget.Self.ID || centerMailAddress != "@reviewer" || centerMailRoute != "center" || centerMailMethod != "claude_channel" || centerMailState != "QUEUED" {
-		t.Fatalf("Claude default send did not use center/claude_channel: target=%s address=%s route=%s method=%s state=%s", centerMailTarget, centerMailAddress, centerMailRoute, centerMailMethod, centerMailState)
-	}
-
-	// Explicit --native-tool=true also routes Claude-to-Claude via center/claude_channel.
 	claudeToClaudeID := integrationRequestID(t)
-	claudeToClaude, err := run("send", "--native-tool=true", "--target", claudePeer, "--text", "Claude native startup-name delivery", "--id", claudeToClaudeID)
-	if err != nil {
-		t.Fatalf("Claude-to-Claude --native-tool=true send: %v; output=%s", err, claudeToClaude)
-	}
-	var claudeResp team.Response
-	if err := json.Unmarshal([]byte(claudeToClaude), &claudeResp); err != nil {
-		t.Fatalf("decode Claude --native-tool=true center response %q: %v", claudeToClaude, err)
-	}
-	if claudeResp.Route != "center" || claudeResp.State != "QUEUED" {
-		t.Fatalf("Claude --native-tool=true send did not return center/QUEUED: %+v", claudeResp)
-	}
-	var claudeMailID, claudeMailTarget, claudeMailAddress, claudeMailRoute, claudeMailMethod, claudeMailState string
-	if err := queryDB.QueryRow(`SELECT id,target_id,target_address,route,delivery_method,state FROM mail_messages WHERE project=? AND sender_id=? AND request_id=?`, main.Project, main.Self.ID, claudeToClaudeID).
-		Scan(&claudeMailID, &claudeMailTarget, &claudeMailAddress, &claudeMailRoute, &claudeMailMethod, &claudeMailState); err != nil {
-		t.Fatalf("read Claude --native-tool=true route: %v", err)
-	}
-	if claudeMailTarget != claudeTarget.Self.ID || claudeMailAddress != "@reviewer" || claudeMailRoute != "center" || claudeMailMethod != "claude_channel" || claudeMailState != "QUEUED" {
-		t.Fatalf("Claude --native-tool=true message did not use center/claude_channel: id=%s target=%s address=%s route=%s method=%s state=%s", claudeMailID, claudeMailTarget, claudeMailAddress, claudeMailRoute, claudeMailMethod, claudeMailState)
-	}
-	claudeInbox, err = store.Do(team.Request{Op: "inbox", Project: main.Project, Platform: "claude", Native: claudeTargetID, Secret: claudeSecret})
-	if err != nil {
-		t.Fatal(err)
-	}
-	if got := integrationFindInboxMessage(claudeInbox.Messages, claudeMailID); got == nil || got.To != "reviewer" || got.Route != "center" || got.State != "QUEUED" {
-		t.Fatalf("Claude --native-tool=true message was not retained for the selected member: %+v", claudeInbox.Messages)
+	claudeToClaude, err := run("send", "--native-tool=true", "--target", claudePeer, "--text", "Claude native startup-name refusal", "--id", claudeToClaudeID)
+	if err == nil || !strings.Contains(err.Error(), "same-machine same-agent") || !strings.Contains(err.Error(), claudePeer) {
+		t.Fatalf("Claude-to-Claude --native-tool=true send was not refused with peer: err=%v output=%s", err, claudeToClaude)
 	}
 
 	// The service idempotency key must remain bound to the original resolved
-	// member after a rename frees PM for another member.
-	t.Setenv("CODEX_THREAD_ID", codexWriterID)
+	// member (cross-platform sender: Claude -> Codex PM) after a rename frees PM.
+	t.Setenv("CODEX_THREAD_ID", "")
+	t.Setenv("CLAUDE_CODE_SESSION_ID", claudeMainID)
 	reusedID := integrationRequestID(t)
 	if _, err := run("send", "--target", "PM", "--text", "request bound to original PM", "--id", reusedID); err != nil {
 		t.Fatalf("initial request-id send to PM: %v", err)

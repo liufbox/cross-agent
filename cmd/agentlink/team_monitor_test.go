@@ -667,3 +667,44 @@ func TestTeamMonitorServiceFailureStillReadsDatabase(t *testing.T) {
 		}
 	}
 }
+
+func TestTeamMonitorReportsInFlightStallAndHighDuplicateAcks(t *testing.T) {
+	oldDisk, oldProbe, oldRead := teamMonitorDiskAvailable, teamMonitorProbeService, teamMonitorReadHealth
+	t.Cleanup(func() {
+		teamMonitorDiskAvailable, teamMonitorProbeService, teamMonitorReadHealth = oldDisk, oldProbe, oldRead
+	})
+	teamMonitorDiskAvailable = func(string) (uint64, error) { return teamRecommendedFree + 1, nil }
+	teamMonitorProbeService = func(context.Context, string) error { return nil }
+	teamMonitorReadHealth = func(context.Context, string, time.Time) ([]team.HealthProject, error) {
+		return []team.HealthProject{{
+			Project:               "11111111-1111-4111-8111-111111111111",
+			Ready:                 2,
+			StalledInFlight:       2,
+			OldestInFlightSeconds: 188,
+			HighDuplicateAcks:     1,
+			MaxDuplicateAcks:      312,
+		}}, nil
+	}
+	report := collectTeamMonitorReport(context.Background(), t.TempDir(), time.Now())
+	if report.ActiveHealthy {
+		t.Fatalf("expected ActiveHealthy=false for in-flight stall and high duplicate_acks: %+v", report)
+	}
+	got := map[string]teamMonitorIssue{}
+	for _, issue := range report.ActiveIssues {
+		got[issue.Code] = issue
+	}
+	if got["ATTEMPTED_OVER_120S"].Count != 2 || got["ATTEMPTED_OVER_120S"].OldestInFlightSeconds != 188 {
+		t.Fatalf("missing/wrong ATTEMPTED_OVER_120S: %+v", got["ATTEMPTED_OVER_120S"])
+	}
+	if got["HIGH_DUPLICATE_ACKS"].Count != 1 || got["HIGH_DUPLICATE_ACKS"].MaxDuplicateAcks != 312 {
+		t.Fatalf("missing/wrong HIGH_DUPLICATE_ACKS: %+v", got["HIGH_DUPLICATE_ACKS"])
+	}
+	if !validTeamMonitorTransition(teamMonitorTransition{Event: "ALERT", Issue: got["ATTEMPTED_OVER_120S"]}) ||
+		!validTeamMonitorTransition(teamMonitorTransition{Event: "ALERT", Issue: got["HIGH_DUPLICATE_ACKS"]}) {
+		t.Fatalf("new issue codes rejected by transition validator: %+v", got)
+	}
+	if isTeamMonitorNotifiableAlert(teamMonitorTransition{Event: "ALERT", Issue: got["ATTEMPTED_OVER_120S"]}) ||
+		isTeamMonitorNotifiableAlert(teamMonitorTransition{Event: "ALERT", Issue: got["HIGH_DUPLICATE_ACKS"]}) {
+		t.Fatalf("project-scoped alerts must not bypass desktop popup suppression: %+v", got)
+	}
+}

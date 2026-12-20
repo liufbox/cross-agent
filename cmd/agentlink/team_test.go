@@ -1199,53 +1199,15 @@ func TestTeamSendNativeResolvesWithoutBodyAndSendsDigestOnly(t *testing.T) {
 		}
 		return ""
 	}}
-	if err := c.run(context.Background(), []string{"team", "send", "--target", "@peer", "--text", body, "--native-tool=false"}); err != nil {
-		t.Fatal(err)
+	err := c.run(context.Background(), []string{"team", "send", "--target", "@peer", "--text", body, "--native-tool=false"})
+	if err == nil || !strings.Contains(err.Error(), "same-machine same-agent") || !strings.Contains(err.Error(), "123e4567-e89b-42d3-a456-426614174003") {
+		t.Fatalf("native route was not refused with target peer: err=%v", err)
 	}
-	if len(calls) != 3 || calls[0].Op != "resolve" || calls[1].Op != "send" || calls[2].Op != "result" {
-		t.Fatalf("calls = %#v", calls)
+	if len(calls) != 1 || calls[0].Op != "resolve" || preflights != 0 || directPeer != "" || directBody != "" {
+		t.Fatalf("refused native route dispatched or mutated: calls=%#v preflights=%d peer=%q body=%q", calls, preflights, directPeer, directBody)
 	}
-	if preflights != 1 {
-		t.Fatalf("successful queue path preflight count=%d", preflights)
-	}
-	digest := sha256.Sum256([]byte(body))
-	if calls[0].Text != "" || calls[0].Digest != hex.EncodeToString(digest[:]) || calls[1].Text != body || calls[1].Digest != hex.EncodeToString(digest[:]) {
-		t.Fatalf("native route must resolve with a digest and submit the original text with that digest: resolve=%#v send=%#v", calls[0], calls[1])
-	}
-	if calls[1].Target != "@peer" || calls[1].Query != "member-id" {
-		t.Fatalf("native send lost the requested alias or expected target ID: %#v", calls[1])
-	}
-	if directPeer == "" || directBody == "" || !strings.Contains(directBody, body) || !strings.Contains(directBody, "server-message-id") || !strings.Contains(directBody, "@sender") {
-		t.Fatalf("direct send did not include resolved peer and durable ID: peer=%q body=%q", directPeer, directBody)
-	}
-	var output map[string]any
-	if err := json.Unmarshal([]byte(stdout.String()), &output); err != nil || output["state"] != "ATTEMPTED" {
-		t.Fatalf("result output = %q, err=%v", stdout.String(), err)
-	}
-	for _, tc := range []struct {
-		err       error
-		reason    string
-		reportErr error
-	}{{errTeamCodexQueueTimeout, "CODEX_QUEUE_TIMEOUT", nil}, {errors.New(`exec: "C:\\private\\codex.exe": failed`), "CODEX_QUEUE_FAILED", nil}, {errors.New("queue failed"), "CODEX_QUEUE_FAILED", errors.New(`private result path`)}} {
-		calls = nil
-		preflights = 0
-		resultErr = tc.reportErr
-		teamRunCodex = func(context.Context, string, string, string) error { return tc.err }
-		stdout.Reset()
-		err := c.run(context.Background(), []string{"team", "send", "--target", "@peer", "--text", body, "--native-tool=false"})
-		if err == nil || strings.Contains(err.Error(), `C:\\private`) || strings.Contains(err.Error(), "codex.exe") || strings.Contains(err.Error(), "private result path") {
-			t.Fatalf("queue failure error leaked implementation detail: %v", err)
-		}
-		if len(calls) != 3 || calls[2].Op != "result" || calls[2].State != "UNKNOWN" || calls[2].Reason != tc.reason {
-			t.Fatalf("unknown result for %s = %#v", tc.reason, calls)
-		}
-		if preflights != 1 {
-			t.Fatalf("queue attempt did not preflight exactly once: %d", preflights)
-		}
-		if !strings.Contains(err.Error(), "request_id "+calls[0].ID) || !strings.Contains(err.Error(), "message_id server-message-id") {
-			t.Fatalf("queue failure omitted correlatable IDs: %v", err)
-		}
-	}
+	_ = resultErr
+	_ = stdout
 }
 
 func TestTeamSendCodexNativeToolEmitsOneDirectToolRequest(t *testing.T) {
@@ -1283,35 +1245,26 @@ func TestTeamSendCodexNativeToolEmitsOneDirectToolRequest(t *testing.T) {
 		}
 		return ""
 	}}
-	if err := c.run(context.Background(), []string{"team", "send", "--target", "@peer", "--text", "do not queue this"}); err != nil {
-		t.Fatal(err)
+	err := c.run(context.Background(), []string{"team", "send", "--target", "@peer", "--text", "do not queue this"})
+	if err == nil || !strings.Contains(err.Error(), "same-machine same-agent") || !strings.Contains(err.Error(), targetPeer) {
+		t.Fatalf("native route was not refused with target peer: err=%v", err)
 	}
-	if len(calls) != 2 || calls[0].Op != "resolve" || calls[1].Op != "send" {
-		t.Fatalf("service calls = %#v", calls)
+	if len(calls) != 1 || calls[0].Op != "resolve" || queueCalls != 0 || desktopLookups != 0 {
+		t.Fatalf("refused native route issued unexpected work: calls=%#v queue=%d lookups=%d", calls, queueCalls, desktopLookups)
 	}
-	digest := sha256.Sum256([]byte("do not queue this"))
-	if calls[1].Text != "do not queue this" || calls[1].Digest != hex.EncodeToString(digest[:]) || calls[1].Target != "@peer" || calls[1].Query != "member-id" {
-		t.Fatalf("native envelope request = %#v", calls[1])
-	}
-	if queueCalls != 0 || desktopLookups != 0 {
-		t.Fatalf("native tool path touched Codex CLI: queue=%d lookups=%d", queueCalls, desktopLookups)
-	}
-	var output map[string]string
-	if err := json.Unmarshal([]byte(stdout.String()), &output); err != nil {
-		t.Fatalf("native tool output is invalid JSON: %s: %v", stdout.String(), err)
-	}
-	if output["native_tool"] != "mcp__codex_app__send_message_to_thread" || output["threadId"] != targetPeer || output["hostId"] != "local" || output["id"] != messageID || output["request_id"] == "" || !strings.HasSuffix(output["prompt"], "\n\ndo not queue this") {
-		t.Fatalf("unexpected native tool request: %#v", output)
-	}
-	if !strings.HasPrefix(output["prompt"], "[AgentLink peer message "+messageID+" from @sender]\n") || strings.Count(output["prompt"], messageID) != 1 {
-		t.Fatalf("native prompt must preserve its exact header and include the ID once: %q", output["prompt"])
-	}
-	if !strings.Contains(output["instructions"], "exactly once") || !strings.Contains(output["instructions"], "勿推断实收") || !strings.Contains(output["instructions"], "agentlink team result --id "+messageID+" --state ATTEMPTED") || !strings.Contains(output["instructions"], "agentlink team result --id "+messageID+" --state UNKNOWN") || !strings.Contains(output["instructions"], "claim_until 未到期") {
-		t.Fatalf("instructions do not require a single attempt and explicit result: %q", output["instructions"])
+	_ = stdout
+	return
+}
+
+func TestNativeTeamContentIncludesHandlingPolicy(t *testing.T) {
+	messageID := "123e4567-e89b-42d3-a456-426614174012"
+	prompt := nativeTeamContent(messageID, "@sender", "do not queue this")
+	if !strings.HasPrefix(prompt, "[AgentLink peer message "+messageID+" from @sender]\n") || strings.Count(prompt, messageID) != 1 || !strings.HasSuffix(prompt, "\n\ndo not queue this") {
+		t.Fatalf("native prompt must preserve its exact header and include the ID once: %q", prompt)
 	}
 	for _, required := range []string{"team status --id <ID>", "team ack --id <ID>", "disposition=`first`", "team consume --id <ID>", "勿重投或重复执行"} {
-		if !strings.Contains(output["prompt"], required) {
-			t.Fatalf("data handling policy omitted %q: %q", required, output["prompt"])
+		if !strings.Contains(prompt, required) {
+			t.Fatalf("data handling policy omitted %q: %q", required, prompt)
 		}
 	}
 }
@@ -1340,8 +1293,8 @@ func TestTeamSendNativeRequiresBodyCapableServiceBeforeDispatch(t *testing.T) {
 		return ""
 	}}
 	err := c.run(context.Background(), []string{"team", "send", "--target", "@peer", "--text", "body"})
-	if err == nil || !strings.Contains(err.Error(), "newer Team service") || !strings.Contains(err.Error(), "request_id ") {
-		t.Fatalf("old service was not explicitly rejected: %v", err)
+	if err == nil || !strings.Contains(err.Error(), "same-machine same-agent") || !strings.Contains(err.Error(), "123e4567-e89b-42d3-a456-426614174032") {
+		t.Fatalf("old service native route was not explicitly refused: %v", err)
 	}
 	if strings.Join(ops, ",") != "resolve" || stdout.Len() != 0 {
 		t.Fatalf("old-service refusal attempted a native send: ops=%v output=%q", ops, stdout.String())
@@ -1386,19 +1339,18 @@ func TestTeamSendCodexQueuePreflightFailureDoesNotEnqueue(t *testing.T) {
 		return ""
 	}}
 	err := c.run(context.Background(), []string{"team", "send", "--target", "@peer", "--text", "body", "--native-tool=false"})
-	if err == nil || strings.Contains(err.Error(), "private executable path") || strings.Contains(err.Error(), "private") || !strings.Contains(err.Error(), "request_id "+calls[0].ID) || !strings.Contains(err.Error(), "this invocation was not submitted") || !strings.Contains(err.Error(), "verify the original request") || !strings.Contains(err.Error(), "do not change the ID or resend") || strings.Contains(err.Error(), "status --id "+calls[0].ID) {
-		t.Fatalf("queue lookup failure did not return safe correlation: %v", err)
+	if err == nil || !strings.Contains(err.Error(), "same-machine same-agent") || !strings.Contains(err.Error(), peer) {
+		t.Fatalf("native route was not refused with peer: %v", err)
 	}
 	if len(calls) != 1 || calls[0].Op != "resolve" || queueCalls != 0 || stdout.Len() != 0 {
-		t.Fatalf("queue preflight failure wrote or dispatched a message: calls=%#v queue=%d output=%q", calls, queueCalls, stdout.String())
+		t.Fatalf("refused native route wrote or dispatched a message: calls=%#v queue=%d output=%q", calls, queueCalls, stdout.String())
 	}
 	calls, queueCalls = nil, 0
-	teamDesktopCodexCLI = func(ctx context.Context) (string, error) { return "", ctx.Err() }
 	deadlineCtx, cancel := context.WithDeadline(context.Background(), time.Now().Add(-time.Second))
 	defer cancel()
 	err = c.run(deadlineCtx, []string{"team", "send", "--target", "@peer", "--text", "body", "--native-tool=false"})
-	if !errors.Is(err, context.DeadlineExceeded) || len(calls) != 1 || calls[0].Op != "resolve" || queueCalls != 0 || !strings.Contains(err.Error(), "request_id "+calls[0].ID) || !strings.Contains(err.Error(), "this invocation was not submitted") || strings.Contains(err.Error(), "status --id "+calls[0].ID) {
-		t.Fatalf("queue preflight timeout changed route or lost cancellation: err=%v calls=%#v queue=%d", err, calls, queueCalls)
+	if err == nil || !strings.Contains(err.Error(), "same-machine same-agent") || len(calls) != 1 || calls[0].Op != "resolve" || queueCalls != 0 {
+		t.Fatalf("refused native route changed behavior: err=%v calls=%#v queue=%d", err, calls, queueCalls)
 	}
 }
 
@@ -1483,19 +1435,16 @@ func TestTeamSendCodexNativeToolReplayNeverDispatches(t *testing.T) {
 				}
 				return ""
 			}}
-			if err := c.run(context.Background(), []string{"team", "send", "--target", "@peer", "--text", "unique", "--native-tool=false"}); err != nil {
-				t.Fatal(err)
+			err := c.run(context.Background(), []string{"team", "send", "--target", "@peer", "--text", "unique", "--native-tool=false"})
+			if replayAt == "resolve" {
+				if err != nil {
+					t.Fatal(err)
+				}
+			} else if err == nil || !strings.Contains(err.Error(), "same-machine same-agent") {
+				t.Fatalf("non-replay native resolve was not refused: %v", err)
 			}
-			wantCalls := []string{"resolve"}
-			if replayAt == "send" {
-				wantCalls = append(wantCalls, "send")
-			}
-			wantPreflights := 0
-			if replayAt == "send" {
-				wantPreflights = 1
-			}
-			if strings.Join(calls, ",") != strings.Join(wantCalls, ",") || dispatched != 0 || preflights != wantPreflights {
-				t.Fatalf("replay performed extra work: calls=%v dispatches=%d preflights=%d", calls, dispatched, preflights)
+			if strings.Join(calls, ",") != "resolve" || dispatched != 0 || preflights != 0 {
+				t.Fatalf("extra work performed: calls=%v dispatches=%d preflights=%d", calls, dispatched, preflights)
 			}
 		})
 	}

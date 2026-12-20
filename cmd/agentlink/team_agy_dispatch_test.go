@@ -206,8 +206,23 @@ func TestTeamAGYChallengeAndOrderedDelivery(t *testing.T) {
 		}
 		signal(r, "IDLE")
 	}
+	sameAgentResolve := a
+	sameAgentResolve.Op = "resolve"
+	sameAgentResolve.Target = "@two"
+	if _, err := d.handle(ctx, sameAgentResolve); err == nil || !strings.Contains(err.Error(), "same-machine same-agent") || !strings.Contains(err.Error(), b.Native) {
+		t.Fatalf("same-platform AGY resolve was not refused with native conversation_id: %v", err)
+	}
+	sender := team.Request{Project: made.Project, Platform: "codex", Native: "123e4567-e89b-42d3-a456-426614174069", Secret: "s", Alias: "codex-sender", Op: "join"}
+	joinedSender, err := st.Do(sender)
+	if err != nil {
+		t.Fatalf("join codex sender: %v", err)
+	}
+	verifySender := sender
+	verifySender.Op = "verify"
+	verifySender.Challenge = joinedSender.Challenge
+	call(verifySender)
 	send := func(body string) string {
-		r := a
+		r := sender
 		r.Op = "resolve"
 		r.Target = "@two"
 		target := call(r)
@@ -355,8 +370,8 @@ func TestTeamAGYChallengeAndOrderedDelivery(t *testing.T) {
 	if next().ID != "" {
 		t.Fatal("open UNKNOWN did not block the next queue item")
 	}
-	a.Op, a.ID = "close-unknown", unknownID
-	if closed := call(a); closed.State != "CLOSED_UNKNOWN" {
+	sender.Op, sender.ID = "close-unknown", unknownID
+	if closed := call(sender); closed.State != "CLOSED_UNKNOWN" {
 		t.Fatalf("sender close-unknown state=%s", closed.State)
 	}
 	lateMS := int64(99)

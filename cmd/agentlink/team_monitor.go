@@ -42,10 +42,12 @@ var (
 )
 
 type teamMonitorIssue struct {
-	Code                string `json:"code"`
-	Project             string `json:"project,omitempty"`
-	Count               int64  `json:"count,omitempty"`
-	OldestQueuedSeconds int64  `json:"oldest_queued_seconds,omitempty"`
+	Code                  string `json:"code"`
+	Project               string `json:"project,omitempty"`
+	Count                 int64  `json:"count,omitempty"`
+	OldestQueuedSeconds   int64  `json:"oldest_queued_seconds,omitempty"`
+	OldestInFlightSeconds int64  `json:"oldest_in_flight_seconds,omitempty"`
+	MaxDuplicateAcks      int64  `json:"max_duplicate_acks,omitempty"`
 }
 
 type teamMonitorWatchdog struct {
@@ -323,6 +325,12 @@ func collectTeamMonitorReport(ctx context.Context, home string, now time.Time) t
 				}
 				report.Issues = append(report.Issues, teamMonitorIssue{Code: "QUEUED_OVER_120S", Project: project.Project, Count: count, OldestQueuedSeconds: project.OldestQueuedSeconds})
 			}
+			if project.StalledInFlight > 0 {
+				report.Issues = append(report.Issues, teamMonitorIssue{Code: "ATTEMPTED_OVER_120S", Project: project.Project, Count: project.StalledInFlight, OldestInFlightSeconds: project.OldestInFlightSeconds})
+			}
+			if project.HighDuplicateAcks > 0 {
+				report.Issues = append(report.Issues, teamMonitorIssue{Code: "HIGH_DUPLICATE_ACKS", Project: project.Project, Count: project.HighDuplicateAcks, MaxDuplicateAcks: project.MaxDuplicateAcks})
+			}
 		}
 	}
 	report.Watchdog = inspectTeamMonitorHeartbeat(home, now)
@@ -563,7 +571,7 @@ func validTeamMonitorTransition(transition teamMonitorTransition) bool {
 	switch transition.Issue.Code {
 	case "STORAGE_CHECK_FAILED", "SERVICE_UNAVAILABLE", "SERVICE_INCOMPATIBLE", "DATABASE_UNAVAILABLE", "DISK_LOW":
 		return transition.Issue.Project == ""
-	case "UNKNOWN", "UNCONFIRMED", "QUEUED_OVER_120S", "ROLE_REMINDER":
+	case "UNKNOWN", "UNCONFIRMED", "QUEUED_OVER_120S", "ATTEMPTED_OVER_120S", "HIGH_DUPLICATE_ACKS", "ROLE_REMINDER":
 		return uuidPattern.MatchString(transition.Issue.Project)
 	default:
 		return false
@@ -880,7 +888,7 @@ func (s *teamMonitorAlertState) Update(issues []teamMonitorIssue) []teamMonitorT
 
 func isTeamMonitorObservationBlocked(issue teamMonitorIssue, raw map[string]teamMonitorIssue) bool {
 	switch issue.Code {
-	case "UNKNOWN", "UNCONFIRMED", "QUEUED_OVER_120S", "ROLE_REMINDER":
+	case "UNKNOWN", "UNCONFIRMED", "QUEUED_OVER_120S", "ATTEMPTED_OVER_120S", "HIGH_DUPLICATE_ACKS", "ROLE_REMINDER":
 		_, unavailable := raw[teamMonitorIssueKey(teamMonitorIssue{Code: "DATABASE_UNAVAILABLE"})]
 		return unavailable
 	case "DISK_LOW":
@@ -991,7 +999,14 @@ func teamMonitorNoticeText(transitions []teamMonitorTransition) string {
 	sort.Slice(ordered, func(i, j int) bool { return ordered[i].Issue.Code < ordered[j].Issue.Code })
 	parts := make([]string, 0, len(ordered))
 	for _, transition := range ordered {
-		parts = append(parts, "告警 "+transition.Issue.Code)
+		label := transition.Issue.Code
+		switch transition.Issue.Code {
+		case "ATTEMPTED_OVER_120S":
+			label = "在途卡滞超120秒(" + transition.Issue.Code + ")"
+		case "HIGH_DUPLICATE_ACKS":
+			label = "高频重复确认(" + transition.Issue.Code + ")"
+		}
+		parts = append(parts, "告警 "+label)
 	}
 	return strings.Join(parts, "；") + "。运行 agentlink team health 排查。"
 }

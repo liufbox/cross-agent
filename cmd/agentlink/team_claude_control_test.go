@@ -76,7 +76,7 @@ func TestClaudeLaunchCooldownAndJoinPrompt(t *testing.T) {
 		`--role '发布验收'`,
 		"agentlink Channel",
 		"不展示挑战",
-		"同 Agent 会话协作优先使用原生方式，跨 Agent 协作使用 AgentLink",
+		"同机同 Agent 会话一律用原生通知，跨 Agent 才用 AgentLink。",
 	} {
 		if !strings.Contains(prompt, want) {
 			t.Errorf("join prompt missing %q:\n%s", want, prompt)

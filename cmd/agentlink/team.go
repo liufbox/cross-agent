@@ -172,7 +172,7 @@ func (c *command) teamOperation(ctx context.Context, op string, args []string) e
 	challenge := fs.String("challenge", "", "verification challenge")
 	cursor := fs.String("cursor", "", "page cursor")
 	limit := fs.Int("limit", 0, "page size")
-	nativeTool := fs.Bool("native-tool", true, "request native tool delivery; Codex uses --native-tool=false for queue; Claude always routes via center/claude_channel")
+	nativeTool := fs.Bool("native-tool", true, "legacy compatibility flag; same-machine same-agent sessions use native messaging directly instead of agentlink team send")
 	version := fs.Int("version", 0, "expected main role version")
 	confirm := fs.Bool("confirm", false, "explicitly acknowledge one team event (events only)")
 	verifyNow := fs.Bool("verify-now", false, "request an immediate Antigravity validation notification")
@@ -1056,10 +1056,11 @@ func (c *command) teamSend(ctx context.Context, req team.Request, target, target
 	if route.Target == "" || (route.Route != "center" && route.Route != "native" && route.Route != "agy_sidecar") {
 		return errors.New("team resolve returned an invalid target or route")
 	}
-	if req.Platform == "claude" && route.Route == "native" {
-		route.Route = "center"
-		route.NativeBody = false
-		route.Peer = ""
+	if route.Route == "native" {
+		if route.Peer != "" {
+			return fmt.Errorf("same-machine same-agent communication must use native messaging directly (target=%s) instead of agentlink team send", route.Peer)
+		}
+		return errors.New("same-machine same-agent communication must use native messaging directly instead of agentlink team send")
 	}
 	if route.Route == "native" && !route.NativeBody {
 		return fmt.Errorf("request_id %s: native message bodies require a newer Team service; upgrade the service and retry only after checking this request ID", requestID)

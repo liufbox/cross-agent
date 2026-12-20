@@ -38,40 +38,38 @@ func mailRequest(op, id string) Request { return Request{Op: op, Project: "p", I
 func TestMailNativeOnlyAndReplay(t *testing.T) {
 	s, alice, _ := mailTestStore(t)
 	resolved, err := s.mail(Request{Op: "resolve", Project: "p", Target: "@master"}, alice)
-	if err != nil || resolved.Route != "native" || resolved.Target != "m" || resolved.Peer != "peer-m" || resolved.Self.Alias != "alice" || resolved.Self.Peer != "" {
-		t.Fatalf("bad same-platform resolution: response=%+v err=%v", resolved, err)
-	}
-	if !resolved.NativeBody {
-		t.Fatal("new native resolution did not advertise body support")
+	if err == nil || !strings.Contains(err.Error(), "same-machine same-agent") || !strings.Contains(err.Error(), "threadId=peer-m") {
+		t.Fatalf("same-platform resolution was not refused with native target: response=%+v err=%v", resolved, err)
 	}
 	text := "must never enter central storage"
 	d := sha256.Sum256([]byte(text))
-	r := mailRequest("send", fmt.Sprintf("%d-uuid", time.Now().Unix()))
+	reqID := fmt.Sprintf("%d-uuid", time.Now().Unix())
+	r := mailRequest("send", reqID)
 	r.Target, r.Route, r.Digest, r.Query = "@master", "native", hex.EncodeToString(d[:]), "m"
-	got, err := s.mail(r, alice)
-	if err != nil {
+	if got, err := s.mail(r, alice); err == nil || !strings.Contains(err.Error(), "same-machine same-agent") {
+		t.Fatalf("same-platform new native send was not refused: response=%+v err=%v", got, err)
+	}
+	// Historical native row must still support idempotent REPLAY.
+	histID := uid()
+	now := time.Now().Unix()
+	if _, err := s.db.Exec(`INSERT INTO mail_messages(id,project,seq,sender_id,target_id,request_id,target_address,route,digest,text,state,created_at,updated_at,claim_until,claimed_at,delivery_method) VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)`,
+		histID, "p", 1, "a", "m", reqID, "@master", "native", hex.EncodeToString(d[:]), "", "CLAIMED", now, now, now+300, now, "codex_thread"); err != nil {
 		t.Fatal(err)
 	}
-	if got.Route != "native" || got.Peer != "peer-m" || got.State != "CLAIMED" || got.ID == "" {
-		t.Fatalf("unexpected native send response: %+v", got)
-	}
 	var body string
-	if err := s.db.QueryRow(`SELECT COALESCE(text,'') FROM mail_messages WHERE id=?`, got.ID).Scan(&body); err != nil || body != "" {
+	if err := s.db.QueryRow(`SELECT COALESCE(text,'') FROM mail_messages WHERE id=?`, histID).Scan(&body); err != nil || body != "" {
 		t.Fatalf("legacy native request unexpectedly gained a body: body=%q err=%v", body, err)
 	}
 	r.Text = text
-	if _, err := s.mail(r, alice); err != nil {
-		t.Fatal(err)
-	}
-	if err := s.db.QueryRow(`SELECT COALESCE(text,'') FROM mail_messages WHERE id=?`, got.ID).Scan(&body); err != nil || body != "" {
-		t.Fatalf("legacy replay backfilled the native body: body=%q err=%v", body, err)
-	}
 	replay, err := s.mail(r, alice)
 	if err != nil {
 		t.Fatal(err)
 	}
-	if replay.ID != got.ID || replay.State != "REPLAY" || replay.Peer != "" || replay.NativeBody {
+	if replay.ID != histID || replay.State != "REPLAY" || replay.Peer != "" || replay.NativeBody {
 		t.Fatalf("native replay could be called again: %+v", replay)
+	}
+	if err := s.db.QueryRow(`SELECT COALESCE(text,'') FROM mail_messages WHERE id=?`, histID).Scan(&body); err != nil || body != "" {
+		t.Fatalf("legacy replay backfilled the native body: body=%q err=%v", body, err)
 	}
 	r.Route = "center"
 	if _, err := s.mail(r, alice); err == nil {
@@ -83,17 +81,15 @@ func TestMailNativeBodyRoundTripAndDigestValidation(t *testing.T) {
 	s, alice, _ := mailTestStore(t)
 	text := "恢复后可以读取的原生正文"
 	digest := sha256.Sum256([]byte(text))
-	r := mailRequest("send", fmt.Sprintf("%d-native-body", time.Now().Unix()))
-	r.Target, r.Route, r.Text, r.Digest = "@master", "native", text, hex.EncodeToString(digest[:])
-	if _, err := s.mail(r, alice); err != nil {
+	reqID := fmt.Sprintf("%d-native-body", time.Now().Unix())
+	id := uid()
+	now := time.Now().Unix()
+	if _, err := s.db.Exec(`INSERT INTO mail_messages(id,project,seq,sender_id,target_id,request_id,target_address,route,digest,text,state,created_at,updated_at,claim_until,claimed_at,delivery_method) VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)`,
+		id, "p", 1, "a", "m", reqID, "@master", "native", hex.EncodeToString(digest[:]), text, "CLAIMED", now, now, now+300, now, "codex_thread"); err != nil {
 		t.Fatal(err)
 	}
 	if err := initMail(s.db); err != nil {
 		t.Fatalf("simulate service restart: %v", err)
-	}
-	var id string
-	if err := s.db.QueryRow(`SELECT id FROM mail_messages WHERE sender_id='a' AND request_id=?`, r.ID).Scan(&id); err != nil {
-		t.Fatal(err)
 	}
 	master := Member{ID: "m", Project: "p", Platform: "codex", Alias: "master", State: "READY"}
 	batch, err := s.mail(Request{Op: "inbox", Limit: 16}, master)
@@ -108,6 +104,8 @@ func TestMailNativeBodyRoundTripAndDigestValidation(t *testing.T) {
 	if denied, err := s.mail(Request{Op: "inbox", ID: id}, wrongMember); err != nil || len(denied.Messages) != 0 {
 		t.Fatalf("another member read native body: response=%+v err=%v", denied, err)
 	}
+	r := mailRequest("send", reqID)
+	r.Target, r.Route, r.Text, r.Digest = "@master", "native", text, hex.EncodeToString(digest[:])
 	bad := r
 	bad.ID = fmt.Sprintf("%d-bad-native-body", time.Now().Unix())
 	bad.Text = "tampered"
@@ -238,37 +236,38 @@ func TestMailLegacyConsumedStateIsTerminalAndHidden(t *testing.T) {
 }
 
 func TestMailResolveRetryKeepsOriginalRouteAcrossMasterChange(t *testing.T) {
-	s, alice, _ := mailTestStore(t)
-	digest := sha256.Sum256([]byte("direct body"))
+	s, _, carol := mailTestStore(t)
+	body := "cross-platform body"
+	digest := sha256.Sum256([]byte(body))
 	r := Request{
 		Op: "resolve", Project: "p", Target: "@master", ID: fmt.Sprintf("%d-resolve-retry", time.Now().Unix()),
 		Digest: hex.EncodeToString(digest[:]), Query: "m",
 	}
-	resolved, err := s.mail(r, alice)
-	if err != nil || resolved.Route != "native" || resolved.Target != "m" || resolved.Peer != "peer-m" {
+	resolved, err := s.mail(r, carol)
+	if err != nil || resolved.Route != "center" || resolved.Target != "m" || resolved.Peer != "" {
 		t.Fatalf("initial resolve failed: response=%+v err=%v", resolved, err)
 	}
 	send := r
-	send.Op, send.Route = "send", resolved.Route
-	sent, err := s.mail(send, alice)
+	send.Op, send.Route, send.Digest, send.Text = "send", resolved.Route, "", body
+	sent, err := s.mail(send, carol)
 	if err != nil {
 		t.Fatal(err)
 	}
-	if _, err := s.db.Exec(`UPDATE projects SET main_id='c' WHERE id='p'`); err != nil {
+	if _, err := s.db.Exec(`UPDATE projects SET main_id='a' WHERE id='p'`); err != nil {
 		t.Fatal(err)
 	}
-	replay, err := s.mail(r, alice)
-	if err != nil || replay.State != "REPLAY" || replay.ID != sent.ID || replay.Target != "m" || replay.Route != "native" || replay.Peer != "" {
+	replay, err := s.mail(r, carol)
+	if err != nil || replay.State != "REPLAY" || replay.ID != sent.ID || replay.Target != "m" || replay.Route != "center" || replay.Peer != "" {
 		t.Fatalf("resolve replay changed route or exposed peer: response=%+v err=%v", replay, err)
 	}
 	changed := r
 	changed.Digest = strings.Repeat("0", 64)
-	if _, err := s.mail(changed, alice); err == nil {
+	if _, err := s.mail(changed, carol); err == nil {
 		t.Fatal("resolve replay accepted a different digest")
 	}
 	changed = r
-	changed.Target = "@carol"
-	if _, err := s.mail(changed, alice); err == nil {
+	changed.Target = "@alice"
+	if _, err := s.mail(changed, carol); err == nil {
 		t.Fatal("resolve replay accepted a changed target address")
 	}
 }
@@ -665,9 +664,9 @@ func TestMailRouteIdentityAndIsolation(t *testing.T) {
 		t.Fatalf("recipient did not claim its center message: response=%+v err=%v", gotCenter, err)
 	}
 	digest := sha256.Sum256([]byte("direct"))
-	native := mailRequest("send", fmt.Sprintf("%d-direct", time.Now().Unix()))
-	native.Target, native.Route, native.Digest = "@master", "native", hex.EncodeToString(digest[:])
-	if _, err := s.mail(native, alice); err != nil {
+	now := time.Now().Unix()
+	if _, err := s.db.Exec(`INSERT INTO mail_messages(id,project,seq,sender_id,target_id,request_id,target_address,route,digest,text,state,created_at,updated_at,claim_until,claimed_at,delivery_method) VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)`,
+		uid(), "p", 99, "a", "m", fmt.Sprintf("%d-direct", now), "@master", "native", hex.EncodeToString(digest[:]), "", "CLAIMED", now, now, now+300, now, "codex_thread"); err != nil {
 		t.Fatal(err)
 	}
 	master := Member{ID: "m", Project: "p", Platform: "codex", Alias: "master", State: "READY"}
@@ -735,27 +734,27 @@ func TestMailOldRequestAndIdempotencyConflict(t *testing.T) {
 }
 
 func TestMailMasterAddressCaseNormalizationAndSameRequestReplay(t *testing.T) {
-	s, alice, _ := mailTestStore(t)
+	s, _, carol := mailTestStore(t)
 	body := "master replay body"
 	digest := sha256.Sum256([]byte(body))
 	r := Request{
 		Op: "resolve", Project: "p", Target: "@Master", ID: fmt.Sprintf("%d-master-case", time.Now().Unix()),
 		Digest: hex.EncodeToString(digest[:]),
 	}
-	resolved, err := s.mail(r, alice)
-	if err != nil || resolved.Target != "m" || resolved.Route != "native" {
+	resolved, err := s.mail(r, carol)
+	if err != nil || resolved.Target != "m" || resolved.Route != "center" {
 		t.Fatalf("resolve @Master: response=%+v err=%v", resolved, err)
 	}
 	send := r
-	send.Op, send.Route, send.Query, send.Text = "send", resolved.Route, resolved.Target, body
-	first, err := s.mail(send, alice)
+	send.Op, send.Route, send.Query, send.Digest, send.Text = "send", resolved.Route, resolved.Target, "", body
+	first, err := s.mail(send, carol)
 	if err != nil || first.ID == "" {
 		t.Fatalf("send @Master: response=%+v err=%v", first, err)
 	}
 	count := func() int {
 		t.Helper()
 		var count int
-		if err := s.db.QueryRow(`SELECT COUNT(*) FROM mail_messages WHERE project='p' AND sender_id='a' AND request_id=?`, r.ID).Scan(&count); err != nil {
+		if err := s.db.QueryRow(`SELECT COUNT(*) FROM mail_messages WHERE project='p' AND sender_id='c' AND request_id=?`, r.ID).Scan(&count); err != nil {
 			t.Fatal(err)
 		}
 		return count
@@ -765,26 +764,24 @@ func TestMailMasterAddressCaseNormalizationAndSameRequestReplay(t *testing.T) {
 	}
 	replay := send
 	replay.Target = "@master"
-	second, err := s.mail(replay, alice)
+	second, err := s.mail(replay, carol)
 	if err != nil || second.ID != first.ID || second.State != "REPLAY" || count() != 1 {
 		t.Fatalf("same-number @master replay: response=%+v count=%d err=%v", second, count(), err)
 	}
 	resolveReplay := r
 	resolveReplay.Target = "@master"
-	resolvedAgain, err := s.mail(resolveReplay, alice)
+	resolvedAgain, err := s.mail(resolveReplay, carol)
 	if err != nil || resolvedAgain.ID != first.ID || resolvedAgain.Target != "m" || resolvedAgain.State != "REPLAY" {
 		t.Fatalf("same-number resolve replay: response=%+v err=%v", resolvedAgain, err)
 	}
 	changed := replay
 	changed.Text = "different body"
-	changedDigest := sha256.Sum256([]byte(changed.Text))
-	changed.Digest = hex.EncodeToString(changedDigest[:])
-	if _, err := s.mail(changed, alice); err == nil {
+	if _, err := s.mail(changed, carol); err == nil {
 		t.Fatal("same request ID accepted a different body")
 	}
 	changed = replay
 	changed.Ref = "different-reference"
-	if _, err := s.mail(changed, alice); err == nil {
+	if _, err := s.mail(changed, carol); err == nil {
 		t.Fatal("same request ID accepted a different reference")
 	}
 }
@@ -805,38 +802,38 @@ func TestMailRejectsBareAndUnicodeFoldedMasterTargets(t *testing.T) {
 }
 
 func TestMailMasterReplaySurvivesTransferAndNewSendChecksTargetID(t *testing.T) {
-	s, alice, _ := mailTestStore(t)
+	s, alice, carol := mailTestStore(t)
 	body := "old master message"
 	digest := sha256.Sum256([]byte(body))
 	r := Request{
 		Op: "resolve", Project: "p", Target: "@Master", ID: fmt.Sprintf("%d-master-transfer", time.Now().Unix()),
 		Digest: hex.EncodeToString(digest[:]),
 	}
-	resolved, err := s.mail(r, alice)
-	if err != nil || resolved.Target != "m" || resolved.Route != "native" {
+	resolved, err := s.mail(r, carol)
+	if err != nil || resolved.Target != "m" || resolved.Route != "center" {
 		t.Fatalf("initial resolve: response=%+v err=%v", resolved, err)
 	}
 	send := r
-	send.Op, send.Route, send.Query, send.Text = "send", resolved.Route, resolved.Target, body
-	original, err := s.mail(send, alice)
+	send.Op, send.Route, send.Query, send.Digest, send.Text = "send", resolved.Route, resolved.Target, "", body
+	original, err := s.mail(send, carol)
 	if err != nil {
 		t.Fatal(err)
 	}
-	if _, err := s.db.Exec(`UPDATE members SET platform='antigravity',peer='' WHERE id='c'`); err != nil {
+	if _, err := s.db.Exec(`INSERT INTO members(id,project,platform,native,alias,role,peer,secret,state) VALUES('d','p','antigravity','native-d','dave','worker','','s-d','READY')`); err != nil {
 		t.Fatal(err)
 	}
-	if _, err := s.db.Exec(`UPDATE projects SET main_id='c' WHERE id='p'`); err != nil {
+	if _, err := s.db.Exec(`UPDATE projects SET main_id='d' WHERE id='p'`); err != nil {
 		t.Fatal(err)
 	}
 	resolveReplay := r
 	resolveReplay.Target = "@master"
-	replay, err := s.mail(resolveReplay, alice)
-	if err != nil || replay.State != "REPLAY" || replay.ID != original.ID || replay.Target != "m" || replay.Route != "native" {
+	replay, err := s.mail(resolveReplay, carol)
+	if err != nil || replay.State != "REPLAY" || replay.ID != original.ID || replay.Target != "m" || replay.Route != "center" {
 		t.Fatalf("same-number resolve after master transfer: response=%+v err=%v", replay, err)
 	}
 	sendReplay := send
 	sendReplay.Target = "@master"
-	replayed, err := s.mail(sendReplay, alice)
+	replayed, err := s.mail(sendReplay, carol)
 	if err != nil || replayed.State != "REPLAY" || replayed.ID != original.ID {
 		t.Fatalf("same-number send after master transfer: response=%+v err=%v", replayed, err)
 	}
@@ -845,14 +842,14 @@ func TestMailMasterReplaySurvivesTransferAndNewSendChecksTargetID(t *testing.T) 
 	if _, err := s.mail(fresh, alice); err == nil {
 		t.Fatal("new send accepted the old target ID after master transfer")
 	}
-	fresh.Query = "c"
+	fresh.Query = "d"
 	accepted, err := s.mail(fresh, alice)
 	if err != nil || accepted.Route != "agy_sidecar" {
 		t.Fatalf("new READY Antigravity master was not accepted: response=%+v err=%v", accepted, err)
 	}
 	var currentTarget string
-	if err := s.db.QueryRow(`SELECT target_id FROM mail_messages WHERE id=?`, accepted.ID).Scan(&currentTarget); err != nil || currentTarget != "c" {
-		t.Fatalf("new message target=%q err=%v, want current main c", currentTarget, err)
+	if err := s.db.QueryRow(`SELECT target_id FROM mail_messages WHERE id=?`, accepted.ID).Scan(&currentTarget); err != nil || currentTarget != "d" {
+		t.Fatalf("new message target=%q err=%v, want current main d", currentTarget, err)
 	}
 }
 
@@ -863,32 +860,21 @@ func TestClaudeToClaudeAllowsCenterChannelRoute(t *testing.T) {
 	}
 	alice.Platform = "claude"
 	defaultResolved, err := s.mail(Request{Op: "resolve", Project: "p", Target: "@master"}, alice)
-	if err != nil || defaultResolved.Route != "center" || defaultResolved.Peer != "" {
-		t.Fatalf("default claude resolve=%+v err=%v, want center without peer", defaultResolved, err)
+	if err == nil || !strings.Contains(err.Error(), "same-machine same-agent") || !strings.Contains(err.Error(), "peer=peer-m") {
+		t.Fatalf("default claude resolve=%+v err=%v, want same-agent refusal with peer-m", defaultResolved, err)
 	}
 	nativeResolved, err := s.mail(Request{Op: "resolve", Project: "p", Target: "@master", Route: "native"}, alice)
-	if err != nil || nativeResolved.Route != "center" || nativeResolved.Peer != "" {
-		t.Fatalf("explicit native claude resolve=%+v err=%v, want center without peer", nativeResolved, err)
+	if err == nil || !strings.Contains(err.Error(), "same-machine same-agent") || !strings.Contains(err.Error(), "peer=peer-m") {
+		t.Fatalf("explicit native claude resolve=%+v err=%v, want same-agent refusal with peer-m", nativeResolved, err)
 	}
 	nativeReq := mailRequest("send", fmt.Sprintf("%d-claude-native-rejected", time.Now().Unix()))
 	nativeReq.Target, nativeReq.Query, nativeReq.Route, nativeReq.Digest = "@master", "m", "native", strings.Repeat("a", 64)
-	if _, err := s.mail(nativeReq, alice); err == nil || !strings.Contains(err.Error(), "route does not match target platform") {
-		t.Fatalf("claude native send err=%v, want route mismatch", err)
+	if _, err := s.mail(nativeReq, alice); err == nil || !strings.Contains(err.Error(), "same-machine same-agent") {
+		t.Fatalf("claude native send err=%v, want same-agent refusal", err)
 	}
 	req := mailRequest("send", fmt.Sprintf("%d-claude-center", time.Now().Unix()))
 	req.Target, req.Query, req.Route, req.Text = "@master", "m", "center", "via claude_channel"
-	sent, err := s.mail(req, alice)
-	if err != nil {
-		t.Fatalf("claude center send failed: %v", err)
-	}
-	if sent.Route != "center" || sent.State != "QUEUED" {
-		t.Fatalf("unexpected claude center response: %+v", sent)
-	}
-	var method, state string
-	if err := s.db.QueryRow(`SELECT delivery_method,state FROM mail_messages WHERE id=?`, sent.ID).Scan(&method, &state); err != nil {
-		t.Fatal(err)
-	}
-	if method != "claude_channel" || state != "QUEUED" {
-		t.Fatalf("got method=%q state=%q, want claude_channel/QUEUED", method, state)
+	if sent, err := s.mail(req, alice); err == nil || !strings.Contains(err.Error(), "same-machine same-agent") {
+		t.Fatalf("claude center send=%+v err=%v, want same-agent refusal", sent, err)
 	}
 }

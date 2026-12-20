@@ -83,12 +83,12 @@ func TestMailDiagnosticsAreReadOnlyScopedAndBodyFree(t *testing.T) {
 
 func TestMailDiagnosticUnknownReasonValidationAndFirstAck(t *testing.T) {
 	s, alice, carol := mailTestStore(t)
-	native := mailRequest("send", fmt.Sprintf("%d-native-queue", time.Now().Unix()))
-	native.Target, native.Route, native.Digest = "@master", "native", strings.Repeat("a", 64)
-	nativeSent, err := s.mail(native, alice)
-	if err != nil {
+	nativeID := uid()
+	if _, err := s.db.Exec(`INSERT INTO mail_messages(id,project,seq,sender_id,target_id,request_id,target_address,route,digest,text,state,created_at,updated_at,claim_until,claimed_at,delivery_method) VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)`,
+		nativeID, "p", 99, "a", "m", fmt.Sprintf("%d-native-queue", time.Now().Unix()), "@master", "native", strings.Repeat("a", 64), "", "CLAIMED", time.Now().Unix(), time.Now().Unix(), time.Now().Unix()+300, time.Now().Unix(), "codex_queue"); err != nil {
 		t.Fatal(err)
 	}
+	nativeSent := Response{ID: nativeID}
 	if _, err := s.mail(Request{Op: "result", ID: nativeSent.ID, State: "UNKNOWN", Reason: "CODEX_QUEUE_TIMEOUT"}, alice); err != nil {
 		t.Fatalf("Codex native sender could not report a local queue timeout: %v", err)
 	}
@@ -184,16 +184,13 @@ func TestMailUnknownTimeoutReasonsAndStageWaitsUseFixedTime(t *testing.T) {
 
 func TestMailLegacyResultFallbackZeroWaitAndMissingUnknownTime(t *testing.T) {
 	s, alice, carol := mailTestStore(t)
-	nativeReq := mailRequest("send", fmt.Sprintf("%d-native-fallback", time.Now().Unix()))
-	nativeReq.Target, nativeReq.Route, nativeReq.Digest = "@master", "native", strings.Repeat("b", 64)
-	nativeSent, err := s.mail(nativeReq, alice)
-	if err != nil {
-		t.Fatal(err)
-	}
 	const fixed int64 = 1_700_000_100
-	if _, err := s.db.Exec(`UPDATE mail_messages SET updated_at=? WHERE id=?`, fixed, nativeSent.ID); err != nil {
+	nativeID := uid()
+	if _, err := s.db.Exec(`INSERT INTO mail_messages(id,project,seq,sender_id,target_id,request_id,target_address,route,digest,text,state,created_at,updated_at,claim_until,claimed_at,delivery_method) VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)`,
+		nativeID, "p", 99, "a", "m", fmt.Sprintf("%d-native-fallback", time.Now().Unix()), "@master", "native", strings.Repeat("b", 64), "", "CLAIMED", fixed, fixed, fixed+300, fixed, "codex_thread"); err != nil {
 		t.Fatal(err)
 	}
+	nativeSent := Response{ID: nativeID}
 	tx, err := s.db.Begin()
 	if err != nil {
 		t.Fatal(err)

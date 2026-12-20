@@ -373,3 +373,50 @@ func TestStorePingHealthAllowsEmptyDatabaseAndReportsClosedDB(t *testing.T) {
 		t.Fatal("closed database passed PingHealth")
 	}
 }
+
+func TestReadHealthDetectsStalledInFlight24hUnknownAndHighDuplicateAcks(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "health-blindspots.db")
+	s := healthTestStore(t, path)
+	healthAddProject(t, s, "p", "Monitor", "a")
+	healthAddMember(t, s, "a", "p", "READY")
+	healthAddMember(t, s, "b", "p", "READY")
+	now := int64(1_800_000_000)
+
+	// In-flight ATTEMPTED > 120s (lease still active) must be flagged.
+	healthAddMessage(t, s, "p", "inf-old", "a", "b", "center", "ATTEMPTED", now-150, now+150, 0)
+	// Recent ATTEMPTED (<= 120s) must NOT be flagged.
+	healthAddMessage(t, s, "p", "inf-new", "a", "b", "center", "ATTEMPTED", now-60, now+240, 0)
+	// Unconsumed ACKED with duplicate_acks >= 5 must be flagged; < 5 ignored.
+	healthAddMessage(t, s, "p", "dup-high", "a", "b", "center", "ACKED", now-300, 0, 0)
+	healthAddMessage(t, s, "p", "dup-low", "a", "b", "center", "ACKED", now-300, 0, 0)
+	if _, err := s.db.Exec(`UPDATE mail_messages SET duplicate_acks=312 WHERE id='dup-high'`); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := s.db.Exec(`UPDATE mail_messages SET duplicate_acks=4 WHERE id='dup-low'`); err != nil {
+		t.Fatal(err)
+	}
+	// UNKNOWN aged 2h stays recent (24h window); UNKNOWN aged 25h becomes historical.
+	healthAddMessage(t, s, "p", "unk-2h", "a", "b", "center", "UNKNOWN", now-7200, 0, 0)
+	healthAddMessage(t, s, "p", "unk-25h", "a", "b", "center", "UNKNOWN", now-90000, 0, 0)
+	if _, err := s.db.Exec(`UPDATE mail_messages SET unknown_at=? WHERE id='unk-2h'`, now-7200); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := s.db.Exec(`UPDATE mail_messages SET unknown_at=? WHERE id='unk-25h'`, now-90000); err != nil {
+		t.Fatal(err)
+	}
+
+	projects, err := ReadHealth(context.Background(), path, time.Unix(now, 0))
+	if err != nil || len(projects) != 1 {
+		t.Fatalf("ReadHealth=%+v err=%v", projects, err)
+	}
+	got := projects[0]
+	if got.StalledInFlight != 1 || got.OldestInFlightSeconds != 150 {
+		t.Fatalf("StalledInFlight=%d OldestInFlightSeconds=%d, want 1/150", got.StalledInFlight, got.OldestInFlightSeconds)
+	}
+	if got.HighDuplicateAcks != 1 || got.MaxDuplicateAcks != 312 {
+		t.Fatalf("HighDuplicateAcks=%d MaxDuplicateAcks=%d, want 1/312", got.HighDuplicateAcks, got.MaxDuplicateAcks)
+	}
+	if len(got.Anomalies) != 1 || got.Anomalies[0].Stage != "UNKNOWN" || got.Anomalies[0].Recent != 1 || got.Anomalies[0].Historical != 1 {
+		t.Fatalf("unexpected 24h UNKNOWN anomaly buckets: %+v", got.Anomalies)
+	}
+}

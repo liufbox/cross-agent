@@ -517,24 +517,12 @@ func TestTeamCodexNativeRouteSelectsMethodAndMeasuredResult(t *testing.T) {
 			if !nativeTool {
 				args = append(args, "--native-tool=false")
 			}
-			if err := c.run(context.Background(), args); err != nil {
-				t.Fatal(err)
+			err := c.run(context.Background(), args)
+			if err == nil || !strings.Contains(err.Error(), "same-machine same-agent") || !strings.Contains(err.Error(), targetPeer) {
+				t.Fatalf("native route was not refused with target peer: err=%v", err)
 			}
-			wantMethod := "codex_thread"
-			if !nativeTool {
-				wantMethod = "codex_queue"
-			}
-			if len(requests) < 2 || requests[1].DeliveryMethod != wantMethod {
-				t.Fatalf("selected method=%q requests=%#v", wantMethod, requests)
-			}
-			if nativeTool {
-				if len(requests) != 2 || queueCalls != 0 {
-					t.Fatalf("native thread unexpectedly invoked local queue: calls=%#v queue=%d", requests, queueCalls)
-				}
-			} else {
-				if len(requests) != 3 || requests[2].Op != "result" || requests[2].ResultAt != 0 || requests[2].CallMS == nil || queueCalls != 1 {
-					t.Fatalf("queue result did not record one measured call: requests=%#v queue=%d", requests, queueCalls)
-				}
+			if len(requests) != 1 || requests[0].Op != "resolve" || queueCalls != 0 {
+				t.Fatalf("refused native route issued unexpected calls: requests=%#v queue=%d", requests, queueCalls)
 			}
 		})
 	}

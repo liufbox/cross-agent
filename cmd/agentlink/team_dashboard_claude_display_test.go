@@ -179,13 +179,12 @@ func TestTeamDashboardR66MemberAnomalyAndDetectionContract(t *testing.T) {
 		`function createDetectionRound(p,pair)`,
 		`requestId`, `replyId`, `expires:at+900`,
 		`function detectionPrompt(round)`,
-		`const codexQueue=round.fromPlatform==='codex'&&round.toPlatform==='codex'`, `--native-tool=false`, `native / codex_queue`, `Codex 同平台必须核对 native / codex_queue`,
-		`不另调线程工具`, `正常登记后不再手工登记`, `仅程序明确报告登记失败`, `按原号核对并依 CLI 指引只补结果`, `不能仅凭 native / codex_queue 路径认定入队或实收`,
+		`const samePlatform=round.fromPlatform===round.toPlatform;`, `同机同 Agent 会话一律直接使用本平台原生通知方式，不走 agentlink team send`, `同机同 Agent 直达核对客户端原生通知调用`,
 		`roster_version=${round.version}`, `expiresMono:monoNow()+900`, `function roundExpired(round)`,
 		`d1Rounds:new Map()`, `state.d1Rounds.get(key)||null`, `state.d1Rounds.set(key,current)`, `state.d1Rounds.delete(key)`,
 		`本机工作记录检查规则：发送前先查本地工作记录`, `禁止拿 request_id 或 planned_reply_request_id 运行 team status`,
-		`本平台原生消息工具当前可用`, `工具缺失或不可用时不创建消息`, `仅因 PONG 发送结果 UNKNOWN 或截止后到达，不自动否定真实收件`,
-		`接收方在创建 PONG 前也必须确认本平台原生消息工具可用`, `只有当前时间不晚于 expires_at=${round.expires} 且结果明确时才允许新增回复`,
+		`仅核验对方原生工具与目标地址可用`, `不得改走 AgentLink`, `仅因 PONG 发送结果 UNKNOWN 或截止后到达，不自动否定真实收件`,
+		`同机同 Agent 接收方回复 PONG 同样直接使用本平台原生通知方式`, `只有当前时间不晚于 expires_at=${round.expires} 且结果明确时才允许新增回复`,
 		`真实收到但已过期的 PING 不得发 PONG`, `有效 acked_at 为证`, `消费状态单独记录，不作为实收判定条件`,
 		`function renderDetection(p,m)`,
 		`member-detect`, `检测通讯`, `新建检测轮次`, `复制双向检测提示`,
@@ -193,8 +192,8 @@ func TestTeamDashboardR66MemberAnomalyAndDetectionContract(t *testing.T) {
 		`planned_reply_request_id=${round.replyId}`, `--ref <实际原消息 UUID>`,
 		`REPLAY，停止，不调用原生工具`, `sender=@${round.to}、recipient=@${round.from}、roster_version=${round.version}`,
 		`expires_at=${round.expires}`, `team ack --id <PONG UUID>`, `终判前再次运行 team whoami 和 team members`,
-		`实际 UUID 分别运行 team status --id，记录 state 和 acked_at`, `const routeEvidence=codexQueue?`, `Claude Code 直达核对原生工具调用及 team result`, `center 和 agy_sidecar 核对 QUEUED`, `正常 Claude Channel 按通知编号读件`, `人工补查`,
-		`--id ${round.replyId}${sendMode} --ref <实际原消息 UUID>`, `--id 使用 request_id${sendMode}`,
+		`实际 UUID 分别运行 team status --id，记录 state 和 acked_at`, `const routeEvidence=samePlatform?`, `center 和 agy_sidecar 核对 QUEUED`, `正常 Claude Channel 按通知编号读件`, `人工补查`,
+		`--id ${round.replyId} --ref <实际原消息 UUID>`, `--id 使用 request_id`,
 		`已复制，请粘贴到 ${displayName(pair.from)}`, `提示已选中；请手动复制`,
 		`复制核对提示`,
 		`近 60 秒有轮询`,
@@ -263,7 +262,7 @@ func TestDashboardDesktopPromptsIncludeNativeAndCrossAgentRule(t *testing.T) {
 		t.Fatal(err)
 	}
 	source := string(html)
-	const rule = "同 Agent 会话协作优先使用原生方式，跨 Agent 协作使用 AgentLink"
+	const rule = "同机同 Agent 会话一律用原生通知，跨 Agent 才用 AgentLink。"
 
 	joinStart := strings.Index(source, "function desktopJoinPrompt(p){")
 	resumeStart := strings.Index(source, "function desktopResumePrompt(p,m){")

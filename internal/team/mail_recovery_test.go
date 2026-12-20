@@ -360,12 +360,13 @@ func TestMailUpgradedQueuedDeliveryIsMeasuredWithoutRetry(t *testing.T) {
 
 func TestMailNativeCodexQueueMeasurementAndFailureReason(t *testing.T) {
 	s, alice, _ := mailTestStore(t)
-	r := mailRequest("send", fmt.Sprintf("%d-native-queue-measured", time.Now().Unix()))
-	r.Target, r.Route, r.Digest, r.DeliveryMethod = "@master", "native", strings.Repeat("a", 64), "codex_queue"
-	sent, err := s.mail(r, alice)
-	if err != nil {
+	now := time.Now().Unix()
+	sentID := uid()
+	if _, err := s.db.Exec(`INSERT INTO mail_messages(id,project,seq,sender_id,target_id,request_id,target_address,route,digest,text,state,created_at,updated_at,claim_until,claimed_at,delivery_method) VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)`,
+		sentID, "p", 1, "a", "m", fmt.Sprintf("%d-native-queue-measured", now), "@master", "native", strings.Repeat("a", 64), "", "CLAIMED", now, now, now+300, now, "codex_queue"); err != nil {
 		t.Fatal(err)
 	}
+	sent := Response{ID: sentID}
 	var method string
 	var claimedAt int64
 	if err := s.db.QueryRow(`SELECT delivery_method,claimed_at FROM mail_messages WHERE id=?`, sent.ID).Scan(&method, &claimedAt); err != nil || method != "codex_queue" || claimedAt == 0 {
@@ -382,12 +383,12 @@ func TestMailNativeCodexQueueMeasurementAndFailureReason(t *testing.T) {
 	if err := s.db.QueryRow(`SELECT call_ms,unknown_reason FROM mail_messages WHERE id=?`, sent.ID).Scan(&savedMS, &reason); err != nil || savedMS != callMS || reason != "CODEX_QUEUE_TIMEOUT" {
 		t.Fatalf("native queue measurement/reason not stored: call_ms=%d reason=%q err=%v", savedMS, reason, err)
 	}
-	second := mailRequest("send", fmt.Sprintf("%d-native-external-tool", time.Now().Unix()))
-	second.Target, second.Route, second.Digest = "@master", "native", strings.Repeat("b", 64)
-	secondSent, err := s.mail(second, alice)
-	if err != nil {
+	secondID := uid()
+	if _, err := s.db.Exec(`INSERT INTO mail_messages(id,project,seq,sender_id,target_id,request_id,target_address,route,digest,text,state,created_at,updated_at,claim_until,claimed_at,delivery_method) VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)`,
+		secondID, "p", 2, "a", "m", fmt.Sprintf("%d-native-external-tool", now), "@master", "native", strings.Repeat("b", 64), "", "CLAIMED", now, now, now+300, now, ""); err != nil {
 		t.Fatal(err)
 	}
+	secondSent := Response{ID: secondID}
 	if _, err := s.mail(Request{Op: "result", ID: secondSent.ID, State: "ATTEMPTED", CallMS: &callMS}, alice); err == nil {
 		t.Fatal("unmeasured native external tool accepted call_ms")
 	}

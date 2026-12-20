@@ -450,12 +450,12 @@ func TestRegistryMasterAddressStaysDynamicWhileCreatorKeepsPersonalAlias(t *test
 		t.Fatalf("@creator no longer resolves to original creator: %#v %v", personal, err)
 	}
 	owner, err := s.Do(Request{Op: "resolve", Project: creator.Project, Platform: "codex", Native: "creator-native", Secret: "creator-secret", Target: "@creator"})
-	if err != nil || owner.Target != creator.Self.ID {
-		t.Fatalf("personal route did not reach creator: %#v %v", owner, err)
+	if err == nil || !strings.Contains(err.Error(), "same-machine same-agent") || !strings.Contains(err.Error(), "creator-native") {
+		t.Fatalf("same-platform personal resolve = %#v %v, want same-agent refusal with creator-native", owner, err)
 	}
 	dynamic, err := s.Do(Request{Op: "resolve", Project: creator.Project, Platform: "codex", Native: "creator-native", Secret: "creator-secret", Target: "@master"})
-	if err != nil || dynamic.Target != worker.Self.ID {
-		t.Fatalf("dynamic route did not reach new master: %#v %v", dynamic, err)
+	if err != nil || dynamic.Target != worker.Self.ID || dynamic.Route != "center" {
+		t.Fatalf("dynamic cross-platform route did not reach new master: %#v %v", dynamic, err)
 	}
 }
 

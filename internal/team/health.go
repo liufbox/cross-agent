@@ -22,8 +22,12 @@ type HealthProject struct {
 	Unconfirmed          int64            `json:"unconfirmed"`
 	Unknown              int64            `json:"unknown"`
 	AwaitingConsumption  int64            `json:"awaiting_consumption"`
-	OldestQueuedSeconds  int64            `json:"oldest_queued_seconds"`
-	RoleReminders        int64            `json:"role_reminders"`
+	OldestQueuedSeconds   int64            `json:"oldest_queued_seconds"`
+	StalledInFlight       int64            `json:"stalled_in_flight,omitempty"`
+	OldestInFlightSeconds int64            `json:"oldest_in_flight_seconds,omitempty"`
+	HighDuplicateAcks     int64            `json:"high_duplicate_acks,omitempty"`
+	MaxDuplicateAcks      int64            `json:"max_duplicate_acks,omitempty"`
+	RoleReminders         int64            `json:"role_reminders"`
 	Anomalies            []AnomalySummary `json:"anomalies"`
 	anomalyIDs           []HealthAnomalyID
 	AnomalyDetailLimited bool `json:"anomaly_detail_limited"`
@@ -125,6 +129,10 @@ func ReadHealth(ctx context.Context, path string, now time.Time) ([]HealthProjec
 	if err != nil {
 		return nil, err
 	}
+	var hasDuplicateAcks bool
+	if err := tx.QueryRowContext(bg, `SELECT EXISTS(SELECT 1 FROM pragma_table_info('mail_messages') WHERE name='duplicate_acks')`).Scan(&hasDuplicateAcks); err != nil {
+		return nil, err
+	}
 	for i := range projects {
 		if err := ctx.Err(); err != nil {
 			return nil, err
@@ -192,6 +200,26 @@ LEFT JOIN `+exitSource+` x ON x.member_id=m.id
 		}
 		if project.Queued > 0 && oldestCreated > 0 && nowUnix > oldestCreated {
 			project.OldestQueuedSeconds = nowUnix - oldestCreated
+		}
+		inFlightSQL := `SELECT COUNT(*),COALESCE(MIN(updated_at),0) FROM mail_messages INDEXED BY mail_status_active WHERE project=? AND consumed_at=0 AND state<>'CLOSED_UNKNOWN' AND state='ATTEMPTED' AND updated_at>0 AND updated_at<? AND (claim_until=0 OR claim_until>?)`
+		if exitSource == "member_exits" {
+			inFlightSQL += departedTargetExclusionSQL
+		}
+		var oldestInFlight int64
+		if err := tx.QueryRowContext(bg, inFlightSQL, project.Project, nowUnix-120, nowUnix).Scan(&project.StalledInFlight, &oldestInFlight); err != nil {
+			return nil, err
+		}
+		if project.StalledInFlight > 0 && oldestInFlight > 0 && nowUnix > oldestInFlight {
+			project.OldestInFlightSeconds = nowUnix - oldestInFlight
+		}
+		if hasDuplicateAcks {
+			dupSQL := `SELECT COUNT(*),COALESCE(MAX(duplicate_acks),0) FROM mail_messages INDEXED BY mail_status_active WHERE project=? AND consumed_at=0 AND state<>'CLOSED_UNKNOWN' AND state<>'CONSUMED' AND duplicate_acks>=5`
+			if exitSource == "member_exits" {
+				dupSQL += departedTargetExclusionSQL
+			}
+			if err := tx.QueryRowContext(bg, dupSQL, project.Project).Scan(&project.HighDuplicateAcks, &project.MaxDuplicateAcks); err != nil {
+				return nil, err
+			}
 		}
 		project.Anomalies, err = readAnomalySummaries(ctx, tx, project.Project, nowUnix, true, unknownAt, exitSource)
 		if err != nil {

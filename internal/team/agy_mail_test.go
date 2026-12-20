@@ -1,9 +1,8 @@
 package team
 
 import (
-	"crypto/sha256"
-	"encoding/hex"
 	"fmt"
+	"strings"
 	"testing"
 	"time"
 )
@@ -79,14 +78,13 @@ func TestAGYRouteTakesPriorityOverSamePlatform(t *testing.T) {
 	}
 	dave := Member{ID: "d", Project: "p", Platform: "antigravity", Alias: "dave", State: "READY"}
 	resolved, err := s.mail(Request{Op: "resolve", Project: "p", Target: "@carol"}, dave)
-	if err != nil || resolved.Route != "agy_sidecar" || resolved.Peer != "" || resolved.NativeBody {
-		t.Fatalf("same-platform AGY resolve=%+v err=%v", resolved, err)
+	if err == nil || !strings.Contains(err.Error(), "same-machine same-agent") || !strings.Contains(err.Error(), "conversation_id=native-c") {
+		t.Fatalf("same-platform AGY resolve=%+v err=%v, want same-agent refusal with native-c", resolved, err)
 	}
 	req := mailRequest("send", fmt.Sprintf("%d-agy-same-platform", time.Now().Unix()))
 	req.Target, req.Route, req.Text = "@carol", "agy_sidecar", "same platform body"
-	sent, err := s.mail(req, dave)
-	if err != nil || sent.Route != "agy_sidecar" {
-		t.Fatalf("same-platform AGY send=%+v err=%v", sent, err)
+	if sent, err := s.mail(req, dave); err == nil || !strings.Contains(err.Error(), "same-machine same-agent") || !strings.Contains(err.Error(), "conversation_id=native-c") {
+		t.Fatalf("same-platform AGY send=%+v err=%v, want same-agent refusal with native-c", sent, err)
 	}
 }
 
@@ -400,14 +398,25 @@ func TestAGYNineDirectionIsolationSimulation(t *testing.T) {
 			pair++
 			body := fmt.Sprintf("simulation %s -> %s direction %d", source.Platform, target.Platform, pair)
 			resolved, err := s.mail(Request{Op: "resolve", Project: "p", Target: "@" + target.Alias}, source)
+			if source.Platform == target.Platform {
+				if err == nil || !strings.Contains(err.Error(), "same-machine same-agent") {
+					t.Fatalf("same-platform resolve %s -> %s was not refused: resp=%+v err=%v", source.Platform, target.Platform, resolved, err)
+				}
+				requestID := fmt.Sprintf("%d-nine-direction-%d", time.Now().Unix(), pair)
+				req := mailRequest("send", requestID)
+				req.Target, req.Query, req.Route, req.Text = "@"+target.Alias, target.ID, "center", body
+				if sent, err := s.mail(req, source); err == nil || !strings.Contains(err.Error(), "same-machine same-agent") {
+					t.Fatalf("same-platform send %s -> %s was not refused: resp=%+v err=%v", source.Platform, target.Platform, sent, err)
+				}
+				t.Logf("direction=%s->%s route=refused_same_agent", source.Platform, target.Platform)
+				continue
+			}
 			if err != nil {
 				t.Fatalf("resolve %s -> %s: %v", source.Platform, target.Platform, err)
 			}
 			want := "center"
 			if target.Platform == "antigravity" {
 				want = "agy_sidecar"
-			} else if source.Platform == "codex" && target.Platform == "codex" {
-				want = "native"
 			}
 			if resolved.Target != target.ID || resolved.Route != want {
 				t.Fatalf("resolve %s -> %s returned target=%s route=%s want=%s", source.Platform, target.Platform, resolved.Target, resolved.Route, want)
@@ -415,10 +424,6 @@ func TestAGYNineDirectionIsolationSimulation(t *testing.T) {
 			requestID := fmt.Sprintf("%d-nine-direction-%d", time.Now().Unix(), pair)
 			req := mailRequest("send", requestID)
 			req.Target, req.Query, req.Route, req.Text = "@"+target.Alias, target.ID, resolved.Route, body
-			if resolved.Route == "native" {
-				digest := sha256.Sum256([]byte(body))
-				req.Digest = hex.EncodeToString(digest[:])
-			}
 			sent, err := s.mail(req, source)
 			if err != nil {
 				t.Fatalf("send %s -> %s: %v", source.Platform, target.Platform, err)
@@ -430,9 +435,6 @@ func TestAGYNineDirectionIsolationSimulation(t *testing.T) {
 			var received Response
 			var simulatedTool string
 			switch sent.Route {
-			case "native":
-				simulatedTool = "simulated native peer inbox --id"
-				received, err = s.mail(Request{Op: "inbox", ID: sent.ID}, target)
 			case "center":
 				simulatedTool = "simulated center next"
 				received, err = s.mail(Request{Op: "next"}, target)
@@ -465,12 +467,12 @@ func TestAGYNineDirectionIsolationSimulation(t *testing.T) {
 	if err := s.db.QueryRow(`SELECT sent,consumed,center,native,agy_sidecar FROM mail_stats WHERE project='p'`).Scan(&sentCount, &consumedCount, &centerCount, &nativeCount, &agyCount); err != nil {
 		t.Fatal(err)
 	}
-	if sentCount != 9 || consumedCount != 9 || centerCount != 5 || nativeCount != 1 || agyCount != 3 {
+	if sentCount != 6 || consumedCount != 6 || centerCount != 4 || nativeCount != 0 || agyCount != 2 {
 		t.Fatalf("project stats sent=%d consumed=%d center=%d native=%d agy_sidecar=%d", sentCount, consumedCount, centerCount, nativeCount, agyCount)
 	}
 	for _, source := range sources {
 		status, err := s.mail(Request{Op: "status"}, source)
-		if err != nil || status.Counts["sent"] != 3 {
+		if err != nil || status.Counts["sent"] != 2 {
 			t.Fatalf("member stats for %s: counts=%v err=%v", source.Platform, status.Counts, err)
 		}
 	}

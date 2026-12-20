@@ -496,16 +496,41 @@ func (s *Store) mailResolve(r Request, me Member) (Response, error) {
 	if !knownMailPlatform(target.Platform) {
 		return Response{}, errors.New("unrecognized target platform")
 	}
+	if strings.EqualFold(target.Platform, me.Platform) {
+		targetNative := ""
+		if strings.EqualFold(me.Platform, "antigravity") {
+			_ = s.db.QueryRow(`SELECT native FROM members WHERE project=? AND id=?`, me.Project, target.ID).Scan(&targetNative)
+		}
+		return Response{}, samePlatformNativeError(me.Platform, target.Alias, target.Peer, targetNative)
+	}
 	route, peer := "center", ""
 	if strings.EqualFold(target.Platform, "antigravity") {
 		route = "agy_sidecar"
-	} else if strings.EqualFold(target.Platform, me.Platform) && !strings.EqualFold(me.Platform, "claude") {
-		route, peer = "native", target.Peer
-		if peer == "" {
-			return Response{}, errors.New("native target has no verified peer address")
-		}
 	}
-	return Response{Project: me.Project, Target: target.ID, Route: route, Peer: peer, NativeBody: route == "native", Self: self}, nil
+	return Response{Project: me.Project, Target: target.ID, Route: route, Peer: peer, NativeBody: false, Self: self}, nil
+}
+
+func samePlatformNativeError(platform, alias, peer, native string) error {
+	targetLabel := "@" + alias
+	switch strings.ToLower(platform) {
+	case "codex":
+		if peer != "" {
+			return fmt.Errorf("same-machine same-agent communication (codex -> %s) must use native Codex messaging (send_message_to_thread, threadId=%s) directly instead of agentlink team send", targetLabel, peer)
+		}
+		return fmt.Errorf("same-machine same-agent communication (codex -> %s) must use native Codex messaging directly instead of agentlink team send", targetLabel)
+	case "claude":
+		if peer != "" {
+			return fmt.Errorf("same-machine same-agent communication (claude -> %s) must use native Claude messaging (ListAgents / SendMessage, peer=%s) directly instead of agentlink team send", targetLabel, peer)
+		}
+		return fmt.Errorf("same-machine same-agent communication (claude -> %s) must use native Claude messaging directly instead of agentlink team send", targetLabel)
+	case "antigravity":
+		if native != "" {
+			return fmt.Errorf("same-machine same-agent communication (antigravity -> %s) must use native Antigravity messaging (send_message, conversation_id=%s) directly instead of agentlink team send", targetLabel, native)
+		}
+		return fmt.Errorf("same-machine same-agent communication (antigravity -> %s) must use native Antigravity messaging directly instead of agentlink team send", targetLabel)
+	default:
+		return fmt.Errorf("same-machine same-agent communication (%s -> %s) must use native messaging directly instead of agentlink team send", platform, targetLabel)
+	}
 }
 
 func normalizeDynamicMasterAddress(address string) (string, error) {
@@ -600,14 +625,19 @@ func mailSend(tx *sql.Tx, r Request, me Member, now int64) (Response, error) {
 	if !knownMailPlatform(target.Platform) {
 		return Response{}, errors.New("unrecognized target platform")
 	}
+	if strings.EqualFold(target.Platform, me.Platform) {
+		targetNative := ""
+		if strings.EqualFold(me.Platform, "antigravity") {
+			_ = tx.QueryRow(`SELECT native FROM members WHERE project=? AND id=?`, me.Project, target.ID).Scan(&targetNative)
+		}
+		return Response{}, samePlatformNativeError(me.Platform, target.Alias, target.Peer, targetNative)
+	}
 	if r.Query != "" && r.Query != target.ID {
 		return Response{}, errors.New("resolved target changed; resolve the address again")
 	}
 	route := "center"
 	if strings.EqualFold(target.Platform, "antigravity") {
 		route = "agy_sidecar"
-	} else if strings.EqualFold(target.Platform, me.Platform) && !strings.EqualFold(me.Platform, "claude") {
-		route = "native"
 	}
 	if r.Route != route {
 		return Response{}, errors.New("route does not match target platform; resolve the address again")

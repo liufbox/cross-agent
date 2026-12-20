@@ -6,7 +6,7 @@ import (
 	"strings"
 )
 
-const anomalyRecentSeconds int64 = 15 * 60
+const anomalyRecentSeconds int64 = 24 * 60 * 60
 const healthAnomalyIDLimit = 257
 
 // AnomalySummary is the member-level, stage-specific summary shown by health

@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
+	"strings"
 	"testing"
 	"time"
 
@@ -119,11 +120,11 @@ func TestTeamDashboardNamesDoNotChangeTeamIdentityOrRouting(t *testing.T) {
 		}
 		return got
 	}
-	nativeRoute := resolve("@native-target")
-	crossRoute := resolve("@cross-target")
-	if nativeRoute.Route != "native" || nativeRoute.Target != native.Self.ID || nativeRoute.Peer == "" {
-		t.Fatalf("native route = %+v, want target %q and a registered peer", nativeRoute, native.Self.ID)
+	_, nativeErr := s.Do(team.Request{Op: "resolve", Project: created.Project, Platform: "codex", Native: senderNative, Secret: senderSecret, Target: "@native-target"})
+	if nativeErr == nil || !strings.Contains(nativeErr.Error(), "same-machine same-agent") || !strings.Contains(nativeErr.Error(), native.Self.Alias) {
+		t.Fatalf("same-platform resolve @native-target err=%v, want same-agent refusal for %s", nativeErr, native.Self.Alias)
 	}
+	crossRoute := resolve("@cross-target")
 	if crossRoute.Route != "center" || crossRoute.Target != cross.Self.ID {
 		t.Fatalf("cross-center route = %+v, want target %q", crossRoute, cross.Self.ID)
 	}
@@ -154,8 +155,8 @@ func TestTeamDashboardNamesDoNotChangeTeamIdentityOrRouting(t *testing.T) {
 	if seen["sender"].Role != "reviewer" {
 		t.Errorf("dashboard sender role = %q, want reviewer", seen["sender"].Role)
 	}
-	if got := resolve("@native-target"); got.Route != nativeRoute.Route || got.Target != nativeRoute.Target || got.Peer != nativeRoute.Peer {
-		t.Errorf("native address changed after rename/profile: before=%+v after=%+v", nativeRoute, got)
+	if _, err := s.Do(team.Request{Op: "resolve", Project: created.Project, Platform: "codex", Native: senderNative, Secret: senderSecret, Target: "@native-target"}); err == nil || !strings.Contains(err.Error(), "same-machine same-agent") {
+		t.Errorf("same-platform resolve after rename err=%v, want same-agent refusal", err)
 	}
 	if got := resolve("@cross-target"); got.Route != crossRoute.Route || got.Target != crossRoute.Target || got.Peer != crossRoute.Peer {
 		t.Errorf("cross-center address changed after rename/profile: before=%+v after=%+v", crossRoute, got)
