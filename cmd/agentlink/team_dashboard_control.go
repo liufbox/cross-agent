@@ -20,6 +20,18 @@ import (
 
 const teamDashboardAPIMaxBytes = 64 << 10
 
+var teamDashboardRemoveTimeout = teamDashboardCheckTimeout
+
+func clearDashboardWriteDeadline(w http.ResponseWriter) {
+	rc := http.NewResponseController(w)
+	_ = rc.SetWriteDeadline(time.Time{})
+}
+
+func restoreDashboardWriteDeadline(w http.ResponseWriter) {
+	rc := http.NewResponseController(w)
+	_ = rc.SetWriteDeadline(time.Now().Add(8 * time.Second))
+}
+
 type teamDashboardProjectControl struct {
 	DefaultDir        string   `json:"default_dir,omitempty"`
 	DirSource         string   `json:"dir_source,omitempty"`
@@ -292,7 +304,9 @@ func handleDashboardProjectSettings(w http.ResponseWriter, r *http.Request, home
 	}
 	projectDir := ""
 	if req.PickFolder {
+		clearDashboardWriteDeadline(w)
 		picked, err := teamDashboardPickDirectory("选择项目默认本地目录（保存后不再重复询问）")
+		restoreDashboardWriteDeadline(w)
 		if err != nil {
 			writeDashboardJSON(w, http.StatusBadRequest, map[string]any{"ok": false, "error": err.Error()})
 			return
@@ -564,37 +578,43 @@ func handleDashboardMemberRemove(w http.ResponseWriter, r *http.Request, home st
 		writeDashboardJSON(w, http.StatusBadRequest, map[string]any{"ok": false, "error": "invalid_request"})
 		return
 	}
-	ctx, cancel := context.WithTimeout(r.Context(), teamDashboardCheckTimeout)
-	defer cancel()
-	nativeByID, err := readTeamDashboardNativeMembers(ctx, filepath.Join(home, "team.db"))
+	preCtx, cancelPre := context.WithTimeout(r.Context(), teamDashboardRemoveTimeout)
+	nativeByID, err := readTeamDashboardNativeMembers(preCtx, filepath.Join(home, "team.db"))
 	if err != nil {
+		cancelPre()
 		writeDashboardJSON(w, http.StatusServiceUnavailable, map[string]any{"ok": false, "error": "database_unavailable"})
 		return
 	}
 	native, ok := lookupDashboardNativeMemberByAlias(nativeByID, req.Project, req.Alias)
 	if !ok {
+		cancelPre()
 		writeDashboardJSON(w, http.StatusNotFound, map[string]any{"ok": false, "error": "未找到该成员记录。"})
 		return
 	}
-	preview, err := callTeamAdminOp(ctx, home, team.Request{
+	preview, err := callTeamAdminOp(preCtx, home, team.Request{
 		Op:      "admin-remove-preview",
 		Project: req.Project,
 		ID:      native.ID,
 	})
 	if err != nil {
+		cancelPre()
 		writeDashboardJSON(w, http.StatusBadRequest, map[string]any{"ok": false, "error": err.Error()})
 		return
 	}
 	if preview.Version != req.Version {
+		cancelPre()
 		writeDashboardJSON(w, http.StatusConflict, map[string]any{"ok": false, "error": "名册版本已变化，请重新预览后再确认。"})
 		return
 	}
 	if preview.Counts["active_leases"] > 0 {
+		cancelPre()
 		writeDashboardJSON(w, http.StatusConflict, map[string]any{"ok": false, "error": "目标存在未到期在途租约，暂不能移出；请稍后重试。"})
 		return
 	}
-	projName := lookupProjectName(ctx, filepath.Join(home, "team.db"), req.Project)
-	if err := teamDashboardConfirmAdminRemove(
+	projName := lookupProjectName(preCtx, filepath.Join(home, "team.db"), req.Project)
+	cancelPre()
+	clearDashboardWriteDeadline(w)
+	confirmErr := teamDashboardConfirmAdminRemove(
 		projName,
 		preview.Self.Alias,
 		preview.Target,
@@ -602,11 +622,15 @@ func handleDashboardMemberRemove(w http.ResponseWriter, r *http.Request, home st
 		preview.Counts["incoming"],
 		preview.Counts["outgoing"],
 		preview.Self.State == "PENDING",
-	); err != nil {
+	)
+	restoreDashboardWriteDeadline(w)
+	if confirmErr != nil {
 		writeDashboardJSON(w, http.StatusOK, map[string]any{"ok": false, "cancelled": true, "error": "已取消移出操作。"})
 		return
 	}
-	resp, err := callTeamAdminOp(ctx, home, team.Request{
+	postCtx, cancelPost := context.WithTimeout(r.Context(), teamDashboardRemoveTimeout)
+	defer cancelPost()
+	resp, err := callTeamAdminOp(postCtx, home, team.Request{
 		Op:      "admin-remove",
 		Project: req.Project,
 		ID:      native.ID,

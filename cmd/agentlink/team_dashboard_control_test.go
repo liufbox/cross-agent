@@ -265,3 +265,86 @@ func TestTeamDashboardMemberRemoveRequiresNativeConfirmation(t *testing.T) {
 		t.Fatalf("expected LEFT state after confirmed remove, got %s", rr.Body.String())
 	}
 }
+
+func TestTeamDashboardMemberRemoveUsesFreshContextAfterSlowDialog(t *testing.T) {
+	oldConfirm, oldTimeout := teamDashboardConfirmAdminRemove, teamDashboardRemoveTimeout
+	t.Cleanup(func() {
+		teamDashboardConfirmAdminRemove = oldConfirm
+		teamDashboardRemoveTimeout = oldTimeout
+	})
+	teamDashboardRemoveTimeout = 150 * time.Millisecond
+
+	home := t.TempDir()
+	adminKey := "admin-secret-key-01234567890123456789"
+	if err := os.WriteFile(filepath.Join(home, teamMainAdminName), []byte(adminKey+"\n"), 0600); err != nil {
+		t.Fatal(err)
+	}
+	s, err := team.Open(filepath.Join(home, "team.db"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer s.Close()
+	cResp, err := s.Do(team.Request{Op: "create", Project: "SlowRem", Platform: "codex", Native: "11111111-1111-4111-8111-111111111121", Secret: "s1", Alias: "lead", Role: "lead"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	_, _ = s.Do(team.Request{Op: "verify", Platform: "codex", Native: "11111111-1111-4111-8111-111111111121", Secret: "s1", Challenge: cResp.Challenge})
+	jResp, err := s.Do(team.Request{Op: "join", Project: cResp.Project, Platform: "codex", Native: "22222222-2222-4222-8222-222222222221", Secret: "s2", Alias: "slow-old", Role: "dev"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	_, _ = s.Do(team.Request{Op: "verify", Platform: "codex", Native: "22222222-2222-4222-8222-222222222221", Secret: "s2", Challenge: jResp.Challenge})
+
+	handler := teamHTTPHandler("disc-secret", teamAdminHandler(s, adminKey, func(ctx context.Context, r team.Request) (team.Response, error) {
+		return s.Do(r)
+	}))
+	srv := httptest.NewServer(handler)
+	defer srv.Close()
+	addr := strings.TrimPrefix(srv.URL, "http://")
+	if err := writeTeamDiscovery(filepath.Join(home, teamDiscoveryName), teamDiscovery{Address: addr, Secret: "disc-secret"}); err != nil {
+		t.Fatal(err)
+	}
+
+	var last atomic.Int64
+	dash := teamDashboardHandler("tok", "127.0.0.1:43127", home, &last)
+
+	pr := httptest.NewRecorder()
+	dash.ServeHTTP(pr, postDashboardAPI("http://127.0.0.1:43127/tok/api/member/remove-preview", "127.0.0.1:43127", "http://127.0.0.1:43127", true, map[string]any{
+		"project": cResp.Project,
+		"alias":   "slow-old",
+	}))
+	var preview struct {
+		OK      bool  `json:"ok"`
+		Version int64 `json:"version"`
+	}
+	if err := json.Unmarshal(pr.Body.Bytes(), &preview); err != nil || !preview.OK {
+		t.Fatalf("preview failed: %s", pr.Body.String())
+	}
+
+	// Simulate user taking longer than teamDashboardRemoveTimeout to click "Yes".
+	teamDashboardConfirmAdminRemove = func(string, string, string, int64, int64, int64, bool) error {
+		time.Sleep(250 * time.Millisecond)
+		return nil
+	}
+	rr := httptest.NewRecorder()
+	dash.ServeHTTP(rr, postDashboardAPI("http://127.0.0.1:43127/tok/api/member/remove", "127.0.0.1:43127", "http://127.0.0.1:43127", true, map[string]any{
+		"project": cResp.Project,
+		"alias":   "slow-old",
+		"version": preview.Version,
+	}))
+	if rr.Code != http.StatusOK || !strings.Contains(rr.Body.String(), `"ok":true`) || !strings.Contains(rr.Body.String(), `"state":"LEFT"`) {
+		t.Fatalf("slow dialog remove failed: code=%d body=%s", rr.Code, rr.Body.String())
+	}
+
+	html, err := os.ReadFile("dashboard.html")
+	if err != nil {
+		t.Fatal(err)
+	}
+	src := string(html)
+	if !strings.Contains(src, "try{const response=await fetch") {
+		t.Fatal("postControlAPI must guard fetch with try/catch")
+	}
+	if strings.Contains(src, "innerHTML") {
+		t.Fatal("dashboard.html must not use innerHTML")
+	}
+}

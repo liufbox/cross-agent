@@ -663,13 +663,14 @@
       node.className='ctrl-toast'+(text?' show'+(kind==='warn'?' warn':kind==='err'?' err':''):'');
     }
     async function postControlAPI(path,payload){
-      const response=await fetch(`./api/${path}`,{
+      try{const response=await fetch(`./api/${path}`,{
         method:'POST',
         headers:{'Content-Type':'application/json','X-AgentLink-Dashboard':'1'},
         body:JSON.stringify(payload||{})
       });
       const data=await response.json().catch(()=>({ok:false,error:`HTTP ${response.status}`}));
-      return {status:response.status,data};
+      return {status:response.status,data};}
+      catch{return {status:0,data:{ok:false,error:'请求失败或连接中断，请重试。'}};}
     }
     function memberControl(m,p=activeProject()){return p?state.snapshot?.controls?.members?.[`${String(p.project||'').toLowerCase()}:${m?.alias||''}`]||null:null}
     function projectControl(p){return state.snapshot?.controls?.projects?.[p?.project]||null}
@@ -959,10 +960,12 @@
         if(mc?.can_admin_remove){
           const rm=el('button','ctrl-btn danger','移出');rm.type='button';rm.disabled=unavailable;
           rm.addEventListener('click',async ev=>{
-            ev.stopPropagation();if(rm.disabled)return;state.memberId=key;state.memberByProject.set(state.projectId,key);
-            const {data}=await postControlAPI('member/remove-preview',{project:p.project,alias:m.alias});
-            if(!data.ok){showCtrlToast(data.error||'无法预览移出。','err');return}
-            state.removePreview=data;renderMembers(p);
+            ev.stopPropagation();if(rm.disabled)return;rm.disabled=true;state.memberId=key;state.memberByProject.set(state.projectId,key);
+            try{
+              const {data}=await postControlAPI('member/remove-preview',{project:p.project,alias:m.alias});
+              if(!data.ok){showCtrlToast(data.error||'无法预览移出。','err');return}
+              state.removePreview=data;renderMembers(p);
+            }finally{rm.disabled=snapshotUnavailable()}
           });
           rActions.append(rm);
         }
@@ -1065,10 +1068,12 @@
       if(mc.can_admin_remove){
         const rm=el('button','ctrl-btn danger','移出项目');rm.type='button';rm.disabled=unavailable;
         rm.addEventListener('click',async()=>{
-          if(rm.disabled)return;
-          const {data}=await postControlAPI('member/remove-preview',{project:p.project,alias:m.alias});
-          if(!data.ok){showCtrlToast(data.error||'无法预览移出。','err');return}
-          state.removePreview=data;renderDetail(m);
+          if(rm.disabled)return;rm.disabled=true;
+          try{
+            const {data}=await postControlAPI('member/remove-preview',{project:p.project,alias:m.alias});
+            if(!data.ok){showCtrlToast(data.error||'无法预览移出。','err');return}
+            state.removePreview=data;renderDetail(m);
+          }finally{rm.disabled=snapshotUnavailable()}
         });
         actions.append(rm);
       }
@@ -1082,6 +1087,7 @@
         confirmBtn.disabled=Number(pv.counts?.active_leases||0)>0;
         confirmBtn.addEventListener('click',async()=>{
           confirmBtn.disabled=true;
+          showCtrlToast('请在弹出的系统确认窗口点击「是」完成移出…','warn');
           const {data}=await postControlAPI('member/remove',{project:p.project,alias:m.alias,version:pv.version});
           state.removePreview=null;
           if(data.cancelled){showCtrlToast('已取消移出操作。','warn');renderDetail(m);return}

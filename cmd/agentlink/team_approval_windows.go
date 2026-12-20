@@ -49,13 +49,15 @@ func confirmTeamDesktop(title, message, action string) error {
 	}
 	messageBox := user32.NewProc("MessageBoxW")
 	const (
-		mbYesNo        = 0x00000004
-		mbIconQuestion = 0x00000020
-		mbDefButton2   = 0x00000100
-		mbTaskModal    = 0x00002000
-		idYes          = 6
+		mbYesNo         = 0x00000004
+		mbIconQuestion  = 0x00000020
+		mbDefButton2    = 0x00000100
+		mbTaskModal     = 0x00002000
+		mbSetForeground = 0x00010000
+		mbTopMost       = 0x00040000
+		idYes           = 6
 	)
-	result, _, callErr := messageBox.Call(0, uintptr(unsafe.Pointer(messagePointer)), uintptr(unsafe.Pointer(titlePointer)), mbYesNo|mbIconQuestion|mbDefButton2|mbTaskModal)
+	result, _, callErr := messageBox.Call(0, uintptr(unsafe.Pointer(messagePointer)), uintptr(unsafe.Pointer(titlePointer)), mbYesNo|mbIconQuestion|mbDefButton2|mbTaskModal|mbSetForeground|mbTopMost)
 	if result == 0 {
 		if callErr != nil && callErr != syscall.Errno(0) {
 			return fmt.Errorf("show %s approval dialog: %w", action, callErr)
