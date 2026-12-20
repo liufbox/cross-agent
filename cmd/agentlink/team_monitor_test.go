@@ -708,3 +708,33 @@ func TestTeamMonitorReportsInFlightStallAndHighDuplicateAcks(t *testing.T) {
 		t.Fatalf("project-scoped alerts must not bypass desktop popup suppression: %+v", got)
 	}
 }
+
+func TestTeamMonitorQueuedOver120UsesExactCountAcrossRoutes(t *testing.T) {
+	oldDisk, oldProbe, oldRead := teamMonitorDiskAvailable, teamMonitorProbeService, teamMonitorReadHealth
+	t.Cleanup(func() {
+		teamMonitorDiskAvailable, teamMonitorProbeService, teamMonitorReadHealth = oldDisk, oldProbe, oldRead
+	})
+	teamMonitorDiskAvailable = func(string) (uint64, error) { return teamRecommendedFree + 1, nil }
+	teamMonitorProbeService = func(context.Context, string) error { return nil }
+	teamMonitorReadHealth = func(context.Context, string, time.Time) ([]team.HealthProject, error) {
+		return []team.HealthProject{{
+			Project:             "11111111-1111-4111-8111-111111111111",
+			Ready:               2,
+			Queued:              9,
+			Stalled:             0,
+			QueuedOver120:       4,
+			OldestQueuedSeconds: 200,
+		}}, nil
+	}
+	report := collectTeamMonitorReport(context.Background(), t.TempDir(), time.Now())
+	var found *teamMonitorIssue
+	for i := range report.ActiveIssues {
+		if report.ActiveIssues[i].Code == "QUEUED_OVER_120S" {
+			found = &report.ActiveIssues[i]
+			break
+		}
+	}
+	if found == nil || found.Count != 4 || found.OldestQueuedSeconds != 200 {
+		t.Fatalf("QUEUED_OVER_120S=%+v, want count=4 oldest=200", found)
+	}
+}

@@ -878,3 +878,87 @@ func TestClaudeToClaudeAllowsCenterChannelRoute(t *testing.T) {
 		t.Fatalf("claude center send=%+v err=%v, want same-agent refusal", sent, err)
 	}
 }
+
+func TestCodexQueueAttemptLeaseIs600sAndClaudeRemains300s(t *testing.T) {
+	s, alice, carol := mailTestStore(t)
+
+	now := time.Now().Unix()
+	toCodex := mailRequest("send", fmt.Sprintf("%d-to-codex-lease", now))
+	toCodex.Target, toCodex.Query, toCodex.Route, toCodex.Text = "@alice", "a", "center", "codex body"
+	sentCodex, err := s.mail(toCodex, carol)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := s.mail(mailRequest("next", ""), alice); err != nil {
+		t.Fatal(err)
+	}
+	beforeCodex := time.Now().Unix()
+	resCodex := mailRequest("result", "")
+	resCodex.ID, resCodex.State = sentCodex.ID, "ATTEMPTED"
+	if _, err := s.mail(resCodex, alice); err != nil {
+		t.Fatal(err)
+	}
+	var codexClaimUntil int64
+	if err := s.db.QueryRow(`SELECT claim_until FROM mail_messages WHERE id=?`, sentCodex.ID).Scan(&codexClaimUntil); err != nil {
+		t.Fatal(err)
+	}
+	if codexClaimUntil < beforeCodex+600 || codexClaimUntil > time.Now().Unix()+601 {
+		t.Fatalf("codex_queue claim_until=%d, want ~%d (+600s)", codexClaimUntil, beforeCodex+600)
+	}
+	// At +301s, codex_queue message must NOT transition to UNKNOWN (ACK_TIMEOUT).
+	tx1, err := s.db.Begin()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := mailHousekeeping(tx1, beforeCodex+301); err != nil {
+		_ = tx1.Rollback()
+		t.Fatal(err)
+	}
+	if err := tx1.Commit(); err != nil {
+		t.Fatal(err)
+	}
+	var st string
+	if err := s.db.QueryRow(`SELECT state FROM mail_messages WHERE id=?`, sentCodex.ID).Scan(&st); err != nil || st != "ATTEMPTED" {
+		t.Fatalf("codex_queue state at +301s=%q err=%v, want ATTEMPTED", st, err)
+	}
+	// At +601s, codex_queue message must transition to UNKNOWN (ACK_TIMEOUT).
+	tx2, err := s.db.Begin()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := mailHousekeeping(tx2, codexClaimUntil+1); err != nil {
+		_ = tx2.Rollback()
+		t.Fatal(err)
+	}
+	if err := tx2.Commit(); err != nil {
+		t.Fatal(err)
+	}
+	var reason string
+	if err := s.db.QueryRow(`SELECT state,unknown_reason FROM mail_messages WHERE id=?`, sentCodex.ID).Scan(&st, &reason); err != nil || st != "UNKNOWN" || reason != "ACK_TIMEOUT" {
+		t.Fatalf("codex_queue state=%q reason=%q err=%v, want UNKNOWN/ACK_TIMEOUT at +601s", st, reason, err)
+	}
+
+	// Verify claude_channel retains the 300s lease.
+	toClaude := mailRequest("send", fmt.Sprintf("%d-to-claude-lease", now))
+	toClaude.Target, toClaude.Query, toClaude.Route, toClaude.Text = "@carol", "c", "center", "claude body"
+	sentClaude, err := s.mail(toClaude, alice)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := s.mail(mailRequest("next", ""), carol); err != nil {
+		t.Fatal(err)
+	}
+	beforeClaude := time.Now().Unix()
+	resClaude := mailRequest("result", "")
+	resClaude.ID, resClaude.State = sentClaude.ID, "ATTEMPTED"
+	if _, err := s.mail(resClaude, carol); err != nil {
+		t.Fatal(err)
+	}
+	var claudeClaimUntil int64
+	if err := s.db.QueryRow(`SELECT claim_until FROM mail_messages WHERE id=?`, sentClaude.ID).Scan(&claudeClaimUntil); err != nil {
+		t.Fatal(err)
+	}
+	if claudeClaimUntil < beforeClaude+300 || claudeClaimUntil > time.Now().Unix()+301 {
+		t.Fatalf("claude_channel claim_until=%d, want ~%d (+300s)", claudeClaimUntil, beforeClaude+300)
+	}
+}

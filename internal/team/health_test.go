@@ -420,3 +420,63 @@ func TestReadHealthDetectsStalledInFlight24hUnknownAndHighDuplicateAcks(t *testi
 		t.Fatalf("unexpected 24h UNKNOWN anomaly buckets: %+v", got.Anomalies)
 	}
 }
+
+func TestReadHealthWaitsThroughTransientWriteLock(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "health-busy.db")
+	s := healthTestStore(t, path)
+	healthAddProject(t, s, "p", "BusyTest", "a")
+	healthAddMember(t, s, "a", "p", "READY")
+	// Switch to rollback journal so BEGIN EXCLUSIVE holds a lock that blocks
+	// concurrent read-only connections until busy_timeout waits it out.
+	if _, err := s.db.Exec(`PRAGMA journal_mode=DELETE`); err != nil {
+		t.Fatal(err)
+	}
+	conn, err := s.db.Conn(context.Background())
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer conn.Close()
+	if _, err := conn.ExecContext(context.Background(), `BEGIN EXCLUSIVE`); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := conn.ExecContext(context.Background(), `UPDATE projects SET name='AfterLock' WHERE id='p'`); err != nil {
+		_, _ = conn.ExecContext(context.Background(), `ROLLBACK`)
+		t.Fatal(err)
+	}
+	done := make(chan struct{})
+	go func() {
+		defer close(done)
+		time.Sleep(200 * time.Millisecond)
+		_, _ = conn.ExecContext(context.Background(), `COMMIT`)
+	}()
+	projects, err := ReadHealth(context.Background(), path, time.Now())
+	<-done
+	if err != nil || len(projects) != 1 || projects[0].Name != "AfterLock" {
+		t.Fatalf("ReadHealth under transient lock: projects=%+v err=%v", projects, err)
+	}
+}
+
+func TestReadHealthCountsQueuedOver120AcrossCenterAndAGY(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "health-agy-queue.db")
+	s := healthTestStore(t, path)
+	healthAddProject(t, s, "p", "QueueMix", "a")
+	healthAddMember(t, s, "a", "p", "READY")
+	healthAddMember(t, s, "b", "p", "READY")
+	now := int64(1_800_000_000)
+
+	for i := 0; i < 4; i++ {
+		healthAddMessage(t, s, "p", fmt.Sprintf("agy-old-%d", i), "a", "b", "agy_sidecar", "QUEUED", now-150-int64(i), 0, 0)
+	}
+	for i := 0; i < 5; i++ {
+		healthAddMessage(t, s, "p", fmt.Sprintf("agy-new-%d", i), "a", "b", "agy_sidecar", "QUEUED", now-30-int64(i), 0, 0)
+	}
+
+	projects, err := ReadHealth(context.Background(), path, time.Unix(now, 0))
+	if err != nil || len(projects) != 1 {
+		t.Fatalf("ReadHealth=%+v err=%v", projects, err)
+	}
+	got := projects[0]
+	if got.Queued != 9 || got.Stalled != 0 || got.QueuedOver120 != 4 {
+		t.Fatalf("got Queued=%d Stalled=%d QueuedOver120=%d, want 9/0/4", got.Queued, got.Stalled, got.QueuedOver120)
+	}
+}

@@ -318,8 +318,11 @@ func collectTeamMonitorReport(ctx context.Context, home string, now time.Time) t
 			if project.Unconfirmed > 0 {
 				report.Issues = append(report.Issues, teamMonitorIssue{Code: "UNCONFIRMED", Project: project.Project, Count: project.Unconfirmed})
 			}
-			if project.Stalled > 0 || project.OldestQueuedSeconds > teamMonitorQueueAge {
-				count := project.Stalled
+			if project.Stalled > 0 || project.QueuedOver120 > 0 || project.OldestQueuedSeconds > teamMonitorQueueAge {
+				count := project.QueuedOver120
+				if count == 0 {
+					count = project.Stalled
+				}
 				if count == 0 {
 					count = project.Queued
 				}

@@ -18,6 +18,7 @@ type HealthProject struct {
 	Joining              int64            `json:"joining"`
 	Handoff              int64            `json:"handoff"`
 	Queued               int64            `json:"queued"`
+	QueuedOver120        int64            `json:"queued_over_120s,omitempty"`
 	Stalled              int64            `json:"stalled"`
 	Unconfirmed          int64            `json:"unconfirmed"`
 	Unknown              int64            `json:"unknown"`
@@ -38,13 +39,14 @@ const departedTargetExclusionSQL = ` AND NOT EXISTS (SELECT 1 FROM member_exits 
 const healthActiveCountsSQL = `
 SELECT
 	COALESCE(SUM(CASE WHEN route IN ('center','agy_sidecar') AND state='QUEUED' THEN 1 ELSE 0 END),0),
-	COALESCE(SUM(CASE WHEN route='center' AND state='QUEUED' AND created_at<? THEN 1 ELSE 0 END),0),
-	COALESCE(SUM(CASE WHEN state IN ('CLAIMED','ATTEMPTED') AND claim_until>0 AND claim_until<=? THEN 1 ELSE 0 END),0),
+	COALESCE(SUM(CASE WHEN route IN ('center','agy_sidecar') AND state='QUEUED' AND created_at<?1 THEN 1 ELSE 0 END),0),
+	COALESCE(SUM(CASE WHEN route='center' AND state='QUEUED' AND created_at<?1 THEN 1 ELSE 0 END),0),
+	COALESCE(SUM(CASE WHEN state IN ('CLAIMED','ATTEMPTED') AND claim_until>0 AND claim_until<=?2 THEN 1 ELSE 0 END),0),
 	COALESCE(SUM(CASE WHEN state='UNKNOWN' THEN 1 ELSE 0 END),0),
 	COALESCE(SUM(CASE WHEN state='ACKED' THEN 1 ELSE 0 END),0),
 	COALESCE(MIN(CASE WHEN route IN ('center','agy_sidecar') AND state='QUEUED' THEN created_at END),0)
 FROM mail_messages INDEXED BY mail_status_active
-WHERE project=? AND consumed_at=0 AND state<>'CLOSED_UNKNOWN' AND state<>'CONSUMED'` + departedTargetExclusionSQL
+WHERE project=?3 AND consumed_at=0 AND state<>'CLOSED_UNKNOWN' AND state<>'CONSUMED'` + departedTargetExclusionSQL
 
 // ReadHealth reads only counts and timestamps from a project database. It does
 // not use Store.Open because the monitor must never initialize or mutate state.
@@ -77,6 +79,9 @@ func ReadHealth(ctx context.Context, path string, now time.Time) ([]HealthProjec
 		return nil, err
 	}
 	if _, err := db.ExecContext(bg, `PRAGMA query_only=ON`); err != nil {
+		return nil, err
+	}
+	if _, err := db.ExecContext(bg, `PRAGMA busy_timeout=2500`); err != nil {
 		return nil, err
 	}
 	if err := ctx.Err(); err != nil {
@@ -190,6 +195,7 @@ LEFT JOIN `+exitSource+` x ON x.member_id=m.id
 		}
 		if err := tx.QueryRowContext(bg, activeCountsSQL, nowUnix-120, nowUnix, project.Project).Scan(
 			&project.Queued,
+			&project.QueuedOver120,
 			&project.Stalled,
 			&project.Unconfirmed,
 			&project.Unknown,
@@ -310,6 +316,7 @@ func healthReadOnlyDSN(path string) (string, error) {
 	}
 	query := url.Values{}
 	query.Set("mode", "ro")
+	query.Add("_pragma", "busy_timeout(2500)")
 	u.RawQuery = query.Encode()
 	return u.String(), nil
 }

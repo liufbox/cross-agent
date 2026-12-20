@@ -972,7 +972,7 @@ func mailResult(tx *sql.Tx, r Request, me Member, now int64) error {
 	}
 	nextClaimUntil := int64(0)
 	if r.State == "ATTEMPTED" {
-		nextClaimUntil = now + 300
+		nextClaimUntil = now + mailAttemptLeaseSeconds(deliveryMethod)
 	}
 	var result sql.Result
 	var err error
@@ -992,6 +992,13 @@ func mailResult(tx *sql.Tx, r Request, me Member, now int64) error {
 		return errors.New("delivery state changed before result was recorded")
 	}
 	return nil
+}
+
+func mailAttemptLeaseSeconds(deliveryMethod string) int64 {
+	if deliveryMethod == "codex_queue" {
+		return 600
+	}
+	return 300
 }
 
 func mailUnknownReason(input, route, sender, target string, me Member) (string, error) {
@@ -1073,7 +1080,7 @@ func mailResultRetry(tx *sql.Tx, r Request, me Member, now int64) error {
 	}
 	claimUntilNext := int64(0)
 	if r.State == "ATTEMPTED" {
-		claimUntilNext = r.ResultAt + 300
+		claimUntilNext = r.ResultAt + mailAttemptLeaseSeconds(deliveryMethod)
 	}
 	result, err := tx.Exec(`UPDATE mail_messages SET state=?,claim_until=?,updated_at=?,result_retried=1,
 	unknown_reason=CASE WHEN ?='UNKNOWN' THEN ? ELSE unknown_reason END,
