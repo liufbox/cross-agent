@@ -99,6 +99,10 @@ func (s *Store) PullAGY(r Request) (Response, error) {
 	}
 	if headState != "QUEUED" {
 		out.State = "BLOCKED"
+		if headState == "UNKNOWN" {
+			out.UnknownID, out.LatestUnknownID, out.UnknownCount = unknownSummaryTx(tx, project, me.ID)
+			out.QueuedRemaining = agyQueuedCountTx(tx, project, me.ID)
+		}
 		if err := tx.Commit(); err != nil {
 			return Response{}, err
 		}

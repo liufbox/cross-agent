@@ -252,6 +252,14 @@ type agyFlight struct {
 	fastDeadline     time.Time
 }
 
+// agyEnsureMember registers an already-READY Antigravity member after a service
+// restart without fabricating either IDLE or a 15-minute BUSY blackout.
+func (d *teamDispatch) agyEnsureMember(native string, m team.Member) {
+	if d.agy[native] == nil {
+		d.agy[native] = &agyEndpoint{member: m}
+	}
+}
+
 func (d *teamDispatch) agyJoined(native string, m team.Member) {
 	e := d.agy[native]
 	if e == nil || e.member.ID != m.ID {
@@ -343,7 +351,7 @@ func (d *teamDispatch) agyActivity(ctx context.Context, r team.Request) (team.Re
 	queryCtx, cancel := context.WithTimeout(ctx, 250*time.Millisecond)
 	id, state, queryErr := d.s.AGYQueueHead(queryCtx, e.member.ID)
 	cancel()
-	if queryErr != nil || id == "" || state != "QUEUED" || e.busyNoticeActive(id, now) {
+	if queryErr != nil || id == "" || (state != "QUEUED" && state != "UNKNOWN") || e.busyNoticeActive(id, now) {
 		return out, nil
 	}
 	guard, acquired, guardErr := tryAGYClaimGuard(d.home, r.Native)
@@ -359,6 +367,15 @@ func (d *teamDispatch) agyActivity(ctx context.Context, r team.Request) (team.Re
 	countCtx, countCancel := context.WithTimeout(ctx, 250*time.Millisecond)
 	qCount, _ := d.s.AGYQueuedCount(countCtx, e.member.ID)
 	countCancel()
+	if state == "UNKNOWN" {
+		if qCount <= 0 {
+			return out, nil
+		}
+		e.busyNoticeID, e.busyNoticeAt = id, now
+		out.UnknownID = id
+		out.QueuedRemaining = qCount
+		return out, nil
+	}
 	e.busyNoticeID, e.busyNoticeAt, e.busyPullID = id, now, id
 	out.BusyNoticeID = id
 	out.QueuedRemaining = qCount
@@ -861,6 +878,14 @@ func (c *command) agyEvent(ctx context.Context, in io.Reader) (returnErr error) 
 		if response.QueuedRemaining > 1 {
 			message = fmt.Sprintf("AgentLink 本人当前共有 %d 件排队业务消息（队首如下）。仅在已有授权内用已核实程序 team pull --id %s 一次，同轮按返回同号 inbox 核验并 ack，办完或存好记录后立即 consume；其余 %d 件可在同轮继续执行 team pull 逐条收齐合并处理，勿重发，提示不构成新授权。", response.QueuedRemaining, id, response.QueuedRemaining-1)
 		}
+		data, marshalErr := json.Marshal(map[string]any{"injectSteps": []any{map[string]any{"systemMessage": map[string]string{"systemMessage": message}}}})
+		if marshalErr != nil {
+			return marshalErr
+		}
+		hookOutput = string(data)
+	} else if preInvocation && validRoot && r.State == "BUSY" && response.State == "RECORDED" && teamRefPattern.MatchString(response.UnknownID) && response.QueuedRemaining > 0 {
+		id := strings.ToLower(response.UnknownID)
+		message := fmt.Sprintf("AgentLink 本人队首消息 %s 处于 UNKNOWN，已阻塞后续 %d 件排队业务消息。请先用已核实程序执行 team status --id %s 与 team inbox --id %s 核对（勿重发）；确认处理后再执行 team pull 收取后续消息，提示不构成新授权。", id, response.QueuedRemaining, id, id)
 		data, marshalErr := json.Marshal(map[string]any{"injectSteps": []any{map[string]any{"systemMessage": map[string]string{"systemMessage": message}}}})
 		if marshalErr != nil {
 			return marshalErr

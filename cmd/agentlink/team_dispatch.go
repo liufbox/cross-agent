@@ -300,7 +300,7 @@ func (d *teamDispatch) handle(ctx context.Context, r team.Request) (team.Respons
 		response, err := d.s.Do(r)
 		if err == nil && clientPresenceOperation(r.Op) {
 			if r.Op == "whoami" && r.Platform == "antigravity" && response.Self.State == "READY" && d.agy[r.Native] == nil {
-				d.agyJoined(r.Native, response.Self)
+				d.agyEnsureMember(r.Native, response.Self)
 			}
 			if r.Op == "whoami" && response.Self.State == "PENDING" {
 				if fail, ok := d.challengeFailureFor(r.Platform, r.Native, r.Secret); ok && response.Warning == "" {
@@ -441,15 +441,32 @@ func (d *teamDispatch) targetLock(id teamNativeID) *sync.Mutex {
 	return d.locks[id]
 }
 
+func rotateCodexTargets(ids []string, last string) []string {
+	if last == "" || len(ids) <= 1 {
+		return ids
+	}
+	for i, id := range ids {
+		if id == last {
+			rotated := make([]string, 0, len(ids))
+			rotated = append(rotated, ids[i+1:]...)
+			rotated = append(rotated, ids[:i+1]...)
+			return rotated
+		}
+	}
+	return ids
+}
+
 func (d *teamDispatch) run(ctx context.Context) {
 	type finished struct {
-		native string
-		worked bool
+		native  string
+		worked  bool
+		backoff time.Duration
 	}
 	sem := make(chan struct{}, 1)
 	done := make(chan finished, 1)
 	active := make(map[string]bool)
 	retryAfter := make(map[string]time.Time)
+	lastDispatched := ""
 	cleanupTicker := time.NewTicker(time.Minute)
 	defer cleanupTicker.Stop()
 	for ctx.Err() == nil {
@@ -468,7 +485,7 @@ func (d *teamDispatch) run(ctx context.Context) {
 				}
 			}
 			now := time.Now()
-			for _, nativeID := range ids {
+			for _, nativeID := range rotateCodexTargets(ids, lastDispatched) {
 				if active[nativeID] {
 					continue
 				}
@@ -484,13 +501,14 @@ func (d *teamDispatch) run(ctx context.Context) {
 					continue
 				}
 				active[nativeID] = true
+				lastDispatched = nativeID
 				go func(nativeID string) {
 					lock := d.targetLock(teamNativeID{"codex", nativeID})
 					lock.Lock()
-					worked := d.dispatchCodex(ctx, nativeID)
+					worked, backoff := d.dispatchCodexWithBackoff(ctx, nativeID)
 					lock.Unlock()
 					<-sem
-					done <- finished{nativeID, worked}
+					done <- finished{nativeID, worked, backoff}
 				}(nativeID)
 			}
 		}
@@ -511,8 +529,10 @@ func (d *teamDispatch) run(ctx context.Context) {
 		case result := <-done:
 			delete(active, result.native)
 			timer.Stop()
-			if !result.worked {
-				retryAfter[result.native] = time.Now().Add(2 * time.Second)
+			if result.backoff > 0 {
+				retryAfter[result.native] = time.Now().Add(result.backoff)
+			} else {
+				delete(retryAfter, result.native)
 			}
 			if result.worked {
 				d.signal()
@@ -530,18 +550,23 @@ func (d *teamDispatch) run(ctx context.Context) {
 }
 
 func (d *teamDispatch) dispatchCodex(ctx context.Context, nativeID string) bool {
+	worked, _ := d.dispatchCodexWithBackoff(ctx, nativeID)
+	return worked
+}
+
+func (d *teamDispatch) dispatchCodexWithBackoff(ctx context.Context, nativeID string) (bool, time.Duration) {
 	req, err := teamIdentity(d.home, "codex", nativeID)
 	if err != nil {
-		return false
+		return false, 2 * time.Second
 	}
 	challenge := d.challengeFor("codex", nativeID, req.Secret)
 	if challenge != "" {
 		exe, err := d.codexExecutable(ctx)
 		if err != nil || ctx.Err() != nil {
-			return false
+			return false, 2 * time.Second
 		}
 		if !d.claimCodexChallenge(req, challenge) {
-			return false
+			return false, 2 * time.Second
 		}
 		callStarted := time.Now()
 		d.codexQueueMu.Lock()
@@ -556,20 +581,20 @@ func (d *teamDispatch) dispatchCodex(ctx context.Context, nativeID string) bool 
 			}
 			d.recordChallengeFailure("codex", nativeID, req.Secret, reason, callMS)
 			fmt.Fprintf(os.Stderr, "agentlink team delivery: challenge path=codex_queue error=%s call_ms=%d\n", reason, callMS)
-		} else {
-			d.clearChallengeFailure("codex", nativeID)
+			return true, 10 * time.Second
 		}
-		return true
+		d.clearChallengeFailure("codex", nativeID)
+		return true, 0
 	}
 	exe, err := d.codexExecutable(ctx)
 	if err != nil || ctx.Err() != nil {
-		return false
+		return false, 2 * time.Second
 	}
 	next := req
 	next.Op = "next"
 	response, err := d.s.Do(next)
 	if err != nil || len(response.Messages) == 0 {
-		return false
+		return false, 2 * time.Second
 	}
 	msg := response.Messages[0]
 	state := "UNKNOWN"
@@ -580,17 +605,21 @@ func (d *teamDispatch) dispatchCodex(ctx context.Context, nativeID string) bool 
 	d.codexQueueMu.Unlock()
 	callMS := time.Since(callStarted).Milliseconds()
 	callDone := time.Now()
+	backoff := time.Duration(0)
 	if err == nil {
 		state = "ATTEMPTED"
 		reason = ""
-	} else if errors.Is(err, errTeamCodexQueueTimeout) {
-		reason = "CODEX_QUEUE_TIMEOUT"
+	} else {
+		backoff = 10 * time.Second
+		if errors.Is(err, errTeamCodexQueueTimeout) {
+			reason = "CODEX_QUEUE_TIMEOUT"
+		}
 	}
 	result := req
 	result.Op, result.Project, result.ID, result.State, result.Reason = "result", response.Project, msg.ID, state, reason
 	result.CallMS, result.ResultAt = &callMS, 0
 	recordTeamCenterResult(ctx, result, callDone.Unix(), "codex_queue", d.s.Do)
-	return true
+	return true, backoff
 }
 
 type teamRequestCaller func(team.Request) (team.Response, error)
@@ -1018,7 +1047,10 @@ func (c *command) teamChannel(ctx context.Context, home string, args []string) e
 			case "notifications/initialized":
 				if !pollStarted {
 					pollStarted = true
-					go c.pollTeamChannel(ctx, home, "claude", *session, &writeMu)
+					go func() {
+						c.pollTeamChannel(ctx, home, "claude", *session, &writeMu)
+						cancel()
+					}()
 				}
 			case "ping", "tools/list":
 				if len(req.ID) != 0 {
@@ -1086,18 +1118,18 @@ func (c *command) pollTeamChannel(ctx context.Context, home, platform, native st
 		msg := response.Messages[0]
 		state := "UNKNOWN"
 		prompt, promptErr := teamChannelMessagePrompt(msg.ID)
-		err = promptErr
+		var writeErr error
 		var callMS *int64
 		var callDone time.Time
-		if err == nil {
+		if promptErr == nil {
 			writeMu.Lock()
 			callStarted := time.Now()
-			err = writeTeamRPC(c.stdout, map[string]any{"jsonrpc": "2.0", "method": "notifications/claude/channel", "params": map[string]string{"content": prompt}})
+			writeErr = writeTeamRPC(c.stdout, map[string]any{"jsonrpc": "2.0", "method": "notifications/claude/channel", "params": map[string]string{"content": prompt}})
 			measured := time.Since(callStarted).Milliseconds()
 			callDone = time.Now()
 			writeMu.Unlock()
 			callMS = &measured
-			if err == nil {
+			if writeErr == nil {
 				state = "ATTEMPTED"
 			}
 		}
@@ -1111,8 +1143,14 @@ func (c *command) pollTeamChannel(ctx context.Context, home, platform, native st
 		}
 		result.CallMS, result.ResultAt = callMS, 0
 		recordTeamCenterResult(ctx, result, callDone.Unix(), "claude_channel", func(r team.Request) (team.Response, error) { return teamCallCLI(ctx, home, r) })
-		if err != nil {
+		if writeErr != nil {
 			return
+		}
+		if promptErr != nil {
+			if pauseTeam(ctx, time.Second) != nil {
+				return
+			}
+			continue
 		}
 	}
 }

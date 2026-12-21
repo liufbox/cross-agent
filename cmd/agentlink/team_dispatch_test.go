@@ -549,3 +549,119 @@ func TestCodexChallengeFailureSurfacesRedactedWarningOnWhoami(t *testing.T) {
 		})
 	}
 }
+
+func TestRotateCodexTargetsAndBackoffOnTimeout(t *testing.T) {
+	rotated := rotateCodexTargets([]string{"a", "b", "c"}, "a")
+	if strings.Join(rotated, ",") != "b,c,a" {
+		t.Fatalf("rotateCodexTargets after a=%v, want [b c a]", rotated)
+	}
+	rotated2 := rotateCodexTargets([]string{"a", "b", "c"}, "c")
+	if strings.Join(rotated2, ",") != "a,b,c" {
+		t.Fatalf("rotateCodexTargets after c=%v, want [a b c]", rotated2)
+	}
+	unchanged := rotateCodexTargets([]string{"a", "b"}, "missing")
+	if strings.Join(unchanged, ",") != "a,b" {
+		t.Fatalf("rotateCodexTargets missing=%v, want [a b]", unchanged)
+	}
+
+	home := t.TempDir()
+	s, err := team.Open(filepath.Join(home, "team.db"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer s.Close()
+	d := newTeamDispatch(home, s)
+	oldCLI, oldRun := teamDesktopCodexCLI, teamRunCodex
+	t.Cleanup(func() { teamDesktopCodexCLI, teamRunCodex = oldCLI, oldRun })
+	teamDesktopCodexCLI = func(context.Context) (string, error) { return "codex.exe", nil }
+	teamRunCodex = func(context.Context, string, string, string) error { return errTeamCodexQueueTimeout }
+
+	const nativeID = "123e4567-e89b-42d3-a456-426614174301"
+	const secret = "codex-backoff-secret"
+	ctx := context.Background()
+	credPath, err := teamCredentialPath(home, "codex", nativeID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := writePrivateFile(credPath, []byte(`{"secret":"`+secret+`"}`)); err != nil {
+		t.Fatal(err)
+	}
+	created, err := d.handle(ctx, team.Request{Op: "create", Project: "Backoff", Platform: "codex", Native: nativeID, Secret: secret, Alias: "c1"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	d.clearChallengeFor("codex", nativeID, secret, d.peekChallenge("codex", nativeID))
+	// Mark READY and enqueue a center message so normal delivery runs and times out.
+	if _, err := s.Do(team.Request{Op: "verify", Project: created.Project, Platform: "codex", Native: nativeID, Secret: secret}); err == nil {
+		t.Log("verified without challenge")
+	}
+	// Challenge timeout path must also return backoff=10s.
+	d.putChallengeFor("codex", nativeID, "chal-1", secret)
+	worked, backoff := d.dispatchCodexWithBackoff(ctx, nativeID)
+	if !worked || backoff != 10*time.Second {
+		t.Fatalf("challenge timeout worked=%v backoff=%v, want true, 10s", worked, backoff)
+	}
+}
+
+type failingChannelWriter struct {
+	mu      sync.Mutex
+	calls   int
+	failErr error
+}
+
+func (w *failingChannelWriter) Write(p []byte) (int, error) {
+	w.mu.Lock()
+	defer w.mu.Unlock()
+	w.calls++
+	if strings.Contains(string(p), "notifications/claude/channel") {
+		return 0, w.failErr
+	}
+	return len(p), nil
+}
+
+func TestTeamChannelExitsWhenPollerWriteFails(t *testing.T) {
+	const nativeID = "123e4567-e89b-42d3-a456-426614174399"
+	const projectID = "123e4567-e89b-42d3-a456-426614174398"
+	const msgID = "123e4567-e89b-42d3-a456-426614174397"
+	home := t.TempDir()
+	writeClaudeTeamIdentity(t, home, nativeID, "chan-secret")
+	withTeamCLIFakes(t, home, func(_ context.Context, _ string, req team.Request) (team.Response, error) {
+		switch req.Op {
+		case "whoami":
+			return team.Response{Project: projectID, Self: team.Member{Project: projectID, Platform: "claude", State: "READY"}}, nil
+		case "wait":
+			return team.Response{Project: projectID, Messages: []team.Message{{ID: msgID, Route: "center", State: "CLAIMED"}}}, nil
+		default:
+			return team.Response{Project: projectID, ID: msgID, State: "UNKNOWN"}, nil
+		}
+	})
+	oldStdin := os.Stdin
+	r, w, err := os.Pipe()
+	if err != nil {
+		t.Fatal(err)
+	}
+	os.Stdin = r
+	t.Cleanup(func() {
+		os.Stdin = oldStdin
+		_ = r.Close()
+		_ = w.Close()
+	})
+	_, _ = w.WriteString(`{"jsonrpc":"2.0","id":1,"method":"initialize"}` + "\n")
+	_, _ = w.WriteString(`{"jsonrpc":"2.0","method":"notifications/initialized"}` + "\n")
+	// Keep write end open intentionally so teamChannel would hang forever if poller didn't cancel ctx!
+	ctx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
+	defer cancel()
+	c := &command{stdout: &failingChannelWriter{failErr: errors.New("broken pipe")}, stderr: &bytes.Buffer{}}
+	done := make(chan error, 1)
+	go func() {
+		done <- c.teamChannel(ctx, home, []string{"--session", nativeID})
+	}()
+	select {
+	case <-done:
+		if ctx.Err() != nil {
+			t.Fatal("teamChannel hung until timeout instead of exiting after poller write failure")
+		}
+	case <-time.After(2500 * time.Millisecond):
+		t.Fatal("teamChannel remained a zombie after poller write failure")
+	}
+}

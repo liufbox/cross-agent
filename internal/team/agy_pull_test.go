@@ -303,3 +303,26 @@ func TestPullAGYAndReceiptReportQueuedRemaining(t *testing.T) {
 		t.Fatalf("third pull=%+v err=%v want queued_remaining=0", pulled3, err)
 	}
 }
+
+func TestPullAGYBlockedOnUnknownHeadSurfacesSummaryAndQueuedCount(t *testing.T) {
+	s, alice, r, _ := pullAGYSetup(t)
+	first := pullAGYSend(t, s, alice, "c", "unk-head-1", "first")
+	second := pullAGYSend(t, s, alice, "c", "unk-head-2", "second")
+	if _, err := s.db.Exec(`UPDATE mail_messages SET state='UNKNOWN',unknown_reason='AGY_CALL_UNKNOWN',claim_until=0 WHERE id=?`, first); err != nil {
+		t.Fatal(err)
+	}
+	blocked, err := s.PullAGY(r)
+	if err != nil || blocked.State != "BLOCKED" || blocked.ID != "" {
+		t.Fatalf("unconditional pull on UNKNOWN head=%+v err=%v", blocked, err)
+	}
+	if blocked.UnknownID != first || blocked.LatestUnknownID != first || blocked.UnknownCount != 1 || blocked.QueuedRemaining != 1 {
+		t.Fatalf("expected UNKNOWN head summary and queued_remaining=1, got %+v", blocked)
+	}
+	// Conditional pull-id mismatch must NOT leak the blocking head ID.
+	cond := r
+	cond.Op, cond.ID, cond.Project = "pull-id", second, ""
+	mismatch, err := s.PullAGY(cond)
+	if err != nil || mismatch.State != "BLOCKED" || mismatch.ID != "" || mismatch.UnknownID != "" || mismatch.UnknownCount != 0 {
+		t.Fatalf("conditional mismatch leaked blocking head: %+v err=%v", mismatch, err)
+	}
+}

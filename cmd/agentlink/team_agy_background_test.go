@@ -757,3 +757,76 @@ func TestAGYExpiredBackgroundStopFallsThroughToColdStartHint(t *testing.T) {
 		t.Fatalf("cold-start hint check after expired backgroundStop=%+v err=%v", check, err)
 	}
 }
+
+func TestAGYPreInvocationNotifiesBlockingUnknownHeadAndWhoamiDoesNotFabricateBusy(t *testing.T) {
+	d, _, target, first := agyReleaseFixture(t)
+	e := d.agy[target.Native]
+	e.idleAt = time.Time{}
+	e.busy = true
+	secondReq := team.Request{
+		Op: "send", Platform: "codex", Native: "release-master", Secret: "a-secret", Project: target.Project,
+		Target: "@worker", Route: "agy_sidecar", Query: e.member.ID, Text: "blocked payload",
+	}
+	var err error
+	secondReq.ID, err = newTeamMessageID()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := d.handle(context.Background(), secondReq); err != nil {
+		t.Fatal(err)
+	}
+	rawDB, err := sql.Open("sqlite", filepath.Join(d.home, "team.db"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer rawDB.Close()
+	if _, err := rawDB.Exec(`UPDATE mail_messages SET state='UNKNOWN',unknown_reason='AGY_CALL_UNKNOWN',claim_until=0 WHERE id=?`, first.ID); err != nil {
+		t.Fatal(err)
+	}
+
+	pre := agyBackgroundEvent(t, d, target, "BUSY", "", true)
+	if pre.UnknownID != first.ID || pre.QueuedRemaining != 1 || pre.BusyNoticeID != "" || e.busyPullID != "" {
+		t.Fatalf("PreInvocation on UNKNOWN head=%+v busyPullID=%q", pre, e.busyPullID)
+	}
+	// Duplicate PreInvocation within 180s cooldown must not repeat the warning.
+	dup := agyBackgroundEvent(t, d, target, "BUSY", "", true)
+	if dup.UnknownID != "" || dup.BusyNoticeID != "" {
+		t.Fatalf("duplicate PreInvocation on UNKNOWN head emitted=%+v", dup)
+	}
+
+	// Verify agyEvent injects the bounded systemMessage with status/inbox recovery commands.
+	oldCall := teamCallCLI
+	t.Cleanup(func() { teamCallCLI = oldCall })
+	home := t.TempDir()
+	t.Setenv("AGENTLINK_HOME", home)
+	credPath, err := teamCredentialPath(home, "antigravity", target.Native)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := writePrivateFile(credPath, []byte(`{"secret":"`+target.Secret+`"}`)); err != nil {
+		t.Fatal(err)
+	}
+	teamCallCLI = func(_ context.Context, _ string, req team.Request) (team.Response, error) {
+		return team.Response{State: "RECORDED", UnknownID: first.ID, QueuedRemaining: 1}, nil
+	}
+	var hookOut bytes.Buffer
+	cli := &command{stdout: &hookOut, stderr: &bytes.Buffer{}}
+	preJSON := `{"HookEventName":"PreInvocation","ConversationID":"` + target.Native + `","RootConversationID":"` + target.Native + `"}`
+	if err := cli.agyEvent(context.Background(), strings.NewReader(preJSON)); err != nil {
+		t.Fatal(err)
+	}
+	out := hookOut.String()
+	if !strings.Contains(out, "team status --id "+first.ID) || !strings.Contains(out, "team inbox --id "+first.ID) || !strings.Contains(out, "UNKNOWN") || strings.Contains(out, "blocked payload") {
+		t.Fatalf("unexpected PreInvocation UNKNOWN hook output: %s", out)
+	}
+
+	// whoami on an untracked READY AGY member after restart must NOT fabricate 15m BUSY.
+	delete(d.agy, target.Native)
+	if _, err := d.handle(context.Background(), team.Request{Op: "whoami", Platform: target.Platform, Native: target.Native, Secret: target.Secret}); err != nil {
+		t.Fatal(err)
+	}
+	restored := d.agy[target.Native]
+	if restored == nil || restored.busy || restored.eventAt != 0 || !restored.idleAt.IsZero() {
+		t.Fatalf("whoami fabricated presence on untracked READY AGY member: %+v", restored)
+	}
+}
