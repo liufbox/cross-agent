@@ -668,3 +668,59 @@ func TestAGYStaleBusyOver15mAllowsSingleHintAndSkipsRestore(t *testing.T) {
 		t.Fatalf("stale BUSY hint repeated for same ID: %+v err=%v", again, err)
 	}
 }
+
+func TestAGYBusyNoticeCooldownAllowsRenotifyAndBackgroundHintAfter180s(t *testing.T) {
+	d, target, first := agyBackgroundFixture(t)
+	e := d.agy[target.Native]
+	agyBackgroundEnable(t, d, target, "ON")
+	secondReq := team.Request{
+		Op: "send", Platform: "codex", Native: "release-master", Secret: "a-secret", Project: target.Project,
+		Target: "@worker", Route: "agy_sidecar", Query: e.member.ID, Text: "second payload",
+	}
+	var err error
+	secondReq.ID, err = newTeamMessageID()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if second, err := d.handle(context.Background(), secondReq); err != nil || second.ID == "" {
+		t.Fatalf("second send=%+v err=%v", second, err)
+	}
+
+	pre := agyBackgroundEvent(t, d, target, "BUSY", "", true)
+	if pre.BusyNoticeID != first.ID || pre.QueuedRemaining != 2 {
+		t.Fatalf("initial PreInvocation=%+v want notice=%s queued=2", pre, first.ID)
+	}
+	if dup := agyBackgroundEvent(t, d, target, "BUSY", "", true); dup.BusyNoticeID != "" {
+		t.Fatalf("duplicate PreInvocation within cooldown emitted=%+v", dup)
+	}
+	agyBackgroundEvent(t, d, target, "BUSY", agyBackgroundStopReason, false)
+	if earlyHint, err := d.agyClaimWithHints(true); err != nil || earlyHint.ID != "" {
+		t.Fatalf("background Stop within cooldown emitted=%+v err=%v", earlyHint, err)
+	}
+
+	// Expire the notice cooldown: Stop(fullyIdle=false) must now emit a HINT.
+	e.busyNoticeAt = time.Now().Add(-agyBusyNoticeCooldown - time.Second)
+	hint, err := d.agyClaimWithHints(true)
+	if err != nil || hint.State != "HINT" || hint.ID != first.ID {
+		t.Fatalf("background HINT after cooldown=%+v err=%v", hint, err)
+	}
+	if check, err := d.handle(context.Background(), agyBackgroundCheck(target, hint)); err != nil || check.State != "START" {
+		t.Fatalf("background hint check after cooldown=%+v err=%v", check, err)
+	}
+
+	// Expire cooldown again: PreInvocation must be able to re-remind with count=2.
+	e.busyNoticeAt = time.Now().Add(-agyBusyNoticeCooldown - time.Second)
+	rePre := agyBackgroundEvent(t, d, target, "BUSY", "", true)
+	if rePre.BusyNoticeID != first.ID || rePre.QueuedRemaining != 2 {
+		t.Fatalf("re-notify PreInvocation after cooldown=%+v want notice=%s queued=2", rePre, first.ID)
+	}
+
+	// Pulling head clears notice dedup and reports remaining=1.
+	pulled, err := d.handle(context.Background(), team.Request{Op: "pull-id", Platform: target.Platform, Native: target.Native, Secret: target.Secret, ID: first.ID})
+	if err != nil || pulled.State != "ATTEMPTED" || pulled.ID != first.ID || pulled.QueuedRemaining != 1 {
+		t.Fatalf("pull after re-notify=%+v err=%v", pulled, err)
+	}
+	if e.busyNoticeID != "" || !e.busyNoticeAt.IsZero() {
+		t.Fatalf("pull did not clear busyNotice state: id=%q at=%v", e.busyNoticeID, e.busyNoticeAt)
+	}
+}

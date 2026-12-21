@@ -25,6 +25,7 @@ const agyIdleTTL = 24 * time.Hour
 const agyBusyTTL = 15 * time.Minute
 const agyIdleStateFile = "agy-idle-state.json"
 const agyColdStartHintDelay = 60 * time.Second
+const agyBusyNoticeCooldown = 180 * time.Second
 
 type agyPersistedState struct {
 	MemberID string `json:"member_id"`
@@ -203,6 +204,7 @@ type agyEndpoint struct {
 	busyNotifyExplicit bool
 	busyNotifyOff      bool
 	busyNoticeID       string
+	busyNoticeAt       time.Time
 	busyPullID         string
 	rootPre            bool
 	backgroundStop     bool
@@ -223,6 +225,16 @@ func (e *agyEndpoint) invalidateBackground() {
 	if e.hint != nil && !e.hint.started {
 		e.hint = nil
 	}
+}
+
+func (e *agyEndpoint) busyNoticeActive(id string, now time.Time) bool {
+	if e == nil || e.busyNoticeID != id {
+		return false
+	}
+	if e.busyNoticeAt.IsZero() {
+		return true
+	}
+	return now.Sub(e.busyNoticeAt) < agyBusyNoticeCooldown
 }
 
 type agySchedule struct {
@@ -257,6 +269,7 @@ func (d *teamDispatch) agyJoined(native string, m team.Member) {
 	e.busyNotifyExplicit = false
 	e.busyNotifyOff = false
 	e.busyNoticeID = ""
+	e.busyNoticeAt = time.Time{}
 	e.busyPullID = ""
 	e.rootPre = false
 	e.backgroundStop = false
@@ -330,7 +343,7 @@ func (d *teamDispatch) agyActivity(ctx context.Context, r team.Request) (team.Re
 	queryCtx, cancel := context.WithTimeout(ctx, 250*time.Millisecond)
 	id, state, queryErr := d.s.AGYQueueHead(queryCtx, e.member.ID)
 	cancel()
-	if queryErr != nil || id == "" || state != "QUEUED" || e.busyNoticeID == id {
+	if queryErr != nil || id == "" || state != "QUEUED" || e.busyNoticeActive(id, now) {
 		return out, nil
 	}
 	guard, acquired, guardErr := tryAGYClaimGuard(d.home, r.Native)
@@ -343,8 +356,12 @@ func (d *teamDispatch) agyActivity(ctx context.Context, r team.Request) (team.Re
 		return out, nil
 	}
 	hintGuard.close()
-	e.busyNoticeID, e.busyPullID = id, id
+	countCtx, countCancel := context.WithTimeout(ctx, 250*time.Millisecond)
+	qCount, _ := d.s.AGYQueuedCount(countCtx, e.member.ID)
+	countCancel()
+	e.busyNoticeID, e.busyNoticeAt, e.busyPullID = id, now, id
 	out.BusyNoticeID = id
+	out.QueuedRemaining = qCount
 	return out, nil
 }
 
@@ -494,7 +511,7 @@ func (d *teamDispatch) agyClaimForSidecar(allowHints bool, sidecarID string) (te
 		queryCtx, cancel := context.WithTimeout(context.Background(), 250*time.Millisecond)
 		id, state, queryErr := d.s.AGYQueueHead(queryCtx, e.member.ID)
 		cancel()
-		if queryErr != nil || id == "" || state != "QUEUED" || e.busyNoticeID == id {
+		if queryErr != nil || id == "" || state != "QUEUED" || e.busyNoticeActive(id, now) {
 			continue
 		}
 		token, err := randomToken()
@@ -535,7 +552,7 @@ func (d *teamDispatch) agyClaimForSidecar(allowHints bool, sidecarID string) (te
 			cancel()
 			if queryErr != nil || id == "" || state != "QUEUED" || createdAt <= 0 ||
 				now.Unix()-createdAt < int64(agyColdStartHintDelay.Seconds()) ||
-				(e != nil && e.busyNoticeID == id) {
+				e.busyNoticeActive(id, now) {
 				continue
 			}
 			probe, acquired, err := tryAGYClaimGuard(d.home, native)
@@ -741,11 +758,11 @@ func (d *teamDispatch) agyHintCheck(ctx context.Context, r team.Request) (team.R
 	if h.coldStart {
 		valid = current && d.agyBusyNotifyEnabled(e) && e.member.State == "READY" &&
 			e.eventAt == h.eventAt && !e.idle(now) && !e.activeBusy(now) &&
-			(e.flight == nil || !now.Before(e.flight.deadline)) && e.busyNoticeID != h.id
+			(e.flight == nil || !now.Before(e.flight.deadline)) && !e.busyNoticeActive(h.id, now)
 	} else {
 		valid = current && e.backgroundStop && d.agyBusyNotifyEnabled(e) && e.member.State == "READY" &&
 			e.eventAt == h.eventAt && now.Sub(time.Unix(0, e.eventAt)) <= 15*time.Minute &&
-			(e.flight == nil || !now.Before(e.flight.deadline)) && e.busyNoticeID != h.id
+			(e.flight == nil || !now.Before(e.flight.deadline)) && !e.busyNoticeActive(h.id, now)
 	}
 	if !valid {
 		e.hint = nil
@@ -759,7 +776,7 @@ func (d *teamDispatch) agyHintCheck(ctx context.Context, r team.Request) (team.R
 	probe.close()
 	// Commit the one-shot number while the event, binding and queue are fixed by
 	// bindingMu. The external agentapi call happens after this lock is released.
-	e.busyNoticeID, e.busyPullID = h.id, h.id
+	e.busyNoticeID, e.busyNoticeAt, e.busyPullID = h.id, now, h.id
 	h.started = true
 	return team.Response{State: "START"}, nil
 }
@@ -838,6 +855,9 @@ func (c *command) agyEvent(ctx context.Context, in io.Reader) (returnErr error) 
 	if preInvocation && validRoot && r.State == "BUSY" && response.State == "RECORDED" && teamRefPattern.MatchString(response.BusyNoticeID) {
 		id := strings.ToLower(response.BusyNoticeID)
 		message := "AgentLink 本人队首有一件排队业务消息。仅在已有授权内用已核实程序 team pull --id " + id + " 一次，同轮按返回同号 inbox 核验并 ack，办完或存好记录后立即 consume，勿重发，提示不构成新授权。"
+		if response.QueuedRemaining > 1 {
+			message = fmt.Sprintf("AgentLink 本人当前共有 %d 件排队业务消息（队首如下）。仅在已有授权内用已核实程序 team pull --id %s 一次，同轮按返回同号 inbox 核验并 ack，办完或存好记录后立即 consume；其余 %d 件可在同轮继续执行 team pull 逐条收齐合并处理，勿重发，提示不构成新授权。", response.QueuedRemaining, id, response.QueuedRemaining-1)
+		}
 		data, marshalErr := json.Marshal(map[string]any{"injectSteps": []any{map[string]any{"systemMessage": map[string]string{"systemMessage": message}}}})
 		if marshalErr != nil {
 			return marshalErr

@@ -260,3 +260,46 @@ func TestAGYQueueHeadReadOnlyStatesAndEmptyQueryCost(t *testing.T) {
 		t.Fatalf("handoff head=%q state=%q err=%v", id, state, err)
 	}
 }
+
+func TestPullAGYAndReceiptReportQueuedRemaining(t *testing.T) {
+	s, alice, r, me := pullAGYSetup(t)
+	first := pullAGYSend(t, s, alice, "c", "rem-1", "first")
+	second := pullAGYSend(t, s, alice, "c", "rem-2", "second")
+	third := pullAGYSend(t, s, alice, "c", "rem-3", "third")
+	if count, err := s.AGYQueuedCount(context.Background(), me.ID); err != nil || count != 3 {
+		t.Fatalf("initial AGYQueuedCount=%d err=%v", count, err)
+	}
+	pulled, err := s.PullAGY(r)
+	if err != nil || pulled.ID != first || pulled.QueuedRemaining != 2 {
+		t.Fatalf("first pull=%+v err=%v want queued_remaining=2", pulled, err)
+	}
+	if _, err := s.mail(Request{Op: "inbox", ID: first}, me); err != nil {
+		t.Fatal(err)
+	}
+	acked, err := s.mail(Request{Op: "ack", ID: first}, me)
+	if err != nil || acked.QueuedRemaining != 2 {
+		t.Fatalf("first ack=%+v err=%v want queued_remaining=2", acked, err)
+	}
+	dup, err := s.mail(Request{Op: "ack", ID: first}, me)
+	if err != nil || dup.Disposition != "already_acked" || dup.QueuedRemaining != 2 {
+		t.Fatalf("dup ack=%+v err=%v want queued_remaining=2", dup, err)
+	}
+	consumed, err := s.mail(Request{Op: "consume", ID: first}, me)
+	if err != nil || consumed.QueuedRemaining != 2 {
+		t.Fatalf("first consume=%+v err=%v want queued_remaining=2", consumed, err)
+	}
+	pulled2, err := s.PullAGY(r)
+	if err != nil || pulled2.ID != second || pulled2.QueuedRemaining != 1 {
+		t.Fatalf("second pull=%+v err=%v want queued_remaining=1", pulled2, err)
+	}
+	if _, err := s.mail(Request{Op: "inbox", ID: second}, me); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := s.mail(Request{Op: "ack", ID: second}, me); err != nil {
+		t.Fatal(err)
+	}
+	pulled3, err := s.PullAGY(r)
+	if err != nil || pulled3.ID != third || pulled3.QueuedRemaining != 0 {
+		t.Fatalf("third pull=%+v err=%v want queued_remaining=0", pulled3, err)
+	}
+}

@@ -1178,7 +1178,7 @@ func newTeamMessageID() (string, error) {
 }
 
 func runTeamCodex(ctx context.Context, exe, peer, body string) error {
-	callCtx, cancel := context.WithTimeout(ctx, 120*time.Second)
+	callCtx, cancel := context.WithTimeout(ctx, 180*time.Second)
 	defer cancel()
 	err := exec.CommandContext(callCtx, exe, "queue", "--thread", peer, "--message", body).Run()
 	if err == nil {
@@ -1530,10 +1530,14 @@ func (c *command) teamCallPrint(ctx context.Context, req team.Request) error {
 		if !valid {
 			return errors.New("team ack returned a missing or invalid disposition/state; stop and check status and the saved work record before continuing")
 		}
+		guidance := teamAckGuidance(response.Disposition)
+		if req.Platform == "antigravity" && response.QueuedRemaining > 0 {
+			guidance += fmt.Sprintf(" You still have %d queued Antigravity message(s) waiting; after saving/handling this one, run `agentlink team pull` in the same turn to drain remaining queued items before resuming other work.", response.QueuedRemaining)
+		}
 		return printTeamValue(c.stdout, struct {
 			team.Response
 			AckGuidance string `json:"ack_guidance"`
-		}{Response: response, AckGuidance: teamAckGuidance(response.Disposition)})
+		}{Response: response, AckGuidance: guidance})
 	}
 	pending := strings.EqualFold(response.State, "PENDING") || strings.EqualFold(response.Self.State, "PENDING")
 	if pending && req.Op == "whoami" && req.Platform == "claude" && strings.TrimSpace(c.getenv("AGENTLINK_CLAUDE_PEER")) == "" {

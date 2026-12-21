@@ -210,13 +210,13 @@ func (d *teamDispatch) agyBusyCheck(ctx context.Context, r team.Request) (team.R
 		out.State = "BLOCKED"
 		return out, nil
 	}
-	if e.busyNoticeID == id {
+	if e.busyNoticeActive(id, now) {
 		if e.busyPullID != id {
 			out.State = "BLOCKED"
 			return out, nil
 		}
 	} else {
-		e.busyNoticeID, e.busyPullID = id, id
+		e.busyNoticeID, e.busyNoticeAt, e.busyPullID = id, now, id
 	}
 	out.State, out.ID = state, id
 	return out, nil
@@ -293,6 +293,10 @@ func (d *teamDispatch) agyPull(r team.Request) (team.Response, error) {
 		e.eventAt = time.Now().UnixNano()
 		if e.busyPullID == out.ID {
 			e.busyPullID = ""
+		}
+		if e.busyNoticeID == out.ID {
+			e.busyNoticeID = ""
+			e.busyNoticeAt = time.Time{}
 		}
 		d.saveAGYIdleStateLocked()
 	}

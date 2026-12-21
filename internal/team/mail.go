@@ -1146,13 +1146,21 @@ func mailReceipt(tx *sql.Tx, r Request, me Member, now int64) (Response, error) 
 		if _, err := tx.Exec(`INSERT INTO member_mail_stats(project,member_id,consumed) VALUES(?,?,1) ON CONFLICT(project,member_id) DO UPDATE SET consumed=consumed+1`, project, me.ID); err != nil {
 			return Response{}, err
 		}
-		return Response{Project: project, ID: r.ID, State: "CONSUMED", Disposition: "consumed"}, nil
+		var queuedRemaining int64
+		if route == "agy_sidecar" {
+			queuedRemaining = agyQueuedCountTx(tx, project, me.ID)
+		}
+		return Response{Project: project, ID: r.ID, State: "CONSUMED", Disposition: "consumed", QueuedRemaining: queuedRemaining}, nil
 	}
 	if r.Op == "ack" && state == "ACKED" {
 		if _, err := tx.Exec(`UPDATE mail_messages SET duplicate_acks=duplicate_acks+1 WHERE id=? AND consumed_at=0 AND state='ACKED'`, r.ID); err != nil {
 			return Response{}, err
 		}
-		return Response{Project: project, ID: r.ID, State: "ACKED", Disposition: "already_acked"}, nil
+		var queuedRemaining int64
+		if route == "agy_sidecar" {
+			queuedRemaining = agyQueuedCountTx(tx, project, me.ID)
+		}
+		return Response{Project: project, ID: r.ID, State: "ACKED", Disposition: "already_acked", QueuedRemaining: queuedRemaining}, nil
 	}
 	if r.Op == "ack" {
 		if _, err := tx.Exec(`UPDATE mail_messages SET state='ACKED',claim_until=0,acked_at=CASE WHEN state='ACKED' OR acked_at>0 THEN acked_at ELSE ? END,updated_at=? WHERE id=? AND consumed_at=0`, now, now, r.ID); err != nil {
@@ -1160,7 +1168,11 @@ func mailReceipt(tx *sql.Tx, r Request, me Member, now int64) (Response, error) 
 		}
 		state = "ACKED"
 	}
-	return Response{Project: project, ID: r.ID, State: state, Disposition: "first"}, nil
+	var queuedRemaining int64
+	if route == "agy_sidecar" {
+		queuedRemaining = agyQueuedCountTx(tx, project, me.ID)
+	}
+	return Response{Project: project, ID: r.ID, State: state, Disposition: "first", QueuedRemaining: queuedRemaining}, nil
 }
 
 func mailCloseUnknown(tx *sql.Tx, r Request, me Member, now int64) (Response, error) {

@@ -119,11 +119,36 @@ func (s *Store) PullAGY(r Request) (Response, error) {
 		}
 		return out, nil
 	}
+	out.QueuedRemaining = agyQueuedCountTx(tx, project, me.ID)
 	if err := tx.Commit(); err != nil {
 		return Response{}, err
 	}
 	out.ID, out.State = id, "ATTEMPTED"
 	return out, nil
+}
+
+func agyQueuedCountTx(tx *sql.Tx, project, memberID string) int64 {
+	var count int64
+	if err := tx.QueryRow(`SELECT COUNT(*) FROM mail_messages WHERE project=? AND target_id=? AND route='agy_sidecar' AND state='QUEUED' AND consumed_at=0`, project, memberID).Scan(&count); err != nil {
+		return 0
+	}
+	return count
+}
+
+// AGYQueuedCount returns the number of QUEUED, unconsumed agy_sidecar messages
+// for an active READY Antigravity member without claiming any message.
+func (s *Store) AGYQueuedCount(ctx context.Context, memberID string) (int64, error) {
+	if strings.TrimSpace(memberID) == "" || len(memberID) > 200 {
+		return 0, errors.New("invalid Antigravity member")
+	}
+	var count int64
+	err := s.db.QueryRowContext(ctx, `SELECT COUNT(*) FROM mail_messages x
+		JOIN members m ON m.id=x.target_id AND m.project=x.project
+		LEFT JOIN member_exits e ON e.member_id=m.id
+		WHERE m.id=? AND lower(m.platform)='antigravity' AND m.state='READY'
+		AND m.native NOT LIKE 'retired:%' AND COALESCE(e.state,'')=''
+		AND x.route='agy_sidecar' AND x.state='QUEUED' AND x.consumed_at=0`, memberID).Scan(&count)
+	return count, err
 }
 
 // AGYQueueHead performs one bounded read for the optional busy notification.

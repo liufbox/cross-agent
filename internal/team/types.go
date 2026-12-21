@@ -49,6 +49,7 @@ type Member struct {
 
 type Response struct {
 	BusyNoticeID      string           `json:"busy_notice_id,omitempty"`
+	QueuedRemaining   int64            `json:"queued_remaining,omitempty"`
 	ExitPlatform      string           `json:"-"`
 	ExitNative        string           `json:"-"`
 	Window            string           `json:"window,omitempty"`
