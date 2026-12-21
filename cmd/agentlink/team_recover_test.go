@@ -214,6 +214,83 @@ func TestRecoverUnknownReminder(t *testing.T) {
 	}
 }
 
+func TestRecoverUnknownReminderIncludesLatestAndCount(t *testing.T) {
+	const project = "123e4567-e89b-42d3-a456-426614174122"
+	const oldest = "123e4567-e89b-42d3-a456-426614174111"
+	const latest = "123e4567-e89b-42d3-a456-426614174119"
+	const native = "123e4567-e89b-42d3-a456-426614174110"
+	home := t.TempDir()
+	t.Setenv("AGENTLINK_HOME", home)
+	writeClaudeTeamIdentity(t, home, native, "test-private")
+
+	var stdout strings.Builder
+	c := command{stdout: &stdout, stderr: &strings.Builder{}, getenv: func(k string) string {
+		if k == "CLAUDE_CODE_SESSION_ID" {
+			return native
+		}
+		return ""
+	}}
+	call := 0
+	withTeamCLIFakes(t, home, func(_ context.Context, _ string, q team.Request) (team.Response, error) {
+		call++
+		if call == 2 {
+			return team.Response{Project: project, UnknownID: oldest, LatestUnknownID: "bad id; inject", UnknownCount: 2}, nil
+		}
+		return team.Response{Project: project, UnknownID: oldest, LatestUnknownID: latest, UnknownCount: 3}, nil
+	})
+	if err := c.printTeamCallWithRecovery(context.Background(), home, team.Request{Platform: "claude", Native: native}, team.Response{Project: project, State: "READY"}); err != nil {
+		t.Fatal(err)
+	}
+	var result struct {
+		Recovery struct {
+			Available bool
+			Unknown   *unknownReminder
+		}
+	}
+	if err := json.Unmarshal([]byte(stdout.String()), &result); err != nil {
+		t.Fatal(err)
+	}
+	u := result.Recovery.Unknown
+	if !result.Recovery.Available || u == nil || u.ID != oldest || u.LatestID != latest || u.Count != 3 ||
+		u.LatestCheck != "agentlink team status --id "+latest || !strings.Contains(u.Guidance, latest) {
+		t.Fatalf("unexpected reminder=%+v raw=%s", u, stdout.String())
+	}
+
+	stdout.Reset()
+	if err := c.printTeamCallWithRecovery(context.Background(), home, team.Request{Platform: "claude", Native: native}, team.Response{Project: project, State: "READY"}); err != nil {
+		t.Fatal(err)
+	}
+	var badRes struct {
+		Recovery struct {
+			Available bool
+			Unknown   *unknownReminder
+		}
+	}
+	if err := json.Unmarshal([]byte(stdout.String()), &badRes); err != nil {
+		t.Fatal(err)
+	}
+	if strings.Contains(stdout.String(), "inject") || badRes.Recovery.Available || badRes.Recovery.Unknown != nil {
+		t.Fatalf("invalid latest_unknown_id was not rejected: %s", stdout.String())
+	}
+
+	var recBuf strings.Builder
+	if err := printTeamRecovery(&recBuf, team.Response{Project: project, UnknownID: oldest, LatestUnknownID: "bad id; inject", UnknownCount: 2}); err == nil {
+		t.Fatal("printTeamRecovery accepted invalid latest_unknown_id")
+	}
+	if err := printTeamRecovery(&recBuf, team.Response{Project: project, UnknownID: oldest, LatestUnknownID: latest, UnknownCount: 3}); err != nil {
+		t.Fatal(err)
+	}
+	var recOut struct {
+		Unknown *unknownReminder `json:"unknown"`
+	}
+	if err := json.Unmarshal([]byte(recBuf.String()), &recOut); err != nil {
+		t.Fatal(err)
+	}
+	if recOut.Unknown == nil || recOut.Unknown.LatestID != latest || recOut.Unknown.Count != 3 {
+		t.Fatalf("printTeamRecovery missing latest_id/count: %s", recBuf.String())
+	}
+}
+
 func TestTeamRecoverEmptyPageUsesEmptyArrayAndNeedsRunningService(t *testing.T) {
 	const nativeID = "123e4567-e89b-42d3-a456-426614174121"
 	const projectID = "123e4567-e89b-42d3-a456-426614174122"

@@ -338,6 +338,13 @@ func (s *Store) mailRecover(r Request, me Member) (Response, error) {
 		if err != nil && !errors.Is(err, sql.ErrNoRows) {
 			return Response{}, err
 		}
+		err = s.db.QueryRow(`SELECT id FROM mail_messages WHERE project=? AND target_id=? AND state='UNKNOWN' AND consumed_at=0 ORDER BY seq DESC LIMIT 1`, me.Project, me.ID).Scan(&out.LatestUnknownID)
+		if err != nil && !errors.Is(err, sql.ErrNoRows) {
+			return Response{}, err
+		}
+		if err := s.db.QueryRow(`SELECT COUNT(*) FROM mail_messages WHERE project=? AND target_id=? AND state='UNKNOWN' AND consumed_at=0`, me.Project, me.ID).Scan(&out.UnknownCount); err != nil {
+			return Response{}, err
+		}
 	}
 	stateFilter := ""
 	if r.State == "UNKNOWN" {
@@ -995,7 +1002,7 @@ func mailResult(tx *sql.Tx, r Request, me Member, now int64) error {
 }
 
 func mailAttemptLeaseSeconds(deliveryMethod string) int64 {
-	if deliveryMethod == "codex_queue" {
+	if deliveryMethod == "codex_queue" || deliveryMethod == "claude_channel" {
 		return 600
 	}
 	return 300

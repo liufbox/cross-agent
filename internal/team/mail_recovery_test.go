@@ -303,7 +303,7 @@ func TestMailResultRetryIsSingleScopedAndUsesOriginalLease(t *testing.T) {
 	if err := s.db.QueryRow(`SELECT state,result_retried,call_ms,claim_until FROM mail_messages WHERE id=?`, sent.ID).Scan(&state, &retried, &savedCallMS, &savedUntil); err != nil {
 		t.Fatal(err)
 	}
-	if state != "ATTEMPTED" || retried != 1 || savedCallMS != 0 || savedUntil != resultAt+300 || savedUntil > claimUntil+300 {
+	if state != "ATTEMPTED" || retried != 1 || savedCallMS != 0 || savedUntil != resultAt+600 || savedUntil > claimUntil+600 {
 		t.Fatalf("retry did not preserve measurement/lease semantics: state=%s retried=%d call_ms=%d until=%d original=%d", state, retried, savedCallMS, savedUntil, claimUntil)
 	}
 	if _, err := s.Do(retry); err == nil {

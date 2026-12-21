@@ -58,6 +58,8 @@ type Response struct {
 	ScheduleExists    bool             `json:"schedule_exists,omitempty"`
 	ScheduleCommand   string           `json:"schedule_command,omitempty"`
 	UnknownID         string           `json:"unknown_id,omitempty"`
+	LatestUnknownID   string           `json:"latest_unknown_id,omitempty"`
+	UnknownCount      int64            `json:"unknown_count,omitempty"`
 	RecipientPlatform string           `json:"recipient_platform,omitempty"`
 	RecipientState    string           `json:"recipient_state,omitempty"`
 	RecipientChecked  bool             `json:"recipient_checked,omitempty"`

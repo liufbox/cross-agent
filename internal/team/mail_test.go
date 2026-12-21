@@ -938,7 +938,7 @@ func TestCodexQueueAttemptLeaseIs600sAndClaudeRemains300s(t *testing.T) {
 		t.Fatalf("codex_queue state=%q reason=%q err=%v, want UNKNOWN/ACK_TIMEOUT at +601s", st, reason, err)
 	}
 
-	// Verify claude_channel retains the 300s lease.
+	// Verify claude_channel also uses the 600s lease.
 	toClaude := mailRequest("send", fmt.Sprintf("%d-to-claude-lease", now))
 	toClaude.Target, toClaude.Query, toClaude.Route, toClaude.Text = "@carol", "c", "center", "claude body"
 	sentClaude, err := s.mail(toClaude, alice)
@@ -958,7 +958,63 @@ func TestCodexQueueAttemptLeaseIs600sAndClaudeRemains300s(t *testing.T) {
 	if err := s.db.QueryRow(`SELECT claim_until FROM mail_messages WHERE id=?`, sentClaude.ID).Scan(&claudeClaimUntil); err != nil {
 		t.Fatal(err)
 	}
-	if claudeClaimUntil < beforeClaude+300 || claudeClaimUntil > time.Now().Unix()+301 {
-		t.Fatalf("claude_channel claim_until=%d, want ~%d (+300s)", claudeClaimUntil, beforeClaude+300)
+	if claudeClaimUntil < beforeClaude+600 || claudeClaimUntil > time.Now().Unix()+601 {
+		t.Fatalf("claude_channel claim_until=%d, want ~%d (+600s)", claudeClaimUntil, beforeClaude+600)
+	}
+	tx3, err := s.db.Begin()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := mailHousekeeping(tx3, beforeClaude+301); err != nil {
+		_ = tx3.Rollback()
+		t.Fatal(err)
+	}
+	if err := tx3.Commit(); err != nil {
+		t.Fatal(err)
+	}
+	if err := s.db.QueryRow(`SELECT state FROM mail_messages WHERE id=?`, sentClaude.ID).Scan(&st); err != nil || st != "ATTEMPTED" {
+		t.Fatalf("claude_channel state at +301s=%q err=%v, want ATTEMPTED", st, err)
+	}
+	tx4, err := s.db.Begin()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := mailHousekeeping(tx4, claudeClaimUntil+1); err != nil {
+		_ = tx4.Rollback()
+		t.Fatal(err)
+	}
+	if err := tx4.Commit(); err != nil {
+		t.Fatal(err)
+	}
+	if err := s.db.QueryRow(`SELECT state,unknown_reason FROM mail_messages WHERE id=?`, sentClaude.ID).Scan(&st, &reason); err != nil || st != "UNKNOWN" || reason != "ACK_TIMEOUT" {
+		t.Fatalf("claude_channel state=%q reason=%q err=%v, want UNKNOWN/ACK_TIMEOUT at +601s", st, reason, err)
+	}
+	if got := mailAttemptLeaseSeconds("other"); got != 300 {
+		t.Fatalf("fallback lease=%d, want 300", got)
+	}
+}
+
+func TestMailRecoverReturnsOldestLatestAndCount(t *testing.T) {
+	s, alice, carol := mailTestStore(t)
+	now := time.Now().Unix()
+	var ids []string
+	for i := 0; i < 3; i++ {
+		req := mailRequest("send", fmt.Sprintf("%d-unk-%d", now, i))
+		req.Target, req.Query, req.Route, req.Text = "@carol", "c", "center", fmt.Sprintf("body-%d", i)
+		sent, err := s.mail(req, alice)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if _, err := s.db.Exec(`UPDATE mail_messages SET state='UNKNOWN',unknown_reason='ACK_TIMEOUT',claim_until=0 WHERE id=?`, sent.ID); err != nil {
+			t.Fatal(err)
+		}
+		ids = append(ids, sent.ID)
+	}
+	res, err := s.mailRecover(Request{Op: "recover", Project: "p", Limit: 2}, carol)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if res.UnknownID != ids[0] || res.LatestUnknownID != ids[2] || res.UnknownCount != 3 {
+		t.Fatalf("mailRecover unknown summary got oldest=%q latest=%q count=%d, want %q %q 3", res.UnknownID, res.LatestUnknownID, res.UnknownCount, ids[0], ids[2])
 	}
 }

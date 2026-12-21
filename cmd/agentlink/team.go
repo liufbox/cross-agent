@@ -1329,20 +1329,37 @@ func (c *command) teamRecover(ctx context.Context, fs *flag.FlagSet, cursor *str
 }
 
 type unknownReminder struct {
-	ID       string `json:"id"`
-	Check    string `json:"check"`
-	Guidance string `json:"guidance"`
+	ID          string `json:"id"`
+	LatestID    string `json:"latest_id,omitempty"`
+	LatestCheck string `json:"latest_check,omitempty"`
+	Count       int64  `json:"count,omitempty"`
+	Check       string `json:"check"`
+	Guidance    string `json:"guidance"`
 }
 
-func recoveryReminder(id string) *unknownReminder {
+func recoveryReminder(id, latestID string, count int64) *unknownReminder {
 	if id == "" {
 		return nil
 	}
-	return &unknownReminder{ID: id, Check: "agentlink team status --id " + id, Guidance: "本人有未核清来信。先核对原编号最新状态、授权与处理记录。仍为 UNKNOWN 时只按原编号补查，勿重发。用 agentlink team recover --state UNKNOWN 查看其余未结件。"}
+	r := &unknownReminder{
+		ID:       id,
+		Check:    "agentlink team status --id " + id,
+		Guidance: "本人有未核清来信。先核对原编号最新状态、授权与处理记录。仍为 UNKNOWN 时只按原编号补查，勿重发。用 agentlink team recover --state UNKNOWN 查看其余未结件。",
+	}
+	if count > 0 {
+		r.Count = count
+	}
+	if latestID != "" && !strings.EqualFold(latestID, id) {
+		r.LatestID = latestID
+		r.LatestCheck = "agentlink team status --id " + latestID
+		r.Guidance += " 最新未核清编号为 " + latestID + "，可优先核对最新件避免被旧件遮挡。"
+	}
+	return r
 }
 
 func printTeamRecovery(w io.Writer, response team.Response) error {
-	if response.UnknownID != "" && !teamRefPattern.MatchString(response.UnknownID) {
+	if (response.UnknownID != "" && !teamRefPattern.MatchString(response.UnknownID)) ||
+		(response.LatestUnknownID != "" && !teamRefPattern.MatchString(response.LatestUnknownID)) {
 		return errors.New("invalid pending recovery ID")
 	}
 	type recoveryMessage struct {
@@ -1366,7 +1383,7 @@ func printTeamRecovery(w io.Writer, response team.Response) error {
 		Project  string            `json:"project"`
 		Messages []recoveryMessage `json:"messages"`
 		Cursor   string            `json:"cursor"`
-	}{Reminder: recoveryReminder(response.UnknownID), Project: response.Project, Messages: make([]recoveryMessage, 0, len(response.Messages)), Cursor: response.Cursor}
+	}{Reminder: recoveryReminder(response.UnknownID, response.LatestUnknownID, response.UnknownCount), Project: response.Project, Messages: make([]recoveryMessage, 0, len(response.Messages)), Cursor: response.Cursor}
 	for _, message := range response.Messages {
 		if !teamRefPattern.MatchString(message.ID) || (message.Route != "center" && message.Route != "native" && message.Route != "agy_sidecar") {
 			return errors.New("team recover returned an invalid message")
@@ -1603,7 +1620,7 @@ func (c *command) printTeamCallWithRecovery(ctx context.Context, home string, re
 		recoverCtx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
 		defer cancel()
 		result, err := teamCallCLI(recoverCtx, home, recoverReq)
-		if err != nil || !strings.EqualFold(result.Project, project) || (result.UnknownID != "" && !teamRefPattern.MatchString(result.UnknownID)) {
+		if err != nil || !strings.EqualFold(result.Project, project) || (result.UnknownID != "" && !teamRefPattern.MatchString(result.UnknownID)) || (result.LatestUnknownID != "" && !teamRefPattern.MatchString(result.LatestUnknownID)) {
 			recovery.Failure = "Automatic recovery check failed; run `agentlink team recover` manually."
 		} else {
 			recovery.Available = true
@@ -1629,7 +1646,7 @@ func (c *command) printTeamCallWithRecovery(ctx context.Context, home string, re
 				recovery.Messages = append(recovery.Messages, item)
 			}
 			if recovery.Available {
-				recovery.Reminder = recoveryReminder(result.UnknownID)
+				recovery.Reminder = recoveryReminder(result.UnknownID, result.LatestUnknownID, result.UnknownCount)
 			}
 			if recovery.Available && len(result.Messages) == 8 && regexp.MustCompile(`^[1-9][0-9]*$`).MatchString(result.Cursor) {
 				if _, err := strconv.ParseInt(result.Cursor, 10, 64); err == nil {
