@@ -724,3 +724,36 @@ func TestAGYBusyNoticeCooldownAllowsRenotifyAndBackgroundHintAfter180s(t *testin
 		t.Fatalf("pull did not clear busyNotice state: id=%q at=%v", e.busyNoticeID, e.busyNoticeAt)
 	}
 }
+
+func TestAGYExpiredBackgroundStopFallsThroughToColdStartHint(t *testing.T) {
+	d, target, sent := agyBackgroundFixture(t)
+	agyBackgroundEvidence(t, d, target)
+	agyBackgroundEnable(t, d, target, "ON")
+	e := d.agy[target.Native]
+	if !e.backgroundStop {
+		t.Fatal("expected backgroundStop evidence to be recorded")
+	}
+	e.eventAt = time.Now().Add(-16 * time.Minute).UnixNano()
+	rawDB, err := sql.Open("sqlite", filepath.Join(d.home, "team.db"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer rawDB.Close()
+	if _, err := rawDB.Exec(`UPDATE mail_messages SET created_at=? WHERE id=?`, time.Now().Add(-70*time.Second).Unix(), sent.ID); err != nil {
+		t.Fatal(err)
+	}
+	hint, err := d.agyClaimWithHints(true)
+	if err != nil || hint.State != "HINT" || hint.ID != sent.ID || hint.Peer != target.Native {
+		t.Fatalf("expired backgroundStop did not fall through to cold-start HINT: %+v err=%v", hint, err)
+	}
+	if e.hint == nil || !e.hint.coldStart {
+		t.Fatalf("expected coldStart HINT after backgroundStop expired: %+v", e.hint)
+	}
+	if !e.idleAt.IsZero() {
+		t.Fatalf("cold-start fallback fabricated IDLE state: %+v", e)
+	}
+	check, err := d.handle(context.Background(), agyBackgroundCheck(target, hint))
+	if err != nil || check.State != "START" {
+		t.Fatalf("cold-start hint check after expired backgroundStop=%+v err=%v", check, err)
+	}
+}

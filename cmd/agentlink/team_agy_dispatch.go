@@ -371,6 +371,9 @@ func (e *agyEndpoint) idle(now time.Time) bool {
 func (e *agyEndpoint) activeBusy(now time.Time) bool {
 	return e != nil && e.busy && e.eventAt > 0 && now.Sub(time.Unix(0, e.eventAt)) < agyBusyTTL
 }
+func (e *agyEndpoint) activeBackgroundStop(now time.Time) bool {
+	return e != nil && e.backgroundStop && e.eventAt > 0 && now.Sub(time.Unix(0, e.eventAt)) <= agyBusyTTL
+}
 func (d *teamDispatch) agyPresence(out *team.Response) {
 	d.bindingMu.Lock()
 	defer d.bindingMu.Unlock()
@@ -492,8 +495,8 @@ func (d *teamDispatch) agyClaimForSidecar(allowHints bool, sidecarID string) (te
 			}
 			e.hint = nil
 		}
-		if !e.backgroundStop || !d.agyBusyNotifyEnabled(e) || e.member.State != "READY" ||
-			(e.flight != nil && now.Before(e.flight.deadline)) || now.Sub(time.Unix(0, e.eventAt)) > 15*time.Minute {
+		if !e.activeBackgroundStop(now) || !d.agyBusyNotifyEnabled(e) || e.member.State != "READY" ||
+			(e.flight != nil && now.Before(e.flight.deadline)) {
 			continue
 		}
 		probe, acquired, err := tryAGYClaimGuard(d.home, native)
@@ -539,7 +542,7 @@ func (d *teamDispatch) agyClaimForSidecar(allowHints bool, sidecarID string) (te
 					}
 					e.hint = nil
 				}
-				if e.idle(now) || e.activeBusy(now) || e.backgroundStop ||
+				if e.idle(now) || e.activeBusy(now) || e.activeBackgroundStop(now) ||
 					(e.flight != nil && now.Before(e.flight.deadline)) {
 					continue
 				}
@@ -757,11 +760,11 @@ func (d *teamDispatch) agyHintCheck(ctx context.Context, r team.Request) (team.R
 	var valid bool
 	if h.coldStart {
 		valid = current && d.agyBusyNotifyEnabled(e) && e.member.State == "READY" &&
-			e.eventAt == h.eventAt && !e.idle(now) && !e.activeBusy(now) &&
+			e.eventAt == h.eventAt && !e.idle(now) && !e.activeBusy(now) && !e.activeBackgroundStop(now) &&
 			(e.flight == nil || !now.Before(e.flight.deadline)) && !e.busyNoticeActive(h.id, now)
 	} else {
-		valid = current && e.backgroundStop && d.agyBusyNotifyEnabled(e) && e.member.State == "READY" &&
-			e.eventAt == h.eventAt && now.Sub(time.Unix(0, e.eventAt)) <= 15*time.Minute &&
+		valid = current && e.activeBackgroundStop(now) && d.agyBusyNotifyEnabled(e) && e.member.State == "READY" &&
+			e.eventAt == h.eventAt &&
 			(e.flight == nil || !now.Before(e.flight.deadline)) && !e.busyNoticeActive(h.id, now)
 	}
 	if !valid {

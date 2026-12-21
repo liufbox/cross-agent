@@ -1093,6 +1093,10 @@ func (c *command) teamSend(ctx context.Context, req team.Request, target, target
 		if err != nil {
 			return fmt.Errorf("request_id %s: %w", requestID, err)
 		}
+		sanitizeTeamUnknownSummary(&response)
+		if response.UnknownCount > 0 && response.LatestUnknownID != "" && response.Warning == "" {
+			response.Warning = fmt.Sprintf("You have %d unrecovered UNKNOWN incoming message(s) (latest %s); check latest with `agentlink team status --id %s` or list with `agentlink team recover --state UNKNOWN` without asking the sender to resend.", response.UnknownCount, response.LatestUnknownID, response.LatestUnknownID)
+		}
 		return printTeamResponse(c.stdout, response)
 	}
 	if route.Peer == "" {
@@ -1525,6 +1529,7 @@ func (c *command) teamCallPrint(ctx context.Context, req team.Request) error {
 		}
 	}
 	response.Challenge, response.Peer = "", ""
+	sanitizeTeamUnknownSummary(&response)
 	if req.Op == "pull-id" {
 		if response.State == "ATTEMPTED" {
 			validBinding := uuidPattern.MatchString(response.Self.ID) && uuidPattern.MatchString(response.Self.Project) &&
@@ -1551,6 +1556,9 @@ func (c *command) teamCallPrint(ctx context.Context, req team.Request) error {
 		if req.Platform == "antigravity" && response.QueuedRemaining > 0 {
 			guidance += fmt.Sprintf(" You still have %d queued Antigravity message(s) waiting; after saving/handling this one, run `agentlink team pull` in the same turn to drain remaining queued items before resuming other work.", response.QueuedRemaining)
 		}
+		if response.UnknownCount > 0 && response.LatestUnknownID != "" {
+			guidance += fmt.Sprintf(" Note: you also have %d unrecovered UNKNOWN incoming message(s) (latest %s); check latest with `agentlink team status --id %s` or list with `agentlink team recover --state UNKNOWN` without asking the sender to resend.", response.UnknownCount, response.LatestUnknownID, response.LatestUnknownID)
+		}
 		return printTeamValue(c.stdout, struct {
 			team.Response
 			AckGuidance string `json:"ack_guidance"`
@@ -1570,6 +1578,15 @@ func (c *command) teamCallPrint(ctx context.Context, req team.Request) error {
 		return c.printTeamCallWithRecovery(ctx, home, req, response)
 	}
 	return printTeamResponse(c.stdout, response)
+}
+
+func sanitizeTeamUnknownSummary(response *team.Response) {
+	if response.UnknownID != "" && !teamRefPattern.MatchString(response.UnknownID) {
+		response.UnknownID = ""
+	}
+	if response.LatestUnknownID != "" && !teamRefPattern.MatchString(response.LatestUnknownID) {
+		response.LatestUnknownID = ""
+	}
 }
 
 func teamShouldRecover(op string, response team.Response) bool {
@@ -1613,6 +1630,7 @@ func (c *command) printTeamCallWithRecovery(ctx context.Context, home string, re
 	}
 	recovery := recoveryResult{Available: false, Messages: []recoveryItem{}}
 	response.Challenge, response.Peer = "", ""
+	sanitizeTeamUnknownSummary(&response)
 	if !uuidPattern.MatchString(project) {
 		recovery.Failure = "Project identity was unavailable; run `agentlink team recover` manually."
 	} else {

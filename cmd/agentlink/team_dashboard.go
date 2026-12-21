@@ -12,10 +12,12 @@ import (
 	"io"
 	"net"
 	"net/http"
+	"net/url"
 	"os"
 	"os/exec"
 	"path/filepath"
 	"runtime"
+	"strconv"
 	"strings"
 	"sync/atomic"
 	"time"
@@ -30,7 +32,16 @@ const (
 	teamDashboardIdle            = 24 * time.Hour
 	teamDashboardCheckTimeout    = 4 * time.Second
 	teamDashboardPresenceTimeout = 2500 * time.Millisecond
+	teamDashboardStateName       = "dashboard-session.json"
+	teamDashboardProbeTimeout    = time.Second
 )
+
+type teamDashboardState struct {
+	PID   int    `json:"pid"`
+	URL   string `json:"url"`
+	Host  string `json:"host"`
+	Token string `json:"token"`
+}
 
 type teamDashboardSnapshot struct {
 	Now           int64                   `json:"now"`
@@ -65,6 +76,16 @@ func (c *command) teamDashboard(ctx context.Context, args []string) error {
 	if err != nil {
 		return errors.New("team dashboard cannot resolve its configured home")
 	}
+	if existingURL, ok := tryReuseRunningDashboard(ctx, home); ok {
+		if *noOpen {
+			_, _ = fmt.Fprintln(c.stdout, existingURL)
+			return nil
+		}
+		if err := teamDashboardOpen(existingURL); err != nil {
+			return errors.New("team dashboard could not open a local browser")
+		}
+		return nil
+	}
 	listener, err := teamDashboardListen("tcp", "127.0.0.1:0")
 	if err != nil {
 		return errors.New("team dashboard cannot listen on loopback")
@@ -91,6 +112,8 @@ func (c *command) teamDashboard(ctx context.Context, args []string) error {
 	}
 	serveErr := make(chan error, 1)
 	go func() { serveErr <- server.Serve(listener) }()
+	writeTeamDashboardState(home, teamDashboardState{PID: os.Getpid(), URL: baseURL, Host: host, Token: token})
+	defer removeTeamDashboardStateIfOwner(home, os.Getpid(), token)
 	if *noOpen {
 		_, _ = fmt.Fprintln(c.stdout, baseURL)
 	} else if err := teamDashboardOpen(baseURL); err != nil {
@@ -122,10 +145,110 @@ func teamDashboardExpired(now time.Time, lastAccess int64) bool {
 	return now.Sub(time.Unix(0, lastAccess)) >= teamDashboardIdle
 }
 
+func tryReuseRunningDashboard(ctx context.Context, home string) (string, bool) {
+	raw, err := os.ReadFile(filepath.Join(home, teamDashboardStateName))
+	if err != nil {
+		return "", false
+	}
+	var state teamDashboardState
+	if err := json.Unmarshal(raw, &state); err != nil {
+		return "", false
+	}
+	if state.Token == "" || strings.ContainsAny(state.Token, "/ \t\r\n") {
+		return "", false
+	}
+	u, err := url.Parse(state.URL)
+	if err != nil || u.Scheme != "http" || u.Hostname() != "127.0.0.1" {
+		return "", false
+	}
+	portNum, err := strconv.Atoi(u.Port())
+	if err != nil || portNum < 1 || portNum > 65535 {
+		return "", false
+	}
+	if u.Host != state.Host || u.Path != "/"+state.Token+"/" || u.RawQuery != "" || u.Fragment != "" {
+		return "", false
+	}
+	probeCtx, cancel := context.WithTimeout(ctx, teamDashboardProbeTimeout)
+	defer cancel()
+	req, err := http.NewRequestWithContext(probeCtx, http.MethodGet, state.URL+"ping", nil)
+	if err != nil {
+		return "", false
+	}
+	req.Host = state.Host
+	req.Header.Set("X-AgentLink-Dashboard", "1")
+	transport := &http.Transport{Proxy: nil}
+	defer transport.CloseIdleConnections()
+	client := &http.Client{
+		Timeout:   teamDashboardProbeTimeout,
+		Transport: transport,
+		CheckRedirect: func(*http.Request, []*http.Request) error {
+			return http.ErrUseLastResponse
+		},
+	}
+	resp, err := client.Do(req)
+	if err != nil {
+		return "", false
+	}
+	_ = resp.Body.Close()
+	if resp.StatusCode != http.StatusOK {
+		return "", false
+	}
+	return state.URL, true
+}
+
+func writeTeamDashboardState(home string, state teamDashboardState) {
+	if err := os.MkdirAll(home, 0700); err != nil {
+		return
+	}
+	data, err := json.Marshal(state)
+	if err != nil {
+		return
+	}
+	tmp, err := os.CreateTemp(home, ".dashboard-session-*.tmp")
+	if err != nil {
+		return
+	}
+	tmpPath := tmp.Name()
+	cleanup := true
+	defer func() {
+		if cleanup {
+			_ = os.Remove(tmpPath)
+		}
+	}()
+	if _, err := tmp.Write(data); err != nil {
+		_ = tmp.Close()
+		return
+	}
+	if err := tmp.Close(); err != nil {
+		return
+	}
+	_ = os.Chmod(tmpPath, 0600)
+	if err := os.Rename(tmpPath, filepath.Join(home, teamDashboardStateName)); err != nil {
+		return
+	}
+	cleanup = false
+}
+
+func removeTeamDashboardStateIfOwner(home string, pid int, token string) {
+	target := filepath.Join(home, teamDashboardStateName)
+	raw, err := os.ReadFile(target)
+	if err != nil {
+		return
+	}
+	var state teamDashboardState
+	if err := json.Unmarshal(raw, &state); err != nil {
+		return
+	}
+	if state.PID == pid && state.Token == token {
+		_ = os.Remove(target)
+	}
+}
+
 func teamDashboardHandler(token, host, home string, lastAccess *atomic.Int64) http.Handler {
 	page, _ := teamDashboardFS.ReadFile("dashboard.html")
 	rootPath := "/" + token + "/"
 	snapshotPath := rootPath + "snapshot"
+	pingPath := rootPath + "ping"
 	apiPrefix := rootPath + "api/"
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		setTeamDashboardHeaders(w)
@@ -146,15 +269,21 @@ func teamDashboardHandler(token, host, home string, lastAccess *atomic.Int64) ht
 			http.Error(w, "not found", http.StatusNotFound)
 			return
 		}
-		if r.URL.Path != rootPath && r.URL.Path != snapshotPath {
+		if r.URL.Path != rootPath && r.URL.Path != snapshotPath && r.URL.Path != pingPath {
 			http.NotFound(w, r)
 			return
 		}
-		if r.URL.Path == snapshotPath && r.Header.Get("X-AgentLink-Dashboard") != "1" {
+		if (r.URL.Path == snapshotPath || r.URL.Path == pingPath) && r.Header.Get("X-AgentLink-Dashboard") != "1" {
 			http.Error(w, "not found", http.StatusNotFound)
 			return
 		}
 		lastAccess.Store(teamDashboardNow().UnixNano())
+		if r.URL.Path == pingPath {
+			w.Header().Set("Content-Type", "application/json; charset=utf-8")
+			w.WriteHeader(http.StatusOK)
+			_, _ = io.WriteString(w, `{"ok":true}`)
+			return
+		}
 		if r.URL.Path == rootPath {
 			w.Header().Set("Content-Type", "text/html; charset=utf-8")
 			w.WriteHeader(http.StatusOK)

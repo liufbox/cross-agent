@@ -341,6 +341,90 @@ func TestTeamDashboardNoOpenPrintsURLAndStopsOnContext(t *testing.T) {
 	}
 }
 
+func TestTeamDashboardReusesExistingInstanceAndCleansUpState(t *testing.T) {
+	home := filepath.Join(t.TempDir(), "team-data")
+	t.Setenv("AGENTLINK_HOME", home)
+	oldRead := teamDashboardRead
+	teamDashboardRead = func(context.Context, string) ([]team.DashboardProject, error) { return nil, nil }
+	t.Cleanup(func() { teamDashboardRead = oldRead })
+
+	stdout := make(chan string, 1)
+	cmd := &command{stdout: dashboardOutputChannel(stdout), stderr: io.Discard}
+	ctx, cancel := context.WithCancel(context.Background())
+	done := make(chan error, 1)
+	go func() { done <- cmd.teamDashboard(ctx, []string{"--no-open"}) }()
+
+	var rawURL string
+	select {
+	case rawURL = <-stdout:
+	case err := <-done:
+		t.Fatalf("dashboard exited before printing URL: %v", err)
+	case <-time.After(3 * time.Second):
+		t.Fatal("dashboard did not print local URL")
+	}
+	firstURL := strings.TrimSpace(rawURL)
+	statePath := filepath.Join(home, teamDashboardStateName)
+	if _, err := os.Stat(statePath); err != nil {
+		t.Fatalf("expected %s to exist: %v", teamDashboardStateName, err)
+	}
+
+	// Ping endpoint requires X-AgentLink-Dashboard header.
+	noHeaderResp, err := http.Get(firstURL + "ping")
+	if err != nil {
+		t.Fatal(err)
+	}
+	_ = noHeaderResp.Body.Close()
+	if noHeaderResp.StatusCode != http.StatusNotFound {
+		t.Fatalf("ping without header status=%d, want 404", noHeaderResp.StatusCode)
+	}
+	pingReq, err := http.NewRequest(http.MethodGet, firstURL+"ping", nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	pingReq.Header.Set("X-AgentLink-Dashboard", "1")
+	pingResp, err := http.DefaultClient.Do(pingReq)
+	if err != nil {
+		t.Fatal(err)
+	}
+	_ = pingResp.Body.Close()
+	if pingResp.StatusCode != http.StatusOK {
+		t.Fatalf("ping with header status=%d, want 200", pingResp.StatusCode)
+	}
+
+	// Second invocation with the same home reuses the running URL and exits immediately,
+	// even if proxy environment variables point to an unreachable port.
+	t.Setenv("HTTP_PROXY", "http://127.0.0.1:1")
+	t.Setenv("ALL_PROXY", "http://127.0.0.1:1")
+	var secondStdout strings.Builder
+	cmd2 := &command{stdout: &secondStdout, stderr: io.Discard}
+	reuseDone := make(chan error, 1)
+	go func() { reuseDone <- cmd2.teamDashboard(context.Background(), []string{"--no-open"}) }()
+	select {
+	case err := <-reuseDone:
+		if err != nil {
+			t.Fatalf("second dashboard invocation failed: %v", err)
+		}
+	case <-time.After(2 * time.Second):
+		t.Fatal("second dashboard invocation did not reuse and exit promptly")
+	}
+	if got := strings.TrimSpace(secondStdout.String()); got != firstURL {
+		t.Fatalf("second dashboard URL=%q, want %q", got, firstURL)
+	}
+
+	cancel()
+	select {
+	case err := <-done:
+		if err != nil {
+			t.Fatal(err)
+		}
+	case <-time.After(2 * time.Second):
+		t.Fatal("first dashboard did not stop on context cancellation")
+	}
+	if _, err := os.Stat(statePath); !os.IsNotExist(err) {
+		t.Fatalf("expected %s to be removed on exit, stat err=%v", teamDashboardStateName, err)
+	}
+}
+
 type dashboardOutputChannel chan string
 
 func (c dashboardOutputChannel) Write(p []byte) (int, error) {

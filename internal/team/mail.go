@@ -720,7 +720,17 @@ func mailSend(tx *sql.Tx, r Request, me Member, now int64) (Response, error) {
 	if _, err := tx.Exec(`INSERT INTO member_mail_stats(project,member_id,sent,center,native,agy_sidecar) VALUES(?,?,1,?,?,?) ON CONFLICT(project,member_id) DO UPDATE SET sent=sent+1,`+statCol+`=`+statCol+`+1`, me.Project, me.ID, boolInt(route == "center"), boolInt(route == "native"), boolInt(route == "agy_sidecar")); err != nil {
 		return Response{}, err
 	}
-	return Response{Project: me.Project, ID: serverID, Route: route, Peer: peer, State: state}, nil
+	unknownID, latestUnknownID, unknownCount := unknownSummaryTx(tx, me.Project, me.ID)
+	return Response{Project: me.Project, ID: serverID, Route: route, Peer: peer, State: state, UnknownID: unknownID, LatestUnknownID: latestUnknownID, UnknownCount: unknownCount}, nil
+}
+
+func unknownSummaryTx(tx *sql.Tx, project, targetID string) (oldestID, latestID string, count int64) {
+	if err := tx.QueryRow(`SELECT COUNT(*) FROM mail_messages WHERE project=? AND target_id=? AND state='UNKNOWN' AND consumed_at=0`, project, targetID).Scan(&count); err != nil || count <= 0 {
+		return "", "", 0
+	}
+	_ = tx.QueryRow(`SELECT id FROM mail_messages WHERE project=? AND target_id=? AND state='UNKNOWN' AND consumed_at=0 ORDER BY seq LIMIT 1`, project, targetID).Scan(&oldestID)
+	_ = tx.QueryRow(`SELECT id FROM mail_messages WHERE project=? AND target_id=? AND state='UNKNOWN' AND consumed_at=0 ORDER BY seq DESC LIMIT 1`, project, targetID).Scan(&latestID)
+	return oldestID, latestID, count
 }
 
 func mailTarget(tx *sql.Tx, project, address string) (Member, error) {
@@ -1157,7 +1167,8 @@ func mailReceipt(tx *sql.Tx, r Request, me Member, now int64) (Response, error) 
 		if route == "agy_sidecar" {
 			queuedRemaining = agyQueuedCountTx(tx, project, me.ID)
 		}
-		return Response{Project: project, ID: r.ID, State: "CONSUMED", Disposition: "consumed", QueuedRemaining: queuedRemaining}, nil
+		unknownID, latestUnknownID, unknownCount := unknownSummaryTx(tx, project, me.ID)
+		return Response{Project: project, ID: r.ID, State: "CONSUMED", Disposition: "consumed", QueuedRemaining: queuedRemaining, UnknownID: unknownID, LatestUnknownID: latestUnknownID, UnknownCount: unknownCount}, nil
 	}
 	if r.Op == "ack" && state == "ACKED" {
 		if _, err := tx.Exec(`UPDATE mail_messages SET duplicate_acks=duplicate_acks+1 WHERE id=? AND consumed_at=0 AND state='ACKED'`, r.ID); err != nil {
@@ -1167,7 +1178,8 @@ func mailReceipt(tx *sql.Tx, r Request, me Member, now int64) (Response, error) 
 		if route == "agy_sidecar" {
 			queuedRemaining = agyQueuedCountTx(tx, project, me.ID)
 		}
-		return Response{Project: project, ID: r.ID, State: "ACKED", Disposition: "already_acked", QueuedRemaining: queuedRemaining}, nil
+		unknownID, latestUnknownID, unknownCount := unknownSummaryTx(tx, project, me.ID)
+		return Response{Project: project, ID: r.ID, State: "ACKED", Disposition: "already_acked", QueuedRemaining: queuedRemaining, UnknownID: unknownID, LatestUnknownID: latestUnknownID, UnknownCount: unknownCount}, nil
 	}
 	if r.Op == "ack" {
 		if _, err := tx.Exec(`UPDATE mail_messages SET state='ACKED',claim_until=0,acked_at=CASE WHEN state='ACKED' OR acked_at>0 THEN acked_at ELSE ? END,updated_at=? WHERE id=? AND consumed_at=0`, now, now, r.ID); err != nil {
@@ -1179,7 +1191,8 @@ func mailReceipt(tx *sql.Tx, r Request, me Member, now int64) (Response, error) 
 	if route == "agy_sidecar" {
 		queuedRemaining = agyQueuedCountTx(tx, project, me.ID)
 	}
-	return Response{Project: project, ID: r.ID, State: state, Disposition: "first", QueuedRemaining: queuedRemaining}, nil
+	unknownID, latestUnknownID, unknownCount := unknownSummaryTx(tx, project, me.ID)
+	return Response{Project: project, ID: r.ID, State: state, Disposition: "first", QueuedRemaining: queuedRemaining, UnknownID: unknownID, LatestUnknownID: latestUnknownID, UnknownCount: unknownCount}, nil
 }
 
 func mailCloseUnknown(tx *sql.Tx, r Request, me Member, now int64) (Response, error) {

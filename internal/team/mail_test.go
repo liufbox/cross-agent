@@ -1018,3 +1018,73 @@ func TestMailRecoverReturnsOldestLatestAndCount(t *testing.T) {
 		t.Fatalf("mailRecover unknown summary got oldest=%q latest=%q count=%d, want %q %q 3", res.UnknownID, res.LatestUnknownID, res.UnknownCount, ids[0], ids[2])
 	}
 }
+
+func TestMailSendAndReceiptSurfaceUnknownSummary(t *testing.T) {
+	s, alice, carol := mailTestStore(t)
+	now := time.Now().Unix()
+
+	// Before any UNKNOWN exists, send/ack/consume leave the summary fields zero.
+	cleanReq := mailRequest("send", fmt.Sprintf("%d-clean-send", now))
+	cleanReq.Target, cleanReq.Query, cleanReq.Route, cleanReq.Text = "@alice", "a", "center", "clean"
+	cleanSent, err := s.mail(cleanReq, carol)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if cleanSent.UnknownCount != 0 || cleanSent.UnknownID != "" || cleanSent.LatestUnknownID != "" {
+		t.Fatalf("clean send unexpectedly carried unknown summary: %+v", cleanSent)
+	}
+	cleanAck, err := s.mail(Request{Op: "ack", ID: cleanSent.ID}, alice)
+	if err != nil || cleanAck.UnknownCount != 0 || cleanAck.UnknownID != "" || cleanAck.LatestUnknownID != "" {
+		t.Fatalf("clean ack unexpectedly carried unknown summary: %+v err=%v", cleanAck, err)
+	}
+	cleanCons, err := s.mail(Request{Op: "consume", ID: cleanSent.ID}, alice)
+	if err != nil || cleanCons.UnknownCount != 0 || cleanCons.UnknownID != "" || cleanCons.LatestUnknownID != "" {
+		t.Fatalf("clean consume unexpectedly carried unknown summary: %+v err=%v", cleanCons, err)
+	}
+
+	// Create two incoming UNKNOWN messages for carol.
+	var unkIDs []string
+	for i := 0; i < 2; i++ {
+		req := mailRequest("send", fmt.Sprintf("%d-unk-summary-%d", now, i))
+		req.Target, req.Query, req.Route, req.Text = "@carol", "c", "center", fmt.Sprintf("unk-%d", i)
+		sent, err := s.mail(req, alice)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if _, err := s.db.Exec(`UPDATE mail_messages SET state='UNKNOWN',unknown_reason='ACK_TIMEOUT',claim_until=0 WHERE id=?`, sent.ID); err != nil {
+			t.Fatal(err)
+		}
+		unkIDs = append(unkIDs, sent.ID)
+	}
+
+	// When carol sends a message, the response surfaces her own incoming UNKNOWN summary.
+	replyReq := mailRequest("send", fmt.Sprintf("%d-carol-reply", now))
+	replyReq.Target, replyReq.Query, replyReq.Route, replyReq.Text = "@alice", "a", "center", "reply"
+	reply, err := s.mail(replyReq, carol)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if reply.UnknownID != unkIDs[0] || reply.LatestUnknownID != unkIDs[1] || reply.UnknownCount != 2 {
+		t.Fatalf("mailSend unknown summary got oldest=%q latest=%q count=%d, want %q %q 2", reply.UnknownID, reply.LatestUnknownID, reply.UnknownCount, unkIDs[0], unkIDs[1])
+	}
+
+	// When carol receives and acks/duplicates/consumes a new message, she sees the same UNKNOWN summary.
+	freshReq := mailRequest("send", fmt.Sprintf("%d-fresh-to-carol", now))
+	freshReq.Target, freshReq.Query, freshReq.Route, freshReq.Text = "@carol", "c", "center", "fresh"
+	fresh, err := s.mail(freshReq, alice)
+	if err != nil {
+		t.Fatal(err)
+	}
+	ack1, err := s.mail(Request{Op: "ack", ID: fresh.ID}, carol)
+	if err != nil || ack1.UnknownID != unkIDs[0] || ack1.LatestUnknownID != unkIDs[1] || ack1.UnknownCount != 2 {
+		t.Fatalf("first ack unknown summary=%+v err=%v", ack1, err)
+	}
+	ack2, err := s.mail(Request{Op: "ack", ID: fresh.ID}, carol)
+	if err != nil || ack2.UnknownID != unkIDs[0] || ack2.LatestUnknownID != unkIDs[1] || ack2.UnknownCount != 2 {
+		t.Fatalf("duplicate ack unknown summary=%+v err=%v", ack2, err)
+	}
+	cons, err := s.mail(Request{Op: "consume", ID: fresh.ID}, carol)
+	if err != nil || cons.UnknownID != unkIDs[0] || cons.LatestUnknownID != unkIDs[1] || cons.UnknownCount != 2 {
+		t.Fatalf("consume unknown summary=%+v err=%v", cons, err)
+	}
+}

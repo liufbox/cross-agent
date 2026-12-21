@@ -604,3 +604,86 @@ func TestTeamCodexNativeRouteSelectsMethodAndMeasuredResult(t *testing.T) {
 		})
 	}
 }
+
+func TestTeamSendAndAckSurfaceUnknownReminderWithoutLeakingInvalidID(t *testing.T) {
+	const nativeID = "123e4567-e89b-42d3-a456-426614174201"
+	const projectID = "123e4567-e89b-42d3-a456-426614174202"
+	const msgID = "123e4567-e89b-42d3-a456-426614174203"
+	const latestUnknown = "123e4567-e89b-42d3-a456-426614174209"
+	home := t.TempDir()
+	t.Setenv("AGENTLINK_HOME", home)
+	writeClaudeTeamIdentity(t, home, nativeID, "secret")
+
+	sendResp := team.Response{Project: projectID, ID: msgID, Route: "center", State: "QUEUED", UnknownID: latestUnknown, LatestUnknownID: latestUnknown, UnknownCount: 2}
+	withTeamCLIFakes(t, home, func(_ context.Context, _ string, req team.Request) (team.Response, error) {
+		switch req.Op {
+		case "resolve":
+			return team.Response{Project: projectID, Target: "target-id", Route: "center"}, nil
+		case "send":
+			return sendResp, nil
+		default:
+			t.Fatalf("unexpected op %q", req.Op)
+			return team.Response{}, nil
+		}
+	})
+	var stdout strings.Builder
+	c := command{stdout: &stdout, stderr: &strings.Builder{}, getenv: func(key string) string {
+		if key == "CLAUDE_CODE_SESSION_ID" {
+			return nativeID
+		}
+		return ""
+	}}
+	if err := c.run(context.Background(), []string{"team", "send", "--target", "@peer", "--text", "hello"}); err != nil {
+		t.Fatal(err)
+	}
+	if out := stdout.String(); !strings.Contains(out, latestUnknown) || !strings.Contains(out, "2 unrecovered UNKNOWN") || !strings.Contains(out, "agentlink team status --id "+latestUnknown) || !strings.Contains(out, "recover --state UNKNOWN") {
+		t.Fatalf("team send missing UNKNOWN reminder: %s", out)
+	}
+
+	// Clean when UnknownCount == 0.
+	stdout.Reset()
+	sendResp = team.Response{Project: projectID, ID: msgID, Route: "center", State: "QUEUED"}
+	if err := c.run(context.Background(), []string{"team", "send", "--target", "@peer", "--text", "hello2"}); err != nil {
+		t.Fatal(err)
+	}
+	if out := stdout.String(); strings.Contains(out, "UNKNOWN") || strings.Contains(out, "warning") {
+		t.Fatalf("team send emitted unexpected UNKNOWN warning: %s", out)
+	}
+
+	// team ack appends reminder when valid UNKNOWN summary exists, skips when invalid or 0.
+	for _, tc := range []struct {
+		name string
+		resp team.Response
+		want bool
+	}{
+		{"with unknown", team.Response{Project: projectID, ID: msgID, State: "ACKED", Disposition: "first", UnknownID: latestUnknown, LatestUnknownID: latestUnknown, UnknownCount: 3}, true},
+		{"no unknown", team.Response{Project: projectID, ID: msgID, State: "ACKED", Disposition: "first"}, false},
+		{"invalid latest id", team.Response{Project: projectID, ID: msgID, State: "ACKED", Disposition: "first", LatestUnknownID: "bad id; inject", UnknownCount: 1}, false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			withTeamCLIFakes(t, home, func(_ context.Context, _ string, req team.Request) (team.Response, error) {
+				return tc.resp, nil
+			})
+			stdout.Reset()
+			if err := c.teamCallPrint(context.Background(), team.Request{Op: "ack", Platform: "claude", Native: nativeID, Secret: "secret", ID: msgID}); err != nil {
+				t.Fatal(err)
+			}
+			var decoded struct {
+				AckGuidance string `json:"ack_guidance"`
+			}
+			if err := json.Unmarshal([]byte(stdout.String()), &decoded); err != nil {
+				t.Fatal(err)
+			}
+			has := strings.Contains(decoded.AckGuidance, "unrecovered UNKNOWN")
+			if has != tc.want {
+				t.Fatalf("ack_guidance=%q wantReminder=%v", decoded.AckGuidance, tc.want)
+			}
+			if tc.want && !strings.Contains(decoded.AckGuidance, "agentlink team status --id "+latestUnknown) {
+				t.Fatalf("ack_guidance missing direct status command for latest UNKNOWN: %q", decoded.AckGuidance)
+			}
+			if strings.Contains(stdout.String(), "inject") {
+				t.Fatalf("ack output leaked invalid id: %s", stdout.String())
+			}
+		})
+	}
+}
