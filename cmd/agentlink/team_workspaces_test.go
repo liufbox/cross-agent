@@ -174,3 +174,67 @@ func TestPollTeamChannelRetriesPendingResumeAfterTransientFailure(t *testing.T) 
 		t.Fatalf("expected resumePendingClaude retry (>=2 whoami calls), got %d", got)
 	}
 }
+
+func TestCanonicalProjectRootAndNoAutoOverwrite(t *testing.T) {
+	home := t.TempDir()
+	root := t.TempDir()
+	wtSub := filepath.Join(root, ".worktrees", "shopify-fix", "sub")
+	claudeSub := filepath.Join(root, ".claude", "skills", "release")
+	localSub := filepath.Join(root, ".local", "evidence", "run1")
+	for _, p := range []string{wtSub, claudeSub, localSub} {
+		if err := os.MkdirAll(p, 0700); err != nil {
+			t.Fatal(err)
+		}
+		if got := canonicalProjectRoot(p); got != filepath.Clean(root) {
+			t.Errorf("canonicalProjectRoot(%q) = %q, want %q", p, got, filepath.Clean(root))
+		}
+	}
+
+	// Linked git worktree outside .worktrees resolves back to main repo root.
+	mainRepo := t.TempDir()
+	linkedWT := t.TempDir()
+	if err := os.MkdirAll(filepath.Join(mainRepo, ".git", "worktrees", "wt1"), 0700); err != nil {
+		t.Fatal(err)
+	}
+	gitFile := "gitdir: " + filepath.Join(mainRepo, ".git", "worktrees", "wt1") + "\n"
+	if err := os.WriteFile(filepath.Join(linkedWT, ".git"), []byte(gitFile), 0600); err != nil {
+		t.Fatal(err)
+	}
+	if got := canonicalProjectRoot(linkedWT); got != filepath.Clean(mainRepo) {
+		t.Errorf("canonicalProjectRoot(linkedWT) = %q, want %q", got, filepath.Clean(mainRepo))
+	}
+
+	projectID := "66666666-6666-4666-8666-666666666666"
+	sessionA := "77777777-7777-4777-8777-777777777777"
+	sessionB := "88888888-8888-4888-8888-888888888888"
+
+	// First record from a worktree subdir normalizes the project default to root.
+	recordTeamWorkspace(home, projectID, "claude", sessionA, wtSub)
+	cfg := readTeamWorkspaceConfig(home)
+	if cfg.Projects[projectID] != filepath.Clean(root) {
+		t.Fatalf("first project dir = %q, want normalized root %q", cfg.Projects[projectID], filepath.Clean(root))
+	}
+	if cfg.Sessions[sessionA] != filepath.Clean(wtSub) {
+		t.Fatalf("session dir should stay exact, got %q", cfg.Sessions[sessionA])
+	}
+
+	// Subsequent automatic record from another directory must NOT overwrite valid project root.
+	otherDir := t.TempDir()
+	recordTeamWorkspace(home, projectID, "claude", sessionB, otherDir)
+	cfg = readTeamWorkspaceConfig(home)
+	if cfg.Projects[projectID] != filepath.Clean(root) {
+		t.Fatalf("automatic record overwrote valid project dir: got %q, want %q", cfg.Projects[projectID], filepath.Clean(root))
+	}
+	if cfg.Sessions[sessionB] != filepath.Clean(otherDir) {
+		t.Fatalf("sessionB dir = %q, want %q", cfg.Sessions[sessionB], filepath.Clean(otherDir))
+	}
+
+	// Explicit user update via setProjectWorkspace MUST overwrite.
+	if err := setProjectWorkspace(home, projectID, otherDir); err != nil {
+		t.Fatal(err)
+	}
+	cfg = readTeamWorkspaceConfig(home)
+	if cfg.Projects[projectID] != filepath.Clean(otherDir) {
+		t.Fatalf("explicit setProjectWorkspace got %q, want %q", cfg.Projects[projectID], filepath.Clean(otherDir))
+	}
+}

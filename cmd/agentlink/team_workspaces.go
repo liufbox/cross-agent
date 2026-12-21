@@ -197,6 +197,66 @@ func updateTeamWorkspaceConfig(home string, fn func(*teamWorkspaceConfig) error)
 	return os.Rename(tmpName, path)
 }
 
+func canonicalProjectRoot(dir string) string {
+	cleaned, ok := cleanOrdinaryLocalDir(dir)
+	if !ok {
+		return ""
+	}
+	candidate := cleaned
+	// Strip internal subtrees (.worktrees, .claude, .local) back to project root.
+	vol := filepath.VolumeName(cleaned)
+	rest := strings.TrimPrefix(cleaned, vol)
+	rest = strings.TrimLeft(rest, `\/`)
+	if rest != "" {
+		segs := strings.FieldsFunc(rest, func(r rune) bool { return r == '\\' || r == '/' })
+		for i, seg := range segs {
+			low := strings.ToLower(seg)
+			if low == ".worktrees" || low == ".claude" || low == ".local" {
+				if i > 0 {
+					prefix := vol + string(filepath.Separator) + filepath.Join(segs[:i]...)
+					if root, ok := cleanOrdinaryLocalDir(prefix); ok {
+						candidate = root
+					}
+				}
+				break
+			}
+		}
+	}
+	// Resolve linked git worktrees (.git file pointing to .../.git/worktrees/<name>).
+	cur := candidate
+	for {
+		dotGit := filepath.Join(cur, ".git")
+		if info, err := os.Lstat(dotGit); err == nil && info.Mode().IsRegular() && info.Mode()&os.ModeSymlink == 0 && info.Size() <= 4096 {
+			if data, err := os.ReadFile(dotGit); err == nil {
+				for _, line := range strings.Split(string(data), "\n") {
+					trimmed := strings.TrimSpace(line)
+					if len(trimmed) > 7 && strings.EqualFold(trimmed[:7], "gitdir:") {
+						gitdir := strings.TrimSpace(trimmed[7:])
+						if gitdir != "" && !filepath.IsAbs(gitdir) {
+							gitdir = filepath.Join(cur, gitdir)
+						}
+						gitdir = filepath.Clean(gitdir)
+						norm := filepath.ToSlash(gitdir)
+						if idx := strings.Index(strings.ToLower(norm), "/.git/worktrees/"); idx > 0 {
+							mainRoot := filepath.FromSlash(norm[:idx])
+							if root, ok := cleanOrdinaryLocalDir(mainRoot); ok {
+								return root
+							}
+						}
+						break
+					}
+				}
+			}
+		}
+		parent := filepath.Dir(cur)
+		if parent == cur {
+			break
+		}
+		cur = parent
+	}
+	return candidate
+}
+
 func recordTeamWorkspace(home, projectID, platform, nativeID, dir string) {
 	cleaned, ok := cleanOrdinaryLocalDir(dir)
 	if !ok {
@@ -214,7 +274,12 @@ func recordTeamWorkspace(home, projectID, platform, nativeID, dir string) {
 			if cfg.Projects == nil {
 				cfg.Projects = map[string]string{}
 			}
-			cfg.Projects[projectID] = cleaned
+			// Never overwrite an already-valid project root from a sub-session or worktree.
+			if _, existingOK := cleanOrdinaryLocalDir(cfg.Projects[projectID]); !existingOK {
+				if root := canonicalProjectRoot(cleaned); root != "" {
+					cfg.Projects[projectID] = root
+				}
+			}
 		}
 		if hasSession {
 			if cfg.Sessions == nil {
@@ -404,6 +469,9 @@ func resolveProjectDefaultDir(home, projectID string, claudeNativeIDs []string) 
 			dir = cwd
 		}
 		if dir != "" {
+			if root := canonicalProjectRoot(dir); root != "" {
+				dir = root
+			}
 			key := strings.ToLower(dir)
 			counts[key]++
 			canonical[key] = dir

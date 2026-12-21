@@ -143,22 +143,32 @@ func pickWindowsFolderDialog(description string) (string, error) {
 	ps := fmt.Sprintf(`
 $ErrorActionPreference = 'Stop'
 Add-Type -AssemblyName System.Windows.Forms
+$owner = New-Object System.Windows.Forms.Form
+$owner.TopMost = $true
+$owner.StartPosition = 'CenterScreen'
+$owner.ShowInTaskbar = $false
+$owner.Width = 1
+$owner.Height = 1
+$owner.Opacity = 0
 $d = New-Object System.Windows.Forms.FolderBrowserDialog
 $d.Description = '%s'
 $d.ShowNewFolderButton = $false
 try {
-    if ($d.ShowDialog() -eq [System.Windows.Forms.DialogResult]::OK -and $d.SelectedPath) {
+    $owner.Show()
+    $owner.Activate()
+    if ($d.ShowDialog($owner) -eq [System.Windows.Forms.DialogResult]::OK -and $d.SelectedPath) {
         [Console]::OutputEncoding = New-Object System.Text.UTF8Encoding($false)
         [Console]::Write($d.SelectedPath)
     }
 } finally {
     $d.Dispose()
+    $owner.Dispose()
 }
 `, safeDesc)
 	cmd := exec.Command(windowsPowerShellPath(), "-NoProfile", "-STA", "-EncodedCommand", encodePSUTF16(ps))
 	var out bytes.Buffer
 	cmd.Stdout = &out
-	cmd.SysProcAttr = &syscall.SysProcAttr{HideWindow: true}
+	applyDetachedHiddenSysProcAttr(cmd)
 	if err := cmd.Run(); err != nil {
 		return "", errors.New("folder picker is unavailable")
 	}

@@ -57,7 +57,7 @@
     @media(max-width:560px){.filters{max-width:100%;flex-wrap:wrap}.member-controls{justify-content:flex-start}.changes summary span{display:block;margin:4px 0 0}.changes small{margin-left:0}}
     .ratio-agy{background:#8862b0}
     .ctrl-bar{display:flex;align-items:center;gap:8px;flex-wrap:wrap;margin:6px 0 0;font-size:11px;color:#55645e}
-    .ctrl-dir{font:10.5px var(--mono);color:#425750;background:#f4f6f1;border:1px solid #e1e6dd;border-radius:6px;padding:3px 7px;overflow-wrap:anywhere;max-width:100%}
+    .ctrl-dir{font:10.5px var(--mono);color:#425750;background:#f4f6f1;border:1px solid #e1e6dd;border-radius:6px;padding:3px 7px;max-width:min(380px,42vw);overflow:hidden;text-overflow:ellipsis;white-space:nowrap;display:inline-block;vertical-align:middle}
     .ctrl-btn{display:inline-flex;align-items:center;gap:5px;border:1px solid #cfdbd3;border-radius:6px;background:#fff;color:#23574b;padding:4px 9px;font:inherit;font-size:11px;font-weight:600;white-space:nowrap}
     .ctrl-btn:hover{background:#ebf4ef;border-color:#9fbfb0}
     .ctrl-btn.primary{background:#1c5347;color:#fff;border-color:#1c5347}
@@ -122,7 +122,7 @@
       .detail-close{display:inline-flex}
     }
     @media(max-width:1020px){.member-table tbody tr.group-row{display:block;grid-template-columns:1fr;padding:0;border:0;background:transparent}.member-table tbody tr.group-row td{display:block;border-radius:8px;border:1px solid #d9e3da!important}.member-table tbody tr.group-row td:before{display:none}.member-table tbody td.actions-cell{grid-column:1/-1;display:block}.member-table tbody td.actions-cell:before{display:block;margin-bottom:4px}.member-table.grouped-mode tbody td:nth-child(2){display:none}}
-    @media(max-width:560px){.ctrl-panel{margin:0;padding:15px}.ctrl-bar{gap:6px}.ctrl-toast{left:12px;right:12px;top:12px;max-width:none}.member-search{width:100%;max-width:none}.quick-bar{padding:9px 11px}.stats-fold{padding:11px 12px}}
+    @media(max-width:560px){.ctrl-panel{margin:0;padding:15px}.ctrl-bar{gap:6px}.ctrl-dir{max-width:100%}.ctrl-toast{left:12px;right:12px;top:12px;max-width:none}.member-search{width:100%;max-width:none}.quick-bar{padding:9px 11px}.stats-fold{padding:11px 12px}}
   </style>
 </head>
 <body>
@@ -177,7 +177,7 @@
     function loadPrefs(){try{const raw=localStorage.getItem(prefsKey);return raw?JSON.parse(raw)||{}:{}}catch{return {}}}
     function savePrefs(){try{localStorage.setItem(prefsKey,JSON.stringify({projectId:state.projectId,groupByAgent:state.groupByAgent,collapsedGroups:Array.from(state.collapsedGroups),statsOpen:!!$('#stats-fold')?.open}))}catch{}}
     const savedPrefs=loadPrefs();
-    const state={snapshot:null,projectId:'',savedProjectId:typeof savedPrefs.projectId==='string'?savedPrefs.projectId:'',memberId:'',memberByProject:new Map(),filter:'all',quickFilter:'all',memberSearch:'',sessionFilter:'all',search:'',lastSuccess:0,loading:false,error:'',d1OpenMember:'',requestId:0,snapshotMark:null,freshness:'unknown',clockAnchor:null,clockSuspect:false,clockRecoverySuccesses:0,lastServerTime:0,displaySignature:'',d1Round:null,d1Rounds:new Map(),d1StartAlias:'',groupByAgent:savedPrefs.groupByAgent!==false,collapsedGroups:new Set(Array.isArray(savedPrefs.collapsedGroups)?savedPrefs.collapsedGroups:[]),ctrlPanel:'',lastJoinPrompt:'',promptTitle:'',promptText:'',removePreview:null,detailDrawerOpen:false,detailMemberKey:'',newDraft:{name:'',role:''},batchChecked:null,argsDraft:null};
+    const state={snapshot:null,projectId:'',savedProjectId:typeof savedPrefs.projectId==='string'?savedPrefs.projectId:'',memberId:'',memberByProject:new Map(),filter:'all',quickFilter:'all',memberSearch:'',sessionFilter:'all',search:'',lastSuccess:0,loading:false,error:'',d1OpenMember:'',requestId:0,snapshotMark:null,freshness:'unknown',clockAnchor:null,clockSuspect:false,clockRecoverySuccesses:0,lastServerTime:0,displaySignature:'',d1Round:null,d1Rounds:new Map(),d1StartAlias:'',groupByAgent:savedPrefs.groupByAgent!==false,collapsedGroups:new Set(Array.isArray(savedPrefs.collapsedGroups)?savedPrefs.collapsedGroups:[]),ctrlPanel:'',lastJoinPrompt:'',promptTitle:'',promptText:'',removePreview:null,detailDrawerOpen:false,detailMemberKey:'',newDraft:{name:'',role:''},batchChecked:null,argsDraft:null,dirDraft:''};
     if($('#stats-fold'))$('#stats-fold').open=savedPrefs.statsOpen===true;
     const fmt=new Intl.NumberFormat('zh-CN');
     const el=(tag,cls,text)=>{const n=document.createElement(tag);if(cls)n.className=cls;if(text!==undefined)n.textContent=String(text);return n};
@@ -870,10 +870,12 @@
       agyJoin.addEventListener('click',()=>copyPromptWithFallback(p,'Antigravity 新增会话加入提示',desktopJoinPrompt(p),'已复制 Antigravity 新增会话加入提示，请到对应桌面版新会话 Ctrl+V 粘贴。'));
       left.append(codexJoin,agyJoin);
       const right=el('div','quick-bar-meta');
-      right.append(el('span','ctrl-dir',savedDir?`目录：${savedDir}`:'未记录项目目录'));
+      const dirSpan=el('span','ctrl-dir',savedDir?`目录：${savedDir}`:'未记录项目目录');
+      dirSpan.title=savedDir||'尚未记录项目默认目录';
+      right.append(dirSpan);
       const pickBtn=el('button','ctrl-btn'+(savedDir?'':' primary'),savedDir?'修改目录':'首次设置项目目录');
       pickBtn.type='button';pickBtn.disabled=unavailable;if(unavailable)pickBtn.title=disTip;
-      pickBtn.addEventListener('click',()=>{if(!pickBtn.disabled)pickProjectDirectory(p)});
+      pickBtn.addEventListener('click',()=>{if(pickBtn.disabled)return;state.dirDraft=savedDir;state.ctrlPanel='dir';renderCtrlPanel(p,true)});
       const argsBtn=el('button','ctrl-btn','默认参数');
       argsBtn.type='button';argsBtn.disabled=unavailable;if(unavailable)argsBtn.title=disTip;
       argsBtn.addEventListener('click',()=>{if(argsBtn.disabled)return;state.argsDraft=null;state.ctrlPanel='args';renderCtrlPanel(p,true)});
@@ -881,7 +883,7 @@
       qBar.append(left,right);
     }
     function closeCtrlModal(){
-      state.ctrlPanel='';state.lastJoinPrompt='';state.promptTitle='';state.promptText='';state.removePreview=null;state.argsDraft=null;state.batchChecked=null;
+      state.ctrlPanel='';state.lastJoinPrompt='';state.promptTitle='';state.promptText='';state.removePreview=null;state.argsDraft=null;state.batchChecked=null;state.dirDraft='';
       const modal=$('#ctrl-modal'),panel=$('#ctrl-panel');
       if(modal)modal.hidden=true;
       if(panel){panel.classList.remove('show');panel.dataset.mode='';panel.dataset.project='';panel.dataset.target='';panel.replaceChildren()}
@@ -903,6 +905,42 @@
       const closeBtn=el('button','ctrl-btn','关闭');
       closeBtn.type='button';
       closeBtn.addEventListener('click',closeCtrlModal);
+      if(state.ctrlPanel==='dir'){
+        const pc=projectControl(p);
+        panel.append(el('h3','','设置项目默认根目录'));
+        const field=el('label','ctrl-field','本地项目根目录路径（可直接粘贴或编辑）');
+        const dirInput=el('input');dirInput.type='text';dirInput.placeholder='例如：F:\\code\\CrossSure';
+        dirInput.value=state.dirDraft!==''?state.dirDraft:(pc?.default_dir||'');
+        dirInput.addEventListener('input',()=>{state.dirDraft=dirInput.value});
+        field.append(dirInput);
+        panel.append(field);
+        panel.append(el('p','detection-note','保存后作为本项目默认根目录，不会被子会话或 .worktrees / .claude / .local 等临时目录自动覆盖；以后新增与恢复均免选目录。'));
+        const actions=el('div','ctrl-actions');
+        const saveBtn=el('button','ctrl-btn primary','保存目录');saveBtn.type='button';
+        saveBtn.addEventListener('click',async()=>{
+          const nextDir=dirInput.value.trim();
+          if(!nextDir){showCtrlToast('请输入有效的本地目录路径。','warn');return}
+          saveBtn.disabled=true;
+          try{
+            const {data}=await postControlAPI('project/settings',{project:p.project,default_dir:nextDir});
+            if(!data.ok){showCtrlToast(data.error||'保存项目目录失败。','err');saveBtn.disabled=false;return}
+            showCtrlToast(`已保存项目默认根目录：${data.default_dir}`,'ok');
+            closeCtrlModal();
+            await refresh();
+          }catch{showCtrlToast('保存项目目录失败，请确认看板服务正在运行。','err');saveBtn.disabled=false}
+        });
+        dirInput.addEventListener('keydown',ev=>{if(ev.key==='Enter'&&!ev.isComposing&&!saveBtn.disabled){ev.preventDefault();saveBtn.click()}});
+        const pickerBtn=el('button','ctrl-btn','本机弹窗选择…');pickerBtn.type='button';
+        pickerBtn.addEventListener('click',async()=>{
+          pickerBtn.disabled=true;
+          try{if(await pickProjectDirectory(p))closeCtrlModal()}
+          finally{pickerBtn.disabled=false}
+        });
+        actions.append(saveBtn,pickerBtn,closeBtn);
+        panel.append(actions);
+        setTimeout(()=>{try{dirInput.focus();dirInput.select()}catch{}},0);
+        return;
+      }
       if(state.ctrlPanel==='prompt'){
         panel.append(el('h3','',state.promptTitle||'复制提示词'));
         const box=el('textarea','role-sync-text');box.readOnly=true;box.value=state.promptText||'';box.setAttribute('aria-label',state.promptTitle||'提示词内容');
@@ -959,7 +997,7 @@
         if(!pc?.default_dir){
           const setDir=el('button','ctrl-btn primary','首次设置项目目录');
           setDir.type='button';
-          setDir.addEventListener('click',async()=>{if(await pickProjectDirectory(p))renderCtrlPanel(p,true)});
+          setDir.addEventListener('click',()=>{state.dirDraft='';state.ctrlPanel='dir';renderCtrlPanel(p,true)});
           actions.append(setDir);
         }
         const launch=el('button','ctrl-btn primary','启动新会话并自动加入');
