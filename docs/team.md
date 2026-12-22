@@ -22,7 +22,7 @@
 
 菜单 2 为 Codex、Claude Code 和 Antigravity 生成同一条加入提示。已有 Claude 终端可直接粘贴。若要新建 Claude 会话，选菜单 7 → 2，在文件夹对话框选择工作目录，再从另一个 AgentLink 窗口选菜单 2 生成加入提示。新建不要求已有项目。
 
-菜单 7 和 `scripts/Start-TeamClaude.ps1` 在新建、恢复时都会同时带上本会话的 MCP 配置、Channel 参数和 `--allow-dangerously-skip-permissions`。后者提供用 Shift+Tab 切换到跳过权限检查模式的选项，启动器不主动切换。仅在可信且隔离的环境使用，计划模式下部分操作也可能免确认。仍要按提示确认可信 Channel。直接执行 `claude --resume` 并只加权限参数无法加载本脚本的接收通道。运行中的会话需在安全点恢复一次才能应用新参数。启动时若首屏 10–20 秒内短暂提示 `server:agentlink · no MCP server configured with that name`，属 MCP 预热时序，可输入 `/mcp` 确认连接。项目和会话本地工作目录自动持久化到 `<teamHome>\local-workspaces.json`（含 CLI、Hook、`Start-TeamClaude.ps1` 与旧 Claude 会话头元数据回填）；看板（菜单 9）已支持按 Agent 分组展示、免选目录一键恢复/新增 Claude 会话、服务重启一键起服以及离线老会话预览+弹窗确认移出。
+菜单 7 和 `scripts/Start-TeamClaude.ps1` 在新建、恢复时都会同时带上本会话的 MCP 配置、Channel 参数和 `--allow-dangerously-skip-permissions`。后者提供用 Shift+Tab 切换到跳过权限检查模式的选项，启动器不主动切换。仅在可信且隔离的环境使用，计划模式下部分操作也可能免确认。仍要按提示确认可信 Channel。直接执行 `claude --resume` 并只加权限参数无法加载本脚本的接收通道。运行中的会话需在安全点恢复一次才能应用新参数。启动时若首屏 10–20 秒内短暂提示 `server:agentlink · no MCP server configured with that name`，属 MCP 预热时序，可输入 `/mcp` 确认连接。项目和会话本地工作目录自动持久化到 `<teamHome>\local-workspaces.json`（含 CLI、Hook、`Start-TeamClaude.ps1` 与旧 Claude 会话头元数据回填），并自动规范化到项目根目录（`.worktrees`/`.claude`/`.local` 及 linked git worktree 不会覆盖已记录的有效项目根目录）。看板（菜单 9，24 小时无访问自动退出并支持单实例复用）已支持按 Agent 分组展示、顶部快捷操作栏、居中弹窗管理（新增 Claude / 批量恢复 / 修改目录 / 默认参数 / 移出预览）、免选目录一键恢复/新增 Claude 会话、服务重启一键起服以及离线老会话预览+弹窗确认移出。
 
 **恢复原会话或处理 PENDING**。不要为了恢复通道另建会话。建议先打开新版菜单，再退出原终端，这样程序有机会找到工作目录。
 
@@ -40,7 +40,7 @@
 - transfer 保留原信、原始双方、投递状态与审计，不删信、自动重发、改收件人、伪造 ACK/消费或转交正文/挑战。旧身份与旧凭据失效，重入是新成员 ID 和新验证，旧待收不会派给新身份。原发件仍可由有效收件方处理；当前主控只接手未结事项跟进责任与元数据，退出不自动清空。
 - 失联的已验证或交接中成员由现任主控先执行 `team remove --project <项目UUID> --target '@地址'` 预览目标 UUID、版本与未结数。确认对象和后果后，以 `team remove --project <项目UUID> --target '@地址' --id <目标成员UUID> --version <最新版本>` 正式移除；还需本人在交互式 Windows 弹窗核对项目、目标、UUID、版本及后果并明确选“是”，默认否、取消和非 Windows 均拒绝。不能移除主控或自己，版本/身份/在途检查与 transfer 相同。旧服务会拒绝新操作。
 - 退出者看到 `LEFT` 即结束，不再执行退出或历史命令。仅现任主控用 `team departures --project <项目UUID>` 只读查看退出类型、操作者、时间、当前跟进主控及未结收发元数据；成员列表满页用返回的 `--cursor`。指定 `--id <退出成员UUID>` 首次须省略 `--cursor`，从 0 开始核查消息 ID、方向、状态和原对方，续页只传该单成员响应的 `message_cursor`，不要沿用成员列表 `cursor`。不返回正文、挑战、凭据或原生 ID，也不能用退出者身份收件。跟进人随主控变化，旧库历史版本不明时显示 0。
-- 现任主控在 `team whoami`、`members`、`inbox`、`status` 返回中看 `pending_events`。选 **4** 生成主控检查提示，或用 `team events` 查看未确认变更，有后续页时用 `team events --cursor <返回的游标>`。如只查某个编号，从列表中筛选。得到明确授权后用 `team events --confirm --id <事件编号>` 确认一条。旧客户端单独传 `--id` 会直接确认，请统一使用新版程序。打开看板不会确认事件。空闲或关闭的主控不会被自动唤醒，事件保留到主控回来检查。
+- 现任主控在 `team whoami`、`members`、`find`、`profile`、`verify`、`inbox`、`status`、`ack`、`send`、`consume` 返回中看 `pending_events` 与 `main_epoch`（每次 `team main` 切换同步递增，`SetMain` 返回 `previous_main`、`main_epoch`、`pending_events` 与 `counts`；互斥与防旧命令覆盖仍由 `main_id` 与 `version` 强制执行），同时仅对 `READY` 且非 `HANDOFF`/`LEFT`/`WITHDRAWN` 的现任主控自动附带 `master_hint` 职责防失忆锚点。看板项目标题下方显示 `主控代次`，选中目标已验证成员时可在详情区点**复制设为主控提示**（菜单 2 通用加入提示保持不变）。选 **4** 生成主控检查提示，或用 `team events` 查看未确认变更，有后续页时用 `team events --cursor <返回的游标>`。如只查某个编号，从列表中筛选。得到明确授权后用 `team events --confirm --id <事件编号>` 确认一条。旧客户端单独传 `--id` 会直接确认，请统一使用新版程序。打开看板不会确认事件。空闲或关闭的主控不会被自动唤醒，事件保留到主控回来检查。
 
 适用于本机 Codex 桌面和 Claude Code 交互终端。以下命令从仓库根目录运行，示例使用 Windows PowerShell。早期 `join --invite-file`、`connect --slot` 测试服务及其数据仍独立存在，不能把旧凭据拿来加入 Team。
 
@@ -71,11 +71,11 @@
 
 菜单 1、2 的提示适用于正在工作的根会话。仅在 Antigravity 中给上面的示例追加 `--verify-now`，例如 `team join --project Stockflow --verify-now`。已有任务继续运行。PENDING 期间不派新协作任务、不轮询。Sidecar 有 90 秒可尝试一次即时通知，未开始投递则等正常空闲。收到通知后仍须按原编号取件并独立验证。以 READY 为准。控制件签发五分钟后过期，核对身份、通道和原项目 UUID 后，用 `team join --project <原项目UUID> --verify-now` 重新请求，勿重复创建项目。旧服务拒绝新操作时先检查版本。重复安装会保留 App 补写的整数 `schemaVersion` 1，其他未知配置仍会阻止覆盖。
 
-业务推送仍待空闲。已授权的原收件会话可在工作间隙执行一次 `team pull`。EMPTY 表示无件，BLOCKED 表示在途或有前件待核对，均停止。返回 ATTEMPTED 和编号后，按原编号执行 `team inbox --id <编号>`，核实本人、项目、原文、来源、授权和工作记录，再按原号确认。仅首次确认才开工，完成或可靠保存后消费。若领取回包丢失，先用 `team recover` 和 `team status --id <编号>` 查明原号与领取方式。仅本人 `agy_pull` 的 ATTEMPTED 可沿此流程取回。已转 UNKNOWN 的按第 6 页核对。不得重复发送或循环领取。
+业务推送仍待空闲。已授权的原收件会话可在工作间隙执行一次 `team pull`。EMPTY 表示无件；BLOCKED 表示在途或有前件待核对（若队首处于 `UNKNOWN`，会附带 `unknown_id`/`latest_unknown_id`/`unknown_count`/`queued_remaining` 与直达 `team status --id` / `team inbox --id` 的恢复警告，但仍严格不跳过 `UNKNOWN` 队首；条件 `pull-id` 不匹配时不泄露队首 ID），均停止。返回 ATTEMPTED 和编号后，按原编号执行 `team inbox --id <编号>`，核实本人、项目、原文、来源、授权和工作记录，再按原号确认。仅首次确认才开工，完成或可靠保存后消费。若领取回包丢失，先用 `team recover` 和 `team status --id <编号>` 查明原号与领取方式。仅本人 `agy_pull` 的 ATTEMPTED 可沿此流程取回。已转 UNKNOWN 的按第 6 页核对。不得重复发送或循环领取。
 
 **忙时提示（READY Antigravity 根会话默认开启，可控关闭）。** 仅限本人 READY Antigravity 根会话。用 `team busy-notify` 查询，默认 `ON`；需要关闭时执行 `team busy-notify --off` 或设置环境变量 `AGENTLINK_AGY_BUSY_NOTIFY=0`，重新开启执行 `team busy-notify --on`。开关只控制提示，不授予收件、ACK 或消费权限。服务重启、退出、更换绑定或重新 join 后会清理旧条件领取资格与定时窗口。
 
-开启后，合法根会话的下一次 PreInvocation 或后台任务等待期间的 `Stop(fullyIdle=false)`（`ROOT_BACKGROUND_STOP` / Sidecar `HINT_V1`）若本人最早未结队首仍为 QUEUED，且无在途调用和 guard 竞争，可收到一次固定单行提醒（含同轮核验并 `ack`、办完即 `consume` 引导）。提示只含原消息 UUID 和固定安全短句，不包含标题、正文、来源或挑战。同一绑定对同一队首最多提示一次；关闭后不重放。此外，服务端对 `agy-sidecar` 实行单活代次校验（防止残留孤儿进程抢单导致 `AGY_CALL_UNKNOWN`），并将 READY 会话最近 `IDLE`/`BUSY` 状态持久化到 `agy-idle-state.json`（空闲有效期 24 小时，`BUSY` 有效期 15 分钟且重启不恢复过期 `BUSY`）；若服务重启后某会话尚无新事件或 `BUSY` 已过期超 15 分钟，且队首排队满 60 秒，新版 Sidecar 会补发 1 次冷启动安全提醒（不伪造 `IDLE`、同号最多 1 次）。
+开启后，合法根会话的下一次 PreInvocation 或后台任务等待期间的 `Stop(fullyIdle=false)`（`ROOT_BACKGROUND_STOP` / Sidecar `HINT_V1`）若本人最早未结队首仍为 QUEUED，且无在途调用和 guard 竞争，可收到一次固定单行提醒（含同轮核验并 `ack`、办完即 `consume` 引导，以及 `queued_remaining` 剩余排队数提示）。若队首处于 `UNKNOWN` 且后续仍有 `QUEUED` 积压，运行中的 `PreInvocation`（不唤醒沉默会话）也会按 `180s` 冷却注入一次有界核对提醒（引导先 `team status --id` / `team inbox --id`，不授予 `pull --id`、不重投、不跳过）。提示只含原消息 UUID 和固定安全短句，不包含标题、正文、来源或挑战。同一绑定对同一队首受 `180s` 冷却节流（关闭后不重放）。此外，服务端对 `agy-sidecar` 实行单活代次校验（防止残留孤儿进程抢单导致 `AGY_CALL_UNKNOWN`），并将 READY 会话最近 `IDLE`/`BUSY` 状态持久化到 `agy-idle-state.json`（空闲有效期 24 小时，`BUSY` 与 `backgroundStop` 有效期均为 15 分钟且重启不恢复过期 `BUSY`）；`whoami` 登记未跟踪的 `READY` 成员时不再伪造 15 分钟 `BUSY`；若服务重启后某会话尚无新事件，或 `BUSY` / `backgroundStop` 已过期超 15 分钟，且队首排队满 60 秒，新版 Sidecar 会回落并补发冷启动安全提醒（不伪造 `IDLE`）。
 
 给原会话的一句话授权范例：
 
@@ -176,7 +176,7 @@ $exe = (Resolve-Path ./bin/team/agentlink.exe).Path
 | Claude → Claude | 同机同 Agent 一律直接使用 Claude 原生通知（`ListAgents` / `SendMessage`），不走 `agentlink team send`；误调时程序拒绝入库并返回目标 `peer`。 | 以原生通知调用与对方实际回复为准，不入 Team 队列。 |
 | Antigravity → Antigravity | 同机同 Agent 一律直接使用 Antigravity 原生通知（`send_message`），不走 `agentlink team send`；误调时程序拒绝入库并返回目标 `conversation_id`。 | 以原生通知调用与对方实际回复为准，不入 Team 队列。 |
 | 跨平台发往 Antigravity | Team 保存原文，走 `agy_sidecar`。共享 Sidecar 等待目标会话空闲，向本人发送仅含编号的单行取信命令。 | 收件人核对项目和授权，按 ID 取件，首次 ACK 后才开始工作。保存处理记录后再消费。 |
-| 跨平台发往 Codex 或 Claude | `team send` 直接入库走 `center`，服务向目标桌面线程投递或通过 Claude Channel 通知目标会话凭自己的身份取信。 | 返回 `QUEUED` 后等待目标 ACK，禁止再用原生工具发第二份。 |
+| 跨平台发往 Codex 或 Claude | `team send` 直接入库走 `center`（`codex_queue` 与 `claude_channel` 的 `ATTEMPTED` 租约均为 600 秒）。Codex 派发单次调用上限 180 秒，多会话间按轮询游标公平派发且失败/超时退避 10 秒，避免慢会话饿死他人。新版 Claude `team channel` 在 stdout 管道写入失败时会主动退出以便客户端重连（非致命本地提示错误不再杀死轮询协程）。 | 返回 `QUEUED` 后等待目标 ACK，禁止再用原生工具发第二份。若本人收件箱存在未恢复 `UNKNOWN`，`team send` / `team ack` 会直接提示未结条数与 `team status --id <latest>`。 |
 
 **Claude 跨平台通知中断。** [自建 Channel](https://code.claude.com/docs/en/channels-reference) 属研究预览。升级后若新会话收不到验证，先检查交互授权和组织策略，无法验证则暂停接入。已就绪的原 Claude 会话确认 Channel 离线后，人可明确授权补查一件指定编号。先核对 `team whoami` 和 `team recover`，只限本人 `center`、`QUEUED` 且 `body_available=true` 的来信。用 `team inbox --id <原编号>` 取件，再用 `team status --id <原编号>` 核对状态、项目、发件人、授权及处理记录。仅在仍排队且未处理时确认，仅 `first` 开工，完成后消费。状态变化或证据不足时停止，按原号核查。等待确认期间若通道恢复，可能再看到同一编号的通知。再次核对处理记录，仅首次确认才允许开工。单列为人工补查，不计入自动通知。旧服务缺少收件平台或状态证据时，恢复提示默认等待。不适用于 Antigravity 排队件。
 

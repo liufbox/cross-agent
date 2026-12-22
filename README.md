@@ -1,12 +1,15 @@
 # Cross Agent
 
-AgentLink Team 让同一台 Windows 电脑上的多个 Codex 桌面线程和 Claude Code 会话在一个项目里协作。每个会话有自己的地址和职责。主控可以管理项目，成员之间可以直接联系。
+AgentLink Team 让同一台 Windows 电脑上的多个 Codex 桌面线程、Claude Code 会话和 Antigravity 桌面会话在一个项目里协作。每个会话有自己的地址和职责。主控可以管理项目，成员之间可以直接联系。
 
 | 收发双方 | 正文走哪条路 |
 | --- | --- |
-| Codex → Codex | 新提示和看板检测优先用桌面随附的公开命令 `codex queue`，旧脚本仍可请求原生工具指令 |
-| Claude Code → Claude Code | 发件会话使用 Claude Code 内置 `SendMessage` |
-| Codex ↔ Claude Code | AgentLink 通过本地 SQLite 排队，由目标平台的原生入口接收 |
+| Codex → Codex | 同机同 Agent 直接使用原生通知（`send_message_to_thread`），不走 `agentlink team send` |
+| Claude Code → Claude Code | 同机同 Agent 直接使用原生通知（`ListAgents` / `SendMessage`），不走 `agentlink team send` |
+| Antigravity → Antigravity | 同机同 Agent 直接使用原生通知（`send_message`），不走 `agentlink team send` |
+| 跨平台（Codex ↔ Claude Code ↔ Antigravity） | 经 AgentLink 本地 SQLite 持久化排队（`center` / `agy_sidecar`），由目标平台原生入口接收 |
+
+[R6.7（阶段 1 已交付）](docs/r6.7-master-tasks.md)（参见[独立审核记录](docs/r6.7-review.md)）：`projects.main_epoch` 单调代次与 `team main` 交接摘要、授权弹窗后果说明、面向现任 `READY` 非退出主控的 `master_hint` 防失忆锚点，以及看板项目 `主控代次` 展示和成员详情**复制设为主控提示**（菜单 2 通用加入提示保持三端统一不变）。阶段 2（轻量 `team task` 任务账本与进度助理）与阶段 3（消息—任务联动）处于**规划中、尚未交付**。同期已交付的稳定性与体验更新包括：看板 24 小时单实例复用（`dashboard-session.json` + 受鉴权 `/ping`）、项目默认根目录规范化（防 `.worktrees`/`.claude`/`.local` 覆盖）与居中弹窗、Codex 轮询公平 + 10 秒超时退避、`team send`/`ack` 直达 `UNKNOWN` 提醒、AGY `180s` 冷却排空、`backgroundStop` 超期回落及 `UNKNOWN` 队头可见性。
 
 [R6.6](docs/r6.6.md) 按收件成员显示未结异常，标明快照与接收信号的有效期。检测新通讯时在看板复制提示给发起会话，核对旧件时交给原收件人。后台只记录消息异常，不自动发探针。实际操作参见[使用手册](使用手册.html)。
 
@@ -26,7 +29,7 @@ AgentLink Team 让同一台 Windows 电脑上的多个 Codex 桌面线程和 Cla
 
 **Windows x64 试用**　将便携 ZIP 完整解压到固定目录，双击 [安装到开始菜单.cmd](安装到开始菜单.cmd)，从开始菜单打开 **AgentLink** 或 **AgentLink 项目看板**。若系统要求手动固定，搜索 AgentLink 后分别右键固定。也可以直接运行 [Start-AgentLink.cmd](Start-AgentLink.cmd)。选 1 把创建提示粘贴给主控，选 2 按项目编号生成其他成员共用的加入提示，选 9 看项目。客户端仍由本人登录和授权。操作详见[会话指南](docs/team.md)，实测范围见[单机专项验收](docs/session-acceptance.md)。
 
-运行 `bin\team\agentlink.exe team dashboard` 打开本机项目看板，按会话状态筛选成员，核对原生会话名称、名称来源、项目地址和职责，查看最近联系、收信通道、待核实的投递和通讯量。名称仅供人识别，通讯按项目成员和已验证的平台会话身份寻址。Antigravity 桌面版支持按项目登记观察。菜单 8 另含隔离通讯试验，正式客户端收发待验收。运行 `bin\team\agentlink.exe team health` 检查服务、数据库、派发循环、监控心跳和队列。状态含义、Antigravity 接入及独立监控见[运行指南](docs/monitor.md)。
+运行 `bin\team\agentlink.exe team dashboard` 打开本机项目看板（24 小时无访问自动退出，重复打开自动复用已有单实例），支持按 Agent 分组、成员搜索与快捷筛选、目录弹窗管理及一键恢复/新增 Claude 会话，可核对原生会话名称、名称来源、项目地址、主控代次（`main_epoch`）和职责，查看最近联系、收信通道、待核实的投递和通讯量。名称仅供人识别，通讯按项目成员和已验证的平台会话身份寻址。运行 `bin\team\agentlink.exe team health` 检查服务、数据库、派发循环、监控心跳和队列。状态含义、Antigravity 接入及独立监控见[运行指南](docs/monitor.md)。
 
 **R6 按名称联系、老会话补职责**　可以说“发给 PM”，会话按本项目完整原生名称查找，有重名时让人选。指定当前主控时直接说“发给主控”。打开看板，选成员，复制职责同步提示发给原窗口。业务分工由本人核对后登记，原有名片和地址保留。未填分工的主控自动显示协调职责。查看[更新步骤](docs/team.md)和[待分配提醒](docs/monitor.md)。升级需要新版客户端和本机服务同时生效。
 
