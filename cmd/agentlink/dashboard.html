@@ -823,6 +823,28 @@
         await refresh();
       }catch{showCtrlToast('恢复请求失败，请确认看板进程仍在运行。','err')}
     }
+    async function triggerCopyTakeoverPrompt(p,m,btn){
+      if(!p||!m||btn?.disabled)return;
+      if(btn)btn.disabled=true;
+      try{
+        const {data}=await postControlAPI('takeover/prepare',{project:p.project,alias:m.alias});
+        if(!data.ok){showCtrlToast(data.error||'无法生成接管提示。','err');return}
+        await copyPromptWithFallback(p,`跨 Agent 接管提示（@${m.alias}）`,data.prompt,`已复制 @${m.alias} 的跨 Agent 接管提示（30 分钟内单次有效），请直接粘贴到任意 Codex / Claude / AGY 新会话发送即可。`);
+        await refresh();
+      }catch{showCtrlToast('生成接管提示失败，请确认看板进程仍在运行。','err')}
+      finally{if(btn)btn.disabled=snapshotUnavailable()}
+    }
+    async function triggerLaunchClaudeTakeover(p,m,btn){
+      if(!p||!m||btn?.disabled)return;
+      if(btn)btn.disabled=true;
+      try{
+        const {data}=await postControlAPI('takeover/launch-claude',{project:p.project,alias:m.alias});
+        if(!data.ok){showCtrlToast(data.error||'无法新开 Claude 接管窗口。',data.code==='DIR_REQUIRED'?'warn':'err');return}
+        showCtrlToast(`已打开新 Claude 窗口接管 @${m.alias}（自动通知主控并读取原会话记忆）。`,'ok');
+        await refresh();
+      }catch{showCtrlToast('启动接管窗口失败，请确认看板进程仍在运行。','err')}
+      finally{if(btn)btn.disabled=snapshotUnavailable()}
+    }
     function parseArgsFromInputs(model,perm){
       const out=[];
       const mv=String(model||'').trim();
@@ -1156,6 +1178,11 @@
           rActions.append(rp);
         }
       }
+      if(!isObserved(m)&&registration(m)!=='PENDING'){
+        const tk=el('button','ctrl-btn','复制接管');tk.type='button';tk.disabled=unavailable;tk.title=unavailable?'看板已断开，请通过开始菜单「AgentLink 项目看板」或启动器菜单 9 重新打开看板。':'一键生成跨 Agent 接管提示（无弹窗，粘贴到任意新会话发送即可）';
+        tk.addEventListener('click',ev=>{ev.stopPropagation();triggerCopyTakeoverPrompt(p,m,tk)});
+        rActions.append(tk);
+      }
       const detBtn=el('button','ctrl-btn','详情');detBtn.type='button';
       detBtn.addEventListener('click',ev=>{ev.stopPropagation();if(state.memberId!==key){state.d1Round=null;state.d1OpenMember='';state.removePreview=null}state.memberId=key;state.memberByProject.set(state.projectId,key);state.detailDrawerOpen=true;renderMembers(p);syncDetailDrawer()});
       rActions.append(detBtn);
@@ -1261,6 +1288,13 @@
         const jp=el('button','ctrl-btn','复制新增会话提示');jp.type='button';
         jp.addEventListener('click',()=>copyPromptWithFallback(p,`${platName} 新增会话加入提示`,desktopJoinPrompt(p),`已复制 ${platName} 新增会话加入提示，请到对应桌面版新会话 Ctrl+V 粘贴。`));
         actions.append(jp);
+      }
+      if(registration(m)!=='PENDING'){
+        const tkCopy=el('button','ctrl-btn primary','复制接管提示');tkCopy.type='button';tkCopy.disabled=unavailable;tkCopy.title=unavailable?'看板已断开，请通过开始菜单「AgentLink 项目看板」或启动器菜单 9 重新打开看板。':'预授 30 分钟单次接管授权并复制提示，粘贴到任意 Codex / Claude / AGY 新会话发送即可';
+        tkCopy.addEventListener('click',()=>triggerCopyTakeoverPrompt(p,m,tkCopy));
+        const tkClaude=el('button','ctrl-btn','新开 Claude 接管');tkClaude.type='button';tkClaude.disabled=unavailable;tkClaude.title=unavailable?'看板已断开，请通过开始菜单「AgentLink 项目看板」或启动器菜单 9 重新打开看板。':'直接打开新 Claude 窗口自动接管此会话并通知主控';
+        tkClaude.addEventListener('click',()=>triggerLaunchClaudeTakeover(p,m,tkClaude));
+        actions.append(tkCopy,tkClaude);
       }
       if(registration(m)==='READY'&&!m.main&&!m.handoff){
         const mp=el('button','ctrl-btn','复制设为主控提示');mp.type='button';

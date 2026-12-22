@@ -348,3 +348,119 @@ func TestTeamDashboardMemberRemoveUsesFreshContextAfterSlowDialog(t *testing.T) 
 		t.Fatal("dashboard.html must not use innerHTML")
 	}
 }
+
+func TestTeamDashboardTakeoverPrepareAndLaunchClaude(t *testing.T) {
+	oldInspect, oldLaunch, oldTakeoverInspect := teamDashboardInspectClaude, teamDashboardLaunchClaude, teamTakeoverInspectClaude
+	t.Cleanup(func() {
+		teamDashboardInspectClaude, teamDashboardLaunchClaude, teamTakeoverInspectClaude = oldInspect, oldLaunch, oldTakeoverInspect
+	})
+
+	home := t.TempDir()
+	projDir := t.TempDir()
+	adminKey := "fedcba9876543210fedcba9876543210"
+	if err := os.WriteFile(filepath.Join(home, teamMainAdminName), []byte(adminKey+"\n"), 0600); err != nil {
+		t.Fatal(err)
+	}
+	s, err := team.Open(filepath.Join(home, "team.db"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer s.Close()
+	d := newTeamDispatch(home, s)
+
+	const masterNative = "11111111-1111-4111-8111-111111111131"
+	const claudeNative = "22222222-2222-4222-8222-222222222231"
+	cResp, err := d.handle(context.Background(), team.Request{Op: "create", Project: "DashTakeover", Platform: "codex", Native: masterNative, Secret: "s1", Alias: "lead", Role: "lead"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := d.handle(context.Background(), team.Request{Op: "verify", Project: cResp.Project, Platform: "codex", Native: masterNative, Secret: "s1", Challenge: d.challengeFor("codex", masterNative, "s1")}); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := d.handle(context.Background(), team.Request{Op: "join", Project: cResp.Project, Platform: "claude", Native: claudeNative, Secret: "s2", Alias: "old-dev", Role: "payments"}); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := d.handle(context.Background(), team.Request{Op: "verify", Project: cResp.Project, Platform: "claude", Native: claudeNative, Secret: "s2", Challenge: d.challengeFor("claude", claudeNative, "s2")}); err != nil {
+		t.Fatal(err)
+	}
+
+	handler := teamHTTPHandler("disc-secret", teamAdminHandler(s, adminKey, d.handle))
+	srv := httptest.NewServer(handler)
+	defer srv.Close()
+	addr := strings.TrimPrefix(srv.URL, "http://")
+	if err := writeTeamDiscovery(filepath.Join(home, teamDiscoveryName), teamDiscovery{Address: addr, Secret: "disc-secret"}); err != nil {
+		t.Fatal(err)
+	}
+
+	var last atomic.Int64
+	dash := teamDashboardHandler("tok", "127.0.0.1:43127", home, &last)
+
+	// 1. Running old Claude blocks /api/takeover/prepare.
+	teamTakeoverInspectClaude = func(native string) claudeLocalSessionInfo {
+		if strings.EqualFold(native, claudeNative) {
+			return claudeLocalSessionInfo{Running: true, PID: 7777}
+		}
+		return claudeLocalSessionInfo{}
+	}
+	rrBlock := httptest.NewRecorder()
+	dash.ServeHTTP(rrBlock, postDashboardAPI("http://127.0.0.1:43127/tok/api/takeover/prepare", "127.0.0.1:43127", "http://127.0.0.1:43127", true, map[string]any{
+		"project": cResp.Project,
+		"alias":   "old-dev",
+	}))
+	if rrBlock.Code != http.StatusOK || !strings.Contains(rrBlock.Body.String(), `"ok":false`) || !strings.Contains(rrBlock.Body.String(), "仍在运行") {
+		t.Fatalf("expected running block from takeover/prepare, got code=%d body=%s", rrBlock.Code, rrBlock.Body.String())
+	}
+
+	// 2. Stopped old Claude -> prepare succeeds with zero popup and universal prompt.
+	teamTakeoverInspectClaude = func(string) claudeLocalSessionInfo { return claudeLocalSessionInfo{} }
+	d.mu.Lock()
+	delete(d.presence, teamPresenceKey{project: cResp.Project, alias: "old-dev"})
+	d.mu.Unlock()
+
+	rrPrep := httptest.NewRecorder()
+	dash.ServeHTTP(rrPrep, postDashboardAPI("http://127.0.0.1:43127/tok/api/takeover/prepare", "127.0.0.1:43127", "http://127.0.0.1:43127", true, map[string]any{
+		"project": cResp.Project,
+		"alias":   "old-dev",
+	}))
+	var prep struct {
+		OK     bool   `json:"ok"`
+		Prompt string `json:"prompt"`
+	}
+	if err := json.Unmarshal(rrPrep.Body.Bytes(), &prep); err != nil || !prep.OK {
+		t.Fatalf("takeover/prepare failed: code=%d body=%s", rrPrep.Code, rrPrep.Body.String())
+	}
+	for _, want := range []string{"--from '@old-dev'", "@lead", "memory_paths", "previous_session_log"} {
+		if !strings.Contains(prep.Prompt, want) {
+			t.Fatalf("takeover prompt missing %q: %s", want, prep.Prompt)
+		}
+	}
+
+	// 3. launch-claude without project dir returns DIR_REQUIRED.
+	rrNoDir := httptest.NewRecorder()
+	dash.ServeHTTP(rrNoDir, postDashboardAPI("http://127.0.0.1:43127/tok/api/takeover/launch-claude", "127.0.0.1:43127", "http://127.0.0.1:43127", true, map[string]any{
+		"project": cResp.Project,
+		"alias":   "old-dev",
+	}))
+	if !strings.Contains(rrNoDir.Body.String(), `"code":"DIR_REQUIRED"`) {
+		t.Fatalf("expected DIR_REQUIRED without dir, got: %s", rrNoDir.Body.String())
+	}
+
+	// 4. After saving project default dir, launch-claude spawns Claude with takeover prompt.
+	if err := setProjectWorkspace(home, cResp.Project, projDir); err != nil {
+		t.Fatal(err)
+	}
+	var launchedDir, launchedPrompt string
+	teamDashboardLaunchClaude = func(home, exePath, projectID, projectName, sessionUUID, dir, displayName, sessionName, initialPrompt string, extraArgs []string, isResume bool) error {
+		launchedDir = dir
+		launchedPrompt = initialPrompt
+		return nil
+	}
+	rrLaunch := httptest.NewRecorder()
+	dash.ServeHTTP(rrLaunch, postDashboardAPI("http://127.0.0.1:43127/tok/api/takeover/launch-claude", "127.0.0.1:43127", "http://127.0.0.1:43127", true, map[string]any{
+		"project": cResp.Project,
+		"alias":   "old-dev",
+	}))
+	if rrLaunch.Code != http.StatusOK || !strings.Contains(rrLaunch.Body.String(), `"ok":true`) || launchedDir != projDir || !strings.Contains(launchedPrompt, "--from '@old-dev'") {
+		t.Fatalf("takeover/launch-claude failed: code=%d body=%s dir=%q", rrLaunch.Code, rrLaunch.Body.String(), launchedDir)
+	}
+}

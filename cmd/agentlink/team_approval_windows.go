@@ -24,6 +24,11 @@ func confirmTeamRemove(project, target, memberID string, version int) error {
 	return confirmTeamDesktop("AgentLink 成员移除确认", message, "member removal")
 }
 
+func confirmTeamTakeover(project, messageID, fromOwner, toOwner, worktree, branch, stage string, epoch int64) error {
+	message := fmt.Sprintf("会话接管确认\n\n项目：%s\n任务消息 ID：%s\n原负责人：%s（代次 %d）\n新接管者：%s\n执行阶段：%s\nWorktree：%s\n分支：%s\n\n后果：任务所有权立即转移给新接管者（代次递增），保持已确认未消费状态不重新派发；原会话恢复后将被禁止重复执行。仅在原会话确认已终止时批准。\n\n确认批准此次接管？", project, messageID, fromOwner, epoch, toOwner, stage, worktree, branch)
+	return confirmTeamDesktop("AgentLink 会话接管授权", message, "session takeover")
+}
+
 func confirmTeamDesktop(title, message, action string) error {
 	user32 := syscall.NewLazyDLL("user32.dll")
 	getStation := user32.NewProc("GetProcessWindowStation")

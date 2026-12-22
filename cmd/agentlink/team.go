@@ -21,25 +21,35 @@ import (
 	"agentlink/internal/team"
 )
 
-const teamUsage = "usage: agentlink team <create|join|verify|whoami|members|find|profile|inbox|pull|busy-notify|status|recover|ack|consume|close-unknown|send|result|main|leave|remove|departures|events|health|watch|dashboard|claude-choices|serve|channel|agy-presence|agy-event|agy-sidecar|session-name>"
+const teamUsage = "usage: agentlink team <create|join|verify|whoami|members|find|profile|inbox|pull|busy-notify|status|recover|ack|checkpoint|takeover|consume|close-unknown|send|result|protocol|main|leave|remove|departures|events|health|watch|dashboard|claude-choices|serve|channel|agy-presence|agy-event|agy-sidecar|session-name>"
 
 const teamHelpExamples = `Examples:
   agentlink team create --project "Orders"
   agentlink team join --project "Orders"
   agentlink team join --project "Orders" --verify-now
+  agentlink team protocol
   agentlink team pull
   agentlink team pull --id <UUID>
   agentlink team busy-notify [--on|--off|--schedule|--check <窗口UUID>]
   agentlink team inbox --id <UUID>
   agentlink team recover --state UNKNOWN [--cursor <cursor>] [--limit N]
   agentlink team ack --id <UUID>
+  agentlink team checkpoint --id <UUID> --stage IN_PROGRESS|SAVED|BLOCKED|NEEDS_VERIFICATION|INTERRUPTED|ESCALATED [--anomaly <KIND>] [--summary "..."] [--remaining "..."] [--verification "..."]
+  agentlink team takeover --preview --id <UUID>
+  agentlink team takeover --authorize --id <UUID> --to '@alias' [--expected-epoch N]
+  agentlink team takeover --id <UUID> [--expected-epoch N] [--reason "..."]
+  agentlink team takeover --escalate --id <UUID> [--anomaly <KIND>] [--reason "..."]
+  agentlink team takeover --preview --from '@old'
+  agentlink team takeover --authorize --from '@old' --to '@new' [--reason "..."]
+  agentlink team takeover --from '@old' [--project <UUID>] [--reason "..."]
   agentlink team consume --id <UUID>
     Verify project authorization and sender, then acknowledge. Save the message and follow-up before consuming it.
   agentlink team status --id <UUID>
   agentlink team status --state UNKNOWN [--cursor <cursor>] [--limit N]
   agentlink team recover [--cursor <sequence>] [--limit 1..16]
-  agentlink team send --target '@address' --text "..." --ref <UUID>
+  agentlink team send --target '@address' --type task|update|review|notification --text "..." [--scope "..."] [--acceptance "..."] [--ref <UUID>]
     Use --ref only when replying to the original sender.
+  agentlink team result --id <UUID> --state ATTEMPTED|UNKNOWN [--reason MODEL_REFUSAL|RESPONSE_BLOCKED|SESSION_INTERRUPTED|AGENT_CRASHED]
   agentlink team send --target "PM" --text "..."
     Match one exact native session name; use --target-name to match a name beginning with @. Resolve duplicates with the user.
   agentlink team send --target '@address' --text "..."
@@ -74,6 +84,13 @@ func (c *command) team(ctx context.Context, args []string) error {
 		return err
 	}
 	op := args[0]
+	if op == "protocol" {
+		if len(args) != 1 {
+			return errors.New("usage: agentlink team protocol")
+		}
+		_, err := io.WriteString(c.stdout, teamProtocolText())
+		return err
+	}
 	if op == "health" {
 		if len(args) != 1 {
 			return errors.New("usage: agentlink team health")
@@ -165,6 +182,26 @@ func (c *command) teamOperation(ctx context.Context, op string, args []string) e
 	target := fs.String("target", "", "member address")
 	targetName := fs.String("target-name", "", "exact native session name, including names beginning with @")
 	textValue := fs.String("text", "", "message text")
+	msgType := fs.String("type", "", "structured message type: task|update|review|notification")
+	scope := fs.String("scope", "", "operation scope and authorization boundary (send only)")
+	acceptance := fs.String("acceptance", "", "acceptance criteria (send only)")
+	stage := fs.String("stage", "", "execution checkpoint stage: RECEIVED|IN_PROGRESS|BLOCKED|NEEDS_VERIFICATION|INTERRUPTED|ESCALATED|SAVED")
+	anomaly := fs.String("anomaly", "", "anomaly kind for checkpoint/takeover")
+	note := fs.String("note", "", "short sanitized summary note for checkpoint")
+	taskID := fs.String("task-id", "", "optional task identifier for checkpoint")
+	workDir := fs.String("workdir", "", "working directory for checkpoint/takeover")
+	worktree := fs.String("worktree", "", "git worktree root for checkpoint/takeover")
+	branch := fs.String("branch", "", "git branch for checkpoint/takeover")
+	summary := fs.String("summary", "", "completed work summary for checkpoint")
+	remaining := fs.String("remaining", "", "remaining work summary for checkpoint")
+	verification := fs.String("verification", "", "verification record summary for checkpoint")
+	takeoverPreview := fs.Bool("preview", false, "preview takeover eligibility (takeover only)")
+	takeoverAuthorize := fs.Bool("authorize", false, "authorize a target member to take over (master only)")
+	takeoverEscalate := fs.Bool("escalate", false, "escalate unrecoverable task to master (takeover only)")
+	takeoverFrom := fs.String("from", "", "previous session @address to take over all unsettled tasks and context from (takeover only)")
+	takeoverTo := fs.String("to", "", "target @address for takeover --authorize")
+	expectedEpoch := fs.Int64("expected-epoch", 0, "expected owner_epoch for takeover CAS")
+	reason := fs.String("reason", "", "delivery unknown reason for result or takeover reason")
 	file := fs.String("file", "", "shared project file to reference in a message")
 	id := fs.String("id", "", "message ID")
 	ref := fs.String("ref", "", "reply to the original sender; omit for a new task to another member")
@@ -183,13 +220,50 @@ func (c *command) teamOperation(ctx context.Context, op string, args []string) e
 		return errors.New(teamUsage)
 	}
 	fileUsed := false
+	var sendOnlyUsed, checkpointOnlyUsed, checkpointOrTakeoverUsed, takeoverOnlyUsed, resultOrTakeoverUsed string
 	fs.Visit(func(f *flag.Flag) {
-		if f.Name == "file" {
+		switch f.Name {
+		case "file":
 			fileUsed = true
+		case "type", "scope", "acceptance":
+			if sendOnlyUsed == "" {
+				sendOnlyUsed = f.Name
+			}
+		case "stage", "note", "task-id", "summary", "remaining", "verification":
+			if checkpointOnlyUsed == "" {
+				checkpointOnlyUsed = f.Name
+			}
+		case "anomaly", "workdir", "worktree", "branch":
+			if checkpointOrTakeoverUsed == "" {
+				checkpointOrTakeoverUsed = f.Name
+			}
+		case "preview", "authorize", "escalate", "from", "to", "expected-epoch":
+			if takeoverOnlyUsed == "" {
+				takeoverOnlyUsed = f.Name
+			}
+		case "reason":
+			if resultOrTakeoverUsed == "" {
+				resultOrTakeoverUsed = f.Name
+			}
 		}
 	})
 	if fileUsed && op != "send" {
 		return fmt.Errorf("team %s does not accept --file", op)
+	}
+	if sendOnlyUsed != "" && op != "send" {
+		return fmt.Errorf("team %s does not accept --%s", op, sendOnlyUsed)
+	}
+	if checkpointOnlyUsed != "" && op != "checkpoint" {
+		return fmt.Errorf("team %s does not accept --%s", op, checkpointOnlyUsed)
+	}
+	if checkpointOrTakeoverUsed != "" && op != "checkpoint" && op != "takeover" {
+		return fmt.Errorf("team %s does not accept --%s", op, checkpointOrTakeoverUsed)
+	}
+	if takeoverOnlyUsed != "" && op != "takeover" {
+		return fmt.Errorf("team %s does not accept --%s", op, takeoverOnlyUsed)
+	}
+	if resultOrTakeoverUsed != "" && op != "result" && op != "takeover" {
+		return fmt.Errorf("team %s does not accept --%s", op, resultOrTakeoverUsed)
 	}
 	if op == "create" || op == "join" {
 		if *verifyNow && strings.TrimSpace(*platformFlag) != "antigravity" && c.getenv("ANTIGRAVITY_CONVERSATION_ID") == "" {
@@ -242,12 +316,25 @@ func (c *command) teamOperation(ctx context.Context, op string, args []string) e
 		if !teamRefPattern.MatchString(*id) || (*state != "ATTEMPTED" && *state != "UNKNOWN") {
 			return errors.New("team result requires --id and --state ATTEMPTED|UNKNOWN")
 		}
+		if *state == "ATTEMPTED" && *reason != "" {
+			return errors.New("team result --state ATTEMPTED does not accept --reason")
+		}
 		req, err := c.teamCurrentIdentity()
 		if err != nil {
 			return err
 		}
-		req.Op, req.ID, req.State = op, *id, *state
+		req.Op, req.ID, req.State, req.Reason = op, *id, *state, strings.TrimSpace(*reason)
+		switch req.Reason {
+		case "MODEL_REFUSAL", "RESPONSE_BLOCKED", "SESSION_INTERRUPTED", "AGENT_CRASHED":
+			req.AnomalyKind = req.Reason
+		}
 		return c.teamCallPrint(ctx, req)
+	}
+	if op == "checkpoint" {
+		return c.teamCheckpoint(ctx, fs, *id, *stage, *anomaly, *note, *taskID, *workDir, *worktree, *branch, *summary, *remaining, *verification)
+	}
+	if op == "takeover" {
+		return c.teamTakeover(ctx, fs, *project, *id, *takeoverFrom, *takeoverTo, *reason, *anomaly, *expectedEpoch, *takeoverPreview, *takeoverAuthorize, *takeoverEscalate)
 	}
 	if op == "leave" {
 		return c.teamLeave(ctx, *state, *project, *id, *version)
@@ -377,6 +464,10 @@ func (c *command) teamOperation(ctx context.Context, op string, args []string) e
 			return fmt.Errorf("team %s requires a message UUID --id", op)
 		}
 		req.ID = *id
+		if op == "ack" {
+			wd, wt, br := detectLocalGitContext("")
+			req.WorkingDir, req.Worktree, req.GitBranch = wd, wt, br
+		}
 	case "close-unknown":
 		if !teamRefPattern.MatchString(*id) {
 			return errors.New("team close-unknown requires a message UUID --id")
@@ -408,7 +499,7 @@ func (c *command) teamOperation(ctx context.Context, op string, args []string) e
 				return err
 			}
 		}
-		return c.teamSend(ctx, req, *target, *targetName, body, *id, *ref, *nativeTool)
+		return c.teamSend(ctx, req, *target, *targetName, body, *id, *ref, *nativeTool, *msgType, *scope, *acceptance)
 	default:
 		return fmt.Errorf("unknown team operation %q", op)
 	}
@@ -978,9 +1069,19 @@ func (c *command) teamRuntimeIdentity(platformFlag string) (string, string, erro
 	}
 }
 
-func (c *command) teamSend(ctx context.Context, req team.Request, target, targetName, body, requestID, ref string, nativeTool bool) error {
+func (c *command) teamSend(ctx context.Context, req team.Request, target, targetName, body, requestID, ref string, nativeTool bool, msgType, scope, acceptance string) error {
 	target = strings.TrimSpace(target)
 	targetName = strings.TrimSpace(targetName)
+	msgType = strings.ToLower(strings.TrimSpace(msgType))
+	if !team.ValidMailType(msgType) {
+		return errors.New("team send --type must be task, update, review, or notification")
+	}
+	if len([]byte(scope)) > 2048 || !utf8.ValidString(scope) {
+		return errors.New("team send --scope must be valid UTF-8 up to 2048 bytes")
+	}
+	if len([]byte(acceptance)) > 2048 || !utf8.ValidString(acceptance) {
+		return errors.New("team send --acceptance must be valid UTF-8 up to 2048 bytes")
+	}
 	if (target != "" && targetName != "") || body == "" {
 		return errors.New("team send requires exactly one recipient option and --text")
 	}
@@ -1095,6 +1196,9 @@ func (c *command) teamSend(ctx context.Context, req team.Request, target, target
 	}
 	if route.Route == "center" || route.Route == "agy_sidecar" {
 		send.Text = body
+		send.MsgType = msgType
+		send.Scope = scope
+		send.Acceptance = acceptance
 		response, err := teamCallCLI(ctx, home, send)
 		if err != nil {
 			return fmt.Errorf("request_id %s: %w", requestID, err)
@@ -1160,13 +1264,64 @@ func (c *command) teamSend(ctx context.Context, req team.Request, target, target
 	return printTeamResponse(c.stdout, result)
 }
 
-// Native SendMessage content marks the sender and durable message ID for dedupe.
+// Native SendMessage content uses the clean structured envelope without
+// repeating the long generic execution protocol in every message.
 func nativeTeamContent(messageID, from, body string) string {
-	return fmt.Sprintf("[AgentLink peer message %s from %s]\n%s\n\n%s", messageID, from, teamReceiveRules(), body)
+	return formatStructuredTeamMessage("", "", team.Message{
+		ID:      messageID,
+		From:    from,
+		MsgType: "task",
+		State:   "CLAIMED",
+		Text:    body,
+	})
 }
 
-func teamReceiveRules() string {
-	return "下列 `<ID>` 指上方编号，执行时替换。核实项目、收件地址、发件人、授权、原文和工作记录。按 ID 取件返回 recipient_checked=true 且编号、项目、本人地址和在途状态均匹配时，已完成本次身份和状态核对，无需重复查 whoami 和 status。缺证据、状态变化或恢复旧件时先用 `agentlink team status --id <ID>` 查状态。已消费或核销停止；已 ACK 仅续未完工作，缺记录或状态不明先核实。实收后同轮顺手用 `agentlink team ack --id <ID>`；仅 disposition=`first` 可开始新工作，其他判定按返回指引，缺失或非法停止。完成或可靠保存后立即用 `agentlink team consume --id <ID>`。勿重投或重复执行。"
+func (c *command) teamCheckpoint(ctx context.Context, fs *flag.FlagSet, id, stage, anomaly, note, taskID, workDir, worktree, branch, summary, remaining, verification string) error {
+	if err := rejectUnexpectedTeamFlags(fs, "checkpoint", map[string]bool{
+		"id": true, "stage": true, "anomaly": true, "note": true,
+		"task-id": true, "workdir": true, "worktree": true, "branch": true,
+		"summary": true, "remaining": true, "verification": true,
+	}); err != nil {
+		return err
+	}
+	if !teamRefPattern.MatchString(id) {
+		return errors.New("team checkpoint requires a message UUID --id")
+	}
+	stage = strings.ToUpper(strings.TrimSpace(stage))
+	if stage == "" || !team.ValidWorkStage(stage) {
+		return errors.New("team checkpoint --stage must be RECEIVED, IN_PROGRESS, BLOCKED, NEEDS_VERIFICATION, INTERRUPTED, ESCALATED, or SAVED")
+	}
+	anomaly = strings.ToUpper(strings.TrimSpace(anomaly))
+	if !team.ValidAnomalyKind(anomaly) {
+		return errors.New("team checkpoint --anomaly is invalid")
+	}
+	req, err := c.teamCurrentIdentity()
+	if err != nil {
+		return err
+	}
+	detWD, detWT, detBR := detectLocalGitContext(workDir)
+	if strings.TrimSpace(workDir) == "" {
+		workDir = detWD
+	}
+	if strings.TrimSpace(worktree) == "" {
+		worktree = detWT
+	}
+	if strings.TrimSpace(branch) == "" {
+		branch = detBR
+	}
+	req.Op = "checkpoint"
+	req.ID = strings.ToLower(id)
+	req.WorkStage = stage
+	req.AnomalyKind = anomaly
+	req.WorkNote = team.SanitizeAuditNote(note)
+	req.TaskID = strings.TrimSpace(taskID)
+	req.WorkingDir = strings.TrimSpace(workDir)
+	req.Worktree = strings.TrimSpace(worktree)
+	req.GitBranch = strings.TrimSpace(branch)
+	req.Summary = team.SanitizeWorkText(summary, 2048)
+	req.Remaining = team.SanitizeWorkText(remaining, 2048)
+	req.Verification = team.SanitizeWorkText(verification, 2048)
+	return c.teamCallPrint(ctx, req)
 }
 
 func teamNativeSendInstructions(action, requestID, messageID string) string {
@@ -1193,7 +1348,14 @@ func newTeamMessageID() (string, error) {
 func runTeamCodex(ctx context.Context, exe, peer, body string) error {
 	callCtx, cancel := context.WithTimeout(ctx, 180*time.Second)
 	defer cancel()
-	err := exec.CommandContext(callCtx, exe, "queue", "--thread", peer, "--message", body).Run()
+	var out boundedOutput
+	cmd := exec.CommandContext(callCtx, exe, "queue", "--thread", peer, "--message", body)
+	cmd.Stdout = &out
+	cmd.Stderr = &out
+	err := cmd.Run()
+	if blocked := classifyCodexQueueOutput(out.String()); blocked != nil {
+		return blocked
+	}
 	if err == nil {
 		return nil
 	}
@@ -1382,6 +1544,10 @@ func printTeamRecovery(w io.Writer, response team.Response) error {
 		Route          string `json:"route"`
 		State          string `json:"state"`
 		DeliveryMethod string `json:"delivery_method,omitempty"`
+		MsgType        string `json:"msg_type,omitempty"`
+		WorkStage      string `json:"work_stage,omitempty"`
+		AnomalyKind    string `json:"anomaly_kind,omitempty"`
+		WorkNote       string `json:"work_note,omitempty"`
 		BodyAvailable  *bool  `json:"body_available"`
 		CreatedAt      int64  `json:"created_at,omitempty"`
 		UpdatedAt      int64  `json:"updated_at,omitempty"`
@@ -1402,13 +1568,18 @@ func printTeamRecovery(w io.Writer, response team.Response) error {
 			return errors.New("team recover returned an invalid message")
 		}
 		method := safeTeamDeliveryMethod(message.DeliveryMethod)
-		entry := recoveryMessage{ID: message.ID, From: message.From, To: message.To, Route: message.Route, State: message.State, DeliveryMethod: method, BodyAvailable: message.BodyAvailable, CreatedAt: message.CreatedAt, UpdatedAt: message.UpdatedAt, ClaimUntil: message.ClaimUntil, AckedAt: message.AckedAt, UnknownAt: message.UnknownAt}
+		entry := recoveryMessage{ID: message.ID, From: message.From, To: message.To, Route: message.Route, State: message.State, DeliveryMethod: method, MsgType: message.MsgType, WorkStage: message.WorkStage, AnomalyKind: message.AnomalyKind, WorkNote: team.SanitizeAuditNote(message.WorkNote), BodyAvailable: message.BodyAvailable, CreatedAt: message.CreatedAt, UpdatedAt: message.UpdatedAt, ClaimUntil: message.ClaimUntil, AckedAt: message.AckedAt, UnknownAt: message.UnknownAt}
 		if message.UnknownReason != "" {
 			entry.UnknownReason = safeTeamReason(message.UnknownReason)
 		}
 		switch message.State {
 		case "QUEUED", "CLAIMED", "ATTEMPTED", "UNKNOWN", "ACKED":
 			entry.Guidance = teamRecoveryGuidance(message.Route, message.State, message.BodyAvailable, message.ID, response.RecipientPlatform, response.RecipientState)
+			if entry.WorkStage == "BLOCKED" || entry.WorkStage == "NEEDS_VERIFICATION" || entry.WorkStage == "INTERRUPTED" || entry.WorkStage == "ESCALATED" {
+				entry.Guidance = fmt.Sprintf("Work stage is %s; do not consume or treat as success. Verify the saved work record or run `agentlink team takeover --preview --id %s`, then update checkpoint to SAVED before `agentlink team consume --id %s`.", entry.WorkStage, message.ID, message.ID)
+			} else if entry.UnknownReason == "RESPONSE_BLOCKED" || entry.UnknownReason == "MODEL_REFUSAL" {
+				entry.Guidance = fmt.Sprintf("Previous model response was blocked or refused (%s); message body is preserved and must not be marked complete or auto-resent. Inspect `agentlink team inbox --id %s` and handle carefully with the user before acknowledging/consuming.", entry.UnknownReason, message.ID)
+			}
 			if method == "agy_pull" && message.Route == "agy_sidecar" && message.State == "ATTEMPTED" && response.RecipientPlatform == "antigravity" && response.RecipientState == "READY" && message.BodyAvailable != nil && *message.BodyAvailable {
 				entry.Guidance = agyPullRecoveryGuidance(message.ID)
 			}
@@ -1422,7 +1593,7 @@ func printTeamRecovery(w io.Writer, response team.Response) error {
 
 func safeTeamReason(reason string) string {
 	switch reason {
-	case "AGY_CALL_UNKNOWN", "SERVICE_RESTART", "CODEX_QUEUE_TIMEOUT", "CODEX_QUEUE_FAILED", "CLAUDE_CHANNEL_FAILED", "ACK_TIMEOUT", "CLAIM_TIMEOUT", "SENDER_REPORTED_UNKNOWN", "CENTER_REPORTED_UNKNOWN":
+	case "AGY_CALL_UNKNOWN", "SERVICE_RESTART", "CODEX_QUEUE_TIMEOUT", "CODEX_QUEUE_FAILED", "CLAUDE_CHANNEL_FAILED", "ACK_TIMEOUT", "CLAIM_TIMEOUT", "SENDER_REPORTED_UNKNOWN", "CENTER_REPORTED_UNKNOWN", "MODEL_REFUSAL", "RESPONSE_BLOCKED", "SESSION_INTERRUPTED", "AGENT_CRASHED", "PROCESS_EXITED", "CONTEXT_ERROR", "QUOTA_EXHAUSTED":
 		return reason
 	default:
 		return "UNKNOWN"
@@ -1466,13 +1637,34 @@ func (c *command) teamDiagnosticCallPrint(ctx context.Context, req team.Request)
 			value := *message.CallMS
 			callMS = &value
 		}
+		var cleanEvents []team.MailEvent
+		for _, ev := range message.Events {
+			var evCallMS *int64
+			if ev.CallMS != nil && *ev.CallMS >= 0 {
+				v := *ev.CallMS
+				evCallMS = &v
+			}
+			cleanEvents = append(cleanEvents, team.MailEvent{
+				ID: ev.ID, MessageID: ev.MessageID, Project: ev.Project,
+				From: ev.From, To: ev.To, Event: ev.Event,
+				FromState: ev.FromState, ToState: ev.ToState, Disposition: ev.Disposition,
+				WorkStage: ev.WorkStage, AnomalyKind: ev.AnomalyKind, Reason: ev.Reason,
+				DeliveryMethod: safeTeamDeliveryMethod(ev.DeliveryMethod),
+				DeliveryFormat: ev.DeliveryFormat,
+				BodyDigest:     ev.BodyDigest, DeliveryDigest: ev.DeliveryDigest,
+				CallMS: evCallMS, Note: team.SanitizeAuditNote(ev.Note), At: ev.At,
+			})
+		}
 		clean.Messages = append(clean.Messages, team.Message{
 			ID: message.ID, Seq: message.Seq, From: message.From, To: message.To, Route: message.Route, State: message.State,
+			MsgType: message.MsgType, BodyDigest: message.BodyDigest, DeliveryDigest: message.DeliveryDigest, DeliveryFormat: message.DeliveryFormat,
+			WorkStage: message.WorkStage, AnomalyKind: message.AnomalyKind, WorkNote: team.SanitizeAuditNote(message.WorkNote),
 			CreatedAt: message.CreatedAt, UpdatedAt: message.UpdatedAt, ClaimUntil: message.ClaimUntil,
 			DeliveryMethod: method, ClaimedAt: message.ClaimedAt, CallMS: callMS, ResultRetried: message.ResultRetried,
 			AckedAt: message.AckedAt, ConsumedAt: message.ConsumedAt, UnknownReason: message.UnknownReason,
 			UnknownAt: message.UnknownAt, UnknownFrom: message.UnknownFrom, UnknownWaitSeconds: message.UnknownWaitSeconds,
-			LateAckAt: message.LateAckAt,
+			OwnerEpoch: message.OwnerEpoch, WorkState: message.WorkState,
+			LateAckAt: message.LateAckAt, Events: cleanEvents,
 		})
 	}
 	return printTeamValue(c.stdout, clean)
@@ -1569,6 +1761,15 @@ func (c *command) teamCallPrint(ctx context.Context, req team.Request) error {
 			return errors.New("team ack returned a missing or invalid disposition/state; stop and check status and the saved work record before continuing")
 		}
 		guidance := teamAckGuidance(response.Disposition)
+		if response.Disposition == "already_acked" && response.WorkStage != "" {
+			guidance += fmt.Sprintf(" Saved work_stage=%s.", response.WorkStage)
+			if response.AnomalyKind != "" {
+				guidance += fmt.Sprintf(" Last anomaly_kind=%s.", response.AnomalyKind)
+			}
+			if response.WorkStage == "BLOCKED" || response.WorkStage == "NEEDS_VERIFICATION" || response.WorkStage == "INTERRUPTED" || response.WorkStage == "ESCALATED" {
+				guidance += " Resolve and update checkpoint to SAVED before consuming."
+			}
+		}
 		if req.Platform == "antigravity" && response.QueuedRemaining > 0 {
 			guidance += fmt.Sprintf(" You still have %d queued Antigravity message(s) waiting; after saving/handling this one, run `agentlink team pull` in the same turn to drain remaining queued items before resuming other work.", response.QueuedRemaining)
 		}
@@ -1625,6 +1826,10 @@ func (c *command) printTeamCallWithRecovery(ctx context.Context, home string, re
 	type recoveryItem struct {
 		ID             string `json:"id"`
 		State          string `json:"state"`
+		MsgType        string `json:"msg_type,omitempty"`
+		WorkStage      string `json:"work_stage,omitempty"`
+		AnomalyKind    string `json:"anomaly_kind,omitempty"`
+		WorkNote       string `json:"work_note,omitempty"`
 		BodyAvailable  *bool  `json:"body_available"`
 		DeliveryMethod string `json:"delivery_method,omitempty"`
 		Guidance       string `json:"guidance"`
@@ -1671,8 +1876,11 @@ func (c *command) printTeamCallWithRecovery(ctx context.Context, home string, re
 					break
 				}
 				method := safeTeamDeliveryMethod(message.DeliveryMethod)
-				item := recoveryItem{ID: message.ID, State: message.State, BodyAvailable: message.BodyAvailable, DeliveryMethod: method}
+				item := recoveryItem{ID: message.ID, State: message.State, MsgType: message.MsgType, WorkStage: message.WorkStage, AnomalyKind: message.AnomalyKind, WorkNote: team.SanitizeAuditNote(message.WorkNote), BodyAvailable: message.BodyAvailable, DeliveryMethod: method}
 				item.Guidance = teamRecoveryGuidance(message.Route, message.State, message.BodyAvailable, message.ID, result.RecipientPlatform, result.RecipientState)
+				if item.WorkStage == "BLOCKED" || item.WorkStage == "NEEDS_VERIFICATION" || item.WorkStage == "INTERRUPTED" || item.WorkStage == "ESCALATED" {
+					item.Guidance = fmt.Sprintf("Work stage is %s; do not consume or treat as success. Verify the saved work record or run `agentlink team takeover --preview --id %s`, then update checkpoint to SAVED before `agentlink team consume --id %s`.", item.WorkStage, message.ID, message.ID)
+				}
 				if method == "agy_pull" && message.Route == "agy_sidecar" && message.State == "ATTEMPTED" && result.RecipientPlatform == "antigravity" && result.RecipientState == "READY" && message.BodyAvailable != nil && *message.BodyAvailable {
 					item.Guidance = agyPullRecoveryGuidance(message.ID)
 				}

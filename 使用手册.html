@@ -108,6 +108,7 @@ blockquote,.note{margin:12px 0;padding:13px 17px;background:#eaf5f2;border-left:
 <tr><th>其他跨平台</th><td>中心持久排队（<code>center</code>），向收件端发送通知，收件会话查原消息并确认。普通成员可直发，主控无需中转。</td></tr>
 </tbody></table>
 <p>同机同 Agent 会话一律直接使用客户端原生通知方式，不走 <code>agentlink team send</code>；仅跨 Agent 协作使用 <code>team send</code>。历史消息仍可按原编号查询、确认与消费。队列已受理、结果未知或重放时勿补发。后台取件完成后继续核验、确认与消费。只按编号核对，不照抄来件命令。发送前仅将同一项目、同一收件地址、同一任务的普通进展合并成一条并保留每项事实；不同任务、项目、地址或引用分开发送。阻塞、决策、验收、带不同引用的答复和需逐件确认的独立任务各发一条，边界不明时分开。不要等凑批、延迟发送或合并已入库消息。无需回复“收到”，交付只汇报一次。</p>
+<p><b>跨 Agent 结构化消息与协议分离</b>　普通跨 Agent 消息不再重复携带大段通用执行协议，稳定规则统一维护在 <code>agentlink team protocol</code>（离线只读）、<code>docs/protocol.md</code> 与本地 Skill <code>skills/agentlink-team-protocol/SKILL.md</code>。投递给 Codex 的消息使用精简结构化信封（<code>[AgentLink Message]</code> + <code>[Task]</code> 及可选 <code>[Scope]</code> / <code>[Acceptance]</code>）；发件端支持 <code>--type task|update|review|notification</code>、<code>--scope</code>、<code>--acceptance</code>，原样保留技术术语、提交哈希、文件路径和授权范围。Claude 与 Antigravity 维持单行按 ID 取件通知。</p>
 <p><b>大段内容</b>　超过 5 KiB 建议引用 Git 提交和路径。双方均为 Codex 且共用目录时可用 <code>team send --native-tool=false --target @review --file docs/report.md --text 核对交付</code>，换成实际地址和相对路径。仅传引用，收件人先核对文件权限、长度与 SHA-256，文件变化或缺失时联系发送方。摘要和引用合计最多 8 KiB。</p>
 </section>
 <section id="finish"><header><span>AgentLink Team　/　交付</span><span>05　验收与收尾</span></header>
@@ -164,7 +165,7 @@ blockquote,.note{margin:12px 0;padding:13px 17px;background:#eaf5f2;border-left:
 <table><thead><tr><th>看到什么</th><th>你可以采取的下一步</th></tr></thead><tbody>
 <tr><th>一直待验证</th><td>确认是原线程或原终端，已放行通道。不要让模型忙等。超过五分钟先核实原项目和本人身份，再在同一会话用原项目 UUID 重新加入。不要重复创建。</td></tr>
 <tr><th>跨平台排队超时</th><td>超过 120 秒未领取先查通道。Claude 用 <kbd>7</kbd> 恢复原会话，按提示保存并退出原终端。确认 Channel 离线后，仅 READY 的原 Claude 收件人可经人明确授权，用“核对旧件”补查一件有正文的中心排队件。状态不明时等待，单列人工补查，勿重发。</td></tr>
-<tr><th>未确认或 UNKNOWN</th><td>请主控用 <code>team status --id 消息UUID</code> 查登记路径、阶段、耗时及回执。<code>team status --state UNKNOWN</code> 只列当前 UNKNOWN。旧客户端可能忽略筛选。勿直接重发或代收。</td></tr>
+<tr><th>未确认或 UNKNOWN</th><td>请主控用 <code>team status --id 消息UUID</code> 查登记路径、阶段、耗时、<code>body_digest</code> / <code>delivery_digest</code>、<code>work_stage</code>、<code>work_state</code>、<code>anomaly_kind</code>、回执及 <code>events</code> 生命周期记录（本机 <code>mail-audit.jsonl</code> 亦保存脱敏审计日志）。<code>team status --state UNKNOWN</code> 只列当前 UNKNOWN。模型回复被拦截（含“对于某些网络安全请求，我们会格外谨慎”等提示，归类为 <code>RESPONSE_BLOCKED</code> / <code>MODEL_REFUSAL</code>）、进程退出、上下文异常、额度耗尽或崩溃时，通过 <code>team checkpoint --id 消息UUID --stage BLOCKED|NEEDS_VERIFICATION|INTERRUPTED|ESCALATED --anomaly 异常码</code> 保留现场并阻止误消费；需换会话（含跨 Agent）接管时，在项目看板点击原会话的「复制接管」（或「新开 Claude 接管」，无弹窗），把单条提示粘贴给任意 Codex / Claude / Antigravity 新会话发送即可；新会话会自动核对/加入项目、执行整会话接管（<code>team takeover --from '@old'</code>，转移全部未结消息且保持 <code>ACKED</code> 不重派、继承职责、读取原会话只读记忆/日志并阻止旧会话重复执行）并通知主控。单消息接管仍支持 <code>team takeover --preview --id</code>、主控 <code>--authorize --to '@alias'</code> 与 <code>--id</code>；无法自动恢复时用 <code>team takeover --escalate --id 消息UUID</code> 上报主控。恢复核清后再更新 <code>--stage SAVED</code> 并执行 <code>consume</code>。旧客户端可能忽略筛选。勿直接重发或代收。</td></tr>
 <tr><th>监控心跳缺失或过期</th><td>主动暂停时属预期。若需要告警，检查独立监控状态及登录项。只看这一项不能判断消息服务中断。</td></tr>
 <tr><th>服务不可用</th><td>稍后再查。持续异常时用 5 核对数据盘和文件，完整且确实未运行才选 10。不要并行启动第二套程序。版本冲突按第 8 页处理。</td></tr>
 <tr><th>磁盘或数据库异常</th><td>先停止新派工，检查原磁盘、空闲空间、目录联接和权限。禁止新建同名空库覆盖，也不要清理未消费消息。</td></tr>

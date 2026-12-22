@@ -26,7 +26,7 @@ $stageFull = [System.IO.Path]::GetFullPath($stage)
 if (-not $stageFull.StartsWith($outputDir.TrimEnd('\') + '\', [StringComparison]::OrdinalIgnoreCase)) { throw 'Temporary staging path escaped the output directory.' }
 try {
     if (Test-Path -LiteralPath $zipPath) { throw "OutputPath already exists; choose a new path to avoid replacing existing files: $zipPath" }
-    $requiredDocs = @('team.md','monitor.md','session-acceptance.md','claude-code-acceptance.md','depotflow-messages.json')
+    $requiredDocs = @('team.md','monitor.md','protocol.md','session-acceptance.md','claude-code-acceptance.md','depotflow-messages.json')
     foreach ($doc in $requiredDocs) {
         if (-not (Test-Path -LiteralPath (Join-Path $repoRoot "docs\$doc") -PathType Leaf)) { throw "Required package documentation is missing: docs\$doc" }
     }

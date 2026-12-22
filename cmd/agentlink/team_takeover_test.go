@@ -1,0 +1,211 @@
+package main
+
+import (
+	"context"
+	"os"
+	"path/filepath"
+	"strings"
+	"testing"
+	"time"
+
+	"agentlink/internal/team"
+)
+
+func TestDetectLocalGitContextLinkedWorktree(t *testing.T) {
+	root := t.TempDir()
+	mainGit := filepath.Join(root, ".git", "worktrees", "wt-demo")
+	if err := os.MkdirAll(mainGit, 0700); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(mainGit, "HEAD"), []byte("ref: refs/heads/feat/takeover-test\n"), 0600); err != nil {
+		t.Fatal(err)
+	}
+	wtDir := filepath.Join(root, ".worktrees", "wt-demo")
+	subDir := filepath.Join(wtDir, "internal", "team")
+	if err := os.MkdirAll(subDir, 0700); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(wtDir, ".git"), []byte("gitdir: "+mainGit+"\n"), 0600); err != nil {
+		t.Fatal(err)
+	}
+	wd, wt, br := detectLocalGitContext(subDir)
+	if wd != subDir || wt != wtDir || br != "feat/takeover-test" {
+		t.Fatalf("unexpected git context: wd=%q wt=%q br=%q", wd, wt, br)
+	}
+}
+
+func TestDispatchBlocksTakeoverWhenOriginalAgentRunning(t *testing.T) {
+	home := t.TempDir()
+	s, err := team.Open(filepath.Join(home, "team.db"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer s.Close()
+	d := newTeamDispatch(home, s)
+	ctx := context.Background()
+
+	const masterNative = "123e4567-e89b-42d3-a456-426614174601"
+	const claudeNative = "123e4567-e89b-42d3-a456-426614174602"
+	const codexNative = "123e4567-e89b-42d3-a456-426614174603"
+
+	created, err := d.handle(ctx, team.Request{Op: "create", Project: "TakeoverLab", Alias: "pm", Platform: "codex", Native: masterNative, Secret: "pm-sec"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := d.handle(ctx, team.Request{Op: "verify", Project: created.Project, Platform: "codex", Native: masterNative, Secret: "pm-sec", Challenge: d.challengeFor("codex", masterNative, "pm-sec")}); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := d.handle(ctx, team.Request{Op: "join", Project: created.Project, Alias: "c1", Platform: "claude", Native: claudeNative, Secret: "c1-sec"}); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := d.handle(ctx, team.Request{Op: "verify", Project: created.Project, Platform: "claude", Native: claudeNative, Secret: "c1-sec", Challenge: d.challengeFor("claude", claudeNative, "c1-sec")}); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := d.handle(ctx, team.Request{Op: "join", Project: created.Project, Alias: "x2", Platform: "codex", Native: codexNative, Secret: "x2-sec"}); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := d.handle(ctx, team.Request{Op: "verify", Project: created.Project, Platform: "codex", Native: codexNative, Secret: "x2-sec", Challenge: d.challengeFor("codex", codexNative, "x2-sec")}); err != nil {
+		t.Fatal(err)
+	}
+
+	reqID, _ := newTeamMessageID()
+	sent, err := d.handle(ctx, team.Request{
+		Op: "send", Platform: "codex", Native: masterNative, Secret: "pm-sec",
+		Target: "@c1", Route: "center", ID: reqID, Text: "keep working on auth",
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := s.Do(team.Request{Op: "next", Platform: "claude", Native: claudeNative, Secret: "c1-sec"}); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := d.handle(ctx, team.Request{Op: "ack", Platform: "claude", Native: claudeNative, Secret: "c1-sec", ID: sent.ID}); err != nil {
+		t.Fatal(err)
+	}
+
+	oldInspect := teamTakeoverInspectClaude
+	t.Cleanup(func() { teamTakeoverInspectClaude = oldInspect })
+
+	// 1. Original Claude process is RUNNING -> preview reports blocked, authorize & execute refused.
+	teamTakeoverInspectClaude = func(native string) claudeLocalSessionInfo {
+		if strings.EqualFold(native, claudeNative) {
+			return claudeLocalSessionInfo{Running: true, PID: 4242}
+		}
+		return claudeLocalSessionInfo{}
+	}
+	pv, err := d.handle(ctx, team.Request{Op: "takeover-preview", Platform: "codex", Native: codexNative, Secret: "x2-sec", ID: sent.ID})
+	if err != nil || pv.TakeoverPreview == nil || pv.TakeoverPreview.CanTakeover || pv.TakeoverPreview.BlockReason != "ORIGINAL_AGENT_RUNNING" {
+		t.Fatalf("running owner preview mismatch: %+v err=%v", pv, err)
+	}
+	if _, err := d.handle(ctx, team.Request{Op: "takeover-authorize", Platform: "codex", Native: masterNative, Secret: "pm-sec", ID: sent.ID, Target: "@x2", ExpectedEpoch: 1}); err == nil || !strings.Contains(err.Error(), "still running") {
+		t.Fatalf("expected running-owner block on authorize, got %v", err)
+	}
+
+	// 2. Original Claude process EXITED and no recent channel poll -> authorize + takeover succeed!
+	teamTakeoverInspectClaude = func(string) claudeLocalSessionInfo { return claudeLocalSessionInfo{} }
+	d.mu.Lock()
+	delete(d.presence, teamPresenceKey{project: created.Project, alias: "c1"})
+	d.mu.Unlock()
+	if _, err := d.handle(ctx, team.Request{Op: "takeover-authorize", Platform: "codex", Native: masterNative, Secret: "pm-sec", ID: sent.ID, Target: "@x2", ExpectedEpoch: 1}); err != nil {
+		t.Fatalf("authorize after exit failed: %v", err)
+	}
+	taken, err := d.handle(ctx, team.Request{Op: "takeover", Platform: "codex", Native: codexNative, Secret: "x2-sec", ID: sent.ID, ExpectedEpoch: 1, Reason: "process exited"})
+	if err != nil || taken.Takeover == nil || taken.Takeover.OwnerEpoch != 2 || taken.Takeover.NewOwnerAlias != "x2" {
+		t.Fatalf("takeover after exit failed: %+v err=%v", taken, err)
+	}
+	_ = time.Second
+}
+
+func TestDispatchSessionTakeoverMemoryDiscoveryAndLiveness(t *testing.T) {
+	home := t.TempDir()
+	workRoot := t.TempDir()
+	claudeCfg := t.TempDir()
+	t.Setenv("CLAUDE_CONFIG_DIR", claudeCfg)
+
+	if err := os.WriteFile(filepath.Join(workRoot, "AGENTS.md"), []byte("# Agents\n"), 0600); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(workRoot, "CLAUDE.md"), []byte("# Claude\n"), 0600); err != nil {
+		t.Fatal(err)
+	}
+	const claudeNative = "123e4567-e89b-42d3-a456-426614174702"
+	claudeProjDir := filepath.Join(claudeCfg, "projects", "demo-proj")
+	if err := os.MkdirAll(claudeProjDir, 0700); err != nil {
+		t.Fatal(err)
+	}
+	claudeLog := filepath.Join(claudeProjDir, claudeNative+".jsonl")
+	if err := os.WriteFile(claudeLog, []byte("{}\n"), 0600); err != nil {
+		t.Fatal(err)
+	}
+
+	s, err := team.Open(filepath.Join(home, "team.db"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer s.Close()
+	d := newTeamDispatch(home, s)
+	ctx := context.Background()
+
+	const masterNative = "123e4567-e89b-42d3-a456-426614174701"
+	const codexNative = "123e4567-e89b-42d3-a456-426614174703"
+
+	created, err := d.handle(ctx, team.Request{Op: "create", Project: "SessionLab", Alias: "pm", Platform: "codex", Native: masterNative, Secret: "pm-sec"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := d.handle(ctx, team.Request{Op: "verify", Project: created.Project, Platform: "codex", Native: masterNative, Secret: "pm-sec", Challenge: d.challengeFor("codex", masterNative, "pm-sec")}); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := d.handle(ctx, team.Request{Op: "join", Project: created.Project, Alias: "c1", Platform: "claude", Native: claudeNative, Secret: "c1-sec", Role: "ui-dev"}); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := d.handle(ctx, team.Request{Op: "verify", Project: created.Project, Platform: "claude", Native: claudeNative, Secret: "c1-sec", Challenge: d.challengeFor("claude", claudeNative, "c1-sec")}); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := d.handle(ctx, team.Request{Op: "join", Project: created.Project, Alias: "x2", Platform: "codex", Native: codexNative, Secret: "x2-sec"}); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := d.handle(ctx, team.Request{Op: "verify", Project: created.Project, Platform: "codex", Native: codexNative, Secret: "x2-sec", Challenge: d.challengeFor("codex", codexNative, "x2-sec")}); err != nil {
+		t.Fatal(err)
+	}
+
+	oldInspect := teamTakeoverInspectClaude
+	t.Cleanup(func() { teamTakeoverInspectClaude = oldInspect })
+
+	// Running old Claude blocks admin preview & authorize.
+	teamTakeoverInspectClaude = func(native string) claudeLocalSessionInfo {
+		if strings.EqualFold(native, claudeNative) {
+			return claudeLocalSessionInfo{Running: true, PID: 8888}
+		}
+		return claudeLocalSessionInfo{}
+	}
+	apv, err := d.handle(ctx, team.Request{Op: "admin-session-takeover-preview", Project: created.Project, Target: "@c1"})
+	if err != nil || apv.SessionTakeoverPreview == nil || apv.SessionTakeoverPreview.CanTakeover || !strings.HasPrefix(apv.SessionTakeoverPreview.BlockReason, "OWNER_STILL_RUNNING") {
+		t.Fatalf("expected running block on admin preview, got %+v err=%v", apv, err)
+	}
+	if _, err := d.handle(ctx, team.Request{Op: "admin-session-takeover-authorize", Project: created.Project, Target: "@c1"}); err == nil || !strings.Contains(err.Error(), "still running") {
+		t.Fatalf("expected running block on admin authorize, got %v", err)
+	}
+
+	// Stopped old Claude -> authorize & execute session takeover; memory & transcript discovered, FromNative cleared.
+	teamTakeoverInspectClaude = func(string) claudeLocalSessionInfo { return claudeLocalSessionInfo{} }
+	d.mu.Lock()
+	delete(d.presence, teamPresenceKey{project: created.Project, alias: "c1"})
+	d.mu.Unlock()
+	if _, err := d.handle(ctx, team.Request{Op: "admin-session-takeover-authorize", Project: created.Project, Target: "@c1"}); err != nil {
+		t.Fatalf("admin authorize failed: %v", err)
+	}
+	taken, err := d.handle(ctx, team.Request{Op: "session-takeover", Platform: "codex", Native: codexNative, Secret: "x2-sec", Target: "@c1", WorkingDir: workRoot, Worktree: workRoot})
+	if err != nil || taken.SessionTakeover == nil {
+		t.Fatalf("session takeover failed: %+v err=%v", taken, err)
+	}
+	if taken.FromNative != "" {
+		t.Fatalf("FromNative leaked from dispatcher: %q", taken.FromNative)
+	}
+	if taken.SessionTakeover.PreviousSessionLog != claudeLog {
+		t.Fatalf("PreviousSessionLog=%q, want %q", taken.SessionTakeover.PreviousSessionLog, claudeLog)
+	}
+	if len(taken.SessionTakeover.MemoryPaths) < 2 {
+		t.Fatalf("expected AGENTS.md and CLAUDE.md in MemoryPaths, got %v", taken.SessionTakeover.MemoryPaths)
+	}
+}

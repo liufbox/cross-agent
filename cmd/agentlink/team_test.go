@@ -1259,12 +1259,17 @@ func TestTeamSendCodexNativeToolEmitsOneDirectToolRequest(t *testing.T) {
 func TestNativeTeamContentIncludesHandlingPolicy(t *testing.T) {
 	messageID := "123e4567-e89b-42d3-a456-426614174012"
 	prompt := nativeTeamContent(messageID, "@sender", "do not queue this")
-	if !strings.HasPrefix(prompt, "[AgentLink peer message "+messageID+" from @sender]\n") || strings.Count(prompt, messageID) != 1 || !strings.HasSuffix(prompt, "\n\ndo not queue this") {
-		t.Fatalf("native prompt must preserve its exact header and include the ID once: %q", prompt)
+	if !strings.HasPrefix(prompt, "[AgentLink Message]\nID: "+messageID+"\n") || strings.Count(prompt, messageID) != 1 || !strings.HasSuffix(prompt, "[Task]\ndo not queue this") {
+		t.Fatalf("structured native prompt must use clean header, single ID, and verbatim Task body: %q", prompt)
 	}
-	for _, required := range []string{"team status --id <ID>", "team ack --id <ID>", "disposition=`first`", "team consume --id <ID>", "勿重投或重复执行"} {
+	for _, required := range []string{"From: @sender", "Type: task", "Status: CLAIMED"} {
 		if !strings.Contains(prompt, required) {
-			t.Fatalf("data handling policy omitted %q: %q", required, prompt)
+			t.Fatalf("structured prompt omitted %q: %q", required, prompt)
+		}
+	}
+	for _, removed := range []string{"team status --id <ID>", "team ack --id <ID>", "disposition=`first`", "team consume --id <ID>", "勿重投或重复执行"} {
+		if strings.Contains(prompt, removed) {
+			t.Fatalf("structured prompt should not repeat inline protocol %q: %q", removed, prompt)
 		}
 	}
 }

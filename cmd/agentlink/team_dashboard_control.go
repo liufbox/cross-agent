@@ -268,6 +268,10 @@ func handleTeamDashboardAPI(w http.ResponseWriter, r *http.Request, apiPath, hom
 		handleDashboardMemberRemovePreview(w, r, home)
 	case "member/remove":
 		handleDashboardMemberRemove(w, r, home)
+	case "takeover/prepare":
+		handleDashboardTakeoverPrepare(w, r, home)
+	case "takeover/launch-claude":
+		handleDashboardTakeoverLaunchClaude(w, r, home)
 	default:
 		http.NotFound(w, r)
 	}
@@ -641,6 +645,183 @@ func handleDashboardMemberRemove(w http.ResponseWriter, r *http.Request, home st
 		return
 	}
 	writeDashboardJSON(w, http.StatusOK, map[string]any{"ok": true, "state": resp.State, "version": resp.Version})
+}
+
+func buildDashboardTakeoverPrompt(exePath, project, fromAlias, fromPlatform, fromRole, masterAlias, workDir, branch string, unsettledCount int, fromIsMaster bool) string {
+	plat := fromPlatform
+	if plat == "" {
+		plat = "未知平台"
+	}
+	role := strings.TrimSpace(fromRole)
+	if role == "" {
+		role = "待分配"
+	}
+	masterNote := ""
+	if fromIsMaster {
+		masterNote = "注意：原会话是当前项目主控，接管任务后会保留其主控登记；请直接向用户汇报已接管完成，并询问是否需要将主控切换给本会话。"
+	} else if masterAlias != "" {
+		masterNote = fmt.Sprintf("完成后立即向主控 @%s 汇报接管结果（同机同 Agent 优先走原生通道，跨 Agent 用 & '%s' team send --project %s --to '@%s' --type update --text \"已接管 @%s...\"）；若遇阻碍或异常也请第一时间通知 @%s。", masterAlias, exePath, project, masterAlias, fromAlias, masterAlias)
+	} else {
+		masterNote = "当前项目暂无其他在线主控；完成后请直接向用户汇报接管结果与剩余待办。"
+	}
+	ctxParts := make([]string, 0, 2)
+	if workDir != "" {
+		ctxParts = append(ctxParts, "工作目录："+workDir)
+	}
+	if branch != "" {
+		ctxParts = append(ctxParts, "分支："+branch)
+	}
+	ctxLine := ""
+	if len(ctxParts) > 0 {
+		ctxLine = "（" + strings.Join(ctxParts, "，") + "）"
+	}
+	return fmt.Sprintf(`我授权本会话接管项目 %s 中已停止的原会话 @%s（原平台 %s，职责：%s，未结消息 %d 条）%s。请按以下顺序自动完成，无需让人工输入命令行：
+1) 身份核对与加入：先执行 & '%s' team whoami。若尚未作为 READY 成员加入项目 %s，直接执行 & '%s' team join --project %s（Antigravity 加 --verify-now，Codex/Claude 按标准验证流程完成）直至 READY。
+2) 执行整会话接管：执行 & '%s' team takeover --project %s --from '@%s'（看板已预授 30 分钟单次接管授权，无弹窗；若提示授权过期，请通知主控 @%s 执行授权后重试一次）。
+3) 读取原会话记忆与现场：仔细阅读返回的 session_takeover.tasks（含原文、Scope、Acceptance、检查点）、只读 memory_paths 与 previous_session_log（仅读取任务进展与项目上下文，保持各会话独立配置），并检查工作目录/worktree/分支及 git status。
+4) 通知主控：%s
+5) 续做与消费纪律：从已有检查点继续未完成工作，关键阶段用 & '%s' team checkpoint --id <UUID> --stage IN_PROGRESS|SAVED|BLOCKED 记录进度；仅在任务完成或可靠保存现场后执行 team consume --id <UUID>。若原会话因 RESPONSE_BLOCKED 或 MODEL_REFUSAL 中断，禁止自动循环或原样重试。`,
+		project, fromAlias, plat, role, unsettledCount, ctxLine,
+		exePath, project, exePath, project,
+		exePath, project, fromAlias, firstNonEmpty(masterAlias, "master"),
+		masterNote,
+		exePath,
+	)
+}
+
+func firstNonEmpty(values ...string) string {
+	for _, v := range values {
+		if strings.TrimSpace(v) != "" {
+			return strings.TrimSpace(v)
+		}
+	}
+	return ""
+}
+
+func prepareDashboardSessionTakeover(ctx context.Context, home, project, alias string) (*team.SessionTakeoverPreview, string, string, int, string, string) {
+	previewResp, err := callTeamAdminOp(ctx, home, team.Request{
+		Op:      "admin-session-takeover-preview",
+		Project: project,
+		Target:  "@" + strings.TrimPrefix(strings.TrimSpace(alias), "@"),
+	})
+	if err != nil {
+		return nil, "", "", 0, "PREVIEW_FAILED", err.Error()
+	}
+	pv := previewResp.SessionTakeoverPreview
+	if pv == nil {
+		return nil, "", "", 0, "UNSUPPORTED_SERVICE", "当前本机 Team 服务版本尚不支持整会话接管，请先升级重启服务。"
+	}
+	if !pv.CanTakeover {
+		msg := fmt.Sprintf("暂不能接管 @%s（%s）。", pv.FromAlias, pv.BlockReason)
+		if strings.HasPrefix(pv.BlockReason, "OWNER_STILL_RUNNING") {
+			msg = fmt.Sprintf("原会话 @%s 仍在运行（%s），请先关闭/退出原会话后再点接管。", pv.FromAlias, strings.TrimSpace(strings.TrimPrefix(pv.BlockReason, "OWNER_STILL_RUNNING:")))
+		} else if pv.BlockReason == "ACTIVE_DELIVERY_LEASE" {
+			msg = fmt.Sprintf("原会话 @%s 存在未到期的在途投递租约，请稍后重试。", pv.FromAlias)
+		}
+		return nil, "", "", 0, pv.BlockReason, msg
+	}
+	authResp, err := callTeamAdminOp(ctx, home, team.Request{
+		Op:      "admin-session-takeover-authorize",
+		Project: project,
+		Target:  "@" + pv.FromAlias,
+		Reason:  "DASHBOARD_TAKEOVER",
+	})
+	if err != nil {
+		return nil, "", "", 0, "AUTHORIZE_FAILED", err.Error()
+	}
+	if authResp.SessionTakeoverPreview != nil {
+		pv = authResp.SessionTakeoverPreview
+	}
+	dir := firstNonEmpty(pv.Worktree, pv.WorkingDir)
+	if dir == "" {
+		nativeByID, _ := readTeamDashboardNativeMembers(ctx, filepath.Join(home, "team.db"))
+		var claudeIDs []string
+		for _, item := range nativeByID {
+			if strings.EqualFold(item.Project, project) && strings.EqualFold(item.Platform, "claude") {
+				claudeIDs = append(claudeIDs, item.Native)
+			}
+		}
+		dir, _ = resolveProjectDefaultDir(home, project, claudeIDs)
+	}
+	exePath := teamDashboardExePath()
+	prompt := buildDashboardTakeoverPrompt(exePath, project, pv.FromAlias, pv.FromPlatform, pv.FromRole, pv.MasterAlias, dir, pv.GitBranch, pv.UnsettledCount, pv.FromIsMaster)
+	return pv, dir, prompt, 0, "", ""
+}
+
+func handleDashboardTakeoverPrepare(w http.ResponseWriter, r *http.Request, home string) {
+	var req struct {
+		Project string `json:"project"`
+		Alias   string `json:"alias"`
+	}
+	if !decodeDashboardJSON(w, r, &req) {
+		return
+	}
+	if !uuidPattern.MatchString(req.Project) || strings.TrimSpace(req.Alias) == "" || strings.ContainsAny(req.Alias, "\r\n\x00") {
+		writeDashboardJSON(w, http.StatusBadRequest, map[string]any{"ok": false, "error": "invalid_request"})
+		return
+	}
+	ctx, cancel := context.WithTimeout(r.Context(), teamDashboardCheckTimeout)
+	defer cancel()
+	pv, dir, prompt, _, code, errMsg := prepareDashboardSessionTakeover(ctx, home, req.Project, req.Alias)
+	if pv == nil {
+		writeDashboardJSON(w, http.StatusOK, map[string]any{"ok": false, "code": code, "error": errMsg})
+		return
+	}
+	writeDashboardJSON(w, http.StatusOK, map[string]any{
+		"ok":              true,
+		"prompt":          prompt,
+		"from_alias":      pv.FromAlias,
+		"from_platform":   pv.FromPlatform,
+		"unsettled_count": pv.UnsettledCount,
+		"working_dir":     dir,
+		"git_branch":      pv.GitBranch,
+		"expires_at":      pv.AuthorizedUntil,
+	})
+}
+
+func handleDashboardTakeoverLaunchClaude(w http.ResponseWriter, r *http.Request, home string) {
+	var req struct {
+		Project string `json:"project"`
+		Alias   string `json:"alias"`
+	}
+	if !decodeDashboardJSON(w, r, &req) {
+		return
+	}
+	if !uuidPattern.MatchString(req.Project) || strings.TrimSpace(req.Alias) == "" || strings.ContainsAny(req.Alias, "\r\n\x00") {
+		writeDashboardJSON(w, http.StatusBadRequest, map[string]any{"ok": false, "error": "invalid_request"})
+		return
+	}
+	ctx, cancel := context.WithTimeout(r.Context(), teamDashboardCheckTimeout)
+	defer cancel()
+	pv, dir, prompt, _, code, errMsg := prepareDashboardSessionTakeover(ctx, home, req.Project, req.Alias)
+	if pv == nil {
+		writeDashboardJSON(w, http.StatusOK, map[string]any{"ok": false, "code": code, "error": errMsg})
+		return
+	}
+	if dir == "" {
+		writeDashboardJSON(w, http.StatusOK, map[string]any{
+			"ok":    false,
+			"code":  "DIR_REQUIRED",
+			"error": "尚未记录该项目的本地目录，请先点击上方「首次设置项目目录」保存一次（或先用「复制接管」粘贴到任意已打开会话）。",
+		})
+		return
+	}
+	projName := lookupProjectName(ctx, filepath.Join(home, "team.db"), req.Project)
+	wsCfg := readTeamWorkspaceConfig(home)
+	extraArgs := effectiveClaudeDefaultArgs(wsCfg, req.Project)
+	exePath := teamDashboardExePath()
+	display := cleanWindowTitle("接管 @" + pv.FromAlias)
+	if err := teamDashboardLaunchClaude(home, exePath, req.Project, projName, "", dir, display, "", prompt, extraArgs, false); err != nil {
+		writeDashboardJSON(w, http.StatusBadRequest, map[string]any{"ok": false, "error": err.Error()})
+		return
+	}
+	title := strings.TrimSpace("AgentLink · " + projName + " · " + display)
+	writeDashboardJSON(w, http.StatusOK, map[string]any{
+		"ok":           true,
+		"dir":          dir,
+		"window_title": title,
+		"prompt":       prompt,
+	})
 }
 
 func lookupProjectName(ctx context.Context, dbPath, projectID string) string {

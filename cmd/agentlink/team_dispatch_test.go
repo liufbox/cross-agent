@@ -255,9 +255,14 @@ func TestTeamChannelMessagePromptCarriesOnlyMessageIDAndSafeLookupSteps(t *testi
 	if strings.Count(got, messageID) != 1 {
 		t.Fatalf("channel prompt repeated the UUID: %q", got)
 	}
-	for _, phrase := range []string{"仅当返回编号与命令中的 ID 完全一致", "agentlink team status --id <ID>", "agentlink team ack --id <ID>", "仅 disposition=`first` 可开始新工作", "agentlink team consume --id <ID>", "勿重投或重复执行"} {
+	for _, phrase := range []string{"仅当返回编号与命令中的 ID 完全一致", "team protocol"} {
 		if !strings.Contains(got, phrase) {
 			t.Fatalf("channel prompt omitted %q: %q", phrase, got)
+		}
+	}
+	for _, removed := range []string{"agentlink team status --id <ID>", "agentlink team ack --id <ID>", "仅 disposition=`first` 可开始新工作", "agentlink team consume --id <ID>", "勿重投或重复执行"} {
+		if strings.Contains(got, removed) {
+			t.Fatalf("channel prompt should not repeat inline protocol %q: %q", removed, got)
 		}
 	}
 	for _, private := range []string{"private body", "@private-sender", "PRIVATE_TOKEN"} {

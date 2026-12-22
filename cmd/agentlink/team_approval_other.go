@@ -11,3 +11,7 @@ func confirmTeamMain(project, target string, version int) error {
 func confirmTeamRemove(project, target, memberID string, version int) error {
 	return errors.New("member removal confirmation is available only in an interactive Windows session")
 }
+
+func confirmTeamTakeover(project, messageID, fromOwner, toOwner, worktree, branch, stage string, epoch int64) error {
+	return errors.New("session takeover confirmation is available only in an interactive Windows session")
+}

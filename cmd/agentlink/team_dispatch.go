@@ -189,7 +189,7 @@ func (d *teamDispatch) handle(ctx context.Context, r team.Request) (team.Respons
 	// Binding changes and their challenge cache changes must be ordered together.
 	// Neither a long poll nor a native subprocess runs under this lock.
 	switch r.Op {
-	case "create", "join", "agy-create-now", "agy-join-now", "verify", "leave", "remove", "inbox", "ack", "consume", "close-unknown", "whoami", "pull", "pull-id", "busy-notify", "busy-schedule", "busy-check":
+	case "create", "join", "agy-create-now", "agy-join-now", "verify", "leave", "remove", "inbox", "ack", "checkpoint", "takeover-preview", "takeover-authorize", "takeover", "takeover-escalate", "session-takeover-preview", "session-takeover-authorize", "session-takeover", "admin-session-takeover-preview", "admin-session-takeover-authorize", "consume", "close-unknown", "whoami", "pull", "pull-id", "busy-notify", "busy-schedule", "busy-check":
 		d.bindingMu.Lock()
 		defer d.bindingMu.Unlock()
 	}
@@ -272,9 +272,83 @@ func (d *teamDispatch) handle(ctx context.Context, r team.Request) (team.Respons
 			d.signal()
 		}
 		return response, err
-	case "verify", "send", "result", "ack", "consume", "close-unknown":
+	case "admin-session-takeover-preview":
+		response, err := d.s.AdminSessionTakeoverPreview(r.Project, r.Target)
+		if err == nil && response.SessionTakeoverPreview != nil && response.SessionTakeoverPreview.CanTakeover {
+			if _, ownerAlias, ownerPlatform, ownerNative, _, bErr := d.s.MemberBindingByAlias(response.Project, response.SessionTakeoverPreview.FromAlias); bErr == nil {
+				if running, detail := d.checkOwnerRunning(response.Project, ownerAlias, ownerPlatform, ownerNative); running {
+					response.SessionTakeoverPreview.CanTakeover = false
+					response.SessionTakeoverPreview.BlockReason = "OWNER_STILL_RUNNING: " + detail
+				}
+			}
+		}
+		return response, err
+	case "admin-session-takeover-authorize":
+		if _, ownerAlias, ownerPlatform, ownerNative, _, bErr := d.s.MemberBindingByAlias(r.Project, r.Target); bErr == nil {
+			if running, detail := d.checkOwnerRunning(r.Project, ownerAlias, ownerPlatform, ownerNative); running {
+				return team.Response{}, fmt.Errorf("cannot authorize session takeover: previous session @%s is still running (%s)", ownerAlias, detail)
+			}
+		}
+		response, err := d.s.AdminSessionTakeoverAuthorize(r.Project, r.Target, r.Reason)
+		if err == nil {
+			d.signal()
+		}
+		return response, err
+	case "verify", "send", "result", "ack", "checkpoint", "takeover-preview", "takeover-authorize", "takeover", "takeover-escalate", "session-takeover-preview", "session-takeover-authorize", "session-takeover", "consume", "close-unknown":
+		if (r.Op == "takeover-authorize" || r.Op == "takeover") && r.ID != "" {
+			if _, ownerAlias, ownerPlatform, ownerNative, _, _, bErr := d.s.MessageOwnerBinding(r.Project, r.ID); bErr == nil {
+				if running, detail := d.checkOwnerRunning(r.Project, ownerAlias, ownerPlatform, ownerNative); running {
+					return team.Response{}, fmt.Errorf("original agent @%s is still running (%s); concurrent takeover blocked", ownerAlias, detail)
+				}
+			}
+		}
+		if r.Op == "session-takeover-authorize" || r.Op == "session-takeover" {
+			checkProj := r.Project
+			if checkProj == "" && r.Platform != "" && r.Native != "" {
+				if who, wErr := d.s.Do(team.Request{Op: "whoami", Platform: r.Platform, Native: r.Native, Secret: r.Secret}); wErr == nil {
+					checkProj = who.Project
+				}
+			}
+			fromRef := r.Target
+			if r.Op == "session-takeover-authorize" && strings.TrimSpace(r.Ref) != "" {
+				fromRef = r.Ref
+			}
+			if checkProj != "" && fromRef != "" {
+				if _, ownerAlias, ownerPlatform, ownerNative, _, bErr := d.s.MemberBindingByAlias(checkProj, fromRef); bErr == nil {
+					if running, detail := d.checkOwnerRunning(checkProj, ownerAlias, ownerPlatform, ownerNative); running {
+						return team.Response{}, fmt.Errorf("original agent @%s is still running (%s); concurrent session takeover blocked", ownerAlias, detail)
+					}
+				}
+			}
+		}
 		response, err := d.s.Do(r)
 		if err == nil {
+			if r.Op == "takeover-preview" && response.TakeoverPreview != nil && response.TakeoverPreview.CanTakeover {
+				if _, ownerAlias, ownerPlatform, ownerNative, _, _, bErr := d.s.MessageOwnerBinding(response.Project, r.ID); bErr == nil {
+					if running, _ := d.checkOwnerRunning(response.Project, ownerAlias, ownerPlatform, ownerNative); running {
+						response.TakeoverPreview.CanTakeover = false
+						response.TakeoverPreview.BlockReason = "ORIGINAL_AGENT_RUNNING"
+					}
+				}
+			}
+			if r.Op == "session-takeover-preview" && response.SessionTakeoverPreview != nil && response.SessionTakeoverPreview.CanTakeover {
+				if _, ownerAlias, ownerPlatform, ownerNative, _, bErr := d.s.MemberBindingByAlias(response.Project, response.SessionTakeoverPreview.FromAlias); bErr == nil {
+					if running, detail := d.checkOwnerRunning(response.Project, ownerAlias, ownerPlatform, ownerNative); running {
+						response.SessionTakeoverPreview.CanTakeover = false
+						response.SessionTakeoverPreview.BlockReason = "OWNER_STILL_RUNNING: " + detail
+					}
+				}
+			}
+			if r.Op == "session-takeover" && response.SessionTakeover != nil {
+				st := response.SessionTakeover
+				if st.WorkingDir == "" && st.Worktree == "" {
+					if dir, _ := resolveProjectDefaultDir(d.home, response.Project, nil); dir != "" {
+						st.WorkingDir = dir
+					}
+				}
+				st.MemoryPaths, st.PreviousSessionLog = discoverCrossAgentContext(d.home, st.WorkingDir, st.Worktree, st.PreviousOwnerPlatform, response.FromNative)
+			}
+			response.FromNative = ""
 			if r.Op == "verify" {
 				d.clearChallengeFor(r.Platform, r.Native, r.Secret, r.Challenge)
 				d.clearChallengeFailure(r.Platform, r.Native)
@@ -282,6 +356,29 @@ func (d *teamDispatch) handle(ctx context.Context, r team.Request) (team.Respons
 					d.agyVerified(r.Native, response.Self)
 				}
 				d.recordPresence(response, false)
+			} else if r.Op != "result" && r.Op != "takeover-preview" && r.Op != "session-takeover-preview" {
+				ev := team.MailEvent{
+					MessageID:   response.ID,
+					Project:     response.Project,
+					Event:       strings.ToUpper(strings.ReplaceAll(r.Op, "-", "_")),
+					ToState:     response.State,
+					Disposition: response.Disposition,
+					WorkStage:   response.WorkStage,
+					AnomalyKind: response.AnomalyKind,
+					Note:        response.WorkNote,
+				}
+				if response.Takeover != nil {
+					ev.From = response.Takeover.PreviousOwnerAlias
+					ev.To = response.Takeover.NewOwnerAlias
+					ev.Note = fmt.Sprintf("epoch=%d by=%s", response.Takeover.OwnerEpoch, response.Takeover.AuthorizedBy)
+				}
+				if response.SessionTakeover != nil {
+					ev.MessageID = "session:" + response.SessionTakeover.PreviousOwnerAlias
+					ev.From = response.SessionTakeover.PreviousOwnerAlias
+					ev.To = response.SessionTakeover.NewOwnerAlias
+					ev.Note = fmt.Sprintf("transferred=%d skipped=%d by=%s retired=%v", response.SessionTakeover.TransferredCount, response.SessionTakeover.SkippedCount, response.SessionTakeover.AuthorizedBy, response.SessionTakeover.PreviousOwnerRetired)
+				}
+				appendTeamMailAudit(d.home, ev)
 			}
 			d.signal()
 		}
@@ -597,11 +694,15 @@ func (d *teamDispatch) dispatchCodexWithBackoff(ctx context.Context, nativeID st
 		return false, 2 * time.Second
 	}
 	msg := response.Messages[0]
+	agentlinkExe, _ := os.Executable()
+	payload := formatCodexPointerNotice(agentlinkExe, response.Name, msg.ID, msg.From, msg.MsgType)
+	deliveryDigest := sha256Hex(payload)
 	state := "UNKNOWN"
 	reason := "CODEX_QUEUE_FAILED"
+	anomalyKind := "DELIVERY_FAILED"
 	callStarted := time.Now()
 	d.codexQueueMu.Lock()
-	err = teamRunCodex(ctx, exe, nativeID, nativeTeamContent(msg.ID, msg.From, msg.Text))
+	err = teamRunCodex(ctx, exe, nativeID, payload)
 	d.codexQueueMu.Unlock()
 	callMS := time.Since(callStarted).Milliseconds()
 	callDone := time.Now()
@@ -609,16 +710,39 @@ func (d *teamDispatch) dispatchCodexWithBackoff(ctx context.Context, nativeID st
 	if err == nil {
 		state = "ATTEMPTED"
 		reason = ""
+		anomalyKind = ""
 	} else {
 		backoff = 10 * time.Second
-		if errors.Is(err, errTeamCodexQueueTimeout) {
+		if errors.Is(err, errTeamModelResponseBlocked) {
+			reason = "RESPONSE_BLOCKED"
+			anomalyKind = "RESPONSE_BLOCKED"
+		} else if errors.Is(err, errTeamCodexQueueTimeout) {
 			reason = "CODEX_QUEUE_TIMEOUT"
+			anomalyKind = "DELIVERY_TIMEOUT"
 		}
 	}
 	result := req
 	result.Op, result.Project, result.ID, result.State, result.Reason = "result", response.Project, msg.ID, state, reason
+	result.DeliveryDigest, result.DeliveryFormat, result.AnomalyKind = deliveryDigest, teamDeliveryFormatPointer, anomalyKind
 	result.CallMS, result.ResultAt = &callMS, 0
 	recordTeamCenterResult(ctx, result, callDone.Unix(), "codex_queue", d.s.Do)
+	appendTeamMailAudit(d.home, team.MailEvent{
+		MessageID:      msg.ID,
+		Project:        response.Project,
+		From:           msg.From,
+		To:             msg.To,
+		Event:          state,
+		FromState:      "CLAIMED",
+		ToState:        state,
+		AnomalyKind:    anomalyKind,
+		Reason:         reason,
+		DeliveryMethod: "codex_queue",
+		DeliveryFormat: teamDeliveryFormatPointer,
+		BodyDigest:     msg.BodyDigest,
+		DeliveryDigest: deliveryDigest,
+		CallMS:         &callMS,
+		At:             callDone.Unix(),
+	})
 	return true, backoff
 }
 
@@ -985,7 +1109,7 @@ func teamChannelMessagePrompt(messageID string) (string, error) {
 		}
 	}
 	command := shellQuote(filepath.ToSlash(exe)) + " team inbox --id " + shellQuote(messageID)
-	return command + "\n仅当返回编号与命令中的 ID 完全一致后继续。\n" + teamReceiveRules(), nil
+	return command + "\n仅当返回编号与命令中的 ID 完全一致后继续；按 AgentLink 本地协议处理（可用 team protocol 查看规则）。", nil
 }
 
 func shellQuote(value string) string { return "'" + strings.ReplaceAll(value, "'", "'\\''") + "'" }
@@ -1135,14 +1259,36 @@ func (c *command) pollTeamChannel(ctx context.Context, home, platform, native st
 		}
 		result := identity
 		result.Op, result.Project, result.ID, result.State = "result", response.Project, msg.ID, state
+		result.DeliveryFormat = teamDeliveryFormatPointer
+		if promptErr == nil {
+			result.DeliveryDigest = sha256Hex(prompt)
+		}
 		if state == "UNKNOWN" {
 			result.Reason = "CLAUDE_CHANNEL_FAILED"
+			result.AnomalyKind = "DELIVERY_FAILED"
 		}
 		if callDone.IsZero() {
 			callDone = time.Now()
 		}
 		result.CallMS, result.ResultAt = callMS, 0
 		recordTeamCenterResult(ctx, result, callDone.Unix(), "claude_channel", func(r team.Request) (team.Response, error) { return teamCallCLI(ctx, home, r) })
+		appendTeamMailAudit(home, team.MailEvent{
+			MessageID:      msg.ID,
+			Project:        response.Project,
+			From:           msg.From,
+			To:             msg.To,
+			Event:          state,
+			FromState:      "CLAIMED",
+			ToState:        state,
+			AnomalyKind:    result.AnomalyKind,
+			Reason:         result.Reason,
+			DeliveryMethod: "claude_channel",
+			DeliveryFormat: teamDeliveryFormatPointer,
+			BodyDigest:     msg.BodyDigest,
+			DeliveryDigest: result.DeliveryDigest,
+			CallMS:         callMS,
+			At:             callDone.Unix(),
+		})
 		if writeErr != nil {
 			return
 		}

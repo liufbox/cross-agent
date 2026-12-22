@@ -158,7 +158,7 @@ func (s *Store) Do(r Request) (Response, error) {
 	}
 	if err == nil && r.Op != "events" && r.Op != "leave" && r.Platform != "" && r.Native != "" {
 		switch r.Op {
-		case "whoami", "members", "find", "profile", "profile-bound", "verify", "status", "inbox", "ack", "send", "consume":
+		case "whoami", "members", "find", "profile", "profile-bound", "verify", "status", "inbox", "ack", "checkpoint", "takeover", "takeover-authorize", "takeover-escalate", "session-takeover", "session-takeover-authorize", "send", "consume":
 			var mainProject string
 			var mainEpoch int64
 			e := s.db.QueryRow(`SELECT p.id,p.main_epoch FROM members m JOIN projects p ON p.id=m.project

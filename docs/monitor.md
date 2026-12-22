@@ -47,6 +47,8 @@ $exe = (Resolve-Path ./bin/team/agentlink.exe).Path
 | `ACK_TIMEOUT` | 已尝试但未及时登记收件。请原收件人核对原生队列或收件箱。 |
 | `SERVICE_RESTART` | 服务打开时仍有未完成的领取或尝试。核对原 ID 和原会话处理记录。 |
 | `CODEX_QUEUE_TIMEOUT` / `CODEX_QUEUE_FAILED` | 本机调用 Codex 队列超时或失败。接收端仍可能已排队。 |
+| `MODEL_REFUSAL` / `RESPONSE_BLOCKED` | 模型拒绝执行或回复被安全策略拦截/不可显示。保留原文并转为 `UNKNOWN`（或 `ACKED` 下标记 `BLOCKED` 禁止消费），严禁误判成功或自动重发。 |
+| `SESSION_INTERRUPTED` / `AGENT_CRASHED` / `PROCESS_EXITED` / `CONTEXT_ERROR` / `QUOTA_EXHAUSTED` | 会话中断、Agent 崩溃、进程退出、上下文异常或额度耗尽。按 `team recover` 与 `team status --id` 查看 `work_stage`、`work_state` 与 `events` 断点恢复；需换会话（含跨 Agent）接管时在看板点「复制接管」粘贴给任意新会话发送（自动执行 `team takeover --from '@old'`、读取原会话记忆/日志并通知主控），无法自动恢复时用 `team takeover --escalate --id` 上报主控。 |
 | `CLAUDE_CHANNEL_FAILED` | Claude 通道通知生成或写入失败。请原会话核对通道与收件箱。 |
 | `AGY_CALL_UNKNOWN` | Antigravity 原生调用返回不确定结果。只按原编号核对，禁止再发一份。 |
 | `SENDER_REPORTED_UNKNOWN` / `CENTER_REPORTED_UNKNOWN` | 原生发送方或中心投递端报告结果不确定。旧通道可能只能提供这一层信息。 |
@@ -55,7 +57,7 @@ $exe = (Resolve-Path ./bin/team/agentlink.exe).Path
 
 ## R6.6 核对一条投递
 
-先在主控或当事人原会话用 `team status --id <消息 UUID>`，也可以用 `team status --state UNKNOWN` 查看未结列表。对照项目序号 `seq` 和登记路径 `delivery_method`。codex_thread、claude_send 分别指 Codex 线程工具和 Claude 原生工具，codex_queue 表示调用 Codex 队列，claude_channel 表示中心投向 Claude 接收通道（两者 `ATTEMPTED` 租约均为 600 秒）。登记路径不证明工具实际执行。领取时间 `claimed_at`、外部调用毫秒数 `call_ms` 缺失表示未记录，0 毫秒可是真实测量。仅 `result_retried=true` 能证明补登记成功。原生客户端、通道进程或服务未升级时可能缺证据。收件人取得原文和实际动作需要单独核查。
+先在主控或当事人原会话用 `team status --id <消息 UUID>`，也可以用 `team status --state UNKNOWN` 查看未结列表。对照项目序号 `seq` 和登记路径 `delivery_method`，同时可核对 `msg_type`、`body_digest`、`delivery_digest`、`delivery_format`、`work_stage`、`anomaly_kind`、`work_note` 以及 `events` 生命周期审计列表（本机 `<AGENTLINK_HOME>\mail-audit.jsonl` 亦同步记录脱敏元数据，不含正文、凭据或 Cookie）。codex_thread、claude_send 分别指 Codex 线程工具和 Claude 原生工具，codex_queue 表示调用 Codex 队列，claude_channel 表示中心投向 Claude 接收通道（两者 `ATTEMPTED` 租约均为 600 秒）。登记路径不证明工具实际执行。领取时间 `claimed_at`、外部调用毫秒数 `call_ms` 缺失表示未记录，0 毫秒可是真实测量。仅 `result_retried=true` 能证明补登记成功。原生客户端、通道进程或服务未升级时可能缺证据。收件人取得原文和实际动作需要单独核查。
 
 **看板**。从开始菜单重开“AgentLink 项目看板”。前台刷新超过 10 秒会解除等待，响应失败或超过 120 秒仍无新快照时，不再把旧状态当作当前证据。时间回拨后需连续两次新鲜采样。信号查询失败时可保留同次读库统计。新增成员看不到时，先确认项目、状态筛选和显示人数，再点刷新。前台约 15 秒轮询一次，后台约 60 秒。浏览器休眠可能暂停轮询，看板进程连续 24 小时无访问会退出（重复打开直接复用已有单实例），旧页面无法连接时用菜单 9 或桌面快捷方式重开（不影响底层服务与现役会话）。
 

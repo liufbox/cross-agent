@@ -635,6 +635,21 @@ func teamAdminHandler(s *team.Store, adminKey string, handle func(context.Contex
 			}
 			return s.AdminRemove(r.Project, r.ID, int64(r.Limit), r.Op == "admin-remove-preview")
 		}
+		if r.Op == "admin-session-takeover-preview" || r.Op == "admin-session-takeover-authorize" {
+			if r.Platform != "" || r.Native != "" || r.Secret != "" || !hmac.Equal([]byte(r.AdminSecret), []byte(adminKey)) {
+				return team.Response{}, errors.New("unauthorized session takeover request")
+			}
+			return handle(ctx, r)
+		}
+		if (r.Op == "takeover" || r.Op == "session-takeover") && r.AdminSecret != "" {
+			if !hmac.Equal([]byte(r.AdminSecret), []byte(adminKey)) {
+				return team.Response{}, errors.New("unauthorized takeover approval")
+			}
+			return handle(ctx, r)
+		}
+		if r.AdminSecret != "" {
+			return team.Response{}, errors.New("unexpected administrator credential")
+		}
 		return handle(ctx, r)
 	}
 }

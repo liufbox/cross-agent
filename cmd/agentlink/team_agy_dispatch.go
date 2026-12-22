@@ -734,6 +734,18 @@ func (d *teamDispatch) agyTransport(ctx context.Context, r team.Request) (team.R
 		if err := d.s.FinishAGY(e.member.ID, f.id, f.attempt, r.State, *r.CallMS); err != nil {
 			return team.Response{}, err
 		}
+		appendTeamMailAudit(d.home, team.MailEvent{
+			MessageID:      f.id,
+			Project:        e.member.Project,
+			To:             e.member.Alias,
+			Event:          r.State,
+			FromState:      "CLAIMED",
+			ToState:        r.State,
+			DeliveryMethod: "agy_sidecar",
+			DeliveryFormat: teamDeliveryFormatPointer,
+			CallMS:         r.CallMS,
+			At:             time.Now().Unix(),
+		})
 	}
 	if d.agySidecarID == r.SidecarID {
 		if r.State == "UNKNOWN" {

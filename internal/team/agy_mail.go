@@ -123,6 +123,16 @@ func (s *Store) PullAGY(r Request) (Response, error) {
 		}
 		return out, nil
 	}
+	var senderID, bodyDigest string
+	_ = tx.QueryRow(`SELECT sender_id,digest FROM mail_messages WHERE id=?`, id).Scan(&senderID, &bodyDigest)
+	fromAlias, toAlias := lookupMailAliasesTx(tx, project, senderID, me.ID)
+	if err := recordMailEventTx(tx, MailEvent{
+		MessageID: id, Project: project, From: fromAlias, To: toAlias,
+		Event: "ATTEMPTED", FromState: "QUEUED", ToState: "ATTEMPTED",
+		DeliveryMethod: "agy_pull", BodyDigest: bodyDigest, At: now,
+	}); err != nil {
+		return Response{}, err
+	}
 	out.QueuedRemaining = agyQueuedCountTx(tx, project, me.ID)
 	if err := tx.Commit(); err != nil {
 		return Response{}, err
@@ -237,6 +247,14 @@ func migrateAGYMailSchema(db *sql.DB) error {
 		{"duplicate_acks", `INTEGER NOT NULL DEFAULT 0`},
 		{"agy_attempt", `TEXT NOT NULL DEFAULT ''`},
 		{"agy_read_at", `INTEGER NOT NULL DEFAULT 0`},
+		{"msg_type", `TEXT NOT NULL DEFAULT ''`},
+		{"scope", `TEXT NOT NULL DEFAULT ''`},
+		{"acceptance", `TEXT NOT NULL DEFAULT ''`},
+		{"work_stage", `TEXT NOT NULL DEFAULT ''`},
+		{"work_note", `TEXT NOT NULL DEFAULT ''`},
+		{"anomaly_kind", `TEXT NOT NULL DEFAULT ''`},
+		{"delivery_digest", `TEXT NOT NULL DEFAULT ''`},
+		{"delivery_format", `TEXT NOT NULL DEFAULT ''`},
 	} {
 		if err := ensureMailColumnTx(tx, column.name, column.definition); err != nil {
 			return err
@@ -284,12 +302,20 @@ func migrateAGYMailSchema(db *sql.DB) error {
 			duplicate_acks INTEGER NOT NULL DEFAULT 0,
 			agy_attempt TEXT NOT NULL DEFAULT '',
 			agy_read_at INTEGER NOT NULL DEFAULT 0,
+			msg_type TEXT NOT NULL DEFAULT '',
+			scope TEXT NOT NULL DEFAULT '',
+			acceptance TEXT NOT NULL DEFAULT '',
+			work_stage TEXT NOT NULL DEFAULT '',
+			work_note TEXT NOT NULL DEFAULT '',
+			anomaly_kind TEXT NOT NULL DEFAULT '',
+			delivery_digest TEXT NOT NULL DEFAULT '',
+			delivery_format TEXT NOT NULL DEFAULT '',
 			UNIQUE(project,sender_id,request_id),
 			UNIQUE(project,seq)
 		)`); err != nil {
 			return err
 		}
-		if _, err := tx.Exec(`INSERT INTO mail_messages_agy_new SELECT id,project,seq,sender_id,target_id,request_id,target_address,route,digest,text,ref,state,created_at,updated_at,claim_until,acked_at,unknown_reason,unknown_at,unknown_from,unknown_wait_seconds,consumed_at,expires_at,delivery_method,claimed_at,call_ms,result_retried,duplicate_acks,agy_attempt,agy_read_at FROM mail_messages`); err != nil {
+		if _, err := tx.Exec(`INSERT INTO mail_messages_agy_new SELECT id,project,seq,sender_id,target_id,request_id,target_address,route,digest,text,ref,state,created_at,updated_at,claim_until,acked_at,unknown_reason,unknown_at,unknown_from,unknown_wait_seconds,consumed_at,expires_at,delivery_method,claimed_at,call_ms,result_retried,duplicate_acks,agy_attempt,agy_read_at,msg_type,scope,acceptance,work_stage,work_note,anomaly_kind,delivery_digest,delivery_format FROM mail_messages`); err != nil {
 			return err
 		}
 		if _, err := tx.Exec(`DROP TABLE mail_messages`); err != nil {
@@ -395,6 +421,16 @@ func (s *Store) ClaimAGY(memberID, attempt string) (string, error) {
 	if changed != 1 {
 		return "", nil
 	}
+	var senderID, digest string
+	_ = tx.QueryRow(`SELECT sender_id,digest FROM mail_messages WHERE id=?`, id).Scan(&senderID, &digest)
+	fromAlias, toAlias := lookupMailAliasesTx(tx, project, senderID, memberID)
+	if err := recordMailEventTx(tx, MailEvent{
+		MessageID: id, Project: project, From: fromAlias, To: toAlias,
+		Event: "CLAIMED", FromState: "QUEUED", ToState: "CLAIMED",
+		DeliveryMethod: "agy_sidecar", BodyDigest: digest, At: now,
+	}); err != nil {
+		return "", err
+	}
 	if err := tx.Commit(); err != nil {
 		return "", err
 	}
@@ -475,17 +511,35 @@ func (s *Store) FinishAGY(memberID, id, attempt, state string, callMS int64) err
 		}
 		return tx.Commit()
 	}
+	var senderID, digest string
+	_ = tx.QueryRow(`SELECT sender_id,digest FROM mail_messages WHERE id=? AND project=?`, id, project).Scan(&senderID, &digest)
+	fromAlias, toAlias := lookupMailAliasesTx(tx, project, senderID, memberID)
 	switch state {
 	case "ATTEMPTED":
 		if currentState != "CLAIMED" || claimUntil <= now || claimedAt <= 0 {
 			return fmt.Errorf("ATTEMPTED result requires an unexpired CLAIMED state, got %s", currentState)
 		}
 		_, err = tx.Exec(`UPDATE mail_messages SET state='ATTEMPTED',claim_until=?,updated_at=?,call_ms=CASE WHEN ?>=0 THEN ? ELSE call_ms END WHERE id=? AND state='CLAIMED' AND agy_attempt=? AND acked_at=0 AND consumed_at=0`, now+int64(agyAttemptLease.Seconds()), now, callMS, callMS, id, attempt)
+		if err == nil {
+			err = recordMailEventTx(tx, MailEvent{
+				MessageID: id, Project: project, From: fromAlias, To: toAlias,
+				Event: "ATTEMPTED", FromState: "CLAIMED", ToState: "ATTEMPTED",
+				DeliveryMethod: "agy_sidecar", BodyDigest: digest, CallMS: optionalCallMS(callMS), At: now,
+			})
+		}
 	case "UNKNOWN":
 		if currentState != "CLAIMED" || claimUntil <= now {
 			return fmt.Errorf("UNKNOWN result requires an unexpired CLAIMED AGY attempt, got %s", currentState)
 		}
-		_, err = tx.Exec(`UPDATE mail_messages SET state='UNKNOWN',claim_until=0,updated_at=?,unknown_reason='AGY_CALL_UNKNOWN',unknown_at=?,unknown_from='CLAIMED',unknown_wait_seconds=MAX(0,?-updated_at),call_ms=CASE WHEN ?>=0 THEN ? ELSE call_ms END WHERE id=? AND state='CLAIMED' AND agy_attempt=? AND acked_at=0 AND consumed_at=0`, now, now, now, callMS, callMS, id, attempt)
+		_, err = tx.Exec(`UPDATE mail_messages SET state='UNKNOWN',claim_until=0,updated_at=?,unknown_reason='AGY_CALL_UNKNOWN',anomaly_kind=CASE WHEN anomaly_kind='' THEN 'DELIVERY_FAILED' ELSE anomaly_kind END,unknown_at=?,unknown_from='CLAIMED',unknown_wait_seconds=MAX(0,?-updated_at),call_ms=CASE WHEN ?>=0 THEN ? ELSE call_ms END WHERE id=? AND state='CLAIMED' AND agy_attempt=? AND acked_at=0 AND consumed_at=0`, now, now, now, callMS, callMS, id, attempt)
+		if err == nil {
+			err = recordMailEventTx(tx, MailEvent{
+				MessageID: id, Project: project, From: fromAlias, To: toAlias,
+				Event: "UNKNOWN", FromState: "CLAIMED", ToState: "UNKNOWN",
+				AnomalyKind: "DELIVERY_FAILED", Reason: "AGY_CALL_UNKNOWN",
+				DeliveryMethod: "agy_sidecar", BodyDigest: digest, CallMS: optionalCallMS(callMS), At: now,
+			})
+		}
 	case "QUEUED":
 		res, updateErr := tx.Exec(`UPDATE mail_messages SET state='QUEUED',claim_until=0,claimed_at=0,updated_at=?,agy_attempt='',call_ms=-1 WHERE id=? AND state='CLAIMED' AND agy_attempt=? AND claimed_at>0 AND claim_until>unixepoch() AND acked_at=0 AND consumed_at=0 AND agy_read_at=0`, now, id, attempt)
 		if updateErr != nil {
@@ -504,6 +558,11 @@ func (s *Store) FinishAGY(memberID, id, attempt, state string, callMS int64) err
 			}
 			return errors.New("only an unread, unacknowledged, unconsumed, unexpired CLAIMED AGY message can be released")
 		}
+		err = recordMailEventTx(tx, MailEvent{
+			MessageID: id, Project: project, From: fromAlias, To: toAlias,
+			Event: "RELEASED", FromState: "CLAIMED", ToState: "QUEUED",
+			DeliveryMethod: "agy_sidecar", BodyDigest: digest, At: now,
+		})
 	}
 	if err != nil {
 		return err
