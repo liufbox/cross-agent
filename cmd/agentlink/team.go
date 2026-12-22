@@ -1747,7 +1747,7 @@ func (c *command) teamCallPrint(ctx context.Context, req team.Request) error {
 			return errors.New("team pull --id returned an invalid response; check recover/status and do not retry automatically")
 		}
 	}
-	if req.Op == "pull" && response.State == "BLOCKED" && response.UnknownCount > 0 && response.UnknownID != "" && response.Warning == "" {
+	if (req.Op == "pull" || req.Op == "pull-id") && response.State == "BLOCKED" && response.UnknownCount > 0 && response.UnknownID != "" && response.Warning == "" {
 		response.Warning = fmt.Sprintf("Queue head %s is UNKNOWN and blocks %d queued message(s) behind it (%d total UNKNOWN); check with `agentlink team status --id %s` and `agentlink team inbox --id %s` or `agentlink team recover --state UNKNOWN` without asking the sender to resend.", response.UnknownID, response.QueuedRemaining, response.UnknownCount, response.UnknownID, response.UnknownID)
 	}
 	pending := strings.EqualFold(response.State, "PENDING") || strings.EqualFold(response.Self.State, "PENDING")

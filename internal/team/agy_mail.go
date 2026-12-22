@@ -239,6 +239,67 @@ func (s *Store) AGYBackgroundHead(ctx context.Context, memberID, native, id stri
 	return current, err
 }
 
+// AGYUnknownHeadInfo performs one bounded read returning the queue head when it
+// is UNKNOWN together with its unknown_at timestamp and whether any QUEUED item
+// waits behind it. It performs no housekeeping and never reads message bodies.
+func (s *Store) AGYUnknownHeadInfo(ctx context.Context, memberID string) (string, int64, bool, error) {
+	if strings.TrimSpace(memberID) == "" || len(memberID) > 200 {
+		return "", 0, false, errors.New("invalid Antigravity member")
+	}
+	if err := ctx.Err(); err != nil {
+		return "", 0, false, err
+	}
+	var id, state string
+	var unknownAt int64
+	var hasQueued bool
+	err := s.db.QueryRowContext(context.Background(), `SELECT x.id,x.state,x.unknown_at,
+		EXISTS(SELECT 1 FROM mail_messages q WHERE q.project=x.project AND q.target_id=m.id
+			AND q.route='agy_sidecar' AND q.seq>x.seq AND q.consumed_at=0 AND q.state='QUEUED')
+		FROM mail_messages x
+		JOIN members m ON m.id=x.target_id AND m.project=x.project
+		LEFT JOIN member_exits e ON e.member_id=m.id
+		WHERE m.id=? AND lower(m.platform)='antigravity' AND m.state='READY'
+		AND m.native NOT LIKE 'retired:%' AND COALESCE(e.state,'')=''
+		AND x.route='agy_sidecar' AND x.consumed_at=0
+		AND x.state NOT IN ('CONSUMED','CLOSED_UNKNOWN','ACKED')
+		ORDER BY x.seq LIMIT 1`, memberID).Scan(&id, &state, &unknownAt, &hasQueued)
+	if errors.Is(err, sql.ErrNoRows) {
+		return "", 0, false, nil
+	}
+	if err != nil {
+		return "", 0, false, err
+	}
+	if state != "UNKNOWN" {
+		return "", 0, false, nil
+	}
+	return id, unknownAt, hasQueued, nil
+}
+
+// AGYUnknownHeadWithQueue rechecks that id is still the exact UNKNOWN queue head
+// for this active READY Antigravity member with at least one QUEUED message
+// waiting behind it.
+func (s *Store) AGYUnknownHeadWithQueue(ctx context.Context, memberID, native, id string) (bool, error) {
+	if strings.TrimSpace(memberID) == "" || len(memberID) > 200 || !uuidNative.MatchString(native) || !uuidNative.MatchString(id) {
+		return false, errors.New("invalid Antigravity unknown-head hint")
+	}
+	if err := ctx.Err(); err != nil {
+		return false, err
+	}
+	var current bool
+	err := s.db.QueryRowContext(context.Background(), `SELECT EXISTS(SELECT 1 FROM mail_messages x
+		JOIN members m ON m.id=x.target_id AND m.project=x.project
+		LEFT JOIN member_exits e ON e.member_id=m.id
+		WHERE m.id=? AND lower(m.native)=lower(?) AND lower(m.platform)='antigravity'
+		AND m.state='READY' AND m.native NOT LIKE 'retired:%' AND COALESCE(e.state,'')=''
+		AND lower(x.id)=lower(?) AND x.route='agy_sidecar' AND x.state='UNKNOWN' AND x.consumed_at=0
+		AND NOT EXISTS(SELECT 1 FROM mail_messages p WHERE p.project=x.project AND p.target_id=m.id
+			AND p.route='agy_sidecar' AND p.seq<x.seq AND p.consumed_at=0
+			AND p.state NOT IN ('CONSUMED','CLOSED_UNKNOWN','ACKED'))
+		AND EXISTS(SELECT 1 FROM mail_messages q WHERE q.project=x.project AND q.target_id=m.id
+			AND q.route='agy_sidecar' AND q.seq>x.seq AND q.consumed_at=0 AND q.state='QUEUED'))`, memberID, native, id).Scan(&current)
+	return current, err
+}
+
 func migrateAGYMailSchema(db *sql.DB) error {
 	tx, err := db.Begin()
 	if err != nil {

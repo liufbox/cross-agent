@@ -26,6 +26,9 @@ const agyBusyTTL = 15 * time.Minute
 const agyIdleStateFile = "agy-idle-state.json"
 const agyColdStartHintDelay = 60 * time.Second
 const agyBusyNoticeCooldown = 180 * time.Second
+const agyIdleUnknownHintDelay = 60 * time.Second
+const agyIdleUnknownHintCooldown = 30 * time.Minute
+const agyIdleUnknownHintMax = 2
 
 type agyPersistedState struct {
 	MemberID string `json:"member_id"`
@@ -206,6 +209,9 @@ type agyEndpoint struct {
 	busyNoticeID       string
 	busyNoticeAt       time.Time
 	busyPullID         string
+	idleUnknownHintID  string
+	idleUnknownHintAt  time.Time
+	idleUnknownHintNum int
 	rootPre            bool
 	backgroundStop     bool
 	hint               *agyHint
@@ -217,6 +223,7 @@ type agyHint struct {
 	deadline    time.Time
 	started     bool
 	coldStart   bool
+	idleUnknown bool
 }
 
 func (e *agyEndpoint) invalidateBackground() {
@@ -235,6 +242,19 @@ func (e *agyEndpoint) busyNoticeActive(id string, now time.Time) bool {
 		return true
 	}
 	return now.Sub(e.busyNoticeAt) < agyBusyNoticeCooldown
+}
+
+func (e *agyEndpoint) idleUnknownHintEligible(id string, now time.Time) bool {
+	if e == nil || id == "" {
+		return false
+	}
+	if e.idleUnknownHintID != id {
+		return true
+	}
+	if e.idleUnknownHintNum >= agyIdleUnknownHintMax {
+		return false
+	}
+	return now.Sub(e.idleUnknownHintAt) >= agyIdleUnknownHintCooldown
 }
 
 type agySchedule struct {
@@ -279,6 +299,9 @@ func (d *teamDispatch) agyJoined(native string, m team.Member) {
 	e.busyNoticeID = ""
 	e.busyNoticeAt = time.Time{}
 	e.busyPullID = ""
+	e.idleUnknownHintID = ""
+	e.idleUnknownHintAt = time.Time{}
+	e.idleUnknownHintNum = 0
 	e.rootPre = false
 	e.backgroundStop = false
 	e.hint = nil
@@ -599,6 +622,49 @@ func (d *teamDispatch) agyClaimForSidecar(allowHints bool, sidecarID string) (te
 			return team.Response{State: "HINT", ID: id, Attempt: token, Peer: native}, nil
 		}
 	}
+	// IDLE UNKNOWN head recovery: when an IDLE READY Antigravity member has an
+	// UNKNOWN queue head blocking >=1 QUEUED message behind it, emit a strictly
+	// bounded pointer HINT (60s grace after unknown_at, 30m cooldown, max 2 per
+	// head ID) without skipping ordering or changing message state.
+	for native, e := range d.agy {
+		if e == nil || e.member.State != "READY" || !e.idle(now) || !d.agyBusyNotifyEnabled(e) ||
+			(e.flight != nil && now.Before(e.flight.deadline)) {
+			continue
+		}
+		if e.hint != nil {
+			if !e.hint.started && now.Before(e.hint.deadline) {
+				continue
+			}
+			e.hint = nil
+		}
+		queryCtx, cancel := context.WithTimeout(context.Background(), 250*time.Millisecond)
+		id, unknownAt, hasQueued, queryErr := d.s.AGYUnknownHeadInfo(queryCtx, e.member.ID)
+		cancel()
+		if queryErr != nil || id == "" || !hasQueued || !e.idleUnknownHintEligible(id, now) || e.busyNoticeActive(id, now) {
+			continue
+		}
+		if unknownAt > 0 && now.Unix()-unknownAt < int64(agyIdleUnknownHintDelay.Seconds()) {
+			continue
+		}
+		probe, acquired, err := tryAGYClaimGuard(d.home, native)
+		if err != nil || !acquired {
+			continue
+		}
+		hintProbe, hintAcquired, hintErr := tryAGYHintGuard(d.home, native)
+		if hintErr == nil && hintAcquired {
+			hintProbe.close()
+		}
+		probe.close()
+		if hintErr != nil || !hintAcquired {
+			continue
+		}
+		token, err := randomToken()
+		if err != nil {
+			return team.Response{}, err
+		}
+		e.hint = &agyHint{id: id, attempt: token, eventAt: e.eventAt, deadline: now.Add(120 * time.Second), idleUnknown: true}
+		return team.Response{State: "HINT", ID: id, UnknownID: id, Attempt: token, Peer: native}, nil
+	}
 	return team.Response{}, firstErr
 }
 
@@ -781,17 +847,28 @@ func (d *teamDispatch) agyHintCheck(ctx context.Context, r team.Request) (team.R
 		return team.Response{}, errors.New("Antigravity hint already started")
 	}
 	queryCtx, cancel := context.WithTimeout(ctx, 250*time.Millisecond)
-	current, err := d.s.AGYBackgroundHead(queryCtx, e.member.ID, r.Native, h.id)
+	var current bool
+	var err error
+	if h.idleUnknown {
+		current, err = d.s.AGYUnknownHeadWithQueue(queryCtx, e.member.ID, r.Native, h.id)
+	} else {
+		current, err = d.s.AGYBackgroundHead(queryCtx, e.member.ID, r.Native, h.id)
+	}
 	cancel()
 	if err != nil {
 		return team.Response{}, err
 	}
 	var valid bool
-	if h.coldStart {
+	switch {
+	case h.idleUnknown:
+		valid = current && e.idle(now) && d.agyBusyNotifyEnabled(e) && e.member.State == "READY" &&
+			e.eventAt == h.eventAt && (e.flight == nil || !now.Before(e.flight.deadline)) &&
+			!e.busyNoticeActive(h.id, now) && e.idleUnknownHintEligible(h.id, now)
+	case h.coldStart:
 		valid = current && d.agyBusyNotifyEnabled(e) && e.member.State == "READY" &&
 			e.eventAt == h.eventAt && !e.idle(now) && !e.activeBusy(now) && !e.activeBackgroundStop(now) &&
 			(e.flight == nil || !now.Before(e.flight.deadline)) && !e.busyNoticeActive(h.id, now)
-	} else {
+	default:
 		valid = current && e.activeBackgroundStop(now) && d.agyBusyNotifyEnabled(e) && e.member.State == "READY" &&
 			e.eventAt == h.eventAt &&
 			(e.flight == nil || !now.Before(e.flight.deadline)) && !e.busyNoticeActive(h.id, now)
@@ -809,6 +886,15 @@ func (d *teamDispatch) agyHintCheck(ctx context.Context, r team.Request) (team.R
 	// Commit the one-shot number while the event, binding and queue are fixed by
 	// bindingMu. The external agentapi call happens after this lock is released.
 	e.busyNoticeID, e.busyNoticeAt, e.busyPullID = h.id, now, h.id
+	if h.idleUnknown {
+		if e.idleUnknownHintID != h.id {
+			e.idleUnknownHintID = h.id
+			e.idleUnknownHintNum = 1
+		} else {
+			e.idleUnknownHintNum++
+		}
+		e.idleUnknownHintAt = now
+	}
 	h.started = true
 	return team.Response{State: "START"}, nil
 }
@@ -1096,7 +1182,8 @@ func agyHintDelivery(ctx context.Context, home, secret, exe, api string, out tea
 
 func agyHintDeliveryForSidecar(ctx context.Context, home, secret, exe, api string, out team.Response, sidecarID string, sidecarStarted int64) error {
 	if !uuidPattern.MatchString(out.Peer) || !teamRefPattern.MatchString(out.ID) || out.Attempt == "" ||
-		out.Challenge != "" || len(out.Messages) != 0 {
+		out.Challenge != "" || len(out.Messages) != 0 ||
+		(out.UnknownID != "" && !strings.EqualFold(out.UnknownID, out.ID)) {
 		return errors.New("invalid Antigravity hint")
 	}
 	guard, acquired, err := tryAGYHintGuard(home, out.Peer)
@@ -1107,7 +1194,12 @@ func agyHintDeliveryForSidecar(ctx context.Context, home, secret, exe, api strin
 		return errors.New("Antigravity App delivery is supported only on Windows")
 	}
 	defer guard.close()
-	prompt, err := agyPullPointer(exe, out.ID)
+	var prompt string
+	if out.UnknownID != "" {
+		prompt, err = agyPointer(exe, out.ID)
+	} else {
+		prompt, err = agyPullPointer(exe, out.ID)
+	}
 	if err != nil {
 		return err
 	}

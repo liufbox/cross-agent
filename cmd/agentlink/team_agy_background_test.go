@@ -830,3 +830,138 @@ func TestAGYPreInvocationNotifiesBlockingUnknownHeadAndWhoamiDoesNotFabricateBus
 		t.Fatalf("whoami fabricated presence on untracked READY AGY member: %+v", restored)
 	}
 }
+
+func TestAGYIdleUnknownHeadBoundedRecovery(t *testing.T) {
+	d, _, target, first := agyReleaseFixture(t)
+	e := d.agy[target.Native]
+	e.idleAt = time.Now().Add(-2 * time.Minute)
+	e.busy = false
+	rawDB, err := sql.Open("sqlite", filepath.Join(d.home, "team.db"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer rawDB.Close()
+
+	now := time.Now().Unix()
+	if _, err := rawDB.Exec(`UPDATE mail_messages SET state='UNKNOWN',unknown_reason='AGY_CALL_UNKNOWN',unknown_at=?,claim_until=0 WHERE id=?`, now-120, first.ID); err != nil {
+		t.Fatal(err)
+	}
+
+	// 1. IDLE + UNKNOWN head with 0 QUEUED behind it must NOT emit a hint.
+	if out, err := d.agyClaimWithHints(true); err != nil || out.ID != "" {
+		t.Fatalf("expected no hint with 0 queued behind UNKNOWN, got %+v err=%v", out, err)
+	}
+
+	// Enqueue one message behind the UNKNOWN head.
+	secondReq := team.Request{
+		Op: "send", Platform: "codex", Native: "release-master", Secret: "a-secret", Project: target.Project,
+		Target: "@worker", Route: "agy_sidecar", Query: e.member.ID, Text: "blocked behind unknown",
+	}
+	secondReq.ID, err = newTeamMessageID()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := d.handle(context.Background(), secondReq); err != nil {
+		t.Fatal(err)
+	}
+
+	// 2. Within 60s grace after unknown_at -> must NOT emit hint.
+	if _, err := rawDB.Exec(`UPDATE mail_messages SET unknown_at=? WHERE id=?`, now-10, first.ID); err != nil {
+		t.Fatal(err)
+	}
+	if out, err := d.agyClaimWithHints(true); err != nil || out.ID != "" {
+		t.Fatalf("expected grace delay suppression, got %+v err=%v", out, err)
+	}
+
+	// Past grace delay, but within 180s busyNoticeActive cooldown -> must NOT emit hint.
+	if _, err := rawDB.Exec(`UPDATE mail_messages SET unknown_at=? WHERE id=?`, now-120, first.ID); err != nil {
+		t.Fatal(err)
+	}
+	e.busyNoticeID = first.ID
+	e.busyNoticeAt = time.Now()
+	if out, err := d.agyClaimWithHints(true); err != nil || out.ID != "" {
+		t.Fatalf("expected busyNotice cooldown suppression, got %+v err=%v", out, err)
+	}
+	e.busyNoticeID = ""
+	e.busyNoticeAt = time.Time{}
+
+	// 3. busy-notify OFF -> must NOT emit hint.
+	e.busyNotifyExplicit = true
+	e.busyNotifyOff = true
+	if out, err := d.agyClaimWithHints(true); err != nil || out.ID != "" {
+		t.Fatalf("expected busy-notify OFF suppression, got %+v err=%v", out, err)
+	}
+	e.busyNotifyOff = false
+
+	// 4. Eligible -> emits HINT with UnknownID == ID.
+	hint, err := d.agyClaimWithHints(true)
+	if err != nil || hint.State != "HINT" || hint.ID != first.ID || hint.UnknownID != first.ID || hint.Peer != target.Native {
+		t.Fatalf("expected IDLE UNKNOWN HINT, got %+v err=%v", hint, err)
+	}
+
+	// Mismatched UnknownID must be rejected by agyHintDeliveryForSidecar.
+	badHint := hint
+	badHint.UnknownID = "00000000-0000-4000-8000-000000000000"
+	if err := agyHintDeliveryForSidecar(context.Background(), d.home, "sec", `F:\agentlink.exe`, "agentapi", badHint, "", 0); err == nil {
+		t.Fatal("agyHintDeliveryForSidecar accepted mismatched UnknownID")
+	}
+
+	// 5. Hint check grants START, increments count to 1, sets busyPullID & busyNotice, keeps idleAt intact.
+	savedIdle := e.idleAt
+	check, err := d.handle(context.Background(), agyBackgroundCheck(target, hint))
+	if err != nil || check.State != "START" {
+		t.Fatalf("expected START on idle unknown hint check, got %+v err=%v", check, err)
+	}
+	if e.idleUnknownHintID != first.ID || e.idleUnknownHintNum != 1 || e.busyPullID != first.ID || e.busyNoticeID != first.ID || !e.idleAt.Equal(savedIdle) {
+		t.Fatalf("unexpected endpoint state after START: id=%q num=%d pull=%q notice=%q idleAt=%v", e.idleUnknownHintID, e.idleUnknownHintNum, e.busyPullID, e.busyNoticeID, e.idleAt)
+	}
+
+	// 6. Legacy sidecar pull-id on UNKNOWN head gets BLOCKED + clears busyPullID.
+	pullResp, err := d.handle(context.Background(), team.Request{Op: "pull-id", Platform: target.Platform, Native: target.Native, Secret: target.Secret, ID: first.ID})
+	if err != nil || pullResp.State != "BLOCKED" || pullResp.UnknownID != first.ID || pullResp.QueuedRemaining != 1 || e.busyPullID != "" {
+		t.Fatalf("legacy pull-id on UNKNOWN head=%+v busyPullID=%q err=%v", pullResp, e.busyPullID, err)
+	}
+
+	// 7. Within 30m cooldown -> no 2nd hint.
+	e.busyNoticeID = ""
+	e.busyNoticeAt = time.Time{}
+	if out, err := d.agyClaimWithHints(true); err != nil || out.ID != "" {
+		t.Fatalf("expected 30m cooldown suppression, got %+v err=%v", out, err)
+	}
+
+	// 8. After 30m cooldown -> 2nd hint emitted & eventAt advance cancels it.
+	e.idleUnknownHintAt = time.Now().Add(-31 * time.Minute)
+	hint2, err := d.agyClaimWithHints(true)
+	if err != nil || hint2.State != "HINT" || hint2.UnknownID != first.ID {
+		t.Fatalf("expected 2nd IDLE UNKNOWN HINT after cooldown, got %+v err=%v", hint2, err)
+	}
+	e.eventAt++
+	cancelled, err := d.handle(context.Background(), agyBackgroundCheck(target, hint2))
+	if err != nil || cancelled.State != "CANCELLED" {
+		t.Fatalf("expected CANCELLED after eventAt advance, got %+v err=%v", cancelled, err)
+	}
+
+	// Re-claim 2nd hint cleanly and confirm START reaches cap=2.
+	hint2b, err := d.agyClaimWithHints(true)
+	if err != nil || hint2b.State != "HINT" || hint2b.UnknownID != first.ID {
+		t.Fatalf("expected re-issued 2nd HINT, got %+v err=%v", hint2b, err)
+	}
+	check2, err := d.handle(context.Background(), agyBackgroundCheck(target, hint2b))
+	if err != nil || check2.State != "START" || e.idleUnknownHintNum != 2 {
+		t.Fatalf("expected 2nd START reaching cap=2, got %+v num=%d err=%v", check2, e.idleUnknownHintNum, err)
+	}
+
+	// 9. Even past 30m cooldown, cap=2 permanently suppresses further hints for this head ID.
+	e.busyNoticeID = ""
+	e.busyNoticeAt = time.Time{}
+	e.idleUnknownHintAt = time.Now().Add(-2 * time.Hour)
+	if out, err := d.agyClaimWithHints(true); err != nil || out.ID != "" {
+		t.Fatalf("expected cap=2 permanent suppression, got %+v err=%v", out, err)
+	}
+
+	// 10. agyJoined resets the idleUnknownHint counter.
+	d.agyJoined(target.Native, e.member)
+	if e.idleUnknownHintID != "" || e.idleUnknownHintNum != 0 || !e.idleUnknownHintAt.IsZero() {
+		t.Fatalf("agyJoined did not reset idleUnknownHint state: id=%q num=%d at=%v", e.idleUnknownHintID, e.idleUnknownHintNum, e.idleUnknownHintAt)
+	}
+}

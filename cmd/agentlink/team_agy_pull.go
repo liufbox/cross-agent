@@ -285,6 +285,9 @@ func (d *teamDispatch) agyPull(r team.Request) (team.Response, error) {
 	}
 	defer guard.close()
 	out, err := d.s.PullAGY(r)
+	if err == nil && r.Op == "pull-id" && out.State == "BLOCKED" && e != nil && e.busyPullID == r.ID {
+		e.busyPullID = ""
+	}
 	if err == nil && out.ID != "" && e != nil {
 		e.idleAt = time.Time{}
 		// A pull is newer activity, not a fresh root PreInvocation; its timestamp

@@ -773,6 +773,12 @@ func TestAGYReadQueriesHonorCanceledContextWithoutBreakingStore(t *testing.T) {
 	if _, err := s.AGYBackgroundHead(canceled, joinedAGY.Self.ID, agyNative, "66666666-7777-4888-8999-aaaaaaaaaaaa"); !errors.Is(err, context.Canceled) {
 		t.Fatalf("AGYBackgroundHead err = %v, want context.Canceled", err)
 	}
+	if _, _, _, err := s.AGYUnknownHeadInfo(canceled, joinedAGY.Self.ID); !errors.Is(err, context.Canceled) {
+		t.Fatalf("AGYUnknownHeadInfo err = %v, want context.Canceled", err)
+	}
+	if _, err := s.AGYUnknownHeadWithQueue(canceled, joinedAGY.Self.ID, agyNative, "66666666-7777-4888-8999-aaaaaaaaaaaa"); !errors.Is(err, context.Canceled) {
+		t.Fatalf("AGYUnknownHeadWithQueue err = %v, want context.Canceled", err)
+	}
 
 	// Store must still support join + verify cleanly after canceled AGY queries.
 	claudeNative := "77777777-8888-4999-8aaa-bbbbbbbbbbbb"
