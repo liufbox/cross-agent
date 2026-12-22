@@ -285,7 +285,7 @@ function Start-AgentLinkClaudeMenu {
         }
         try {
             $newArgs = @{ Exe = $script:AgentLinkExe; Directory = $directory }
-            if ($selectedProject) { $newArgs.Project = $selectedProject; $newArgs.WindowTitle = "AgentLink · 新会话" }
+            if ($selectedProject) { $newArgs.Project = $selectedProject; $newArgs.WindowTitle = "新会话" }
             Invoke-AgentLinkClaudeStart $newArgs
         }
         catch { Write-Host $_.Exception.Message -ForegroundColor Yellow }
@@ -335,7 +335,7 @@ function Start-AgentLinkClaudeMenu {
             $sessionName = Get-AgentLinkSafeDisplay ([string]$choice.title)
             if (-not $sessionName -or $sessionName -match '^al-[0-9a-f]{12}$') { $sessionName = $safeAlias }
             $titleText = if ($sessionName -and $sessionName -ne $safeAlias) { "{0} (@{1})" -f $sessionName, $safeAlias } else { "@{0}" -f $safeAlias }
-            $launchArgs = @{ Exe = $script:AgentLinkExe; Directory = $directory; Session = $session; Project = ([string]$choice.project); WindowTitle = ("AgentLink · {0} · {1}" -f $safeName, $titleText) }
+            $launchArgs = @{ Exe = $script:AgentLinkExe; Directory = $directory; Session = $session; Project = ([string]$choice.project); WindowTitle = ("{0} · {1}" -f $safeName, $titleText) }
             if ($sessionName -and $sessionName -notmatch '^al-[0-9a-f]{12}$') { $launchArgs.SessionName = $sessionName }
             Invoke-AgentLinkClaudeStart $launchArgs
             return

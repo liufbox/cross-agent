@@ -157,7 +157,13 @@ func TestBuildStartTeamClaudePSCommand(t *testing.T) {
 	if !strings.HasPrefix(wrapped, `$env:AGENTLINK_HOME = 'C:\Users\O''Reilly\AppData\Roaming\AgentLink\team'; `) {
 		t.Errorf("wrapPSWithAgentLinkHome failed to escape home:\n%s", wrapped)
 	}
-	if got := cleanWindowsTerminalTitle("AgentLink · moao-care; dev\r\n"); got != "AgentLink · moao-care  dev" {
+	if got := cleanWindowsTerminalTitle("moao-care; dev\r\n"); got != "moao-care  dev" {
 		t.Errorf("unexpected cleaned wt title: %q", got)
+	}
+	if got := formatClaudeWindowTitle("moao-care", "版本发布 (@member-7)"); got != "moao-care · 版本发布 (@member-7)" {
+		t.Errorf("unexpected formatted Claude window title: %q", got)
+	}
+	if got := formatClaudeWindowTitle("", ""); got != "Claude" {
+		t.Errorf("expected fallback title Claude, got %q", got)
 	}
 }

@@ -261,14 +261,7 @@ func launchClaudeViaStartScript(home, exePath, projectID, projectName, sessionUU
 			label = cleanName
 		}
 	}
-	titleParts := []string{"AgentLink"}
-	if t := cleanWindowTitle(projectName); t != "" {
-		titleParts = append(titleParts, t)
-	}
-	if label != "" {
-		titleParts = append(titleParts, label)
-	}
-	title := strings.Join(titleParts, " · ")
+	title := formatClaudeWindowTitle(projectName, label)
 
 	psScript := wrapPSWithAgentLinkHome(home, buildStartTeamClaudePSCommand(scriptPath, exePath, cleanedDir, projectID, title, sessionUUID, cleanName, initialPrompt, validArgs, isResume))
 	psArgs := []string{
@@ -291,6 +284,20 @@ func wrapPSWithAgentLinkHome(home, script string) string {
 		return script
 	}
 	return "$env:AGENTLINK_HOME = " + psSingleQuote(home) + "; " + script
+}
+
+func formatClaudeWindowTitle(projectName, label string) string {
+	parts := make([]string, 0, 2)
+	if p := cleanWindowTitle(projectName); p != "" {
+		parts = append(parts, p)
+	}
+	if l := cleanWindowTitle(label); l != "" {
+		parts = append(parts, l)
+	}
+	if len(parts) == 0 {
+		return "Claude"
+	}
+	return strings.Join(parts, " · ")
 }
 
 func replaceEnvVar(env []string, key, value string) []string {

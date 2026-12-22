@@ -504,7 +504,7 @@ func handleDashboardClaudeNew(w http.ResponseWriter, r *http.Request, home strin
 		writeDashboardJSON(w, http.StatusBadRequest, map[string]any{"ok": false, "error": err.Error()})
 		return
 	}
-	title := strings.TrimSpace("AgentLink · " + projName + " · " + display)
+	title := formatClaudeWindowTitle(projName, display)
 	writeDashboardJSON(w, http.StatusOK, map[string]any{
 		"ok":           true,
 		"dir":          dir,
@@ -815,7 +815,7 @@ func handleDashboardTakeoverLaunchClaude(w http.ResponseWriter, r *http.Request,
 		writeDashboardJSON(w, http.StatusBadRequest, map[string]any{"ok": false, "error": err.Error()})
 		return
 	}
-	title := strings.TrimSpace("AgentLink · " + projName + " · " + display)
+	title := formatClaudeWindowTitle(projName, display)
 	writeDashboardJSON(w, http.StatusOK, map[string]any{
 		"ok":           true,
 		"dir":          dir,
