@@ -165,9 +165,6 @@ func (s *Store) AdminRemove(project, memberID string, expectedVersion int64, pre
 		if _, err := tx.Exec(`UPDATE members SET native=?,peer='' WHERE id=? AND project=?`, "retired:"+target.ID, target.ID, target.Project); err != nil {
 			return Response{}, err
 		}
-		if _, err := tx.Exec(`DELETE FROM join_challenges WHERE member_id=?`, target.ID); err != nil {
-			return Response{}, err
-		}
 		result, err := tx.Exec(`UPDATE projects SET version=version+1 WHERE id=? AND version=?`, target.Project, version)
 		if err != nil {
 			return Response{}, err
@@ -182,6 +179,7 @@ func (s *Store) AdminRemove(project, memberID string, expectedVersion int64, pre
 		if err := tx.Commit(); err != nil {
 			return Response{}, err
 		}
+		delete(s.ensureChallenges(), target.ID)
 		target.State = "WITHDRAWN"
 		return Response{Project: project, Version: version + 1, State: "WITHDRAWN", Target: target.ID, Self: publicMember(target), Counts: counts}, nil
 	}

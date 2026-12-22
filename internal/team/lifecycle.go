@@ -197,9 +197,6 @@ func (s *Store) leave(r Request, me Member) (Response, error) {
 		if _, err := tx.Exec(`UPDATE members SET native=?,peer='' WHERE id=?`, "retired:"+me.ID, me.ID); err != nil {
 			return Response{}, err
 		}
-		if _, err := tx.Exec(`DELETE FROM join_challenges WHERE member_id=?`, me.ID); err != nil {
-			return Response{}, err
-		}
 		kind, state = "", "WITHDRAWN"
 	default:
 		return Response{}, errors.New("state must be begin, cancel, finish, transfer, or withdraw")
@@ -215,6 +212,9 @@ func (s *Store) leave(r Request, me Member) (Response, error) {
 	}
 	if err := tx.Commit(); err != nil {
 		return Response{}, err
+	}
+	if state == "WITHDRAWN" {
+		delete(s.ensureChallenges(), me.ID)
 	}
 	me.State = state
 	return Response{Project: me.Project, Version: newVersion, State: state, Self: publicMember(me), Counts: counts}, nil

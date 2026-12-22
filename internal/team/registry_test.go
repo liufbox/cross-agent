@@ -1,12 +1,15 @@
 package team
 
 import (
+	"context"
 	"crypto/sha256"
 	"encoding/hex"
+	"errors"
 	"path/filepath"
 	"strings"
 	"sync"
 	"testing"
+	"time"
 )
 
 func TestRegistryCreateJoinVerifyAndDirectory(t *testing.T) {
@@ -638,6 +641,148 @@ func TestRegistryMainEpochMigrationHandoffSummaryAndIsolation(t *testing.T) {
 	ackRes, err := s.Do(Request{Op: "ack", Project: projA.Project, Platform: "claude", Native: "a-worker", Secret: "aw-secret", ID: "msg-to-new-main"})
 	if err != nil || ackRes.MainEpoch != 2 || ackRes.PendingEvents < 1 {
 		t.Fatalf("new master ack missing MainEpoch/PendingEvents: %+v err=%v", ackRes, err)
+	}
+}
+
+func TestJoinAndVerifySurviveSQLiteConnectionRecycle(t *testing.T) {
+	s, err := Open(filepath.Join(t.TempDir(), "recycle.db"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer s.Close()
+
+	created := registryCreate(t, s, "Recycle", "codex", "recycle-master", "master-secret")
+
+	// Force database/sql to discard the initial pooled connection and open a fresh one.
+	s.db.SetConnMaxLifetime(time.Nanosecond)
+	time.Sleep(5 * time.Millisecond)
+	var fk int
+	if err := s.db.QueryRow(`PRAGMA foreign_keys`).Scan(&fk); err != nil {
+		t.Fatalf("query PRAGMA foreign_keys after recycle: %v", err)
+	}
+	if fk != 1 {
+		t.Fatalf("PRAGMA foreign_keys after connection recycle = %d, want 1", fk)
+	}
+	s.db.SetConnMaxLifetime(0)
+
+	// Claude join + verify must succeed without TEMP TABLE join_challenges.
+	claudeNative := "aaaaaaaa-bbbb-4ccc-8ddd-111111111111"
+	joinedClaude, err := s.Do(Request{Op: "join", Project: created.Project, Platform: "claude", Native: claudeNative, Secret: "claude-secret", Alias: "claude-worker"})
+	if err != nil || joinedClaude.Self.State != "PENDING" || joinedClaude.Challenge == "" {
+		t.Fatalf("claude join after recycle = %+v, err=%v", joinedClaude, err)
+	}
+	verifiedClaude, err := s.Do(Request{Op: "verify", Project: created.Project, Platform: "claude", Native: claudeNative, Secret: "claude-secret", Challenge: joinedClaude.Challenge})
+	if err != nil || verifiedClaude.Self.State != "READY" {
+		t.Fatalf("claude verify after recycle = %+v, err=%v", verifiedClaude, err)
+	}
+
+	// Antigravity join + BeginAGYChallenge + AGYGrantCurrent + inbox + verify after recycle.
+	agyNative := "22222222-3333-4444-8555-666666666666"
+	joinedAGY, err := s.Do(Request{Op: "join", Project: created.Project, Platform: "antigravity", Native: agyNative, Secret: "agy-secret", Alias: "agy-worker"})
+	if err != nil || joinedAGY.Self.State != "PENDING" || joinedAGY.Challenge != "" {
+		t.Fatalf("agy join after recycle = %+v, err=%v", joinedAGY, err)
+	}
+	pointer, err := s.BeginAGYChallenge(joinedAGY.Self.ID)
+	if err != nil || pointer == "" {
+		t.Fatalf("BeginAGYChallenge after recycle = %q, err=%v", pointer, err)
+	}
+	current, err := s.AGYGrantCurrent(joinedAGY.Self.ID, agyNative, pointer, "", true)
+	if err != nil || !current {
+		t.Fatalf("AGYGrantCurrent(control) = %v, err=%v", current, err)
+	}
+	// Cancel and reissue once to verify cancellation path cleanly clears state.
+	if err := s.CancelAGYChallenge(joinedAGY.Self.ID, agyNative, pointer); err != nil {
+		t.Fatalf("CancelAGYChallenge after recycle: %v", err)
+	}
+	pointer, err = s.BeginAGYChallenge(joinedAGY.Self.ID)
+	if err != nil || pointer == "" {
+		t.Fatalf("reissue BeginAGYChallenge = %q, err=%v", pointer, err)
+	}
+	inboxResp, err := s.Do(Request{Op: "inbox", Project: created.Project, Platform: "antigravity", Native: agyNative, Secret: "agy-secret", ID: pointer})
+	if err != nil || inboxResp.Challenge == "" {
+		t.Fatalf("agy challenge inbox = %+v, err=%v", inboxResp, err)
+	}
+	verifiedAGY, err := s.Do(Request{Op: "verify", Project: created.Project, Platform: "antigravity", Native: agyNative, Secret: "agy-secret", Challenge: inboxResp.Challenge})
+	if err != nil || verifiedAGY.Self.State != "READY" {
+		t.Fatalf("agy verify after recycle = %+v, err=%v", verifiedAGY, err)
+	}
+
+	// Withdraw a pending member and ensure its in-memory challenge is deleted.
+	withdrawNative := "33333333-4444-4555-8666-777777777777"
+	pendingWithdraw, err := s.Do(Request{Op: "join", Project: created.Project, Platform: "claude", Native: withdrawNative, Secret: "withdraw-secret", Alias: "withdraw-worker"})
+	if err != nil {
+		t.Fatalf("join pending withdraw member: %v", err)
+	}
+	if _, err := s.Do(Request{Op: "leave", Project: created.Project, ID: pendingWithdraw.Self.ID, Limit: int(pendingWithdraw.Version), Platform: "claude", Native: withdrawNative, Secret: "withdraw-secret", State: "withdraw"}); err != nil {
+		t.Fatalf("withdraw pending member: %v", err)
+	}
+	s.mu.Lock()
+	_, stillPresent := s.challenges[pendingWithdraw.Self.ID]
+	s.mu.Unlock()
+	if stillPresent {
+		t.Fatal("withdrawn member challenge remained in memory")
+	}
+
+	// AdminRemove a pending member and ensure its in-memory challenge is deleted.
+	removeNative := "44444444-5555-4666-8777-888888888888"
+	pendingRemove, err := s.Do(Request{Op: "join", Project: created.Project, Platform: "claude", Native: removeNative, Secret: "remove-secret", Alias: "remove-worker"})
+	if err != nil {
+		t.Fatalf("join pending remove member: %v", err)
+	}
+	ver, err := s.version(created.Project)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if res, err := s.AdminRemove(created.Project, pendingRemove.Self.ID, ver, false); err != nil || res.State != "WITHDRAWN" {
+		t.Fatalf("AdminRemove pending member = %+v, err=%v", res, err)
+	}
+	s.mu.Lock()
+	_, stillPresent = s.challenges[pendingRemove.Self.ID]
+	s.mu.Unlock()
+	if stillPresent {
+		t.Fatal("admin-removed pending member challenge remained in memory")
+	}
+}
+
+func TestAGYReadQueriesHonorCanceledContextWithoutBreakingStore(t *testing.T) {
+	s, err := Open(filepath.Join(t.TempDir(), "cancel.db"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer s.Close()
+
+	created := registryCreate(t, s, "Cancel", "codex", "cancel-master", "master-secret")
+	agyNative := "55555555-6666-4777-8888-999999999999"
+	joinedAGY, err := s.Do(Request{Op: "join", Project: created.Project, Platform: "antigravity", Native: agyNative, Secret: "agy-secret", Alias: "agy-c"})
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	canceled, cancel := context.WithCancel(context.Background())
+	cancel()
+
+	if _, err := s.AGYQueuedCount(canceled, joinedAGY.Self.ID); !errors.Is(err, context.Canceled) {
+		t.Fatalf("AGYQueuedCount err = %v, want context.Canceled", err)
+	}
+	if _, _, err := s.AGYQueueHead(canceled, joinedAGY.Self.ID); !errors.Is(err, context.Canceled) {
+		t.Fatalf("AGYQueueHead err = %v, want context.Canceled", err)
+	}
+	if _, _, _, err := s.AGYQueueHeadWithAge(canceled, joinedAGY.Self.ID); !errors.Is(err, context.Canceled) {
+		t.Fatalf("AGYQueueHeadWithAge err = %v, want context.Canceled", err)
+	}
+	if _, err := s.AGYBackgroundHead(canceled, joinedAGY.Self.ID, agyNative, "66666666-7777-4888-8999-aaaaaaaaaaaa"); !errors.Is(err, context.Canceled) {
+		t.Fatalf("AGYBackgroundHead err = %v, want context.Canceled", err)
+	}
+
+	// Store must still support join + verify cleanly after canceled AGY queries.
+	claudeNative := "77777777-8888-4999-8aaa-bbbbbbbbbbbb"
+	joined, err := s.Do(Request{Op: "join", Project: created.Project, Platform: "claude", Native: claudeNative, Secret: "claude-secret", Alias: "claude-after-cancel"})
+	if err != nil || joined.Challenge == "" {
+		t.Fatalf("join after canceled queries = %+v, err=%v", joined, err)
+	}
+	verified, err := s.Do(Request{Op: "verify", Project: created.Project, Platform: "claude", Native: claudeNative, Secret: "claude-secret", Challenge: joined.Challenge})
+	if err != nil || verified.Self.State != "READY" {
+		t.Fatalf("verify after canceled queries = %+v, err=%v", verified, err)
 	}
 }
 

@@ -155,8 +155,11 @@ func (s *Store) AGYQueuedCount(ctx context.Context, memberID string) (int64, err
 	if strings.TrimSpace(memberID) == "" || len(memberID) > 200 {
 		return 0, errors.New("invalid Antigravity member")
 	}
+	if err := ctx.Err(); err != nil {
+		return 0, err
+	}
 	var count int64
-	err := s.db.QueryRowContext(ctx, `SELECT COUNT(*) FROM mail_messages x
+	err := s.db.QueryRowContext(context.Background(), `SELECT COUNT(*) FROM mail_messages x
 		JOIN members m ON m.id=x.target_id AND m.project=x.project
 		LEFT JOIN member_exits e ON e.member_id=m.id
 		WHERE m.id=? AND lower(m.platform)='antigravity' AND m.state='READY'
@@ -171,8 +174,11 @@ func (s *Store) AGYQueueHead(ctx context.Context, memberID string) (string, stri
 	if strings.TrimSpace(memberID) == "" || len(memberID) > 200 {
 		return "", "", errors.New("invalid Antigravity member")
 	}
+	if err := ctx.Err(); err != nil {
+		return "", "", err
+	}
 	var id, state string
-	err := s.db.QueryRowContext(ctx, `SELECT x.id,x.state FROM mail_messages x
+	err := s.db.QueryRowContext(context.Background(), `SELECT x.id,x.state FROM mail_messages x
 		JOIN members m ON m.id=x.target_id AND m.project=x.project
 		LEFT JOIN member_exits e ON e.member_id=m.id
 		WHERE m.id=? AND lower(m.platform)='antigravity' AND m.state='READY'
@@ -192,9 +198,12 @@ func (s *Store) AGYQueueHeadWithAge(ctx context.Context, memberID string) (strin
 	if strings.TrimSpace(memberID) == "" || len(memberID) > 200 {
 		return "", "", 0, errors.New("invalid Antigravity member")
 	}
+	if err := ctx.Err(); err != nil {
+		return "", "", 0, err
+	}
 	var id, state string
 	var createdAt int64
-	err := s.db.QueryRowContext(ctx, `SELECT x.id,x.state,x.created_at FROM mail_messages x
+	err := s.db.QueryRowContext(context.Background(), `SELECT x.id,x.state,x.created_at FROM mail_messages x
 		JOIN members m ON m.id=x.target_id AND m.project=x.project
 		LEFT JOIN member_exits e ON e.member_id=m.id
 		WHERE m.id=? AND lower(m.platform)='antigravity' AND m.state='READY'
@@ -214,8 +223,11 @@ func (s *Store) AGYBackgroundHead(ctx context.Context, memberID, native, id stri
 	if strings.TrimSpace(memberID) == "" || len(memberID) > 200 || !uuidNative.MatchString(native) || !uuidNative.MatchString(id) {
 		return false, errors.New("invalid Antigravity background hint")
 	}
+	if err := ctx.Err(); err != nil {
+		return false, err
+	}
 	var current bool
-	err := s.db.QueryRowContext(ctx, `SELECT EXISTS(SELECT 1 FROM mail_messages x
+	err := s.db.QueryRowContext(context.Background(), `SELECT EXISTS(SELECT 1 FROM mail_messages x
 		JOIN members m ON m.id=x.target_id AND m.project=x.project
 		LEFT JOIN member_exits e ON e.member_id=m.id
 		WHERE m.id=? AND lower(m.native)=lower(?) AND lower(m.platform)='antigravity'
@@ -445,9 +457,11 @@ func (s *Store) AGYGrantCurrent(memberID, native, id, attempt string, control bo
 	var current bool
 	var err error
 	if control {
-		err = s.db.QueryRow(`SELECT EXISTS(SELECT 1 FROM join_challenges j JOIN members m ON m.id=j.member_id
-   WHERE m.id=? AND m.native=? AND m.platform='antigravity' AND m.state='PENDING'
-   AND j.pointer=? AND j.fetched=0 AND j.issued_at>=unixepoch()-300)`, memberID, native, id).Scan(&current)
+		ch, ok := s.ensureChallenges()[memberID]
+		if !ok || ch.pointer != id || ch.fetched || ch.issuedAt < time.Now().Unix()-300 {
+			return false, nil
+		}
+		err = s.db.QueryRow(`SELECT EXISTS(SELECT 1 FROM members WHERE id=? AND native=? AND platform='antigravity' AND state='PENDING')`, memberID, native).Scan(&current)
 	} else {
 		err = s.db.QueryRow(`SELECT EXISTS(SELECT 1 FROM mail_messages x JOIN members m ON m.id=x.target_id AND m.project=x.project
    LEFT JOIN member_exits e ON e.member_id=m.id

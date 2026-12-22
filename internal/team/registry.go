@@ -8,7 +8,10 @@ import (
 	"encoding/hex"
 	"errors"
 	"fmt"
+	"net/url"
+	"path/filepath"
 	"regexp"
+	"runtime"
 	"strings"
 	"sync"
 	"time"
@@ -17,14 +20,86 @@ import (
 	_ "modernc.org/sqlite"
 )
 
+type joinChallenge struct {
+	challenge string
+	issuedAt  int64
+	pointer   string
+	fetched   bool
+}
+
 type Store struct {
-	db   *sql.DB
-	path string
-	mu   sync.Mutex
+	db         *sql.DB
+	path       string
+	mu         sync.Mutex
+	challenges map[string]joinChallenge
+}
+
+func (s *Store) ensureChallenges() map[string]joinChallenge {
+	if s.challenges == nil {
+		s.challenges = make(map[string]joinChallenge)
+	}
+	return s.challenges
+}
+
+func storeDSN(path string) (string, error) {
+	if path == "" {
+		return "", errors.New("team database path is required")
+	}
+	if path == ":memory:" {
+		return path, nil
+	}
+	if strings.HasPrefix(path, "file:") {
+		u, err := url.Parse(path)
+		if err != nil {
+			return "", err
+		}
+		query := u.Query()
+		addStorePragmas(query)
+		u.RawQuery = query.Encode()
+		return u.String(), nil
+	}
+	absPath, err := filepath.Abs(path)
+	if err != nil {
+		return "", err
+	}
+	p := filepath.ToSlash(filepath.Clean(absPath))
+	u := url.URL{Scheme: "file"}
+	if runtime.GOOS == "windows" {
+		switch {
+		case len(p) >= 3 && p[1] == ':' && p[2] == '/':
+			u.Path = "/" + p
+		case strings.HasPrefix(p, "//"):
+			parts := strings.SplitN(strings.TrimPrefix(p, "//"), "/", 2)
+			if len(parts) != 2 || parts[0] == "" {
+				return "", errors.New("invalid UNC database path")
+			}
+			u.Host = parts[0]
+			u.Path = "/" + parts[1]
+		default:
+			u.Path = p
+		}
+	} else {
+		u.Path = p
+	}
+	query := url.Values{}
+	addStorePragmas(query)
+	u.RawQuery = query.Encode()
+	return u.String(), nil
+}
+
+func addStorePragmas(query url.Values) {
+	query.Add("_pragma", "busy_timeout(5000)")
+	query.Add("_pragma", "foreign_keys(1)")
+	query.Add("_pragma", "synchronous(FULL)")
+	query.Add("_pragma", "journal_size_limit(16777216)")
 }
 
 func Open(path string) (*Store, error) {
-	db, err := sql.Open("sqlite", path)
+	dsn, err := storeDSN(path)
+	if err != nil {
+		return nil, err
+	}
+	db, err := sql.Open("sqlite", dsn)
 	if err != nil {
 		return nil, err
 	}
@@ -71,13 +146,6 @@ func Open(path string) (*Store, error) {
 		CREATE UNIQUE INDEX IF NOT EXISTS members_platform_native ON members(platform,native);
 		CREATE UNIQUE INDEX IF NOT EXISTS members_platform_peer ON members(platform,peer) WHERE peer <> '';
 		CREATE INDEX IF NOT EXISTS members_project_state ON members(project,state);
-		CREATE TEMP TABLE IF NOT EXISTS join_challenges (
-			member_id TEXT PRIMARY KEY,
-			challenge TEXT NOT NULL,
-			issued_at INTEGER NOT NULL,
-			pointer TEXT NOT NULL DEFAULT '',
-			fetched INTEGER NOT NULL DEFAULT 0
-		);
 	`); err != nil {
 		return closeOnError(err)
 	}
@@ -96,7 +164,7 @@ func Open(path string) (*Store, error) {
 	if err = migrateLegacyMasterAliases(db); err != nil {
 		return closeOnError(err)
 	}
-	return &Store{db: db, path: path}, nil
+	return &Store{db: db, path: path, challenges: make(map[string]joinChallenge)}, nil
 }
 
 func ensureRoleTimestamp(db *sql.DB) error {
@@ -232,15 +300,14 @@ func (s *Store) do(r Request) (Response, error) {
 			return Response{}, err
 		}
 		if me.Platform == "antigravity" && me.State == "PENDING" && r.Op == "inbox" && uuidNative.MatchString(r.ID) {
-			var value string
-			err := s.db.QueryRow(`UPDATE join_challenges SET fetched=1 WHERE member_id=? AND pointer=? AND issued_at>=unixepoch()-300 RETURNING challenge`, me.ID, r.ID).Scan(&value)
-			if errors.Is(err, sql.ErrNoRows) {
+			challenges := s.ensureChallenges()
+			ch, ok := challenges[me.ID]
+			if !ok || ch.pointer != r.ID || ch.issuedAt < time.Now().Unix()-300 {
 				return Response{}, errors.New("no current verification message")
 			}
-			if err != nil {
-				return Response{}, err
-			}
-			return Response{Project: me.Project, ID: r.ID, State: "PENDING", Challenge: value}, nil
+			ch.fetched = true
+			challenges[me.ID] = ch
+			return Response{Project: me.Project, ID: r.ID, State: "PENDING", Challenge: ch.challenge}, nil
 		}
 		return s.mail(r, me)
 	}
@@ -763,9 +830,8 @@ func (s *Store) verify(r Request, me Member) (Response, error) {
 		return Response{}, err
 	}
 	defer tx.Rollback()
-	var challenge string
-	var issued int64
-	if err := tx.QueryRow(`SELECT challenge,issued_at FROM join_challenges WHERE member_id=? AND (pointer='' OR fetched=1)`, me.ID).Scan(&challenge, &issued); err != nil || r.Challenge == "" || challenge != r.Challenge || issued < time.Now().Unix()-300 {
+	ch, ok := s.ensureChallenges()[me.ID]
+	if !ok || (ch.pointer != "" && !ch.fetched) || r.Challenge == "" || ch.challenge != r.Challenge || ch.issuedAt < time.Now().Unix()-300 {
 		return Response{}, errors.New("invalid or expired challenge")
 	}
 	r.Peer = strings.TrimSpace(r.Peer)
@@ -795,12 +861,10 @@ func (s *Store) verify(r Request, me Member) (Response, error) {
 	if _, err := tx.Exec(`INSERT INTO member_events(project,member_id,kind,alias,at,version) VALUES(?,?,'JOINED',?,unixepoch(),?)`, me.Project, me.ID, me.Alias, joinedVersion); err != nil {
 		return Response{}, err
 	}
-	if _, err := tx.Exec(`DELETE FROM join_challenges WHERE member_id=?`, me.ID); err != nil {
-		return Response{}, err
-	}
 	if err := tx.Commit(); err != nil {
 		return Response{}, err
 	}
+	delete(s.ensureChallenges(), me.ID)
 	me.State = "READY"
 	me.RoleUpdatedAt = updatedAt
 	me = applyRoleProjection(me)
@@ -955,32 +1019,24 @@ func (s *Store) authenticate(r Request) (Member, error) {
 }
 
 func (s *Store) pendingResponse(m Member, name string) (Response, error) {
-	tx, err := s.db.Begin()
+	version, err := s.version(m.Project)
 	if err != nil {
 		return Response{}, err
 	}
-	defer tx.Rollback()
 	var challenge string
-	var issued int64
+	challenges := s.ensureChallenges()
 	if m.Platform == "antigravity" {
 		// Start the five-minute window when the Sidecar claims this control message.
-		_, err = tx.Exec("DELETE FROM join_challenges WHERE member_id=?", m.ID)
+		delete(challenges, m.ID)
 	} else {
-		err = tx.QueryRow(`SELECT challenge,issued_at FROM join_challenges WHERE member_id=?`, m.ID).Scan(&challenge, &issued)
-		if errors.Is(err, sql.ErrNoRows) || (err == nil && issued < time.Now().Unix()-300) {
+		now := time.Now().Unix()
+		ch, ok := challenges[m.ID]
+		if !ok || ch.issuedAt < now-300 {
 			challenge = uid()
-			_, err = tx.Exec(`INSERT INTO join_challenges(member_id,challenge,issued_at) VALUES(?,?,unixepoch()) ON CONFLICT(member_id) DO UPDATE SET challenge=excluded.challenge,issued_at=excluded.issued_at`, m.ID, challenge)
+			challenges[m.ID] = joinChallenge{challenge: challenge, issuedAt: now}
+		} else {
+			challenge = ch.challenge
 		}
-	}
-	if err != nil {
-		return Response{}, err
-	}
-	var version int64
-	if err := tx.QueryRow(`SELECT version FROM projects WHERE id=?`, m.Project).Scan(&version); err != nil {
-		return Response{}, err
-	}
-	if err := tx.Commit(); err != nil {
-		return Response{}, err
 	}
 	return Response{Project: m.Project, Name: name, Self: publicMember(m), Challenge: challenge, Version: version}, nil
 }
@@ -989,19 +1045,19 @@ func (s *Store) pendingResponse(m Member, name string) (Response, error) {
 func (s *Store) BeginAGYChallenge(memberID string) (string, error) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	pointer := uid()
-	res, err := s.db.Exec(`INSERT INTO join_challenges(member_id,challenge,issued_at,pointer)
-	SELECT id,?,unixepoch(),? FROM members WHERE id=? AND platform='antigravity' AND state='PENDING' AND native NOT LIKE 'retired:%'
-	ON CONFLICT(member_id) DO UPDATE SET challenge=excluded.challenge,pointer=excluded.pointer,issued_at=excluded.issued_at,fetched=0`, uid(), pointer, memberID)
-	if err != nil {
+	var active bool
+	if err := s.db.QueryRow(`SELECT EXISTS(SELECT 1 FROM members WHERE id=? AND platform='antigravity' AND state='PENDING' AND native NOT LIKE 'retired:%')`, memberID).Scan(&active); err != nil {
 		return "", err
 	}
-	n, err := res.RowsAffected()
-	if err != nil {
-		return "", err
-	}
-	if n != 1 {
+	if !active {
 		return "", errors.New("inactive Antigravity binding")
+	}
+	pointer := uid()
+	s.ensureChallenges()[memberID] = joinChallenge{
+		challenge: uid(),
+		issuedAt:  time.Now().Unix(),
+		pointer:   pointer,
+		fetched:   false,
 	}
 	return pointer, nil
 }
@@ -1014,18 +1070,19 @@ func (s *Store) CancelAGYChallenge(memberID, native, pointer string) error {
 	if memberID == "" || !uuidNative.MatchString(native) || pointer == "" {
 		return errors.New("invalid Antigravity challenge cancellation")
 	}
-	res, err := s.db.Exec(`DELETE FROM join_challenges WHERE member_id=? AND pointer=? AND pointer<>'' AND fetched=0 AND issued_at>=unixepoch()-300
-AND EXISTS(SELECT 1 FROM members WHERE id=? AND native=? AND platform='antigravity' AND state='PENDING')`, memberID, pointer, memberID, native)
-	if err != nil {
-		return err
-	}
-	n, err := res.RowsAffected()
-	if err != nil {
-		return err
-	}
-	if n != 1 {
+	challenges := s.ensureChallenges()
+	ch, ok := challenges[memberID]
+	if !ok || ch.pointer == "" || ch.pointer != pointer || ch.fetched || ch.issuedAt < time.Now().Unix()-300 {
 		return errors.New("Antigravity challenge is no longer cancellable")
 	}
+	var pending bool
+	if err := s.db.QueryRow(`SELECT EXISTS(SELECT 1 FROM members WHERE id=? AND native=? AND platform='antigravity' AND state='PENDING')`, memberID, native).Scan(&pending); err != nil {
+		return err
+	}
+	if !pending {
+		return errors.New("Antigravity challenge is no longer cancellable")
+	}
+	delete(challenges, memberID)
 	return nil
 }
 
