@@ -779,6 +779,16 @@
     function leaveMemberPrompt(p,m){
       return `请先执行 team health，再执行无参数 team leave 预览本人项目 ${p.project}、地址 @${m.alias}、未结收发和版本。仅在我明确确认后，如未结为 0 用 team leave --state finish，仍有未结且我确认移交跟进元数据给当前主控时用 team leave --state transfer（均需填入最新预览的 --project、--id、--version）。保留全部历史消息，禁止删信或重发。`;
     }
+    function setMainMemberPrompt(p,m){
+      const exe=dashboardExePath(),curMain=(p?.members||[]).find(x=>x.main&&!isObserved(x));
+      const from=curMain?`（当前主控为 @${curMain.alias}，确认后将完成交接）`:'';
+      const pe=Number(p?.pending_events)||0,uk=Number(p?.unknown)||0;
+      const checks=[];
+      if(pe>0)checks.push(`待确认成员事件 ${pe} 条`);
+      if(uk>0)checks.push(`未结 UNKNOWN 消息 ${uk} 条`);
+      const summary=checks.length?`当前待核对：${checks.join('，')}。`:'';
+      return `我授权将项目 ${p.project} 的成员 @${m.alias} 设为当前主控${from}。请使用 & '${exe}' 执行：\nteam main --project ${p.project} --target @${m.alias} --version ${safeCount(p.version)}\n注意：此操作必须经 Windows 本机授权弹窗人工确认后才会生效；${summary}切换成功后，新主控应先执行 team events 与 team status 核对未确认事件与未结消息，履行协调/拆解/派工/进度追踪/推动验收职责，不替代指定执行人。`;
+    }
     async function pickProjectDirectory(p){
       if(!p)return false;
       showCtrlToast('正在打开本机文件夹选择器（仅首次需要，保存后永久免选）…','warn');
@@ -1252,6 +1262,11 @@
         jp.addEventListener('click',()=>copyPromptWithFallback(p,`${platName} 新增会话加入提示`,desktopJoinPrompt(p),`已复制 ${platName} 新增会话加入提示，请到对应桌面版新会话 Ctrl+V 粘贴。`));
         actions.append(jp);
       }
+      if(registration(m)==='READY'&&!m.main&&!m.handoff){
+        const mp=el('button','ctrl-btn','复制设为主控提示');mp.type='button';
+        mp.addEventListener('click',()=>copyPromptWithFallback(p,`设为主控 / 交接提示（@${m.alias}）`,setMainMemberPrompt(p,m),`已复制将 @${m.alias} 设为主控的提示，请粘贴到本机任意已授权终端/会话执行并完成桌面弹窗确认。`));
+        actions.append(mp);
+      }
       if(registration(m)==='READY'&&!m.main){
         const lp=el('button','ctrl-btn','复制退出提示');lp.type='button';
         lp.addEventListener('click',async()=>{
@@ -1330,7 +1345,7 @@
       else banner.textContent='';
       return freshness;
     }
-    function render(){const snap=state.snapshot;const hasProjects=!!snap?.projects?.length;projectOptions();const p=activeProject();const errorBanner=$('#error-banner');errorBanner.classList.toggle('show',!!state.error);errorBanner.replaceChildren();if(state.error){errorBanner.append(document.createTextNode(`${state.error}${state.lastSuccess?' 当前为上次成功快照。':''} 仅看板本地进程已退出或连接中断，不影响底层服务与现役会话；请在启动器菜单 9 重新打开看板；看板不会自动启动服务。也可从开始菜单/桌面打开「AgentLink 项目看板」（看板 24 小时无访问后会自动退出，断开期间新增/恢复/移出按钮将置灰）。 `));const retryBtn=el('button','ctrl-btn','重试连接');retryBtn.type='button';retryBtn.addEventListener('click',()=>refresh());errorBanner.append(retryBtn)}const freshness=renderFreshness();const serviceOK=!!snap&&hasProjects&&snap.service_ok&&!state.error&&freshness==='fresh';const watchOK=!!snap&&hasProjects&&snap.watch_ok&&!state.error&&freshness==='fresh';$('#service-dot').className='dot '+(serviceOK?'ok':snap?'warn':'');$('#service-label').textContent=state.error?'连接失败':!snap?'服务未知':freshness!=='fresh'?(freshness==='stale'?'快照过期':'时间待核实'):!hasProjects?'暂无项目':snap.service_ok?'服务正常':'服务不可用';$('#watch-dot').className='dot '+(watchOK?'ok':snap?'warn':'');$('#watch-label').textContent=state.error?'监控状态未知':!snap?'监控未知':freshness!=='fresh'?(freshness==='stale'?'快照过期':'时间待核实'):!hasProjects?'暂无数据':snap.watch_ok?'监控正常':snap.service_ok?'监控未就绪':'监控不可用';$('#project-title').textContent=p?.name||'团队总览';$('#project-subtitle').textContent=p?`${p.members?.length||0} 个会话 · 名册版本 ${safeCount(p.version)}`:snap?(hasProjects?'请选择一个项目查看统计':'本地目录中暂无项目'):'正在读取本地状态…';const id=$('#project-id');id.hidden=!p;id.textContent=p?`项目 ${shortId(p.project)}`:'';updateMetrics(p);renderServiceAndProjectBars(p);renderChanges(p);renderCommunications(p);renderMembers(p);const issues=$('#issues');issues.replaceChildren();const alertItems=(snap?.issues||[]).map(issueMessage);if(p){if(Number(p.unknown)>0&&freshness==='fresh'){
+    function render(){const snap=state.snapshot;const hasProjects=!!snap?.projects?.length;projectOptions();const p=activeProject();const errorBanner=$('#error-banner');errorBanner.classList.toggle('show',!!state.error);errorBanner.replaceChildren();if(state.error){errorBanner.append(document.createTextNode(`${state.error}${state.lastSuccess?' 当前为上次成功快照。':''} 仅看板本地进程已退出或连接中断，不影响底层服务与现役会话；请在启动器菜单 9 重新打开看板；看板不会自动启动服务。也可从开始菜单/桌面打开「AgentLink 项目看板」（看板 24 小时无访问后会自动退出，断开期间新增/恢复/移出按钮将置灰）。 `));const retryBtn=el('button','ctrl-btn','重试连接');retryBtn.type='button';retryBtn.addEventListener('click',()=>refresh());errorBanner.append(retryBtn)}const freshness=renderFreshness();const serviceOK=!!snap&&hasProjects&&snap.service_ok&&!state.error&&freshness==='fresh';const watchOK=!!snap&&hasProjects&&snap.watch_ok&&!state.error&&freshness==='fresh';$('#service-dot').className='dot '+(serviceOK?'ok':snap?'warn':'');$('#service-label').textContent=state.error?'连接失败':!snap?'服务未知':freshness!=='fresh'?(freshness==='stale'?'快照过期':'时间待核实'):!hasProjects?'暂无项目':snap.service_ok?'服务正常':'服务不可用';$('#watch-dot').className='dot '+(watchOK?'ok':snap?'warn':'');$('#watch-label').textContent=state.error?'监控状态未知':!snap?'监控未知':freshness!=='fresh'?(freshness==='stale'?'快照过期':'时间待核实'):!hasProjects?'暂无数据':snap.watch_ok?'监控正常':snap.service_ok?'监控未就绪':'监控不可用';$('#project-title').textContent=p?.name||'团队总览';$('#project-subtitle').textContent=p?`${p.members?.length||0} 个会话 · 名册版本 ${safeCount(p.version)}${Number(p.main_epoch)>0?` · 主控代次 ${safeCount(p.main_epoch)}`:''}`:snap?(hasProjects?'请选择一个项目查看统计':'本地目录中暂无项目'):'正在读取本地状态…';const id=$('#project-id');id.hidden=!p;id.textContent=p?`项目 ${shortId(p.project)}`:'';updateMetrics(p);renderServiceAndProjectBars(p);renderChanges(p);renderCommunications(p);renderMembers(p);const issues=$('#issues');issues.replaceChildren();const alertItems=(snap?.issues||[]).map(issueMessage);if(p){if(Number(p.unknown)>0&&freshness==='fresh'){
         const targets=(p.members||[]).filter(m=>!isObserved(m)&&Number(m.unknown)>0);
         if(targets.length)alertItems.push(`请 ${targets.slice(0,4).map(memberLabel).join('、')}${targets.length>4?' 等收件人':''} 在原会话按原编号核对。选中成员复制核对提示，勿重发。`);
       }if(p.anomaly_detail_limited)alertItems.push('异常明细超过展示上限；仅显示成员汇总，逐件核对请使用原会话。');for(const key of ['unknown','stalled','unconfirmed']){const count=Number(p[key])||0;if(count>0){const label={unknown:'消息结果未知',stalled:'消息投递超时',unconfirmed:'消息尚未得到投递确认'}[key];alertItems.push(`${label}：${safeCount(count)} 条`)}}}if(alertItems.length){issues.classList.add('show');issues.append(el('strong','','需要关注'));const list=el('ul');for(const issue of alertItems)list.append(el('li','',issue));issues.append(list)}else issues.classList.remove('show');if(state.lastSuccess){$('#updated-at').textContent=freshness==='stale'?`数据已过期 · ${new Date(state.lastSuccess*1000).toLocaleTimeString('zh-CN',{hour:'2-digit',minute:'2-digit'})}`:freshness!=='fresh'?'时间待核实':`更新于 ${new Date(state.lastSuccess*1000).toLocaleTimeString('zh-CN',{hour:'2-digit',minute:'2-digit',second:'2-digit'})}`}else $('#updated-at').textContent='尚未刷新';state.displaySignature=displaySignature();}

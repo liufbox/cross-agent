@@ -53,7 +53,8 @@ func Open(path string) (*Store, error) {
 			id TEXT PRIMARY KEY,
 			name TEXT NOT NULL,
 			main_id TEXT NOT NULL DEFAULT '',
-			version INTEGER NOT NULL DEFAULT 1
+			version INTEGER NOT NULL DEFAULT 1,
+			main_epoch INTEGER NOT NULL DEFAULT 1
 		);
 		CREATE TABLE IF NOT EXISTS members (
 			id TEXT PRIMARY KEY,
@@ -84,6 +85,9 @@ func Open(path string) (*Store, error) {
 		return closeOnError(err)
 	}
 	if err = ensureRoleTimestamp(db); err != nil {
+		return closeOnError(err)
+	}
+	if err = ensureMainEpoch(db); err != nil {
 		return closeOnError(err)
 	}
 	if err = initMail(db); err != nil {
@@ -154,13 +158,24 @@ func (s *Store) Do(r Request) (Response, error) {
 	}
 	if err == nil && r.Op != "events" && r.Op != "leave" && r.Platform != "" && r.Native != "" {
 		switch r.Op {
-		case "whoami", "members", "find", "profile", "profile-bound", "status", "inbox":
-			var pending int64
-			e := s.db.QueryRow(`SELECT COUNT(*) FROM member_events WHERE project=(SELECT project FROM members m JOIN projects p ON p.id=m.project WHERE m.platform=? AND ((m.native=?) OR (?=1 AND lower(m.native)=?)) AND p.main_id=m.id) AND confirmed_at=0`, r.Platform, r.Native, boolInt(uuidNative.MatchString(r.Native)), strings.ToLower(r.Native)).Scan(&pending)
-			if e != nil {
+		case "whoami", "members", "find", "profile", "profile-bound", "verify", "status", "inbox", "ack", "send", "consume":
+			var mainProject string
+			var mainEpoch int64
+			e := s.db.QueryRow(`SELECT p.id,p.main_epoch FROM members m JOIN projects p ON p.id=m.project
+				WHERE m.platform=? AND ((m.native=?) OR (?=1 AND lower(m.native)=?))
+				AND m.state='READY' AND p.main_id=m.id
+				AND NOT EXISTS (SELECT 1 FROM member_exits x WHERE x.member_id=m.id AND x.state IN ('HANDOFF','LEFT','WITHDRAWN'))`,
+				r.Platform, r.Native, boolInt(uuidNative.MatchString(r.Native)), strings.ToLower(r.Native)).Scan(&mainProject, &mainEpoch)
+			if e == nil {
+				out.MainEpoch = mainEpoch
+				var pending int64
+				if pe := s.db.QueryRow(`SELECT COUNT(*) FROM member_events WHERE project=? AND confirmed_at=0`, mainProject).Scan(&pending); pe != nil {
+					return Response{}, pe
+				}
+				out.PendingEvents = pending
+			} else if !errors.Is(e, sql.ErrNoRows) {
 				return Response{}, e
 			}
-			out.PendingEvents = pending
 		}
 	}
 	return out, err
@@ -394,9 +409,9 @@ func (s *Store) SetMain(project, target string, expected int64) (Response, error
 		return Response{}, err
 	}
 	defer tx.Rollback()
-	var name string
-	var version int64
-	if err := tx.QueryRow(`SELECT name,version FROM projects WHERE id=?`, project).Scan(&name, &version); err != nil {
+	var name, currentMain string
+	var version, mainEpoch int64
+	if err := tx.QueryRow(`SELECT name,version,main_id,main_epoch FROM projects WHERE id=?`, project).Scan(&name, &version, &currentMain, &mainEpoch); err != nil {
 		if errors.Is(err, sql.ErrNoRows) {
 			return Response{}, errors.New("project not found")
 		}
@@ -414,28 +429,50 @@ func (s *Store) SetMain(project, target string, expected int64) (Response, error
 	if err != nil {
 		return Response{}, err
 	}
-	var currentMain string
-	if err := tx.QueryRow(`SELECT main_id FROM projects WHERE id=?`, project).Scan(&currentMain); err != nil {
-		return Response{}, err
-	}
 	if currentMain == member.ID {
 		if err := tx.Commit(); err != nil {
 			return Response{}, err
 		}
 		member.Main = true
-		return Response{Project: project, Name: name, ID: member.ID, State: "MAIN_SET", Version: version, Self: publicMember(member)}, nil
+		return Response{Project: project, Name: name, ID: member.ID, State: "MAIN_SET", Version: version, MainEpoch: mainEpoch, Self: publicMember(member)}, nil
 	}
-	if _, err := tx.Exec(`UPDATE projects SET main_id=?,version=version+1 WHERE id=? AND version=?`, member.ID, project, expected); err != nil {
+	previousMain := ""
+	if currentMain != "" {
+		_ = tx.QueryRow(`SELECT alias FROM members WHERE id=? AND project=?`, currentMain, project).Scan(&previousMain)
+	}
+	nextEpoch := mainEpoch + 1
+	if _, err := tx.Exec(`UPDATE projects SET main_id=?,version=version+1,main_epoch=? WHERE id=? AND version=?`, member.ID, nextEpoch, project, expected); err != nil {
 		return Response{}, err
 	}
 	if _, err := tx.Exec(`INSERT INTO member_events(project,member_id,kind,alias,at,version) VALUES(?,?,'MAIN_CHANGED',?,unixepoch(),?)`, project, member.ID, member.Alias, version+1); err != nil {
+		return Response{}, err
+	}
+	var pendingEvents, pendingMail, unknownMail int64
+	if err := tx.QueryRow(`SELECT COUNT(*) FROM member_events WHERE project=? AND confirmed_at=0`, project).Scan(&pendingEvents); err != nil {
+		return Response{}, err
+	}
+	if err := tx.QueryRow(`SELECT COUNT(*) FROM mail_messages WHERE project=? AND consumed_at=0 AND state<>'CLOSED_UNKNOWN' AND state<>'CONSUMED'`, project).Scan(&pendingMail); err != nil {
+		return Response{}, err
+	}
+	if err := tx.QueryRow(`SELECT COUNT(*) FROM mail_messages WHERE project=? AND state='UNKNOWN' AND consumed_at=0 AND state<>'CLOSED_UNKNOWN' AND state<>'CONSUMED'`, project).Scan(&unknownMail); err != nil {
 		return Response{}, err
 	}
 	if err := tx.Commit(); err != nil {
 		return Response{}, err
 	}
 	member.Main = true
-	return Response{Project: project, Name: name, ID: member.ID, State: "MAIN_SET", Version: version + 1, Self: publicMember(member)}, nil
+	return Response{
+		Project:       project,
+		Name:          name,
+		ID:            member.ID,
+		State:         "MAIN_SET",
+		Version:       version + 1,
+		MainEpoch:     nextEpoch,
+		PreviousMain:  previousMain,
+		PendingEvents: pendingEvents,
+		Counts:        map[string]int64{"pending": pendingMail, "unknown": unknownMail},
+		Self:          publicMember(member),
+	}, nil
 }
 
 const (
@@ -650,6 +687,18 @@ func reconnectPeer(tx *sql.Tx, existing Member, r Request) (string, bool, error)
 		return "", false, errors.New("peer does not match native identity")
 	}
 	return r.Peer, true, nil
+}
+
+func ensureMainEpoch(db *sql.DB) error {
+	var exists bool
+	if err := db.QueryRow(`SELECT EXISTS(SELECT 1 FROM pragma_table_info('projects') WHERE name='main_epoch')`).Scan(&exists); err != nil {
+		return err
+	}
+	if exists {
+		return nil
+	}
+	_, err := db.Exec(`ALTER TABLE projects ADD COLUMN main_epoch INTEGER NOT NULL DEFAULT 1`)
+	return err
 }
 
 func migrateLegacyMasterAliases(db *sql.DB) error {

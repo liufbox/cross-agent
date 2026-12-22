@@ -1616,3 +1616,56 @@ func TestTeamRuntimeIdentityRejectsStaleCodexWhenClaudeIsPresent(t *testing.T) {
 		t.Fatal("explicit Codex selection accepted while a Claude runtime ID is present")
 	}
 }
+
+func TestTeamMasterHintGuardsAndMountPoints(t *testing.T) {
+	if got := teamMasterHint(team.Response{State: "PENDING", MainEpoch: 1, Self: team.Member{State: "PENDING", Main: true}}); got != "" {
+		t.Fatalf("PENDING creator must not receive master_hint: %q", got)
+	}
+	if got := teamMasterHint(team.Response{State: "READY", MainEpoch: 0, Self: team.Member{State: "READY", Main: false}}); got != "" {
+		t.Fatalf("non-master must not receive master_hint: %q", got)
+	}
+	if got := teamMasterHint(team.Response{State: "READY", MainEpoch: 2, PendingEvents: 3, Counts: map[string]int64{"unknown": 2}}); !strings.Contains(got, "main_epoch=2") || !strings.Contains(got, "3 条待确认") || !strings.Contains(got, "2 条未结 UNKNOWN") {
+		t.Fatalf("unexpected master_hint for READY master: %q", got)
+	}
+	handoff := teamMasterHint(team.Response{State: "MAIN_SET", MainEpoch: 3, PreviousMain: "old-pm", Self: team.Member{Alias: "new-pm", Main: true}, PendingEvents: 1})
+	if !strings.Contains(handoff, "@old-pm") || !strings.Contains(handoff, "@new-pm") || !strings.Contains(handoff, "main_epoch=3") || !strings.Contains(handoff, "team events") {
+		t.Fatalf("unexpected handoff master_hint: %q", handoff)
+	}
+
+	const nativeID = "123e4567-e89b-42d3-a456-426614174401"
+	const projectID = "123e4567-e89b-42d3-a456-426614174402"
+	const msgID = "123e4567-e89b-42d3-a456-426614174403"
+	home := t.TempDir()
+	t.Setenv("AGENTLINK_HOME", home)
+	writeClaudeTeamIdentity(t, home, nativeID, "secret")
+	withTeamCLIFakes(t, home, func(_ context.Context, _ string, req team.Request) (team.Response, error) {
+		switch req.Op {
+		case "members":
+			return team.Response{Project: projectID, MainEpoch: 2, Self: team.Member{Project: projectID, Alias: "pm", State: "READY", Main: true}}, nil
+		case "ack":
+			return team.Response{Project: projectID, ID: msgID, State: "ACKED", Disposition: "first", MainEpoch: 2}, nil
+		default:
+			return team.Response{}, nil
+		}
+	})
+	var stdout strings.Builder
+	c := command{stdout: &stdout, stderr: &strings.Builder{}, getenv: func(key string) string {
+		if key == "CLAUDE_CODE_SESSION_ID" {
+			return nativeID
+		}
+		return ""
+	}}
+	if err := c.run(context.Background(), []string{"team", "members"}); err != nil {
+		t.Fatal(err)
+	}
+	if !strings.Contains(stdout.String(), `"master_hint"`) || !strings.Contains(stdout.String(), "main_epoch=2") {
+		t.Fatalf("team members (teamNamedList) missing master_hint: %s", stdout.String())
+	}
+	stdout.Reset()
+	if err := c.teamCallPrint(context.Background(), team.Request{Op: "ack", Platform: "claude", Native: nativeID, Secret: "secret", ID: msgID}); err != nil {
+		t.Fatal(err)
+	}
+	if !strings.Contains(stdout.String(), `"master_hint"`) || !strings.Contains(stdout.String(), "main_epoch=2") {
+		t.Fatalf("team ack missing master_hint: %s", stdout.String())
+	}
+}

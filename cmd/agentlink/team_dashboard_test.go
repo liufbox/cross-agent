@@ -270,7 +270,7 @@ func TestTeamDashboardSnapshotRequiresHeaderAndServesEmbeddedPage(t *testing.T) 
 	if teamDashboardIdle != 24*time.Hour {
 		t.Fatalf("teamDashboardIdle = %v, want 24h", teamDashboardIdle)
 	}
-	for _, want := range []string{"24 小时无访问", "重试连接", "AgentLink 项目看板", "ctrl-modal", "quick-action-bar", "member-search", "离线可恢复", "有异常", "agentlink.dashboard.prefs.v1", "detail-backdrop", "设置项目默认根目录", "本机弹窗选择"} {
+	for _, want := range []string{"24 小时无访问", "重试连接", "AgentLink 项目看板", "ctrl-modal", "quick-action-bar", "member-search", "离线可恢复", "有异常", "agentlink.dashboard.prefs.v1", "detail-backdrop", "设置项目默认根目录", "本机弹窗选择", "复制设为主控提示", "setMainMemberPrompt", "主控代次"} {
 		if !strings.Contains(page.Body.String(), want) {
 			t.Fatalf("embedded dashboard page missing %q", want)
 		}

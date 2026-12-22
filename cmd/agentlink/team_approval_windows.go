@@ -15,7 +15,7 @@ type teamUserObjectFlags struct {
 }
 
 func confirmTeamMain(project, target string, version int) error {
-	message := fmt.Sprintf("指定主控\n\n项目：%s\n目标：%s\n当前主控版本：%d\n\n确认将此目标设为主控？", project, target, version)
+	message := fmt.Sprintf("指定主控 / 交接确认\n\n项目：%s\n新主控目标：%s\n当前名册版本：%d\n\n后果：若项目已有旧主控，确认后 main_id 立即切换且 version、main_epoch 递增（旧主控不再有效，旧 version 切换请求将被拒绝），新主控须通过 team events 与 team status 核对未确认事件与未结消息。\n\n确认将此目标设为当前主控？", project, target, version)
 	return confirmTeamDesktop("AgentLink 主控授权", message, "main change")
 }
 

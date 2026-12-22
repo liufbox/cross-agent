@@ -557,6 +557,90 @@ func TestRegistrySetMainRejectsSanitizedAliases(t *testing.T) {
 	}
 }
 
+func TestRegistryMainEpochMigrationHandoffSummaryAndIsolation(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "legacy-epoch.db")
+	s, err := Open(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	projA := registryCreate(t, s, "ProjA", "codex", "a-master", "a-secret")
+	workerA := registryReadyJoin(t, s, projA.Project, "claude", "a-worker", "aw-secret", "worker-a")
+	projB := registryCreate(t, s, "ProjB", "codex", "b-master", "b-secret")
+
+	// PENDING creator must NOT get MainEpoch.
+	pendingProj, err := s.Do(Request{Op: "create", Project: "PendingProj", Platform: "codex", Native: "p-master", Secret: "p-secret"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if pendingProj.MainEpoch != 0 {
+		t.Fatalf("PENDING creator unexpectedly received MainEpoch=%d", pendingProj.MainEpoch)
+	}
+
+	// Simulate legacy DB missing main_epoch column.
+	if _, err := s.db.Exec(`ALTER TABLE projects DROP COLUMN main_epoch`); err != nil {
+		t.Fatal(err)
+	}
+	if err := s.Close(); err != nil {
+		t.Fatal(err)
+	}
+	s, err = Open(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer s.Close()
+
+	// Migrated READY master reports MainEpoch=1; worker reports MainEpoch=0.
+	whoMaster, err := s.Do(Request{Op: "whoami", Project: projA.Project, Platform: "codex", Native: "a-master", Secret: "a-secret"})
+	if err != nil || whoMaster.MainEpoch != 1 {
+		t.Fatalf("migrated READY master whoami MainEpoch=%d err=%v", whoMaster.MainEpoch, err)
+	}
+	whoWorker, err := s.Do(Request{Op: "whoami", Project: projA.Project, Platform: "claude", Native: "a-worker", Secret: "aw-secret"})
+	if err != nil || whoWorker.MainEpoch != 0 {
+		t.Fatalf("non-master whoami MainEpoch=%d err=%v", whoWorker.MainEpoch, err)
+	}
+
+	// Record one unconfirmed event and one UNKNOWN message in Project A.
+	if _, err := s.db.Exec(`INSERT INTO member_events(project,member_id,kind,alias,at,version) VALUES(?,?,'JOINED','worker-a',unixepoch(),1)`, projA.Project, workerA.Self.ID); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := s.db.Exec(`INSERT INTO mail_messages(id,project,seq,sender_id,target_id,request_id,target_address,route,digest,text,state,created_at,updated_at)
+		VALUES('unk-a',?,1,?,?,'req-unk-a','@worker-a','center','','hidden','UNKNOWN',unixepoch(),unixepoch())`, projA.Project, projA.Self.ID, workerA.Self.ID); err != nil {
+		t.Fatal(err)
+	}
+
+	verA, err := s.version(projA.Project)
+	if err != nil {
+		t.Fatal(err)
+	}
+	switched, err := s.SetMain(projA.Project, "@worker-a", verA)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if switched.State != "MAIN_SET" || switched.MainEpoch != 2 || switched.PreviousMain != projA.Self.Alias ||
+		switched.PendingEvents < 1 || switched.Counts["unknown"] != 1 || switched.Counts["pending"] != 1 {
+		t.Fatalf("SetMain handoff summary=%+v, want epoch=2 prev=%q pending_events>=1 unknown=1", switched, projA.Self.Alias)
+	}
+	// Idempotent SetMain for current master preserves epoch and version.
+	idem, err := s.SetMain(projA.Project, "@worker-a", switched.Version)
+	if err != nil || idem.MainEpoch != 2 || idem.Version != switched.Version || idem.State != "MAIN_SET" {
+		t.Fatalf("idempotent SetMain=%+v err=%v", idem, err)
+	}
+	// Project B must remain completely isolated.
+	whoB, err := s.Do(Request{Op: "whoami", Project: projB.Project, Platform: "codex", Native: "b-master", Secret: "b-secret"})
+	if err != nil || whoB.MainEpoch != 1 || whoB.Self.ID != projB.Self.ID || !whoB.Self.Main {
+		t.Fatalf("Project B affected by Project A handoff: %+v err=%v", whoB, err)
+	}
+	// Verify ack/send/consume also report MainEpoch for the new READY master only.
+	if _, err := s.db.Exec(`INSERT INTO mail_messages(id,project,seq,sender_id,target_id,request_id,target_address,route,digest,text,state,created_at,updated_at)
+		VALUES('msg-to-new-main',?,2,?,?,'req-to-main','@worker-a','center','','hi','CLAIMED',unixepoch(),unixepoch())`, projA.Project, projA.Self.ID, workerA.Self.ID); err != nil {
+		t.Fatal(err)
+	}
+	ackRes, err := s.Do(Request{Op: "ack", Project: projA.Project, Platform: "claude", Native: "a-worker", Secret: "aw-secret", ID: "msg-to-new-main"})
+	if err != nil || ackRes.MainEpoch != 2 || ackRes.PendingEvents < 1 {
+		t.Fatalf("new master ack missing MainEpoch/PendingEvents: %+v err=%v", ackRes, err)
+	}
+}
+
 func registryCreate(t *testing.T, s *Store, name, platform, native, secret string) Response {
 	t.Helper()
 	created, err := s.Do(Request{Op: "create", Project: name, Platform: platform, Native: native, Secret: secret, Alias: "master"})

@@ -776,6 +776,9 @@ func (c *command) teamSetMain(ctx context.Context, project, target string, versi
 	if err != nil {
 		return err
 	}
+	if response.MasterHint == "" {
+		response.MasterHint = teamMasterHint(response)
+	}
 	return printTeamResponse(c.stdout, response)
 }
 
@@ -800,6 +803,9 @@ func printTeamResponseWithRecovery(out io.Writer, response team.Response, reques
 		}
 	} else if response.RoleHint == "" {
 		response.RoleHint = teamRoleSyncHint(response)
+	}
+	if !pending && response.MasterHint == "" {
+		response.MasterHint = teamMasterHint(response)
 	}
 	data, err := json.Marshal(response)
 	if err != nil {
@@ -1096,6 +1102,9 @@ func (c *command) teamSend(ctx context.Context, req team.Request, target, target
 		sanitizeTeamUnknownSummary(&response)
 		if response.UnknownCount > 0 && response.LatestUnknownID != "" && response.Warning == "" {
 			response.Warning = fmt.Sprintf("You have %d unrecovered UNKNOWN incoming message(s) (latest %s); check latest with `agentlink team status --id %s` or list with `agentlink team recover --state UNKNOWN` without asking the sender to resend.", response.UnknownCount, response.LatestUnknownID, response.LatestUnknownID)
+		}
+		if response.MainEpoch > 0 && response.MasterHint == "" {
+			response.MasterHint = teamMasterHint(response)
 		}
 		return printTeamResponse(c.stdout, response)
 	}
@@ -1544,6 +1553,10 @@ func (c *command) teamCallPrint(ctx context.Context, req team.Request) error {
 	if req.Op == "pull" && response.State == "BLOCKED" && response.UnknownCount > 0 && response.UnknownID != "" && response.Warning == "" {
 		response.Warning = fmt.Sprintf("Queue head %s is UNKNOWN and blocks %d queued message(s) behind it (%d total UNKNOWN); check with `agentlink team status --id %s` and `agentlink team inbox --id %s` or `agentlink team recover --state UNKNOWN` without asking the sender to resend.", response.UnknownID, response.QueuedRemaining, response.UnknownCount, response.UnknownID, response.UnknownID)
 	}
+	pending := strings.EqualFold(response.State, "PENDING") || strings.EqualFold(response.Self.State, "PENDING")
+	if !pending && response.MasterHint == "" {
+		response.MasterHint = teamMasterHint(response)
+	}
 	if req.Op == "ack" {
 		if response.ID != req.ID {
 			return errors.New("team ack returned a mismatched message ID; stop and check status before continuing")
@@ -1567,7 +1580,6 @@ func (c *command) teamCallPrint(ctx context.Context, req team.Request) error {
 			AckGuidance string `json:"ack_guidance"`
 		}{Response: response, AckGuidance: guidance})
 	}
-	pending := strings.EqualFold(response.State, "PENDING") || strings.EqualFold(response.Self.State, "PENDING")
 	if pending && req.Op == "whoami" && req.Platform == "claude" && strings.TrimSpace(c.getenv("AGENTLINK_CLAUDE_PEER")) == "" {
 		resumeCommand, resumeNote := teamClaudeRecoveryHint(req.Native)
 		return printTeamResponseWithRecovery(c.stdout, response, "", resumeCommand, resumeNote, false)
@@ -1736,6 +1748,43 @@ func roleHintOperation(op string) bool {
 	default:
 		return false
 	}
+}
+
+func teamMasterHint(response team.Response) string {
+	isPending := strings.EqualFold(response.State, "PENDING") || strings.EqualFold(response.Self.State, "PENDING") || strings.EqualFold(response.Self.State, "HANDOFF")
+	if isPending {
+		return ""
+	}
+	if response.State != "MAIN_SET" && response.MainEpoch <= 0 {
+		return ""
+	}
+	epoch := response.MainEpoch
+	if epoch <= 0 {
+		epoch = 1
+	}
+	unknownCount := response.UnknownCount
+	if response.Counts != nil && response.Counts["unknown"] > unknownCount {
+		unknownCount = response.Counts["unknown"]
+	}
+	var b strings.Builder
+	if response.State == "MAIN_SET" && response.PreviousMain != "" {
+		target := strings.TrimPrefix(response.Self.Alias, "@")
+		if target != "" {
+			fmt.Fprintf(&b, "主控交接完成：已由 @%s 交接至 @%s（代次 main_epoch=%d）。", response.PreviousMain, target, epoch)
+		} else {
+			fmt.Fprintf(&b, "主控交接完成：已由 @%s 移交至当前主控（代次 main_epoch=%d）。", response.PreviousMain, epoch)
+		}
+		b.WriteString(" 职责为协调/拆解/派工/进度追踪/推动验收，不替代指定执行人；请立即核对 team events 与 team status。")
+	} else {
+		fmt.Fprintf(&b, "你是本项目当前主控 @master（代次 main_epoch=%d），职责为协调/拆解/派工/进度追踪/推动验收，不替代指定执行人。", epoch)
+	}
+	if response.PendingEvents > 0 {
+		fmt.Fprintf(&b, " 当前有 %d 条待确认成员事件（team events）。", response.PendingEvents)
+	}
+	if unknownCount > 0 {
+		fmt.Fprintf(&b, " 当前有 %d 条未结 UNKNOWN 消息（team status）。", unknownCount)
+	}
+	return b.String()
 }
 
 func teamRoleSyncHint(response team.Response) string {

@@ -15,6 +15,7 @@ type DashboardProject struct {
 	Project              string                  `json:"project"`
 	Name                 string                  `json:"name"`
 	Version              int64                   `json:"version"`
+	MainEpoch            int64                   `json:"main_epoch,omitempty"`
 	Sent                 int64                   `json:"sent"`
 	Consumed             int64                   `json:"consumed"`
 	Center               int64                   `json:"center"`
@@ -340,8 +341,19 @@ func ReadDashboardWithNames(ctx context.Context, path string, resolve func([]Das
 	if err := ctx.Err(); err != nil {
 		return nil, err
 	}
+	var hasMainEpoch bool
+	if err := db.QueryRowContext(bg, "SELECT EXISTS(SELECT 1 FROM pragma_table_info('projects') WHERE name='main_epoch')").Scan(&hasMainEpoch); err != nil {
+		return nil, err
+	}
+	mainEpochCol := "0"
+	if hasMainEpoch {
+		mainEpochCol = "p.main_epoch"
+	}
+	if err := ctx.Err(); err != nil {
+		return nil, err
+	}
 	rows, err := db.QueryContext(bg, `
-SELECT p.id,p.name,p.version,
+SELECT p.id,p.name,p.version,`+mainEpochCol+`,
        COALESCE(s.sent,0),COALESCE(s.consumed,0),COALESCE(s.center,0),COALESCE(s.native,0),`+sidecar+`,p.main_id
 FROM projects p LEFT JOIN mail_stats s ON s.project=p.id
 ORDER BY p.id`)
@@ -356,7 +368,7 @@ ORDER BY p.id`)
 		}
 		var p DashboardProject
 		var mainID string
-		if err := rows.Scan(&p.Project, &p.Name, &p.Version, &p.Sent, &p.Consumed, &p.Center, &p.Native, &p.AGYSidecar, &mainID); err != nil {
+		if err := rows.Scan(&p.Project, &p.Name, &p.Version, &p.MainEpoch, &p.Sent, &p.Consumed, &p.Center, &p.Native, &p.AGYSidecar, &mainID); err != nil {
 			rows.Close()
 			return nil, err
 		}

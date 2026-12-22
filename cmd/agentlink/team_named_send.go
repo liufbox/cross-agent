@@ -93,6 +93,9 @@ func (c *command) teamNamedList(ctx context.Context, req team.Request, query str
 	if roster.RoleHint == "" {
 		roster.RoleHint = teamRoleSyncHint(roster)
 	}
+	if roster.MasterHint == "" {
+		roster.MasterHint = teamMasterHint(roster)
+	}
 	return printTeamNamedResponse(c.stdout, roster, members)
 }
 

@@ -74,6 +74,9 @@ type Response struct {
 	Challenge         string           `json:"challenge,omitempty"`
 	Cursor            string           `json:"cursor,omitempty"`
 	Version           int64            `json:"version,omitempty"`
+	MainEpoch         int64            `json:"main_epoch,omitempty"`
+	PreviousMain      string           `json:"previous_main,omitempty"`
+	MasterHint        string           `json:"master_hint,omitempty"`
 	Warning           string           `json:"warning,omitempty"`
 	NativeBody        bool             `json:"native_body,omitempty"`
 	Disposition       string           `json:"disposition,omitempty"`
