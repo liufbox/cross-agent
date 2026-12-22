@@ -249,8 +249,8 @@ func TestTeamChannelMessagePromptCarriesOnlyMessageIDAndSafeLookupSteps(t *testi
 	if err != nil {
 		t.Fatal(err)
 	}
-	if !filepath.IsAbs(exe) || !strings.HasPrefix(got, shellQuote(filepath.ToSlash(exe))+" team inbox --id "+shellQuote(messageID)+"\n") {
-		t.Fatalf("channel prompt does not use the absolute CLI path and exact message ID: %q", got)
+	if !filepath.IsAbs(exe) || !strings.HasPrefix(got, "[AgentLink 本地收件通知]") || !strings.Contains(got, "只读查收命令") || !strings.Contains(got, "\n"+shellQuote(filepath.ToSlash(exe))+" team inbox --id "+shellQuote(messageID)+"\n") {
+		t.Fatalf("channel prompt does not use the expected notice header, absolute CLI path, and standalone command line: %q", got)
 	}
 	if strings.Count(got, messageID) != 1 {
 		t.Fatalf("channel prompt repeated the UUID: %q", got)
@@ -272,6 +272,23 @@ func TestTeamChannelMessagePromptCarriesOnlyMessageIDAndSafeLookupSteps(t *testi
 	}
 	if _, err := teamChannelMessagePrompt("not-a-uuid"); err == nil {
 		t.Fatal("invalid message ID was accepted")
+	}
+}
+
+func TestAppendTeamSendUnknownWarningPreservesBothWarnings(t *testing.T) {
+	resp := team.Response{
+		Warning:         "Target @member-18 has 2 unrecovered ACK_TIMEOUT message(s)",
+		UnknownCount:    1,
+		LatestUnknownID: "123e4567-e89b-42d3-a456-426614174060",
+	}
+	appendTeamSendUnknownWarning(&resp)
+	if !strings.Contains(resp.Warning, "Target @member-18") || !strings.Contains(resp.Warning, " | You have 1 unrecovered UNKNOWN incoming message(s)") {
+		t.Fatalf("dual warning was not joined cleanly: %q", resp.Warning)
+	}
+	onlySelf := team.Response{UnknownCount: 2, LatestUnknownID: "123e4567-e89b-42d3-a456-426614174060"}
+	appendTeamSendUnknownWarning(&onlySelf)
+	if !strings.HasPrefix(onlySelf.Warning, "You have 2 unrecovered UNKNOWN incoming message(s)") || strings.Contains(onlySelf.Warning, " | ") {
+		t.Fatalf("single self warning malformed: %q", onlySelf.Warning)
 	}
 }
 

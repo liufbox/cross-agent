@@ -329,7 +329,7 @@ func TestDashboardAggregateQueryPlansUseMailIndexes(t *testing.T) {
 		index string
 	}{
 		{"project active aggregate", dashboardProjectActiveSQL, []any{now - 120, now, "p"}, "mail_status_active"},
-		{"member active aggregate", dashboardMemberActiveSQL, []any{now - 120, now, "p"}, "mail_status_active"},
+		{"member active aggregate", strings.ReplaceAll(dashboardMemberActiveSQL, "{{recent_ack_timeouts}}", "CASE WHEN state='UNKNOWN' AND unknown_reason='ACK_TIMEOUT' AND unknown_at>0 AND unknown_at>=? THEN 1 ELSE 0 END"), []any{now - 120, now, now - 86400, "p"}, "mail_status_active"},
 		{"health active aggregate", healthActiveCountsSQL, []any{now - 120, now, "p"}, "mail_status_active"},
 		{"bounded activity aggregate", dashboardActivitySQL, []any{cutoff, now, receiptMin, receiptMax, cutoff, now, cutoff, now, receiptMin, receiptMax, cutoff, now}, "mail_status_active"},
 		{"bounded communications aggregate", strings.ReplaceAll(dashboardCommunicationsSQL, "{{duplicate_acks}}", "0"), []any{now - 300, now - 300, "p", now - int64((24 * time.Hour).Seconds()), now}, "mail_project_created"},
@@ -623,5 +623,68 @@ func TestDashboardMemberWaitingMetricsAndLegacyAckTimestamp(t *testing.T) {
 	}
 	if got["active"].AwaitingConsumption != 1 || got["active"].OldestAwaitingConsumptionSeconds != nil || !got["active"].OldestAwaitingConsumptionUnknown || got["active"].OldestUnackedSeconds == nil {
 		t.Fatalf("legacy dashboard did not keep exact count and available wait age: %+v", got["active"])
+	}
+}
+
+func TestReadDashboardRecentAckTimeoutsAndLegacySchema(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "ack-timeout-dashboard.db")
+	s := healthTestStore(t, path)
+	if _, err := s.db.Exec(`INSERT INTO projects(id,name,main_id,version) VALUES('p','Demo','lead',1)`); err != nil {
+		t.Fatal(err)
+	}
+	for _, m := range []struct{ id, alias, platform string }{
+		{"lead", "lead", "codex"},
+		{"target", "target", "claude"},
+		{"clean", "clean", "claude"},
+	} {
+		if _, err := s.db.Exec(`INSERT INTO members(id,project,platform,native,alias,secret,state) VALUES(?,?,?,?,?,'s','READY')`, m.id, "p", m.platform, "n-"+m.id, m.alias); err != nil {
+			t.Fatal(err)
+		}
+	}
+	now := time.Now().Unix()
+	insert := func(id, state, reason string, unknownAt, consumedAt int64) {
+		t.Helper()
+		healthAddMessage(t, s, "p", id, "lead", "target", "center", state, now-1200, 0, consumedAt)
+		if _, err := s.db.Exec(`UPDATE mail_messages SET unknown_reason=?, unknown_at=? WHERE id=?`, reason, unknownAt, id); err != nil {
+			t.Fatal(err)
+		}
+	}
+	insert("recent-1", "UNKNOWN", "ACK_TIMEOUT", now-600, 0)
+	insert("recent-2", "UNKNOWN", "ACK_TIMEOUT", now-300, 0)
+	insert("old", "UNKNOWN", "ACK_TIMEOUT", now-90000, 0)
+	insert("undated", "UNKNOWN", "ACK_TIMEOUT", 0, 0)
+	insert("restart", "UNKNOWN", "SERVICE_RESTART", now-200, 0)
+	insert("consumed", "CONSUMED", "ACK_TIMEOUT", now-100, now-50)
+
+	projects, err := ReadDashboard(context.Background(), path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	byAlias := make(map[string]DashboardMember)
+	for _, m := range projects[0].Members {
+		byAlias[m.Alias] = m
+	}
+	if byAlias["target"].RecentAckTimeouts != 2 {
+		t.Fatalf("target.RecentAckTimeouts = %d, want 2", byAlias["target"].RecentAckTimeouts)
+	}
+	if byAlias["clean"].RecentAckTimeouts != 0 {
+		t.Fatalf("clean.RecentAckTimeouts = %d, want 0", byAlias["clean"].RecentAckTimeouts)
+	}
+
+	// Legacy DB without unknown_reason / unknown_at must still load cleanly with 0.
+	if _, err := s.db.Exec(`ALTER TABLE mail_messages DROP COLUMN unknown_reason`); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := s.db.Exec(`ALTER TABLE mail_messages DROP COLUMN unknown_at`); err != nil {
+		t.Fatal(err)
+	}
+	projects, err = ReadDashboard(context.Background(), path)
+	if err != nil {
+		t.Fatalf("legacy ReadDashboard without unknown_reason/unknown_at failed: %v", err)
+	}
+	for _, m := range projects[0].Members {
+		if m.RecentAckTimeouts != 0 {
+			t.Fatalf("legacy member %s RecentAckTimeouts = %d, want 0", m.Alias, m.RecentAckTimeouts)
+		}
 	}
 }

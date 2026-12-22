@@ -76,6 +76,7 @@ func TestClaudeLaunchCooldownAndJoinPrompt(t *testing.T) {
 		`--role '发布验收'`,
 		"agentlink Channel",
 		"不展示挑战",
+		"本机已授权 agentlink Channel 通知用同一程序按协议执行 team inbox/ack/consume 除外",
 		"同机同 Agent 会话一律用原生通知，跨 Agent 才用 AgentLink。",
 	} {
 		if !strings.Contains(prompt, want) {

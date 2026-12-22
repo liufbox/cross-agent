@@ -887,7 +887,13 @@ func mailSend(tx *sql.Tx, r Request, me Member, now int64) (Response, error) {
 		return Response{}, err
 	}
 	unknownID, latestUnknownID, unknownCount := unknownSummaryTx(tx, me.Project, me.ID)
-	return Response{Project: me.Project, ID: serverID, Route: route, Peer: peer, State: state, UnknownID: unknownID, LatestUnknownID: latestUnknownID, UnknownCount: unknownCount}, nil
+	var targetAckTimeouts int64
+	_ = tx.QueryRow(`SELECT COUNT(*) FROM mail_messages WHERE project=? AND target_id=? AND state='UNKNOWN' AND consumed_at=0 AND unknown_reason='ACK_TIMEOUT' AND unknown_at>0 AND unknown_at>=?`, me.Project, target.ID, now-86400).Scan(&targetAckTimeouts)
+	warning := ""
+	if targetAckTimeouts >= 2 {
+		warning = fmt.Sprintf("Target @%s has %d unrecovered ACK_TIMEOUT message(s) in the last 24h and may be awaiting confirmation, unresponsive, or refusing delivery; check the dashboard or target session (do not resend existing message IDs).", target.Alias, targetAckTimeouts)
+	}
+	return Response{Project: me.Project, ID: serverID, Route: route, Peer: peer, State: state, Warning: warning, UnknownID: unknownID, LatestUnknownID: latestUnknownID, UnknownCount: unknownCount}, nil
 }
 
 func unknownSummaryTx(tx *sql.Tx, project, targetID string) (oldestID, latestID string, count int64) {

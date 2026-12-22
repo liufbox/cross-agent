@@ -1088,3 +1088,88 @@ func TestMailSendAndReceiptSurfaceUnknownSummary(t *testing.T) {
 		t.Fatalf("consume unknown summary=%+v err=%v", cons, err)
 	}
 }
+
+func TestMailSendWarnsOnTargetRecentAckTimeouts(t *testing.T) {
+	s, alice, carol := mailTestStore(t)
+	now := time.Now().Unix()
+
+	markAckTimeout := func(id string, unknownAt int64) {
+		t.Helper()
+		if _, err := s.db.Exec(`UPDATE mail_messages SET state='UNKNOWN',unknown_reason='ACK_TIMEOUT',unknown_at=?,claim_until=0 WHERE id=?`, unknownAt, id); err != nil {
+			t.Fatal(err)
+		}
+	}
+
+	// 1 recent ACK_TIMEOUT plus undated/old rows must NOT trigger warning.
+	for _, tc := range []struct {
+		suffix    string
+		unknownAt int64
+	}{
+		{"recent1", now - 300},
+		{"undated", 0},
+		{"old", now - 90000},
+	} {
+		req := mailRequest("send", fmt.Sprintf("%d-to-carol-%s", now, tc.suffix))
+		req.Target, req.Query, req.Route, req.Text = "@carol", "c", "center", tc.suffix
+		sent, err := s.mail(req, alice)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if sent.Warning != "" {
+			t.Fatalf("unexpected warning before threshold for %s: %q", tc.suffix, sent.Warning)
+		}
+		markAckTimeout(sent.ID, tc.unknownAt)
+	}
+
+	// Send one more to @carol while only 1 recent exists -> still no warning.
+	oneReq := mailRequest("send", fmt.Sprintf("%d-to-carol-still-one", now))
+	oneReq.Target, oneReq.Query, oneReq.Route, oneReq.Text = "@carol", "c", "center", "still-one"
+	oneSent, err := s.mail(oneReq, alice)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if oneSent.Warning != "" {
+		t.Fatalf("unexpected warning with only 1 recent ACK_TIMEOUT: %q", oneSent.Warning)
+	}
+	markAckTimeout(oneSent.ID, now-120)
+
+	// Now 2 recent ACK_TIMEOUTs exist: sending to @carol succeeds non-blockingly with warning.
+	warnReq := mailRequest("send", fmt.Sprintf("%d-to-carol-warn", now))
+	warnReq.Target, warnReq.Query, warnReq.Route, warnReq.Text = "@carol", "c", "center", "warn"
+	warnSent, err := s.mail(warnReq, alice)
+	if err != nil {
+		t.Fatalf("send should remain non-blocking: %v", err)
+	}
+	if warnSent.State != "QUEUED" || !strings.Contains(warnSent.Warning, "@carol") || !strings.Contains(warnSent.Warning, "2 unrecovered ACK_TIMEOUT") {
+		t.Fatalf("expected target ACK_TIMEOUT warning, got %+v", warnSent)
+	}
+
+	// REPLAY with same request ID returns REPLAY cleanly without changing behavior.
+	replay, err := s.mail(warnReq, alice)
+	if err != nil || replay.State != "REPLAY" || replay.ID != warnSent.ID {
+		t.Fatalf("expected clean REPLAY, got %+v err=%v", replay, err)
+	}
+
+	// Sending via @master must report the resolved alias (@alice), not "@master".
+	if _, err := s.db.Exec(`UPDATE projects SET main_id='a' WHERE id='p'`); err != nil {
+		t.Fatal(err)
+	}
+	for i := 0; i < 2; i++ {
+		req := mailRequest("send", fmt.Sprintf("%d-to-master-%d", now, i))
+		req.Target, req.Query, req.Route, req.Text = "@master", "a", "center", fmt.Sprintf("m-%d", i)
+		sent, err := s.mail(req, carol)
+		if err != nil {
+			t.Fatal(err)
+		}
+		markAckTimeout(sent.ID, now-60)
+	}
+	masterReq := mailRequest("send", fmt.Sprintf("%d-to-master-warn", now))
+	masterReq.Target, masterReq.Query, masterReq.Route, masterReq.Text = "@master", "a", "center", "m-warn"
+	masterSent, err := s.mail(masterReq, carol)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !strings.Contains(masterSent.Warning, "@alice") || strings.Contains(masterSent.Warning, "@master") {
+		t.Fatalf("expected resolved alias @alice in warning, got %q", masterSent.Warning)
+	}
+}

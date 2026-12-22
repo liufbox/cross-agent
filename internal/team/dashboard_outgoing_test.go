@@ -3,6 +3,7 @@ package team
 import (
 	"context"
 	"path/filepath"
+	"strings"
 	"testing"
 	"time"
 )
@@ -19,7 +20,7 @@ func TestDashboardOutgoingAndActiveLeaseQueries(t *testing.T) {
 	healthAddMessage(t, store, "p", "outgoing", "b", "a", "center", "QUEUED", now-20, 0, 0)
 
 	var incoming int
-	err := store.db.QueryRow(`SELECT COALESCE((SELECT pending FROM (`+dashboardMemberActiveSQL+`) WHERE target_id='b'),0)`, now-120, now, "p").Scan(&incoming)
+	err := store.db.QueryRow(`SELECT COALESCE((SELECT pending FROM (`+strings.ReplaceAll(dashboardMemberActiveSQL, "{{recent_ack_timeouts}}", "0")+`) WHERE target_id='b'),0)`, now-120, now, "p").Scan(&incoming)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -32,7 +33,7 @@ func TestDashboardOutgoingAndActiveLeaseQueries(t *testing.T) {
 		t.Fatal(err)
 	}
 	defer tx.Rollback()
-	members, err := dashboardMembers(context.Background(), tx, "p", "member_exits", "m.role_updated_at", now-120, now, nil, nil, true, nil)
+	members, err := dashboardMembers(context.Background(), tx, "p", "member_exits", "m.role_updated_at", now-120, now, nil, nil, true, true, nil)
 	if err != nil {
 		t.Fatal(err)
 	}

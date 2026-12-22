@@ -324,3 +324,31 @@ func TestDashboardDisconnectAndAGYQueueDiagnostics(t *testing.T) {
 		}
 	}
 }
+
+func TestTeamDashboardClaudeUnackedAlertDisplayContract(t *testing.T) {
+	html, err := os.ReadFile("dashboard.html")
+	if err != nil {
+		t.Fatal(err)
+	}
+	source := string(html)
+	for _, want := range []string{
+		"function claudeUnackedAlert(m,code){",
+		"state.snapshot?.service_ok!==true||state.snapshot?.presence_ok!==true",
+		"m.recent_ack_timeouts",
+		"通道在线但 24h 内签收超时",
+		"通道在线但持续未签收",
+		"可能等待终端权限确认，或误将 agentlink Channel 通知当作外部命令拒收",
+		"请到原 Claude 终端核对，勿重发。",
+		"const unackedAlert=claudeUnackedAlert(m,code);",
+		"claudeUnackedAlert(member,sessionCode(member))?1:0}:${Number(member.recent_ack_timeouts)||0}",
+		"function renderEvidenceCell(m,channelNotice,queueTimeout,code,meta,channelStatusUnavailable)",
+		"receiptSummary(member)}:${activityText(latestActivityTimestamp(member))[0]}:${pollingText(member)}",
+	} {
+		if !strings.Contains(source, want) {
+			t.Errorf("dashboard.html missing %q", want)
+		}
+	}
+	if strings.Contains(source, "innerHTML") {
+		t.Fatal("dashboard.html must not use innerHTML")
+	}
+}

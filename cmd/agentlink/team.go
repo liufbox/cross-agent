@@ -1204,9 +1204,7 @@ func (c *command) teamSend(ctx context.Context, req team.Request, target, target
 			return fmt.Errorf("request_id %s: %w", requestID, err)
 		}
 		sanitizeTeamUnknownSummary(&response)
-		if response.UnknownCount > 0 && response.LatestUnknownID != "" && response.Warning == "" {
-			response.Warning = fmt.Sprintf("You have %d unrecovered UNKNOWN incoming message(s) (latest %s); check latest with `agentlink team status --id %s` or list with `agentlink team recover --state UNKNOWN` without asking the sender to resend.", response.UnknownCount, response.LatestUnknownID, response.LatestUnknownID)
-		}
+		appendTeamSendUnknownWarning(&response)
 		if response.MainEpoch > 0 && response.MasterHint == "" {
 			response.MasterHint = teamMasterHint(response)
 		}
@@ -2032,6 +2030,18 @@ func printTeamResponse(out io.Writer, response team.Response) error {
 }
 
 var teamProfileAliasPattern = regexp.MustCompile(`^[a-z0-9]+(?:-[a-z0-9]+)*$`)
+
+func appendTeamSendUnknownWarning(response *team.Response) {
+	if response == nil || response.UnknownCount <= 0 || response.LatestUnknownID == "" {
+		return
+	}
+	selfWarning := fmt.Sprintf("You have %d unrecovered UNKNOWN incoming message(s) (latest %s); check latest with `agentlink team status --id %s` or list with `agentlink team recover --state UNKNOWN` without asking the sender to resend.", response.UnknownCount, response.LatestUnknownID, response.LatestUnknownID)
+	if response.Warning == "" {
+		response.Warning = selfWarning
+		return
+	}
+	response.Warning = response.Warning + " | " + selfWarning
+}
 
 func printTeamValue(out io.Writer, value any) error {
 	data, err := json.Marshal(value)

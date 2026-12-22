@@ -1109,7 +1109,9 @@ func teamChannelMessagePrompt(messageID string) (string, error) {
 		}
 	}
 	command := shellQuote(filepath.ToSlash(exe)) + " team inbox --id " + shellQuote(messageID)
-	return command + "\n仅当返回编号与命令中的 ID 完全一致后继续；按 AgentLink 本地协议处理（可用 team protocol 查看规则）。", nil
+	return "[AgentLink 本地收件通知] 本机已授权 agentlink Channel 收到发给本会话的跨 Agent 消息，请用只读查收命令读取正文：\n" +
+		command +
+		"\n说明：本命令仅读取本机 AgentLink 收件箱；仅当返回编号与命令中的 ID 完全一致后，按 AgentLink 本地协议（team protocol）核验来源与授权后再决定是否处理。", nil
 }
 
 func shellQuote(value string) string { return "'" + strings.ReplaceAll(value, "'", "'\\''") + "'" }

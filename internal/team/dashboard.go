@@ -163,6 +163,7 @@ type DashboardMember struct {
 	OldestAwaitingConsumptionSeconds *int64           `json:"oldest_awaiting_consumption_seconds"`
 	OldestAwaitingConsumptionUnknown bool             `json:"oldest_awaiting_consumption_unknown"`
 	OldestUnackedSeconds             *int64           `json:"oldest_unacked_seconds"`
+	RecentAckTimeouts                int64            `json:"recent_ack_timeouts,omitempty"`
 	Anomalies                        []AnomalySummary `json:"anomalies"`
 	LastActivity                     int64            `json:"last_activity"`
 	SessionStatus                    string           `json:"session_status"`
@@ -192,7 +193,8 @@ SELECT target_id,
        SUM(CASE WHEN state='ACKED' THEN 1 ELSE 0 END) awaiting_consumption,
        MIN(CASE WHEN state='ACKED' AND acked_at>0 THEN acked_at END) oldest_awaiting_ack,
        SUM(CASE WHEN state='ACKED' AND acked_at<=0 THEN 1 ELSE 0 END) awaiting_age_unknown,
-       MIN(CASE WHEN state IN ('CLAIMED','ATTEMPTED') THEN created_at END) oldest_unacked_created_at
+       MIN(CASE WHEN state IN ('CLAIMED','ATTEMPTED') THEN created_at END) oldest_unacked_created_at,
+       COALESCE(SUM({{recent_ack_timeouts}}),0) recent_ack_timeouts
 FROM mail_messages INDEXED BY mail_status_active
 WHERE project=? AND consumed_at=0 AND state<>'CLOSED_UNKNOWN' AND state<>'CONSUMED'
 GROUP BY target_id`
@@ -209,7 +211,8 @@ SELECT target_id,
        SUM(CASE WHEN state='ACKED' THEN 1 ELSE 0 END) awaiting_consumption,
        NULL oldest_awaiting_ack,
        SUM(CASE WHEN state='ACKED' THEN 1 ELSE 0 END) awaiting_age_unknown,
-       MIN(CASE WHEN state IN ('CLAIMED','ATTEMPTED') THEN created_at END) oldest_unacked_created_at
+       MIN(CASE WHEN state IN ('CLAIMED','ATTEMPTED') THEN created_at END) oldest_unacked_created_at,
+       COALESCE(SUM({{recent_ack_timeouts}}),0) recent_ack_timeouts
 FROM mail_messages INDEXED BY mail_status_active
 WHERE project=? AND consumed_at=0 AND state<>'CLOSED_UNKNOWN' AND state<>'CONSUMED'
 GROUP BY target_id`
@@ -301,15 +304,14 @@ func ReadDashboardWithNames(ctx context.Context, path string, resolve func([]Das
 	if err != nil {
 		return nil, err
 	}
-	ackedAtAvailable, err := dashboardHasAckedAt(ctx, conn)
+	mailCols, err := dashboardMailColumns(ctx, conn)
 	if err != nil {
 		return nil, err
 	}
-	communicationsAvailable, err := dashboardHasCommunicationsSchema(ctx, conn)
-	if err != nil {
-		return nil, err
-	}
-	duplicateAcksAvailable, err := dashboardHasDuplicateAcksColumn(ctx, conn)
+	ackedAtAvailable := mailCols["acked_at"]
+	duplicateAcksAvailable := mailCols["duplicate_acks"]
+	ackTimeoutColsAvailable := mailCols["unknown_reason"] && mailCols["unknown_at"]
+	communicationsAvailable, err := dashboardHasCommunicationsIndex(ctx, conn, mailCols)
 	if err != nil {
 		return nil, err
 	}
@@ -430,7 +432,7 @@ ORDER BY p.id`)
 			anomalyCount += item.Recent + item.Historical + item.Undated
 		}
 		p.AnomalyDetailLimited = anomalyCount > 256
-		members, err := dashboardMembers(ctx, db, p.Project, exitSource, roleUpdatedAt, now-120, now, activity, targetList, ackedAtAvailable, anomaliesByMember)
+		members, err := dashboardMembers(ctx, db, p.Project, exitSource, roleUpdatedAt, now-120, now, activity, targetList, ackedAtAvailable, ackTimeoutColsAvailable, anomaliesByMember)
 		if err != nil {
 			return nil, err
 		}
@@ -466,71 +468,35 @@ ORDER BY p.id`)
 	return projects, nil
 }
 
-func dashboardHasDuplicateAcksColumn(ctx context.Context, db *sql.DB) (bool, error) {
+func dashboardMailColumns(ctx context.Context, db *sql.DB) (map[string]bool, error) {
 	if err := ctx.Err(); err != nil {
-		return false, err
-	}
-	rows, err := db.QueryContext(context.Background(), `PRAGMA table_info(mail_messages)`)
-	if err != nil {
-		return false, err
-	}
-	defer rows.Close()
-	for rows.Next() {
-		if err := ctx.Err(); err != nil {
-			return false, err
-		}
-		var cid, notnull, pk int
-		var name, columnType string
-		var defaultValue any
-		if err := rows.Scan(&cid, &name, &columnType, &notnull, &defaultValue, &pk); err != nil {
-			return false, err
-		}
-		if name == "duplicate_acks" {
-			return true, nil
-		}
-	}
-	return false, rows.Err()
-}
-
-func emptyDashboardDirections() []DashboardDirection {
-	out := make([]DashboardDirection, len(dashboardDirections))
-	for i, direction := range dashboardDirections {
-		out[i] = direction
-		out[i].Methods = []DashboardDeliveryMethod{}
-	}
-	return out
-}
-
-func dashboardHasCommunicationsSchema(ctx context.Context, db *sql.DB) (bool, error) {
-	if err := ctx.Err(); err != nil {
-		return false, err
+		return nil, err
 	}
 	columns := map[string]bool{}
 	rows, err := db.QueryContext(context.Background(), `PRAGMA table_info(mail_messages)`)
 	if err != nil {
-		return false, err
+		return nil, err
 	}
+	defer rows.Close()
 	for rows.Next() {
 		if err := ctx.Err(); err != nil {
-			rows.Close()
-			return false, err
+			return nil, err
 		}
 		var cid, notnull, pk int
 		var name, columnType string
 		var defaultValue any
 		if err := rows.Scan(&cid, &name, &columnType, &notnull, &defaultValue, &pk); err != nil {
-			rows.Close()
-			return false, err
+			return nil, err
 		}
 		columns[name] = true
 	}
 	if err := rows.Err(); err != nil {
-		rows.Close()
-		return false, err
+		return nil, err
 	}
-	if err := rows.Close(); err != nil {
-		return false, err
-	}
+	return columns, nil
+}
+
+func dashboardHasCommunicationsIndex(ctx context.Context, db *sql.DB, columns map[string]bool) (bool, error) {
 	for _, name := range []string{"delivery_method", "claimed_at", "call_ms", "result_retried", "unknown_at", "acked_at"} {
 		if !columns[name] {
 			return false, nil
@@ -558,6 +524,15 @@ func dashboardHasCommunicationsSchema(ctx context.Context, db *sql.DB) (bool, er
 		}
 	}
 	return false, indexes.Err()
+}
+
+func emptyDashboardDirections() []DashboardDirection {
+	out := make([]DashboardDirection, len(dashboardDirections))
+	for i, direction := range dashboardDirections {
+		out[i] = direction
+		out[i].Methods = []DashboardDeliveryMethod{}
+	}
+	return out
 }
 
 func dashboardCommunications(ctx context.Context, db *sql.Tx, p *DashboardProject, cutoff, now int64, duplicateAcksAvailable bool) error {
@@ -737,7 +712,7 @@ func dashboardActivity(ctx context.Context, db *sql.Tx, cutoff, now, receiptMin,
 	return activity, nil
 }
 
-func dashboardMembers(ctx context.Context, db *sql.Tx, project, exitSource, roleUpdatedAt string, stalledCutoff, now int64, activity map[dashboardMemberKey]int64, targets *[]DashboardNameTarget, ackedAtAvailable bool, anomaliesByMember map[string][]AnomalySummary) ([]DashboardMember, error) {
+func dashboardMembers(ctx context.Context, db *sql.Tx, project, exitSource, roleUpdatedAt string, stalledCutoff, now int64, activity map[dashboardMemberKey]int64, targets *[]DashboardNameTarget, ackedAtAvailable, ackTimeoutColsAvailable bool, anomaliesByMember map[string][]AnomalySummary) ([]DashboardMember, error) {
 	if err := ctx.Err(); err != nil {
 		return nil, err
 	}
@@ -745,6 +720,14 @@ func dashboardMembers(ctx context.Context, db *sql.Tx, project, exitSource, role
 	if !ackedAtAvailable {
 		activeSQL = dashboardMemberActiveLegacySQL
 	}
+	recentAckTimeoutExpr := "0"
+	memberArgs := []any{stalledCutoff, now}
+	if ackTimeoutColsAvailable {
+		recentAckTimeoutExpr = "CASE WHEN state='UNKNOWN' AND unknown_reason='ACK_TIMEOUT' AND unknown_at>0 AND unknown_at>=? THEN 1 ELSE 0 END"
+		memberArgs = append(memberArgs, now-int64((24*time.Hour).Seconds()))
+	}
+	activeSQL = strings.ReplaceAll(activeSQL, "{{recent_ack_timeouts}}", recentAckTimeoutExpr)
+	memberArgs = append(memberArgs, project, project)
 	transferCounts := make(map[string]dashboardTransferCount)
 	transferRows, err := db.QueryContext(context.Background(), dashboardMemberTransferSQL, project, now)
 	if err != nil {
@@ -777,7 +760,7 @@ func dashboardMembers(ctx context.Context, db *sql.Tx, project, exitSource, role
 SELECT m.id,m.alias,m.platform,m.role,`+roleUpdatedAt+`,m.state,(m.id=p.main_id),(x.state IS NOT NULL),m.native,m.peer,
        COALESCE(st.sent,0),COALESCE(st.consumed,0),COALESCE(st.center,0),COALESCE(st.native,0),
        COALESCE(a.pending,0),COALESCE(a.unknown,0),COALESCE(a.queued,0),COALESCE(a.stalled,0),COALESCE(a.unconfirmed,0),
-       COALESCE(a.awaiting_consumption,0),a.oldest_awaiting_ack,COALESCE(a.awaiting_age_unknown,0),a.oldest_unacked_created_at
+       COALESCE(a.awaiting_consumption,0),a.oldest_awaiting_ack,COALESCE(a.awaiting_age_unknown,0),a.oldest_unacked_created_at,COALESCE(a.recent_ack_timeouts,0)
 FROM members m
 JOIN projects p ON p.id=m.project
 LEFT JOIN `+exitSource+` x ON x.member_id=m.id
@@ -785,7 +768,7 @@ LEFT JOIN member_mail_stats st ON st.project=m.project AND st.member_id=m.id
 LEFT JOIN (`+activeSQL+`) a ON a.target_id=m.id
 WHERE m.project=? AND (x.state IS NULL OR x.state='HANDOFF')
 ORDER BY m.alias,m.id`,
-		stalledCutoff, now, project, project,
+		memberArgs...,
 	)
 	if err != nil {
 		return nil, err
@@ -805,7 +788,7 @@ ORDER BY m.alias,m.id`,
 		var awaitingAgeUnknown int64
 		if err := rows.Scan(&memberID, &m.Alias, &m.Platform, &rawRole, &m.RoleUpdatedAt, &m.State, &main, &m.Handoff, &native, &peer,
 			&m.Sent, &m.Consumed, &m.Center, &m.Native, &m.Pending, &m.Unknown, &m.Queued, &m.Stalled, &m.Unconfirmed,
-			&m.AwaitingConsumption, &oldestAwaiting, &awaitingAgeUnknown, &oldestUnacked); err != nil {
+			&m.AwaitingConsumption, &oldestAwaiting, &awaitingAgeUnknown, &oldestUnacked, &m.RecentAckTimeouts); err != nil {
 			return nil, err
 		}
 		m.ID = memberID
@@ -857,30 +840,4 @@ ORDER BY m.alias,m.id`,
 		return nil, err
 	}
 	return members, nil
-}
-
-func dashboardHasAckedAt(ctx context.Context, db *sql.DB) (bool, error) {
-	if err := ctx.Err(); err != nil {
-		return false, err
-	}
-	rows, err := db.QueryContext(context.Background(), `PRAGMA table_info(mail_messages)`)
-	if err != nil {
-		return false, err
-	}
-	defer rows.Close()
-	for rows.Next() {
-		if err := ctx.Err(); err != nil {
-			return false, err
-		}
-		var cid, notnull, pk int
-		var name, columnType string
-		var defaultValue any
-		if err := rows.Scan(&cid, &name, &columnType, &notnull, &defaultValue, &pk); err != nil {
-			return false, err
-		}
-		if name == "acked_at" {
-			return true, nil
-		}
-	}
-	return false, rows.Err()
 }
