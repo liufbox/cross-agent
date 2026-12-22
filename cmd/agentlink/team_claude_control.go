@@ -270,13 +270,27 @@ func launchClaudeViaStartScript(home, exePath, projectID, projectName, sessionUU
 	}
 	title := strings.Join(titleParts, " · ")
 
-	psScript := buildStartTeamClaudePSCommand(scriptPath, exePath, cleanedDir, projectID, title, sessionUUID, cleanName, initialPrompt, validArgs, isResume)
+	psScript := wrapPSWithAgentLinkHome(home, buildStartTeamClaudePSCommand(scriptPath, exePath, cleanedDir, projectID, title, sessionUUID, cleanName, initialPrompt, validArgs, isResume))
 	psArgs := []string{
 		"-NoProfile",
 		"-ExecutionPolicy", "Bypass",
 		"-EncodedCommand", encodePSUTF16(psScript),
 	}
-	return startVisibleConsoleProcess(windowsPowerShellPath(), psArgs, replaceEnvVar(os.Environ(), "AGENTLINK_HOME", home), cleanedDir)
+	env := replaceEnvVar(os.Environ(), "AGENTLINK_HOME", home)
+	if wtPath := findWindowsTerminalPath(); wtPath != "" {
+		if err := startWindowsTerminalProcess(wtPath, cleanedDir, title, windowsPowerShellPath(), psArgs, env); err == nil {
+			return nil
+		}
+	}
+	return startVisibleConsoleProcess(windowsPowerShellPath(), psArgs, env, cleanedDir)
+}
+
+func wrapPSWithAgentLinkHome(home, script string) string {
+	home = strings.TrimSpace(home)
+	if home == "" {
+		return script
+	}
+	return "$env:AGENTLINK_HOME = " + psSingleQuote(home) + "; " + script
 }
 
 func replaceEnvVar(env []string, key, value string) []string {

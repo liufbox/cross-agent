@@ -181,6 +181,16 @@ try {
             $claudeArgs += @('--', $cleanPrompt)
         }
     }
+    try {
+        if ($env:OS -eq 'Windows_NT' -and -not [Console]::IsOutputRedirected) {
+            $utf8NoBom = New-Object System.Text.UTF8Encoding($false)
+            [Console]::InputEncoding = $utf8NoBom
+            [Console]::OutputEncoding = $utf8NoBom
+            $OutputEncoding = $utf8NoBom
+            $chcp = Join-Path $env:SystemRoot 'System32\chcp.com'
+            if (Test-Path -LiteralPath $chcp -PathType Leaf) { $null = & $chcp 65001 2>$null }
+        }
+    } catch {}
     & $claude.Source @claudeArgs
     $result = $LASTEXITCODE
 } finally {

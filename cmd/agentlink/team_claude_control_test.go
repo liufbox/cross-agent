@@ -153,4 +153,11 @@ func TestBuildStartTeamClaudePSCommand(t *testing.T) {
 	if !strings.Contains(newCmd, `-InitialPrompt 'line1 line2 ''ok'''`) {
 		t.Errorf("new session command missing sanitized -InitialPrompt:\n%s", newCmd)
 	}
+	wrapped := wrapPSWithAgentLinkHome(`C:\Users\O'Reilly\AppData\Roaming\AgentLink\team`, newCmd)
+	if !strings.HasPrefix(wrapped, `$env:AGENTLINK_HOME = 'C:\Users\O''Reilly\AppData\Roaming\AgentLink\team'; `) {
+		t.Errorf("wrapPSWithAgentLinkHome failed to escape home:\n%s", wrapped)
+	}
+	if got := cleanWindowsTerminalTitle("AgentLink · moao-care; dev\r\n"); got != "AgentLink · moao-care  dev" {
+		t.Errorf("unexpected cleaned wt title: %q", got)
+	}
 }

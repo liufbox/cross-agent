@@ -116,6 +116,37 @@ func startVisibleConsoleProcess(app string, args []string, env []string, dir str
 	return nil
 }
 
+func findWindowsTerminalPath() string {
+	if p, err := exec.LookPath("wt.exe"); err == nil && p != "" {
+		return p
+	}
+	if local := strings.TrimSpace(os.Getenv("LOCALAPPDATA")); local != "" {
+		candidate := filepath.Join(local, "Microsoft", "WindowsApps", "wt.exe")
+		if _, err := os.Stat(candidate); err == nil {
+			return candidate
+		}
+	}
+	return ""
+}
+
+func cleanWindowsTerminalTitle(title string) string {
+	replacer := strings.NewReplacer(";", " ", "\r", " ", "\n", " ", "\x00", "")
+	return strings.TrimSpace(replacer.Replace(title))
+}
+
+func startWindowsTerminalProcess(wtPath, dir, title, app string, args []string, env []string) error {
+	wtArgs := []string{"-w", "new", "new-tab", "-d", dir}
+	if clean := cleanWindowsTerminalTitle(title); clean != "" {
+		wtArgs = append(wtArgs, "--title", clean, "--suppressApplicationTitle")
+	}
+	wtArgs = append(wtArgs, "--", app)
+	wtArgs = append(wtArgs, args...)
+	cmd := exec.Command(wtPath, wtArgs...)
+	cmd.Dir = dir
+	cmd.Env = env
+	return cmd.Start()
+}
+
 func applyDetachedHiddenSysProcAttr(cmd *exec.Cmd) {
 	const createNoWindow = 0x08000000
 	cmd.SysProcAttr = &syscall.SysProcAttr{HideWindow: true, CreationFlags: createNoWindow}

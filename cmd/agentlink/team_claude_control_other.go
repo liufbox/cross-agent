@@ -15,6 +15,12 @@ func startVisibleConsoleProcess(app string, args []string, env []string, dir str
 	return errors.New("interactive Claude console launch is only supported on Windows")
 }
 
+func findWindowsTerminalPath() string { return "" }
+
+func startWindowsTerminalProcess(wtPath, dir, title, app string, args []string, env []string) error {
+	return errors.New("Windows Terminal launch is only supported on Windows")
+}
+
 func applyDetachedHiddenSysProcAttr(cmd *exec.Cmd) {}
 
 func confirmTeamAdminRemove(projectName, alias, memberID string, version int64, incoming, outgoing int64, isPending bool) error {
