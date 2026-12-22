@@ -209,3 +209,54 @@ func TestDispatchSessionTakeoverMemoryDiscoveryAndLiveness(t *testing.T) {
 		t.Fatalf("expected AGENTS.md and CLAUDE.md in MemoryPaths, got %v", taken.SessionTakeover.MemoryPaths)
 	}
 }
+
+func TestDiscoverCrossAgentContextClaudeDoubleDashAndAGYBrain(t *testing.T) {
+	workRoot := filepath.Join(t.TempDir(), "CrossSure")
+	claudeCfg := t.TempDir()
+	brainDir := t.TempDir()
+	t.Setenv("CLAUDE_CONFIG_DIR", claudeCfg)
+	t.Setenv("ANTIGRAVITY_BRAIN_DIR", brainDir)
+
+	if err := os.MkdirAll(workRoot, 0700); err != nil {
+		t.Fatal(err)
+	}
+	exactEnc := strings.Trim(claudeProjectExactEncodeRex.ReplaceAllString(filepath.Clean(workRoot), "-"), "-")
+	memDir := filepath.Join(claudeCfg, "projects", exactEnc, "memory")
+	if err := os.MkdirAll(memDir, 0700); err != nil {
+		t.Fatal(err)
+	}
+	memIndex := filepath.Join(memDir, "MEMORY.md")
+	memTopic := filepath.Join(memDir, "f3-notes.md")
+	if err := os.WriteFile(memIndex, []byte("# Memory\n"), 0600); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(memTopic, []byte("# F3\n"), 0600); err != nil {
+		t.Fatal(err)
+	}
+
+	const agyNative = "123e4567-e89b-42d3-a456-426614174799"
+	convDir := filepath.Join(brainDir, agyNative)
+	logDir := filepath.Join(convDir, ".system_generated", "logs")
+	if err := os.MkdirAll(logDir, 0700); err != nil {
+		t.Fatal(err)
+	}
+	taskMD := filepath.Join(convDir, "task.md")
+	transcript := filepath.Join(logDir, "transcript.jsonl")
+	if err := os.WriteFile(taskMD, []byte("- [ ] task\n"), 0600); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(transcript, []byte("{}\n"), 0600); err != nil {
+		t.Fatal(err)
+	}
+
+	memPaths, prevLog := discoverCrossAgentContext("", workRoot, workRoot, "antigravity", agyNative)
+	if prevLog != transcript {
+		t.Fatalf("prevLog=%q, want %q", prevLog, transcript)
+	}
+	joined := strings.Join(memPaths, "\n")
+	for _, want := range []string{memIndex, memTopic, taskMD} {
+		if !strings.Contains(joined, want) {
+			t.Fatalf("memoryPaths missing %q: %v", want, memPaths)
+		}
+	}
+}

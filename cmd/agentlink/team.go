@@ -1710,6 +1710,13 @@ func (c *command) teamCallPrint(ctx context.Context, req team.Request) error {
 			recordTeamWorkspace(home, response.Project, req.Platform, req.Native, cwd)
 		}
 	}
+	if req.Platform == "antigravity" && response.Self.Platform == "antigravity" && response.Self.State == "READY" &&
+		uuidPattern.MatchString(response.Self.ID) && uuidPattern.MatchString(response.Self.Project) {
+		root := strings.TrimSpace(c.getenv("ANTIGRAVITY_ROOT_CONVERSATION_ID"))
+		if root == "" || strings.EqualFold(root, req.Native) {
+			syncAGYMemberNativeTitle(ctx, home, response.Self, req.Native, c.getenv)
+		}
+	}
 	if req.Platform == "antigravity" && req.Op == "inbox" && req.ID != "" && response.ID == req.ID && response.State == "PENDING" && teamRefPattern.MatchString(response.Challenge) {
 		return printTeamValue(c.stdout, map[string]string{"id": response.ID, "project": response.Project, "state": "PENDING", "verify": teamChallengePrompt("antigravity", response.Challenge)})
 	}

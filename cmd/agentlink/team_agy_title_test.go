@@ -5,6 +5,8 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"net/http"
+	"net/http/httptest"
 	"os"
 	"path/filepath"
 	"strings"
@@ -328,5 +330,85 @@ func TestAGYEventCachesTitleOnlyAfterAcceptedRootEvent(t *testing.T) {
 	}
 	if got := titleTuple(home, titleTestProject, titleTestMember, titleTestNative); got[0] != "来自原生客户端" {
 		t.Fatalf("failed event changed title: %#v", got)
+	}
+}
+
+func TestFetchAGYConversationTitleAndSync(t *testing.T) {
+	const convWithTitle = "123e4567-e89b-42d3-a456-426614174111"
+	const convSummaryOnly = "123e4567-e89b-42d3-a456-426614174112"
+	var sawHeader bool
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path != "/product.v1.ConversationService/GetConversation" {
+			http.NotFound(w, r)
+			return
+		}
+		if r.Header.Get("Connect-Protocol-Version") != "1" || r.Header.Get("x-antigravity-csrf-token") != "csrf-test" {
+			http.Error(w, "bad headers", http.StatusForbidden)
+			return
+		}
+		sawHeader = true
+		var req struct {
+			ConversationID string `json:"conversationId"`
+		}
+		if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
+			http.Error(w, "bad json", http.StatusBadRequest)
+			return
+		}
+		switch req.ConversationID {
+		case convWithTitle:
+			_ = json.NewEncoder(w).Encode(map[string]any{
+				"id":          convWithTitle,
+				"annotations": map[string]any{"title": "购买流程前端"},
+				"state":       map[string]any{"summary": "fallback summary"},
+			})
+		case convSummaryOnly:
+			_ = json.NewEncoder(w).Encode(map[string]any{
+				"id":          convSummaryOnly,
+				"annotations": map[string]any{"title": ""},
+				"state":       map[string]any{"summary": "自动摘要标题"},
+			})
+		default:
+			http.NotFound(w, r)
+		}
+	}))
+	defer srv.Close()
+
+	lsAddr := strings.TrimPrefix(srv.URL, "http://")
+	getenv := func(k string) string {
+		switch k {
+		case "ANTIGRAVITY_LS_ADDRESS":
+			return lsAddr
+		case "ANTIGRAVITY_CSRF_TOKEN":
+			return "csrf-test"
+		}
+		return ""
+	}
+	if title, ok := fetchAGYConversationTitle(context.Background(), getenv, convWithTitle); !ok || title != "购买流程前端" {
+		t.Fatalf("expected annotations.title=购买流程前端, got %q ok=%v", title, ok)
+	}
+	if !sawHeader {
+		t.Fatal("missing Connect-Protocol-Version/CSRF headers")
+	}
+	if title, ok := fetchAGYConversationTitle(context.Background(), getenv, convSummaryOnly); !ok || title != "自动摘要标题" {
+		t.Fatalf("expected summary fallback=自动摘要标题, got %q ok=%v", title, ok)
+	}
+	// Non-loopback host must be rejected without sending CSRF token.
+	evilEnv := func(k string) string {
+		if k == "ANTIGRAVITY_LS_ADDRESS" {
+			return "evil.example:8080"
+		}
+		if k == "ANTIGRAVITY_CSRF_TOKEN" {
+			return "secret-csrf"
+		}
+		return ""
+	}
+	if title, ok := fetchAGYConversationTitle(context.Background(), evilEnv, convWithTitle); ok || title != "" {
+		t.Fatalf("non-loopback address should be rejected, got %q ok=%v", title, ok)
+	}
+	// Caching fetched title makes readAGYMemberTitle report source="agy".
+	home := t.TempDir()
+	syncAGYMemberNativeTitle(context.Background(), home, team.Member{ID: titleTestMember, Project: titleTestProject, Platform: "antigravity", State: "READY"}, convWithTitle, getenv)
+	if got := titleTuple(home, titleTestProject, titleTestMember, convWithTitle); got != [3]string{"购买流程前端", "agy", "购买流程前端"} {
+		t.Fatalf("unexpected cached title tuple: %#v", got)
 	}
 }

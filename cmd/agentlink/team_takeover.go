@@ -8,6 +8,7 @@ import (
 	"os"
 	"path/filepath"
 	"regexp"
+	"sort"
 	"strings"
 	"time"
 
@@ -20,6 +21,7 @@ var (
 	teamTakeoverCodexActiveWindow = 90 * time.Second
 	teamTakeoverClaudeChanWindow  = 60 * time.Second
 	claudeProjectEncodeRex        = regexp.MustCompile(`[^a-zA-Z0-9]+`)
+	claudeProjectExactEncodeRex   = regexp.MustCompile(`[^a-zA-Z0-9]`)
 )
 
 // discoverCrossAgentContext returns verified, existing read-only file paths
@@ -71,16 +73,47 @@ func discoverCrossAgentContext(home, workingDir, worktree, fromPlatform, fromNat
 	}
 	if claudeRoot != "" && filepath.IsAbs(claudeRoot) {
 		projectsDir := filepath.Join(claudeRoot, "projects")
+		claudeMemAdded := 0
 		for _, root := range roots {
-			encoded := strings.Trim(claudeProjectEncodeRex.ReplaceAllString(filepath.Clean(root), "-"), "-")
-			if encoded == "" {
-				continue
+			cleanRoot := filepath.Clean(root)
+			exactEncoded := strings.Trim(claudeProjectExactEncodeRex.ReplaceAllString(cleanRoot, "-"), "-")
+			collapsed := strings.Trim(claudeProjectEncodeRex.ReplaceAllString(cleanRoot, "-"), "-")
+			candidates := make([]string, 0, 4)
+			for _, enc := range []string{exactEncoded, collapsed} {
+				if enc == "" {
+					continue
+				}
+				candidates = append(candidates,
+					filepath.Join(projectsDir, enc, "memory"),
+					filepath.Join(projectsDir, "-"+enc, "memory"),
+				)
 			}
-			for _, candidate := range []string{
-				filepath.Join(projectsDir, encoded, "memory", "MEMORY.md"),
-				filepath.Join(projectsDir, "-"+encoded, "memory", "MEMORY.md"),
-			} {
-				addFile(candidate)
+			for _, memDir := range candidates {
+				if claudeMemAdded >= 20 {
+					break
+				}
+				addFile(filepath.Join(memDir, "MEMORY.md"))
+				entries, err := os.ReadDir(memDir)
+				if err != nil {
+					continue
+				}
+				names := make([]string, 0, len(entries))
+				for _, entry := range entries {
+					if !entry.IsDir() && strings.HasSuffix(strings.ToLower(entry.Name()), ".md") && !strings.EqualFold(entry.Name(), "MEMORY.md") {
+						names = append(names, entry.Name())
+					}
+				}
+				sort.Strings(names)
+				for _, name := range names {
+					if claudeMemAdded >= 20 {
+						break
+					}
+					before := len(memoryPaths)
+					addFile(filepath.Join(memDir, name))
+					if len(memoryPaths) > before {
+						claudeMemAdded++
+					}
+				}
 			}
 		}
 	}
@@ -116,6 +149,22 @@ func discoverCrossAgentContext(home, workingDir, worktree, fromPlatform, fromNat
 		if codexHome != "" && filepath.IsAbs(codexHome) {
 			sessionsDir := filepath.Join(codexHome, "sessions")
 			prevSessionLog = findBoundedFileMatch(sessionsDir, native, ".jsonl", 4)
+			memDir := filepath.Join(codexHome, "memories")
+			if entries, err := os.ReadDir(memDir); err == nil {
+				names := make([]string, 0, len(entries))
+				for _, entry := range entries {
+					if !entry.IsDir() && strings.HasSuffix(strings.ToLower(entry.Name()), ".md") {
+						names = append(names, entry.Name())
+					}
+				}
+				sort.Strings(names)
+				for i, name := range names {
+					if i >= 10 {
+						break
+					}
+					addFile(filepath.Join(memDir, name))
+				}
+			}
 		}
 	case "antigravity":
 		brainDir := strings.TrimSpace(os.Getenv("ANTIGRAVITY_BRAIN_DIR"))
@@ -125,7 +174,11 @@ func discoverCrossAgentContext(home, workingDir, worktree, fromPlatform, fromNat
 			}
 		}
 		if brainDir != "" && filepath.IsAbs(brainDir) {
-			candidate := filepath.Join(brainDir, native, ".system_generated", "logs", "transcript.jsonl")
+			convDir := filepath.Join(brainDir, native)
+			for _, name := range []string{"task.md", "implementation_plan.md", "walkthrough.md"} {
+				addFile(filepath.Join(convDir, name))
+			}
+			candidate := filepath.Join(convDir, ".system_generated", "logs", "transcript.jsonl")
 			if info, statErr := os.Lstat(candidate); statErr == nil && info.Mode().IsRegular() && info.Mode()&os.ModeSymlink == 0 {
 				prevSessionLog = candidate
 			}

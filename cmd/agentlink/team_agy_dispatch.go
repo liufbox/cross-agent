@@ -913,12 +913,19 @@ func (c *command) agyEvent(ctx context.Context, in io.Reader) (returnErr error) 
 			nativeTitle = &value
 		}
 	}
-	if validRoot && nativeTitle != nil {
-		whoami := team.Request{Op: "whoami", Platform: r.Platform, Native: r.Native, Secret: r.Secret}
-		identity, verifyErr := teamCallCLI(hookCtx, home, whoami)
-		if verifyErr == nil && identity.Self.State == "READY" && identity.Self.Platform == "antigravity" &&
-			uuidPattern.MatchString(identity.Self.ID) && uuidPattern.MatchString(identity.Self.Project) {
-			_ = cacheAGYMemberTitle(home, identity.Self, r.Native, *nativeTitle)
+	if validRoot {
+		if nativeTitle == nil {
+			if fetched, ok := fetchAGYConversationTitle(hookCtx, c.getenv, r.Native); ok {
+				nativeTitle = &fetched
+			}
+		}
+		if nativeTitle != nil {
+			whoami := team.Request{Op: "whoami", Platform: r.Platform, Native: r.Native, Secret: r.Secret}
+			identity, verifyErr := teamCallCLI(hookCtx, home, whoami)
+			if verifyErr == nil && identity.Self.State == "READY" && identity.Self.Platform == "antigravity" &&
+				uuidPattern.MatchString(identity.Self.ID) && uuidPattern.MatchString(identity.Self.Project) {
+				_ = cacheAGYMemberTitle(home, identity.Self, r.Native, *nativeTitle)
+			}
 		}
 	}
 	if !preInvocation {

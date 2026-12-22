@@ -631,6 +631,7 @@ func mailSessionTakeoverExecute(tx *sql.Tx, r Request, me Member, now int64) (Re
 		Name:            pv.ProjectName,
 		State:           "ACKED",
 		MasterAlias:     pv.MasterAlias,
+		Self:            publicMember(me),
 		FromNative:      from.Native,
 		SessionTakeover: bundle,
 	}, nil

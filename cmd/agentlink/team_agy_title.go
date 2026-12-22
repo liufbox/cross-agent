@@ -1,15 +1,24 @@
 package main
 
 import (
+	"bytes"
 	"context"
 	"crypto/sha256"
+	"database/sql"
 	"encoding/hex"
 	"encoding/json"
 	"errors"
 	"flag"
+	"io"
+	"net"
+	"net/http"
+	"net/url"
 	"os"
 	"path/filepath"
+	"runtime"
+	"strconv"
 	"strings"
+	"time"
 
 	"agentlink/internal/team"
 )
@@ -25,6 +34,7 @@ func (c *command) teamAGYSessionName(ctx context.Context, args []string) error {
 	fs.SetOutput(c.stderr)
 	name := fs.String("name", "", "manual name for this Antigravity root conversation")
 	clear := fs.Bool("clear", false, "clear the manual name")
+	syncAll := fs.Bool("sync", false, "sync native titles for all active Antigravity members from local ConversationService")
 	if err := fs.Parse(args); err != nil {
 		return err
 	}
@@ -34,8 +44,17 @@ func (c *command) teamAGYSessionName(ctx context.Context, args []string) error {
 			nameUsed = true
 		}
 	})
-	if fs.NArg() != 0 || *clear == nameUsed || nameUsed && strings.TrimSpace(*name) == "" {
-		return errors.New("team session-name requires exactly one of --name \"名称\" or --clear")
+	modes := 0
+	for _, used := range []bool{nameUsed, *clear, *syncAll} {
+		if used {
+			modes++
+		}
+	}
+	if fs.NArg() != 0 || modes != 1 || nameUsed && strings.TrimSpace(*name) == "" {
+		return errors.New("team session-name requires exactly one of --name \"名称\", --clear, or --sync")
+	}
+	if *syncAll {
+		return c.syncAllAGYMemberTitles(ctx)
 	}
 	clean := cleanTeamSessionName(*name)
 	if nameUsed && (clean == "" || clean != strings.TrimSpace(*name)) {
@@ -55,6 +74,181 @@ func (c *command) teamAGYSessionName(ctx context.Context, args []string) error {
 		return err
 	}
 	return printTeamValue(c.stdout, map[string]string{"project": response.Self.Project, "member_id": response.Self.ID, "state": "SAVED"})
+}
+
+func fetchAGYConversationTitle(ctx context.Context, getenv func(string) string, conversationID string) (string, bool) {
+	if getenv == nil {
+		getenv = os.Getenv
+	}
+	conversationID = strings.ToLower(strings.TrimSpace(conversationID))
+	if !uuidPattern.MatchString(conversationID) {
+		return "", false
+	}
+	addr := strings.TrimSpace(getenv("ANTIGRAVITY_LS_ADDRESS"))
+	csrf := strings.TrimSpace(getenv("ANTIGRAVITY_CSRF_TOKEN"))
+	if addr == "" || csrf == "" {
+		return "", false
+	}
+	host, portStr, err := net.SplitHostPort(addr)
+	if err != nil {
+		return "", false
+	}
+	port, err := strconv.Atoi(portStr)
+	if err != nil || port < 1 || port > 65535 {
+		return "", false
+	}
+	lowerHost := strings.ToLower(host)
+	if lowerHost != "127.0.0.1" && lowerHost != "localhost" && lowerHost != "::1" {
+		return "", false
+	}
+	callCtx, cancel := context.WithTimeout(ctx, 1500*time.Millisecond)
+	defer cancel()
+	body, err := json.Marshal(map[string]string{"conversationId": conversationID})
+	if err != nil {
+		return "", false
+	}
+	endpoint := "http://" + net.JoinHostPort(host, portStr) + "/product.v1.ConversationService/GetConversation"
+	req, err := http.NewRequestWithContext(callCtx, http.MethodPost, endpoint, bytes.NewReader(body))
+	if err != nil {
+		return "", false
+	}
+	req.Header.Set("Content-Type", "application/json")
+	req.Header.Set("Connect-Protocol-Version", "1")
+	req.Header.Set("x-antigravity-csrf-token", csrf)
+	transport := &http.Transport{Proxy: nil}
+	defer transport.CloseIdleConnections()
+	client := &http.Client{Timeout: 1500 * time.Millisecond, Transport: transport}
+	resp, err := client.Do(req)
+	if err != nil {
+		return "", false
+	}
+	defer resp.Body.Close()
+	if resp.StatusCode != http.StatusOK {
+		return "", false
+	}
+	data, err := io.ReadAll(io.LimitReader(resp.Body, 256<<10))
+	if err != nil {
+		return "", false
+	}
+	var parsed struct {
+		Annotations struct {
+			Title string `json:"title"`
+		} `json:"annotations"`
+		State struct {
+			Summary string `json:"summary"`
+		} `json:"state"`
+		Conversation struct {
+			Annotations struct {
+				Title string `json:"title"`
+			} `json:"annotations"`
+			State struct {
+				Summary string `json:"summary"`
+			} `json:"state"`
+		} `json:"conversation"`
+	}
+	if err := json.Unmarshal(data, &parsed); err != nil {
+		return "", false
+	}
+	title := strings.TrimSpace(parsed.Annotations.Title)
+	if title == "" {
+		title = strings.TrimSpace(parsed.Conversation.Annotations.Title)
+	}
+	if title == "" {
+		title = strings.TrimSpace(parsed.State.Summary)
+	}
+	if title == "" {
+		title = strings.TrimSpace(parsed.Conversation.State.Summary)
+	}
+	if title == "" {
+		return "", false
+	}
+	return title, true
+}
+
+func syncAGYMemberNativeTitle(ctx context.Context, home string, member team.Member, native string, getenv func(string) string) {
+	if member.Platform != "antigravity" || member.State != "READY" ||
+		!uuidPattern.MatchString(member.ID) || !uuidPattern.MatchString(member.Project) ||
+		!uuidPattern.MatchString(native) {
+		return
+	}
+	if title, ok := fetchAGYConversationTitle(ctx, getenv, native); ok {
+		_ = cacheAGYMemberTitle(home, member, native, title)
+	}
+}
+
+func (c *command) syncAllAGYMemberTitles(ctx context.Context) error {
+	getenv := c.getenv
+	if getenv == nil {
+		getenv = os.Getenv
+	}
+	if strings.TrimSpace(getenv("ANTIGRAVITY_LS_ADDRESS")) == "" || strings.TrimSpace(getenv("ANTIGRAVITY_CSRF_TOKEN")) == "" {
+		return errors.New("team session-name --sync requires ANTIGRAVITY_LS_ADDRESS and ANTIGRAVITY_CSRF_TOKEN")
+	}
+	home, err := teamHomeCLI()
+	if err != nil {
+		return err
+	}
+	dbPath, err := filepath.Abs(filepath.Join(home, "team.db"))
+	if err != nil {
+		return err
+	}
+	p := filepath.ToSlash(filepath.Clean(dbPath))
+	u := url.URL{Scheme: "file"}
+	if runtime.GOOS == "windows" && len(p) >= 3 && p[1] == ':' && p[2] == '/' {
+		u.Path = "/" + p
+	} else {
+		u.Path = p
+	}
+	q := url.Values{}
+	q.Set("mode", "ro")
+	u.RawQuery = q.Encode()
+	db, err := sql.Open("sqlite", u.String())
+	if err != nil {
+		return err
+	}
+	defer db.Close()
+	db.SetMaxOpenConns(1)
+	if _, err := db.ExecContext(context.Background(), `PRAGMA query_only=ON`); err != nil {
+		return err
+	}
+	var hasExits bool
+	_ = db.QueryRowContext(context.Background(), `SELECT EXISTS(SELECT 1 FROM sqlite_master WHERE type='table' AND name='member_exits')`).Scan(&hasExits)
+	exitJoin := ""
+	exitFilter := ""
+	if hasExits {
+		exitJoin = ` LEFT JOIN member_exits e ON e.member_id=m.id`
+		exitFilter = ` AND COALESCE(e.state,'') IN ('','HANDOFF')`
+	}
+	rows, err := db.QueryContext(context.Background(), `SELECT m.id,m.project,m.native,m.alias FROM members m`+exitJoin+` WHERE m.platform='antigravity' AND m.state='READY' AND m.native NOT LIKE 'retired:%'`+exitFilter)
+	if err != nil {
+		return err
+	}
+	defer rows.Close()
+	type target struct {
+		id, project, native, alias string
+	}
+	var targets []target
+	for rows.Next() {
+		var t target
+		if err := rows.Scan(&t.id, &t.project, &t.native, &t.alias); err != nil {
+			return err
+		}
+		targets = append(targets, t)
+	}
+	if err := rows.Err(); err != nil {
+		return err
+	}
+	synced := 0
+	for _, t := range targets {
+		title, ok := fetchAGYConversationTitle(ctx, getenv, t.native)
+		if !ok {
+			continue
+		}
+		if err := cacheAGYMemberTitle(home, team.Member{ID: t.id, Project: t.project, Platform: "antigravity", Alias: t.alias, State: "READY"}, t.native, title); err == nil {
+			synced++
+		}
+	}
+	return printTeamValue(c.stdout, map[string]int{"synced": synced, "total": len(targets)})
 }
 
 func (c *command) whoamiAGYRoot(ctx context.Context) (team.Request, team.Response, string, error) {
