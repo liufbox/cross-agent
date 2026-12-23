@@ -797,3 +797,365 @@ func serverRegistry(t *testing.T) (*team.Store, team.Member) {
 	worker.Self.State = "READY"
 	return s, worker.Self
 }
+
+func TestTeamServerSamePlatformNativeErrorRoundTrip(t *testing.T) {
+	sameErr := &team.SamePlatformNativeError{
+		Platform: "antigravity",
+		Alias:    "member-20",
+		Native:   "f3c2f83b-0000-4000-8000-000000000001",
+	}
+	if got := publicTeamErrorCode(sameErr); got != "same_platform_native" {
+		t.Fatalf("publicTeamErrorCode(SamePlatformNativeError) = %q, want same_platform_native", got)
+	}
+
+	// Defensive handling of missing fields and control characters.
+	missingErr := teamHTTPStatusError(http.StatusBadRequest, []byte(`{"error":"same_platform_native"}`))
+	if missingErr == nil || !strings.Contains(missingErr.Error(), "same-machine same-agent") {
+		t.Fatalf("missing fields error = %v", missingErr)
+	}
+	ctrlErr := teamHTTPStatusError(http.StatusBadRequest, []byte("{\"error\":\"same_platform_native\",\"platform\":\"antigravity\\n\",\"alias\":\"m1\\r\\n\",\"native\":\"conv-123\\t\\u0007\"}"))
+	if ctrlErr == nil || strings.ContainsAny(ctrlErr.Error(), "\r\n\t\x07") || !strings.Contains(ctrlErr.Error(), "conversation_id=conv-123") {
+		t.Fatalf("control-char sanitized error = %q", ctrlErr)
+	}
+
+	s, err := team.Open(filepath.Join(t.TempDir(), "same-platform.sqlite"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer s.Close()
+
+	// Seed 2 members per platform (codex, claude, antigravity).
+	master, err := s.Do(team.Request{
+		Op: "create", Project: "SamePlat", Platform: "codex",
+		Native: "codex-n1", Peer: "thread-c1", Secret: "s-c1", Alias: "codex-a",
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := s.Do(team.Request{Op: "verify", Project: master.Project, Platform: "codex", Native: "codex-n1", Secret: "s-c1", Challenge: master.Challenge}); err != nil {
+		t.Fatal(err)
+	}
+	joinAndVerify := func(platform, native, peer, secret, alias string) {
+		t.Helper()
+		j, err := s.Do(team.Request{
+			Op: "join", Project: master.Project, Platform: platform,
+			Native: native, Peer: peer, Secret: secret, Alias: alias,
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+		challenge := j.Challenge
+		if platform == "antigravity" {
+			ctrlID, err := s.BeginAGYChallenge(j.Self.ID)
+			if err != nil {
+				t.Fatal(err)
+			}
+			ctrlMsg, err := s.Do(team.Request{Op: "inbox", Platform: platform, Native: native, Secret: secret, ID: ctrlID})
+			if err != nil {
+				t.Fatal(err)
+			}
+			challenge = ctrlMsg.Challenge
+		}
+		if _, err := s.Do(team.Request{
+			Op: "verify", Project: master.Project, Platform: platform,
+			Native: native, Secret: secret, Challenge: challenge,
+		}); err != nil {
+			t.Fatal(err)
+		}
+	}
+	joinAndVerify("codex", "codex-n2", "thread-c2", "s-c2", "codex-b")
+	joinAndVerify("claude", "claude-n1", "peer-l1", "s-l1", "claude-a")
+	joinAndVerify("claude", "claude-n2", "peer-l2", "s-l2", "claude-b")
+	joinAndVerify("antigravity", "11111111-1111-4111-8111-111111111111", "", "s-a1", "agy-a")
+	joinAndVerify("antigravity", "22222222-2222-4222-8222-222222222222", "", "s-a2", "agy-b")
+
+	installSecret := "install-secret"
+	srv := httptest.NewServer(teamHTTPHandler(installSecret, func(_ context.Context, r team.Request) (team.Response, error) {
+		return s.Do(r)
+	}))
+	defer srv.Close()
+	disc := teamDiscovery{Address: srv.URL, Secret: installSecret}
+	client := srv.Client()
+
+	cases := []struct {
+		name     string
+		platform string
+		native   string
+		secret   string
+		target   string
+		route    string
+		wantSub  []string
+	}{
+		{
+			name:     "antigravity_to_antigravity",
+			platform: "antigravity",
+			native:   "11111111-1111-4111-8111-111111111111",
+			secret:   "s-a1",
+			target:   "@agy-b",
+			route:    "agy_sidecar",
+			wantSub:  []string{"same-machine same-agent", "send_message", "conversation_id=22222222-2222-4222-8222-222222222222"},
+		},
+		{
+			name:     "codex_to_codex",
+			platform: "codex",
+			native:   "codex-n1",
+			secret:   "s-c1",
+			target:   "@codex-b",
+			route:    "native",
+			wantSub:  []string{"same-machine same-agent", "send_message_to_thread", "threadId=codex-n2"},
+		},
+		{
+			name:     "claude_to_claude",
+			platform: "claude",
+			native:   "claude-n1",
+			secret:   "s-l1",
+			target:   "@claude-b",
+			route:    "center",
+			wantSub:  []string{"same-machine same-agent", "ListAgents / SendMessage", "peer=peer-l2"},
+		},
+	}
+
+	for i, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			var resp team.Response
+			err := teamHTTPCall(context.Background(), client, disc, team.Request{
+				Op: "resolve", Project: master.Project,
+				Platform: tc.platform, Native: tc.native, Secret: tc.secret,
+				Target: tc.target,
+			}, &resp)
+			if err == nil {
+				t.Fatalf("resolve unexpectedly succeeded: %+v", resp)
+			}
+			for _, sub := range tc.wantSub {
+				if !strings.Contains(err.Error(), sub) {
+					t.Errorf("resolve err = %q, want substring %q", err.Error(), sub)
+				}
+			}
+
+			sendReq := team.Request{
+				Op: "send", Project: master.Project,
+				Platform: tc.platform, Native: tc.native, Secret: tc.secret,
+				ID:      fmt.Sprintf("%d-same-%d", time.Now().Unix(), i),
+				Target:  tc.target, Route: tc.route, MsgType: "notification", Text: "must not enqueue",
+			}
+			if tc.route == "native" {
+				sum := sha256.Sum256([]byte(sendReq.Text))
+				sendReq.Digest = hex.EncodeToString(sum[:])
+			}
+			err = teamHTTPCall(context.Background(), client, disc, sendReq, &resp)
+			if err == nil {
+				t.Fatalf("send unexpectedly succeeded: %+v", resp)
+			}
+			for _, sub := range tc.wantSub {
+				if !strings.Contains(err.Error(), sub) {
+					t.Errorf("send err = %q, want substring %q", err.Error(), sub)
+				}
+			}
+		})
+	}
+
+	// Confirm nothing entered mail_messages.
+	statusResp, err := s.Do(team.Request{Op: "status", Project: master.Project, Platform: "codex", Native: "codex-n1", Secret: "s-c1"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(statusResp.Messages) != 0 {
+		t.Fatalf("expected 0 mail_messages after refused sends, got %d", len(statusResp.Messages))
+	}
+}
+
+func TestTeamServerExpandedErrorCodesRoundTrip(t *testing.T) {
+	cases := []struct {
+		name     string
+		err      error
+		wantCode string
+		wantSubs []string
+	}{
+		{
+			name:     "owner_still_running",
+			err:      errors.New("original agent @carol is still running (pid 123); concurrent takeover blocked"),
+			wantCode: "owner_still_running",
+			wantSubs: []string{"OWNER_STILL_RUNNING", "still running"},
+		},
+		{
+			name:     "active_delivery_lease",
+			err:      errors.New("session takeover blocked (ACTIVE_DELIVERY_LEASE)"),
+			wantCode: "active_delivery_lease",
+			wantSubs: []string{"ACTIVE_DELIVERY_LEASE"},
+		},
+		{
+			name:     "takeover_auth_required_dashboard",
+			err:      errors.New("session takeover requires dashboard pre-authorization (click 「复制接管」 in Dashboard)"),
+			wantCode: "takeover_auth_required",
+			wantSubs: []string{"pre-authorization"},
+		},
+		{
+			name:     "takeover_auth_required_master",
+			err:      errors.New("takeover requires master authorization or explicit user confirmation"),
+			wantCode: "takeover_auth_required",
+			wantSubs: []string{"master authorization"},
+		},
+		{
+			name:     "takeover_already_owner",
+			err:      errors.New("session takeover blocked (ALREADY_OWNER)"),
+			wantCode: "takeover_already_owner",
+			wantSubs: []string{"ALREADY_OWNER"},
+		},
+		{
+			name:     "takeover_already_closed",
+			err:      errors.New("takeover blocked (ALREADY_CLOSED)"),
+			wantCode: "takeover_already_closed",
+			wantSubs: []string{"ALREADY_CLOSED"},
+		},
+		{
+			name:     "takeover_not_dispatched",
+			err:      errors.New("takeover blocked (NOT_YET_DISPATCHED)"),
+			wantCode: "takeover_not_dispatched",
+			wantSubs: []string{"NOT_YET_DISPATCHED"},
+		},
+		{
+			name:     "takeover_body_unavailable",
+			err:      errors.New("takeover blocked (BODY_UNAVAILABLE)"),
+			wantCode: "takeover_body_unavailable",
+			wantSubs: []string{"BODY_UNAVAILABLE"},
+		},
+		{
+			name:     "takeover_epoch_mismatch",
+			err:      errors.New("stale owner_epoch: expected 1, current 2"),
+			wantCode: "takeover_epoch_mismatch",
+			wantSubs: []string{"owner_epoch"},
+		},
+		{
+			name:     "takeover_conflict",
+			err:      errors.New("session takeover lease release conflict: message x changed concurrently"),
+			wantCode: "takeover_conflict",
+			wantSubs: []string{"concurrent"},
+		},
+		{
+			name:     "takeover_master_only",
+			err:      errors.New("only the current project master may authorize a session takeover"),
+			wantCode: "takeover_master_only",
+			wantSubs: []string{"project master"},
+		},
+		{
+			name:     "takeover_unauthorized",
+			err:      errors.New("unauthorized session takeover request"),
+			wantCode: "unauthorized",
+			wantSubs: []string{"rejected"},
+		},
+		{
+			name:     "consume_blocked_work_stage",
+			err:      errors.New("cannot consume message while work_stage is INTERRUPTED; verify and update checkpoint to SAVED first"),
+			wantCode: "consume_blocked_work_stage",
+			wantSubs: []string{"checkpoint", "SAVED"},
+		},
+		{
+			name:     "checkpoint_consumed",
+			err:      errors.New("CONSUMED message cannot accept new checkpoints"),
+			wantCode: "checkpoint_consumed",
+			wantSubs: []string{"CONSUMED"},
+		},
+		{
+			name:     "checkpoint_closed_unknown",
+			err:      errors.New("CLOSED_UNKNOWN message cannot accept new checkpoints"),
+			wantCode: "checkpoint_closed_unknown",
+			wantSubs: []string{"CLOSED_UNKNOWN"},
+		},
+		{
+			name:     "checkpoint_invalid_state",
+			err:      errors.New("checkpoint requires ATTEMPTED, UNKNOWN, or ACKED state, got QUEUED"),
+			wantCode: "checkpoint_invalid_state",
+			wantSubs: []string{"ATTEMPTED, UNKNOWN, or ACKED"},
+		},
+		{
+			name:     "checkpoint_unacked_stage",
+			err:      errors.New("unacknowledged ATTEMPTED message may only record BLOCKED, NEEDS_VERIFICATION, INTERRUPTED, or ESCALATED"),
+			wantCode: "checkpoint_unacked_stage",
+			wantSubs: []string{"BLOCKED, NEEDS_VERIFICATION, INTERRUPTED, or ESCALATED"},
+		},
+		{
+			name:     "self_send",
+			err:      errors.New("self-send is not allowed"),
+			wantCode: "self_send",
+			wantSubs: []string{"self-send"},
+		},
+		{
+			name:     "invalid_challenge",
+			err:      errors.New("invalid or expired challenge"),
+			wantCode: "invalid_challenge",
+			wantSubs: []string{"challenge"},
+		},
+		{
+			name:     "member_in_handoff",
+			err:      errors.New("member is in handoff; new mail operations are blocked"),
+			wantCode: "member_in_handoff",
+			wantSubs: []string{"handoff"},
+		},
+		{
+			name:     "identity_already_registered",
+			err:      errors.New("native identity is already registered"),
+			wantCode: "identity_already_registered",
+			wantSubs: []string{"already registered"},
+		},
+		{
+			name:     "member_not_ready_mail",
+			err:      errors.New("mail requires an authenticated READY member"),
+			wantCode: "member_not_ready",
+			wantSubs: []string{"not READY"},
+		},
+		{
+			name:     "compat_authentication_failed",
+			err:      errors.New("authentication failed"),
+			wantCode: "request_rejected",
+			wantSubs: []string{"team service returned HTTP 400"},
+		},
+		{
+			name:     "compat_no_visible_record",
+			err:      errors.New("no visible record"),
+			wantCode: "request_rejected",
+			wantSubs: []string{"team service returned HTTP 400"},
+		},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			if got := publicTeamErrorCode(tc.err); got != tc.wantCode {
+				t.Fatalf("publicTeamErrorCode(%q) = %q, want %q", tc.err, got, tc.wantCode)
+			}
+			srv := httptest.NewServer(teamHTTPHandler("install", func(context.Context, team.Request) (team.Response, error) {
+				return team.Response{}, tc.err
+			}))
+			defer srv.Close()
+			var resp team.Response
+			err := teamHTTPCall(context.Background(), srv.Client(), teamDiscovery{Address: srv.URL, Secret: "install"}, team.Request{Op: "whoami"}, &resp)
+			if err == nil {
+				t.Fatalf("expected HTTP error, got nil")
+			}
+			for _, sub := range tc.wantSubs {
+				if !strings.Contains(err.Error(), sub) {
+					t.Errorf("client error = %q, want substring %q", err.Error(), sub)
+				}
+			}
+		})
+	}
+
+	// Verify HTTP 413 too_large returns actionable payload limit message.
+	t.Run("http_413_too_large", func(t *testing.T) {
+		handler := teamHTTPHandler("install", func(context.Context, team.Request) (team.Response, error) {
+			return team.Response{}, nil
+		})
+		req := httptest.NewRequest(http.MethodPost, teamPath, strings.NewReader(strings.Repeat("a", teamMaxRequestBytes+1)))
+		req.Host = "127.0.0.1:1234"
+		req.Header.Set("Content-Type", "application/json")
+		req.Header.Set("Authorization", "Bearer install")
+		w := httptest.NewRecorder()
+		handler.ServeHTTP(w, req)
+		if w.Code != http.StatusRequestEntityTooLarge {
+			t.Fatalf("status = %d, want 413", w.Code)
+		}
+		err := teamHTTPStatusError(w.Code, w.Body.Bytes())
+		if err == nil || !strings.Contains(err.Error(), "request payload exceeds service limit") {
+			t.Fatalf("413 client error = %v", err)
+		}
+	})
+}

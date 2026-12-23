@@ -393,3 +393,233 @@ func TestSessionTakeoverZeroMessagesAndMasterPreserved(t *testing.T) {
 	}
 	_ = master
 }
+
+func TestSessionTakeoverReleaseAttemptedLeaseAndRejectClaimed(t *testing.T) {
+	s, alice, carol := mailTestStore(t)
+	if _, err := s.db.Exec(`UPDATE projects SET main_id=? WHERE id='p'`, "m"); err != nil {
+		t.Fatal(err)
+	}
+	bob := addReadyMember(t, s, "b", "p", "codex", "native-b", "bob")
+	now := time.Now().Unix()
+
+	// 1. Active CLAIMED lease blocks release even when releaseAttemptedLease=true.
+	rClaim := mailRequest("send", fmt.Sprintf("%d-lease-claim", now))
+	rClaim.Target, rClaim.Route, rClaim.MsgType, rClaim.Text = "@carol", "center", "task", "claimed task"
+	mClaim, err := s.mail(rClaim, alice)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := s.mail(Request{Op: "next"}, carol); err != nil {
+		t.Fatal(err)
+	}
+	claimUntil := now + 120
+	if _, err := s.db.Exec(`UPDATE mail_messages SET state='CLAIMED', claim_until=? WHERE id=?`, claimUntil, mClaim.ID); err != nil {
+		t.Fatal(err)
+	}
+	cpv, err := s.AdminSessionTakeoverPreview("p", "@carol")
+	if err != nil || cpv.SessionTakeoverPreview == nil {
+		t.Fatalf("claimed preview failed: %+v err=%v", cpv, err)
+	}
+	if cpv.SessionTakeoverPreview.CanTakeover ||
+		cpv.SessionTakeoverPreview.BlockReason != "ACTIVE_DELIVERY_LEASE" ||
+		cpv.SessionTakeoverPreview.ActiveClaimedLeaseCount != 1 ||
+		cpv.SessionTakeoverPreview.ActiveAttemptedLeaseCount != 0 ||
+		cpv.SessionTakeoverPreview.CanReleaseAttemptedLease ||
+		cpv.SessionTakeoverPreview.ActiveLeaseRemainingSeconds <= 0 {
+		t.Fatalf("unexpected claimed lease preview: %+v", cpv.SessionTakeoverPreview)
+	}
+	if _, err := s.AdminSessionTakeoverAuthorizeWithOptions("p", "@carol", "try release claimed", true); err == nil {
+		t.Fatal("expected authorize with releaseAttemptedLease=true to reject active CLAIMED lease")
+	}
+	var cState string
+	var cUntil int64
+	if err := s.db.QueryRow(`SELECT state,claim_until FROM mail_messages WHERE id=?`, mClaim.ID).Scan(&cState, &cUntil); err != nil {
+		t.Fatal(err)
+	}
+	if cState != "CLAIMED" || cUntil != claimUntil {
+		t.Fatalf("CLAIMED row altered: state=%q claim_until=%d, want CLAIMED/%d", cState, cUntil, claimUntil)
+	}
+
+	// 2. Active ATTEMPTED lease allows explicit release -> UNKNOWN (never QUEUED) + mail_events record + takeover.
+	attemptUntil := now + 600
+	if _, err := s.db.Exec(`UPDATE mail_messages SET state='ATTEMPTED', claim_until=?, anomaly_kind='' WHERE id=?`, attemptUntil, mClaim.ID); err != nil {
+		t.Fatal(err)
+	}
+	apv, err := s.AdminSessionTakeoverPreview("p", "@carol")
+	if err != nil || apv.SessionTakeoverPreview == nil {
+		t.Fatalf("attempted preview failed: %+v err=%v", apv, err)
+	}
+	if apv.SessionTakeoverPreview.CanTakeover ||
+		apv.SessionTakeoverPreview.BlockReason != "ACTIVE_DELIVERY_LEASE" ||
+		apv.SessionTakeoverPreview.ActiveClaimedLeaseCount != 0 ||
+		apv.SessionTakeoverPreview.ActiveAttemptedLeaseCount != 1 ||
+		!apv.SessionTakeoverPreview.CanReleaseAttemptedLease ||
+		apv.SessionTakeoverPreview.ActiveLeaseRemainingSeconds <= 0 ||
+		apv.SessionTakeoverPreview.ActiveLeaseMaxUntil != attemptUntil {
+		t.Fatalf("unexpected attempted lease preview: %+v", apv.SessionTakeoverPreview)
+	}
+	// Without release option, authorize must still be blocked.
+	if _, err := s.AdminSessionTakeoverAuthorize("p", "@carol", "no release"); err == nil {
+		t.Fatal("expected default authorize to reject active ATTEMPTED lease")
+	}
+	// With release option, ATTEMPTED -> UNKNOWN (TAKEOVER_LEASE_RELEASED) + mail_events row.
+	authResp, err := s.AdminSessionTakeoverAuthorizeWithOptions("p", "@carol", "release attempted", true)
+	if err != nil || authResp.State != "AUTHORIZED" || authResp.SessionTakeoverPreview == nil || !authResp.SessionTakeoverPreview.CanTakeover {
+		t.Fatalf("authorize with releaseAttemptedLease=true failed: %+v err=%v", authResp, err)
+	}
+	var st, uReason, uFrom, anomaly string
+	var afterUntil int64
+	if err := s.db.QueryRow(`SELECT state,claim_until,unknown_reason,unknown_from,anomaly_kind FROM mail_messages WHERE id=?`, mClaim.ID).Scan(&st, &afterUntil, &uReason, &uFrom, &anomaly); err != nil {
+		t.Fatal(err)
+	}
+	if st != "UNKNOWN" || afterUntil != 0 || uReason != "TAKEOVER_LEASE_RELEASED" || uFrom != "ATTEMPTED" || anomaly != "SESSION_INTERRUPTED" {
+		t.Fatalf("unexpected released row: state=%q claim_until=%d unknown_reason=%q unknown_from=%q anomaly_kind=%q", st, afterUntil, uReason, uFrom, anomaly)
+	}
+	var evEvent, evFrom, evTo, evReason, evAnomaly, evNote string
+	if err := s.db.QueryRow(`SELECT event,from_state,to_state,reason,anomaly_kind,note FROM mail_events WHERE message_id=? AND reason='TAKEOVER_LEASE_RELEASED' ORDER BY id DESC LIMIT 1`, mClaim.ID).Scan(&evEvent, &evFrom, &evTo, &evReason, &evAnomaly, &evNote); err != nil {
+		t.Fatalf("expected TAKEOVER_LEASE_RELEASED mail_event, err=%v", err)
+	}
+	if evEvent != "UNKNOWN" || evFrom != "ATTEMPTED" || evTo != "UNKNOWN" || evReason != "TAKEOVER_LEASE_RELEASED" || evAnomaly != "SESSION_INTERRUPTED" || evNote != "dashboard_takeover_release_attempted_lease" {
+		t.Fatalf("unexpected mail_event: event=%q from=%q to=%q reason=%q anomaly=%q note=%q", evEvent, evFrom, evTo, evReason, evAnomaly, evNote)
+	}
+	// Must never revert to QUEUED.
+	if queued, err := s.QueuedCodex(); err != nil || len(queued) != 0 {
+		t.Fatalf("released ATTEMPTED message reverted to QUEUED: %v err=%v", queued, err)
+	}
+
+	// Successor takes over -> transfers UNKNOWN to ACKED, increments owner_epoch to 2, retires non-master predecessor.
+	taken, err := s.mail(Request{Op: "session-takeover", Target: "@carol", Reason: "after lease release"}, bob)
+	if err != nil || taken.SessionTakeover == nil {
+		t.Fatalf("session takeover after lease release failed: %+v err=%v", taken, err)
+	}
+	b := taken.SessionTakeover
+	if b.TransferredCount != 1 || !b.PreviousOwnerRetired || len(b.Tasks) != 1 || b.Tasks[0].State != "ACKED" || b.Tasks[0].OwnerEpoch != 2 {
+		t.Fatalf("unexpected post-release takeover bundle: %+v", b)
+	}
+}
+
+func TestSessionTakeoverGrantPausesDispatch(t *testing.T) {
+	s, alice, carol := mailTestStore(t)
+	if _, err := s.db.Exec(`UPDATE projects SET main_id=? WHERE id='p'`, "m"); err != nil {
+		t.Fatal(err)
+	}
+	now := time.Now().Unix()
+
+	// Add a Codex recipient (bob) and an Antigravity recipient (agy) with proper secret digest.
+	bob := addReadyMember(t, s, "b", "p", "codex", "native-b", "bob")
+	agyNative := "123e4567-e89b-42d3-a456-426614174888"
+	agySecret := "sec-agy-pause"
+	if _, err := s.db.Exec(`INSERT INTO members(id,project,platform,native,alias,role,peer,secret,state) VALUES('g','p','antigravity',?,'agy-pause','worker','',?,'READY')`,
+		agyNative, secretDigest(agySecret)); err != nil {
+		t.Fatal(err)
+	}
+
+	// Queue a center message for Carol (claude) and authorize takeover grant.
+	rCarol := mailRequest("send", fmt.Sprintf("%d-pause-carol", now))
+	rCarol.Target, rCarol.Route, rCarol.MsgType, rCarol.Text = "@carol", "center", "task", "paused for carol"
+	mCarol, err := s.mail(rCarol, alice)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := s.AdminSessionTakeoverAuthorize("p", "@carol", "pause carol"); err != nil {
+		t.Fatal(err)
+	}
+	// mailNext must return empty while grant is active.
+	tx, err := s.db.Begin()
+	if err != nil {
+		t.Fatal(err)
+	}
+	nextResp, err := mailNext(tx, carol, now)
+	_ = tx.Rollback()
+	if err != nil || nextResp.ID != "" || len(nextResp.Messages) != 0 {
+		t.Fatalf("expected mailNext paused for Carol, got resp=%+v err=%v", nextResp, err)
+	}
+	var stCarol string
+	if err := s.db.QueryRow(`SELECT state FROM mail_messages WHERE id=?`, mCarol.ID).Scan(&stCarol); err != nil || stCarol != "QUEUED" {
+		t.Fatalf("carol message state=%q err=%v, want QUEUED", stCarol, err)
+	}
+
+	// Queue a center message directly for Bob (codex) to test QueuedCodex() exclusion.
+	if _, err := s.db.Exec(`INSERT INTO mail_messages(id,project,seq,sender_id,target_id,request_id,target_address,route,digest,text,state,created_at,updated_at)
+		VALUES('msg-bob-pause','p',999,'a','b',?,'@bob','center','d','paused for bob','QUEUED',?,?)`,
+		fmt.Sprintf("%d-pause-bob", now), now, now); err != nil {
+		t.Fatal(err)
+	}
+	if got, err := s.QueuedCodex(); err != nil || len(got) != 1 || got[0] != bob.Native {
+		t.Fatalf("expected bob in QueuedCodex before grant, got %v err=%v", got, err)
+	}
+	if _, err := s.AdminSessionTakeoverAuthorize("p", "@bob", "pause bob"); err != nil {
+		t.Fatal(err)
+	}
+	if got, err := s.QueuedCodex(); err != nil || len(got) != 0 {
+		t.Fatalf("expected QueuedCodex empty while grant active, got %v err=%v", got, err)
+	}
+
+	// Queue an agy_sidecar message for AGY and authorize takeover grant.
+	rAGY := mailRequest("send", fmt.Sprintf("%d-pause-agy", now))
+	rAGY.Target, rAGY.Route, rAGY.MsgType, rAGY.Text = "@agy-pause", "agy_sidecar", "task", "paused for agy"
+	mAGY, err := s.mail(rAGY, alice)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := s.AdminSessionTakeoverAuthorize("p", "@agy-pause", "pause agy"); err != nil {
+		t.Fatal(err)
+	}
+	if claimed, err := s.ClaimAGY("g", "att-pause-1"); err != nil || claimed != "" {
+		t.Fatalf("expected ClaimAGY paused, got claimed=%q err=%v", claimed, err)
+	}
+	pullResp, err := s.PullAGY(Request{Op: "pull", Platform: "antigravity", Native: agyNative, Secret: agySecret})
+	if err != nil || pullResp.State != "EMPTY" || pullResp.ID != "" {
+		t.Fatalf("expected PullAGY EMPTY while grant active, got resp=%+v err=%v", pullResp, err)
+	}
+	var stAGY string
+	if err := s.db.QueryRow(`SELECT state FROM mail_messages WHERE id=?`, mAGY.ID).Scan(&stAGY); err != nil || stAGY != "QUEUED" {
+		t.Fatalf("agy message state=%q err=%v, want QUEUED", stAGY, err)
+	}
+
+	// Expire all grants -> dispatch resumes for all three paths.
+	if _, err := s.db.Exec(`UPDATE session_takeover_grants SET authorized_until=?`, now-1); err != nil {
+		t.Fatal(err)
+	}
+	if got, err := s.QueuedCodex(); err != nil || len(got) != 1 || got[0] != bob.Native {
+		t.Fatalf("expected bob resumed in QueuedCodex after expiry, got %v err=%v", got, err)
+	}
+	tx, err = s.db.Begin()
+	if err != nil {
+		t.Fatal(err)
+	}
+	nextAfter, err := mailNext(tx, carol, now)
+	_ = tx.Rollback()
+	if err != nil || nextAfter.ID != mCarol.ID {
+		t.Fatalf("expected mailNext to resume after expiry, got resp=%+v err=%v", nextAfter, err)
+	}
+	if claimed, err := s.ClaimAGY("g", "att-resume-1"); err != nil || claimed != mAGY.ID {
+		t.Fatalf("expected ClaimAGY to resume after expiry, got claimed=%q err=%v", claimed, err)
+	}
+}
+
+func TestMailResolveSelfSendAndMasterSelfSend(t *testing.T) {
+	s, alice, _ := mailTestStore(t)
+	if _, err := s.db.Exec(`UPDATE projects SET main_id=? WHERE id='p'`, alice.ID); err != nil {
+		t.Fatal(err)
+	}
+	alice.Main = true
+
+	for _, target := range []string{"@" + alice.Alias, "@master", "@MASTER"} {
+		_, err := s.mailResolve(Request{Op: "resolve", Target: target}, alice)
+		if err == nil || err.Error() != "self-send is not allowed" {
+			t.Fatalf("mailResolve(%q) err = %v, want %q", target, err, "self-send is not allowed")
+		}
+	}
+
+	// Missing target in mailTarget must carry the target_not_ready prefix.
+	tx, err := s.db.Begin()
+	if err != nil {
+		t.Fatal(err)
+	}
+	_, targetErr := mailTarget(tx, "p", "@does-not-exist")
+	_ = tx.Rollback()
+	if targetErr == nil || !strings.HasPrefix(targetErr.Error(), "target not found or not READY:") {
+		t.Fatalf("mailTarget missing err = %v, want prefix %q", targetErr, "target not found or not READY:")
+	}
+}

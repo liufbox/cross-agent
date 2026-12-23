@@ -201,6 +201,7 @@ func (c *command) syncAllAGYMemberTitles(ctx context.Context) error {
 	}
 	q := url.Values{}
 	q.Set("mode", "ro")
+	q.Add("_pragma", "busy_timeout(2500)")
 	u.RawQuery = q.Encode()
 	db, err := sql.Open("sqlite", u.String())
 	if err != nil {

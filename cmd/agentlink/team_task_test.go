@@ -284,8 +284,22 @@ func TestClaudeUnknownReminderBoundedAndPrompt(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if !strings.Contains(prompt, "team recover --state UNKNOWN") || !strings.Contains(prompt, "11111111-1111-4111-8111-111111111001") {
-		t.Fatalf("unexpected reminder prompt: %s", prompt)
+	for _, want := range []string{
+		"[AgentLink 未签收状态提醒]",
+		"Pending-Count: 3",
+		"Oldest-ID: 11111111-1111-4111-8111-111111111001",
+		"Latest-ID: 11111111-1111-4111-8111-111111111002",
+		`recover_list(state="UNKNOWN")`,
+		`inbox(id="11111111-1111-4111-8111-111111111001")`,
+	} {
+		if !strings.Contains(prompt, want) {
+			t.Fatalf("reminder prompt missing %q: %s", want, prompt)
+		}
+	}
+	for _, forbidden := range []string{"team recover", "agentlink.exe", "本机已授权"} {
+		if strings.Contains(prompt, forbidden) {
+			t.Fatalf("reminder prompt should not contain %q: %s", forbidden, prompt)
+		}
 	}
 	if _, err := teamChannelUnknownReminderPrompt("not-a-uuid", "", 1); err == nil {
 		t.Fatal("expected invalid UUID rejection")

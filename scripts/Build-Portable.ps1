@@ -3,10 +3,17 @@
     [Parameter(Mandatory)][string]$OutputPath
 )
 
+function Resolve-FullPathFromPwd([string]$Path) {
+    if ([System.IO.Path]::IsPathRooted($Path)) {
+        return [System.IO.Path]::GetFullPath($Path)
+    }
+    return [System.IO.Path]::GetFullPath((Join-Path $PWD.ProviderPath $Path))
+}
+
 $ErrorActionPreference = 'Stop'
 $repoRoot = [System.IO.Path]::GetFullPath((Join-Path $PSScriptRoot '..'))
-$exePath = [System.IO.Path]::GetFullPath($Exe)
-$zipPath = [System.IO.Path]::GetFullPath($OutputPath)
+$exePath = Resolve-FullPathFromPwd $Exe
+$zipPath = Resolve-FullPathFromPwd $OutputPath
 if (-not (Test-Path -LiteralPath $exePath -PathType Leaf)) { throw "Built executable not found: $exePath" }
 $stream = [System.IO.File]::OpenRead($exePath)
 try {

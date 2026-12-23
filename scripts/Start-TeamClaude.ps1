@@ -54,9 +54,16 @@ if ($Session -eq '') { $Session = [Guid]::NewGuid().ToString() }
 if ($Session -notmatch $uuidPattern) { throw 'Session must be a UUID.' }
 $Session = $Session.ToLowerInvariant()
 
+function Resolve-FullPathFromPwd([string]$Path) {
+    if ([System.IO.Path]::IsPathRooted($Path)) {
+        return [System.IO.Path]::GetFullPath($Path)
+    }
+    return [System.IO.Path]::GetFullPath((Join-Path $PWD.ProviderPath $Path))
+}
+
 $repoRoot = Split-Path -Parent $PSScriptRoot
 if ($Exe -eq '') { $Exe = Join-Path $repoRoot 'bin\team\agentlink.exe' }
-$agentLinkExe = [System.IO.Path]::GetFullPath($Exe)
+$agentLinkExe = Resolve-FullPathFromPwd $Exe
 if (-not (Test-Path -LiteralPath $agentLinkExe -PathType Leaf)) { throw "AgentLink executable not found: $agentLinkExe" }
 
 $oldHome = [Environment]::GetEnvironmentVariable('AGENTLINK_HOME', 'Process')
@@ -64,7 +71,7 @@ $oldPeer = [Environment]::GetEnvironmentVariable('AGENTLINK_CLAUDE_PEER', 'Proce
 $oldTitleExe = [Environment]::GetEnvironmentVariable('AGENTLINK_CLAUDE_TITLE_EXE', 'Process')
 $claude = Get-Command claude.exe -ErrorAction Stop
 if ($Directory) {
-    $Directory = [System.IO.Path]::GetFullPath($Directory)
+    $Directory = Resolve-FullPathFromPwd $Directory
     if (-not (Test-Path -LiteralPath $Directory -PathType Container)) { throw "Claude workspace not found: $Directory" }
 }
 if ($oldHome) {
@@ -126,10 +133,62 @@ $json = ConvertTo-Json -InputObject $mcp -Depth 8
 $encoding = New-Object System.Text.UTF8Encoding($false)
 [System.IO.File]::WriteAllText($mcpPath, $json + [Environment]::NewLine, $encoding)
 $hookCommand = '"$AGENTLINK_CLAUDE_TITLE_EXE" team claude-title --session ' + $Session
-$settings = [ordered]@{
-    hooks = [ordered]@{
-        SessionStart = @(@{ hooks = @(@{ type = 'command'; command = $hookCommand }) })
-        UserPromptSubmit = @(@{ hooks = @(@{ type = 'command'; command = $hookCommand }) })
+$requiredAllow = @(
+    'mcp__agentlink__inbox',
+    'mcp__agentlink__recover_list',
+    'mcp__agentlink__ack',
+    'mcp__agentlink__consume'
+)
+$settingsHooks = [ordered]@{
+    SessionStart = @(@{ hooks = @(@{ type = 'command'; command = $hookCommand }) })
+    UserPromptSubmit = @(@{ hooks = @(@{ type = 'command'; command = $hookCommand }) })
+}
+$settings = $null
+if (Test-Path -LiteralPath $settingsPath -PathType Leaf) {
+    try {
+        $rawSettings = [System.IO.File]::ReadAllText($settingsPath, $encoding)
+        $parsedSettings = ConvertFrom-Json -InputObject $rawSettings
+        if ($parsedSettings -is [System.Management.Automation.PSCustomObject]) {
+            $settings = $parsedSettings
+        }
+    } catch {
+        $settings = $null
+    }
+}
+if ($null -eq $settings) {
+    $settings = [ordered]@{
+        permissions = [ordered]@{
+            allow = @($requiredAllow)
+        }
+        hooks = $settingsHooks
+    }
+} else {
+    if (-not $settings.PSObject.Properties['permissions'] -or $null -eq $settings.permissions -or -not ($settings.permissions -is [System.Management.Automation.PSCustomObject])) {
+        $settings | Add-Member -MemberType NoteProperty -Name 'permissions' -Value ([pscustomobject]@{ allow = @($requiredAllow) }) -Force
+    } else {
+        $mergedAllow = New-Object System.Collections.Generic.List[object]
+        if ($settings.permissions.PSObject.Properties['allow'] -and $null -ne $settings.permissions.allow) {
+            foreach ($item in @($settings.permissions.allow)) {
+                $mergedAllow.Add($item)
+            }
+        }
+        foreach ($entry in $requiredAllow) {
+            $exists = $false
+            foreach ($existing in $mergedAllow) {
+                if ($existing -is [string] -and $existing -ceq $entry) {
+                    $exists = $true
+                    break
+                }
+            }
+            if (-not $exists) { $mergedAllow.Add($entry) }
+        }
+        $settings.permissions | Add-Member -MemberType NoteProperty -Name 'allow' -Value @($mergedAllow.ToArray()) -Force
+    }
+    if (-not $settings.PSObject.Properties['hooks'] -or $null -eq $settings.hooks -or -not ($settings.hooks -is [System.Management.Automation.PSCustomObject])) {
+        $settings | Add-Member -MemberType NoteProperty -Name 'hooks' -Value $settingsHooks -Force
+    } else {
+        $settings.hooks | Add-Member -MemberType NoteProperty -Name 'SessionStart' -Value $settingsHooks.SessionStart -Force
+        $settings.hooks | Add-Member -MemberType NoteProperty -Name 'UserPromptSubmit' -Value $settingsHooks.UserPromptSubmit -Force
     }
 }
 $settingsJson = ConvertTo-Json -InputObject $settings -Depth 8
@@ -141,14 +200,14 @@ try {
     [Environment]::SetEnvironmentVariable('AGENTLINK_CLAUDE_TITLE_EXE', $agentLinkExe, 'Process')
     if ($Directory) { Push-Location -LiteralPath $Directory }
     $isResume = $PSBoundParameters.ContainsKey('Session') -and $PSBoundParameters['Session'] -ne ''
-    $cleanSessionName = ($SessionName -replace '[\x00-\x1f\x7f]', '').Trim()
+    $cleanSessionName = (($SessionName -replace '[\x00-\x1f\x7f"]', '').Trim()).TrimEnd([char[]]@('\')).Trim()
     if ($cleanSessionName -match '^al-[0-9a-f]{12}$') { $cleanSessionName = '' }
     if ($isResume -and -not $cleanSessionName) {
         $titleFile = Join-Path $sessionDir 'title.json'
         if (Test-Path -LiteralPath $titleFile -PathType Leaf) {
             try {
                 $titleObj = [System.IO.File]::ReadAllText($titleFile, (New-Object System.Text.UTF8Encoding($false))) | ConvertFrom-Json
-                $savedTitle = ([string]$titleObj.title -replace '[\x00-\x1f\x7f]', '').Trim()
+                $savedTitle = (([string]$titleObj.title -replace '[\x00-\x1f\x7f"]', '').Trim()).TrimEnd([char[]]@('\')).Trim()
                 if ($savedTitle -and $savedTitle -notmatch '^al-[0-9a-f]{12}$') { $cleanSessionName = $savedTitle }
             } catch {}
         }

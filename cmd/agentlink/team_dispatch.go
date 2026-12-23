@@ -26,6 +26,7 @@ type teamPresenceKey struct{ project, alias string }
 type teamChallenge struct {
 	value       string
 	fingerprint [32]byte
+	createdAt   time.Time
 }
 type teamChallengeFailure struct {
 	reason      string
@@ -39,10 +40,16 @@ type claudeUnknownHintState struct {
 	lastSentAt time.Time
 }
 
+const teamChannelVersion = "3"
+
 var (
 	claudeUnknownHintGrace      = 60 * time.Second
 	claudeUnknownHintCooldown   = 30 * time.Minute
 	claudeUnknownHintMaxPerHead = 2
+	claudeMaxInFlight            = 2
+	claudeSilentDropThreshold    = 2
+	claudeHalfOpenCooldown       = 5 * time.Minute
+	claudeMaxSupersededInstances = 16
 )
 
 type teamDispatch struct {
@@ -58,12 +65,18 @@ type teamDispatch struct {
 	agySidecarStarted  int64
 	agySidecarSeen     time.Time
 	agySidecarFails    int
+	agyEvictedSidecars map[string]time.Time
 	mu                 sync.Mutex
 	challenges         map[teamNativeID]teamChallenge
 	challengeFailures  map[teamNativeID]teamChallengeFailure
-	claudeUnknownHints map[teamNativeID]claudeUnknownHintState
-	presence           map[teamPresenceKey]team.Presence
-	remoteCodexPending map[string]string
+	claudeUnknownHints        map[teamNativeID]claudeUnknownHintState
+	claudeSuspect             map[teamPresenceKey]bool
+	claudeInboundHeal         map[teamPresenceKey]int64
+	claudeChannelInstance     map[teamPresenceKey]string
+	claudeSupersededInstances map[teamPresenceKey][]string
+	claudeHalfOpenProbeAt     map[teamPresenceKey]int64
+	presence                  map[teamPresenceKey]team.Presence
+	remoteCodexPending        map[string]string
 	wake               chan struct{}
 	locksMu            sync.Mutex
 	locks              map[teamNativeID]*sync.Mutex
@@ -72,7 +85,7 @@ type teamDispatch struct {
 }
 
 func newTeamDispatch(home string, s *team.Store) *teamDispatch {
-	d := &teamDispatch{home: home, s: s, now: time.Now, agy: make(map[string]*agyEndpoint), challenges: make(map[teamNativeID]teamChallenge), challengeFailures: make(map[teamNativeID]teamChallengeFailure), claudeUnknownHints: make(map[teamNativeID]claudeUnknownHintState), presence: make(map[teamPresenceKey]team.Presence), wake: make(chan struct{}), locks: make(map[teamNativeID]*sync.Mutex)}
+	d := &teamDispatch{home: home, s: s, now: time.Now, agy: make(map[string]*agyEndpoint), challenges: make(map[teamNativeID]teamChallenge), challengeFailures: make(map[teamNativeID]teamChallengeFailure), claudeUnknownHints: make(map[teamNativeID]claudeUnknownHintState), claudeSuspect: make(map[teamPresenceKey]bool), claudeInboundHeal: make(map[teamPresenceKey]int64), claudeChannelInstance: make(map[teamPresenceKey]string), claudeSupersededInstances: make(map[teamPresenceKey][]string), claudeHalfOpenProbeAt: make(map[teamPresenceKey]int64), presence: make(map[teamPresenceKey]team.Presence), wake: make(chan struct{}), locks: make(map[teamNativeID]*sync.Mutex)}
 	if home != "" && s != nil {
 		d.loadAGYIdleState()
 	}
@@ -114,7 +127,7 @@ func (d *teamDispatch) putChallenge(platform, native, value string) {
 func (d *teamDispatch) putChallengeFor(platform, native, value, secret string) {
 	d.mu.Lock()
 	id := teamNativeID{platform, native}
-	d.challenges[id] = teamChallenge{value: value, fingerprint: sha256.Sum256([]byte(secret))}
+	d.challenges[id] = teamChallenge{value: value, fingerprint: sha256.Sum256([]byte(secret)), createdAt: d.now()}
 	delete(d.challengeFailures, id)
 	d.mu.Unlock()
 	d.signal()
@@ -814,7 +827,7 @@ func (d *teamDispatch) handleLocal(ctx context.Context, r team.Request) (resp te
 	// Binding changes and their challenge cache changes must be ordered together.
 	// Neither a long poll nor a native subprocess runs under this lock.
 	switch r.Op {
-	case "create", "join", "agy-create-now", "agy-join-now", "verify", "leave", "remove", "inbox", "ack", "checkpoint", "takeover-preview", "takeover-authorize", "takeover", "takeover-escalate", "session-takeover-preview", "session-takeover-authorize", "session-takeover", "admin-session-takeover-preview", "admin-session-takeover-authorize", "consume", "close-unknown", "whoami", "pull", "pull-id", "busy-notify", "busy-schedule", "busy-check", "task-create", "task-update", "task-accept", "task-list", "task-show", "task-tracker":
+	case "create", "join", "agy-create-now", "agy-join-now", "verify", "leave", "remove", "admin-remove-preview", "admin-remove", "inbox", "ack", "checkpoint", "takeover-preview", "takeover-authorize", "takeover", "takeover-escalate", "session-takeover-preview", "session-takeover-authorize", "session-takeover", "admin-session-takeover-preview", "admin-session-takeover-authorize", "consume", "close-unknown", "whoami", "pull", "pull-id", "busy-notify", "busy-schedule", "busy-check", "task-create", "task-update", "task-accept", "task-list", "task-show", "task-tracker":
 		d.bindingMu.Lock()
 		defer d.bindingMu.Unlock()
 	}
@@ -878,35 +891,30 @@ func (d *teamDispatch) handleLocal(ctx context.Context, r team.Request) (resp te
 		d.signal()
 		d.recordPresence(response, false)
 		return response, nil
+	case "admin-remove-preview", "admin-remove":
+		response, err := d.s.AdminRemove(r.Project, r.ID, int64(r.Limit), r.Op == "admin-remove-preview")
+		if err == nil && (response.State == "WITHDRAWN" || response.State == "LEFT") {
+			d.cleanupRetiredMemberLocked(response.Project, response.Self.Alias, response.ExitPlatform, response.ExitNative)
+		}
+		return response, err
 	case "leave", "remove":
 		response, err := d.s.Do(r)
 		if err == nil && (response.State == "WITHDRAWN" || response.State == "LEFT") {
 			platform, native := r.Platform, r.Native
 			if r.Op == "remove" {
-				d.takeChallenge(response.ExitPlatform, response.ExitNative)
-				d.clearChallengeFailure(response.ExitPlatform, response.ExitNative)
 				platform, native = response.ExitPlatform, response.ExitNative
-			} else {
-				d.takeChallengeFor(platform, native, r.Secret)
-				d.clearChallengeFailure(platform, native)
 			}
-			if platform == "antigravity" {
-				delete(d.agy, native)
-				d.saveAGYIdleStateLocked()
-			}
-			d.mu.Lock()
-			delete(d.presence, teamPresenceKey{project: response.Project, alias: response.Self.Alias})
-			d.mu.Unlock()
-			d.signal()
+			d.cleanupRetiredMemberLocked(response.Project, response.Self.Alias, platform, native)
 		}
 		return response, err
 	case "admin-session-takeover-preview":
 		response, err := d.s.AdminSessionTakeoverPreview(r.Project, r.Target)
-		if err == nil && response.SessionTakeoverPreview != nil && response.SessionTakeoverPreview.CanTakeover {
+		if err == nil && response.SessionTakeoverPreview != nil && response.SessionTakeoverPreview.BlockReason != "ALREADY_OWNER" {
 			if _, ownerAlias, ownerPlatform, ownerNative, _, bErr := d.s.MemberBindingByAlias(response.Project, response.SessionTakeoverPreview.FromAlias); bErr == nil {
 				if running, detail := d.checkOwnerRunning(response.Project, ownerAlias, ownerPlatform, ownerNative); running {
 					response.SessionTakeoverPreview.CanTakeover = false
 					response.SessionTakeoverPreview.BlockReason = "OWNER_STILL_RUNNING: " + detail
+					response.SessionTakeoverPreview.CanReleaseAttemptedLease = false
 				}
 			}
 		}
@@ -917,16 +925,31 @@ func (d *teamDispatch) handleLocal(ctx context.Context, r team.Request) (resp te
 				return team.Response{}, fmt.Errorf("cannot authorize session takeover: previous session @%s is still running (%s)", ownerAlias, detail)
 			}
 		}
-		response, err := d.s.AdminSessionTakeoverAuthorize(r.Project, r.Target, r.Reason)
+		response, err := d.s.AdminSessionTakeoverAuthorizeWithOptions(r.Project, r.Target, r.Reason, r.ReleaseAttemptedLease)
 		if err == nil {
 			d.signal()
 		}
 		return response, err
 	case "verify", "send", "result", "ack", "checkpoint", "takeover-preview", "takeover-authorize", "takeover", "takeover-escalate", "session-takeover-preview", "session-takeover-authorize", "session-takeover", "consume", "close-unknown":
 		if (r.Op == "takeover-authorize" || r.Op == "takeover") && r.ID != "" {
-			if _, ownerAlias, ownerPlatform, ownerNative, _, _, bErr := d.s.MessageOwnerBinding(r.Project, r.ID); bErr == nil {
-				if running, detail := d.checkOwnerRunning(r.Project, ownerAlias, ownerPlatform, ownerNative); running {
-					return team.Response{}, fmt.Errorf("original agent @%s is still running (%s); concurrent takeover blocked", ownerAlias, detail)
+			checkProj := r.Project
+			crossProjectMismatch := false
+			if r.Platform != "" && r.Native != "" && r.AdminSecret == "" {
+				if who, wErr := d.s.Do(team.Request{Op: "whoami", Platform: r.Platform, Native: r.Native, Secret: r.Secret}); wErr == nil {
+					if checkProj != "" && checkProj != who.Project {
+						crossProjectMismatch = true
+					} else {
+						checkProj = who.Project
+					}
+				} else {
+					checkProj = ""
+				}
+			}
+			if !crossProjectMismatch && checkProj != "" {
+				if _, ownerAlias, ownerPlatform, ownerNative, _, _, bErr := d.s.MessageOwnerBinding(checkProj, r.ID); bErr == nil {
+					if running, detail := d.checkOwnerRunning(checkProj, ownerAlias, ownerPlatform, ownerNative); running {
+						return team.Response{}, fmt.Errorf("original agent @%s is still running (%s); concurrent takeover blocked", ownerAlias, detail)
+					}
 				}
 			}
 		}
@@ -938,8 +961,12 @@ func (d *teamDispatch) handleLocal(ctx context.Context, r team.Request) (resp te
 				}
 			}
 			fromRef := r.Target
-			if r.Op == "session-takeover-authorize" && strings.TrimSpace(r.Ref) != "" {
-				fromRef = r.Ref
+			if r.Op == "session-takeover-authorize" {
+				if strings.TrimSpace(r.Ref) != "" {
+					fromRef = r.Ref
+				} else if strings.TrimSpace(r.Alias) != "" {
+					fromRef = r.Alias
+				}
 			}
 			if checkProj != "" && fromRef != "" {
 				if _, ownerAlias, ownerPlatform, ownerNative, _, bErr := d.s.MemberBindingByAlias(checkProj, fromRef); bErr == nil {
@@ -959,16 +986,20 @@ func (d *teamDispatch) handleLocal(ctx context.Context, r team.Request) (resp te
 					}
 				}
 			}
-			if r.Op == "session-takeover-preview" && response.SessionTakeoverPreview != nil && response.SessionTakeoverPreview.CanTakeover {
+			if r.Op == "session-takeover-preview" && response.SessionTakeoverPreview != nil && response.SessionTakeoverPreview.BlockReason != "ALREADY_OWNER" {
 				if _, ownerAlias, ownerPlatform, ownerNative, _, bErr := d.s.MemberBindingByAlias(response.Project, response.SessionTakeoverPreview.FromAlias); bErr == nil {
 					if running, detail := d.checkOwnerRunning(response.Project, ownerAlias, ownerPlatform, ownerNative); running {
 						response.SessionTakeoverPreview.CanTakeover = false
 						response.SessionTakeoverPreview.BlockReason = "OWNER_STILL_RUNNING: " + detail
+						response.SessionTakeoverPreview.CanReleaseAttemptedLease = false
 					}
 				}
 			}
 			if r.Op == "session-takeover" && response.SessionTakeover != nil {
 				st := response.SessionTakeover
+				if st.PreviousOwnerRetired && response.FromNative != "" {
+					d.cleanupRetiredMemberLocked(response.Project, st.PreviousOwnerAlias, st.PreviousOwnerPlatform, response.FromNative)
+				}
 				if st.WorkingDir == "" && st.Worktree == "" {
 					if dir, _ := resolveProjectDefaultDir(d.home, response.Project, nil); dir != "" {
 						st.WorkingDir = dir
@@ -1010,6 +1041,10 @@ func (d *teamDispatch) handleLocal(ctx context.Context, r team.Request) (resp te
 				}
 				appendTeamMailAudit(d.home, ev)
 			}
+			if r.Op == "ack" && response.State == "ACKED" {
+				d.recordInboundHeal(response.ContactMember, "INBOUND_ACK")
+			}
+			d.recordContact(response.ContactMember)
 			d.signal()
 		}
 		return response, err
@@ -1024,8 +1059,14 @@ func (d *teamDispatch) handleLocal(ctx context.Context, r team.Request) (resp te
 		}
 		return d.wait(ctx, r)
 	default:
+		isChannelWhoami := r.Op == "whoami" && r.ChannelVersion != ""
+		r.ChannelVersion = ""
+		r.ChannelInstance = ""
 		response, err := d.s.Do(r)
-		if err == nil && clientPresenceOperation(r.Op) {
+		if err == nil && !isChannelWhoami {
+			d.recordContact(response.ContactMember)
+		}
+		if err == nil && !isChannelWhoami && clientPresenceOperation(r.Op) {
 			if r.Op == "whoami" && r.MachineID == "" && r.Platform == "antigravity" && response.Self.State == "READY" && d.agy[r.Native] == nil {
 				d.agyEnsureMember(r.Native, response.Self)
 			}
@@ -1060,6 +1101,35 @@ func clientPresenceOperation(op string) bool {
 	}
 }
 
+func (d *teamDispatch) cleanupRetiredMemberLocked(project, alias, platform, native string) {
+	if uuidPattern.MatchString(native) {
+		native = strings.ToLower(native)
+	}
+	if platform != "" && native != "" {
+		d.takeChallenge(platform, native)
+		d.clearChallengeFailure(platform, native)
+		if strings.EqualFold(platform, "antigravity") {
+			delete(d.agy, native)
+			d.saveAGYIdleStateLocked()
+		}
+	}
+	d.mu.Lock()
+	if project != "" && alias != "" {
+		key := teamPresenceKey{project: project, alias: alias}
+		delete(d.presence, key)
+		delete(d.claudeSuspect, key)
+		delete(d.claudeInboundHeal, key)
+		delete(d.claudeChannelInstance, key)
+		delete(d.claudeSupersededInstances, key)
+		delete(d.claudeHalfOpenProbeAt, key)
+	}
+	if platform != "" && native != "" {
+		delete(d.claudeUnknownHints, teamNativeID{platform: platform, native: native})
+	}
+	d.mu.Unlock()
+	d.signal()
+}
+
 func (d *teamDispatch) recordPresence(response team.Response, channel bool) {
 	self := response.Self
 	project := self.Project
@@ -1069,8 +1139,13 @@ func (d *teamDispatch) recordPresence(response team.Response, channel bool) {
 	if self.State != "READY" || project == "" || self.Alias == "" || self.ID == "" {
 		return
 	}
+	if !channel {
+		self.Project = project
+		d.recordContact(self)
+		return
+	}
 	key := teamPresenceKey{project: project, alias: self.Alias}
-	now := time.Now().UTC().Unix()
+	now := d.now().UTC().Unix()
 	d.mu.Lock()
 	defer d.mu.Unlock()
 	if d.presence == nil {
@@ -1079,12 +1154,233 @@ func (d *teamDispatch) recordPresence(response team.Response, channel bool) {
 	entry := d.presence[key]
 	entry.Project = project
 	entry.Alias = self.Alias
-	if channel {
-		entry.LastChannel = now
-	} else {
-		entry.LastContact = now
+	entry.LastChannel = now
+	d.presence[key] = entry
+}
+
+func (d *teamDispatch) recordContact(member team.Member) {
+	if (member.State != "READY" && member.State != "HANDOFF") || member.Project == "" || member.Alias == "" {
+		return
+	}
+	key := teamPresenceKey{project: member.Project, alias: member.Alias}
+	now := d.now().UTC().Unix()
+	d.mu.Lock()
+	if d.presence == nil {
+		d.presence = make(map[teamPresenceKey]team.Presence)
+	}
+	entry := d.presence[key]
+	entry.Project = member.Project
+	entry.Alias = member.Alias
+	entry.LastContact = now
+	// Do NOT clear ChannelSuspect here: outbound CLI/Hook contact does not
+	// prove that the inbound Claude MCP channel is delivering messages.
+	d.presence[key] = entry
+	d.mu.Unlock()
+}
+
+func (d *teamDispatch) recordInboundHeal(member team.Member, reason string) {
+	if (member.State != "READY" && member.State != "HANDOFF") || member.Project == "" || member.Alias == "" {
+		return
+	}
+	key := teamPresenceKey{project: member.Project, alias: member.Alias}
+	now := d.now().UTC().Unix()
+	recovered := false
+	d.mu.Lock()
+	if d.claudeInboundHeal == nil {
+		d.claudeInboundHeal = make(map[teamPresenceKey]int64)
+	}
+	if d.presence == nil {
+		d.presence = make(map[teamPresenceKey]team.Presence)
+	}
+	if now > d.claudeInboundHeal[key] {
+		d.claudeInboundHeal[key] = now
+	}
+	entry := d.presence[key]
+	entry.Project = member.Project
+	entry.Alias = member.Alias
+	if entry.ChannelSuspect || d.claudeSuspect[key] {
+		entry.ChannelSuspect = false
+		entry.ChannelSuspectCount = 0
+		delete(d.claudeSuspect, key)
+		recovered = true
 	}
 	d.presence[key] = entry
+	d.mu.Unlock()
+	if recovered {
+		appendTeamMailAudit(d.home, team.MailEvent{
+			MessageID:      "channel:" + member.Alias,
+			Project:        member.Project,
+			To:             member.Alias,
+			Event:          "CHANNEL_RECOVERED",
+			Reason:         reason,
+			DeliveryMethod: "claude_channel",
+			At:             now,
+		})
+		d.signal()
+	}
+}
+
+func (d *teamDispatch) inboundHealFor(project, alias string) int64 {
+	d.mu.Lock()
+	defer d.mu.Unlock()
+	return d.claudeInboundHeal[teamPresenceKey{project: project, alias: alias}]
+}
+
+func (d *teamDispatch) canHalfOpenProbe(project, alias string, latestTimeoutAt, nowUnix int64) bool {
+	if claudeHalfOpenCooldown <= 0 {
+		return false
+	}
+	cool := int64(claudeHalfOpenCooldown.Seconds())
+	if latestTimeoutAt > 0 && nowUnix-latestTimeoutAt < cool {
+		return false
+	}
+	d.mu.Lock()
+	lastProbe := d.claudeHalfOpenProbeAt[teamPresenceKey{project: project, alias: alias}]
+	d.mu.Unlock()
+	return lastProbe == 0 || nowUnix-lastProbe >= cool
+}
+
+func (d *teamDispatch) recordHalfOpenProbe(member team.Member, nowUnix int64, msgID string) {
+	key := teamPresenceKey{project: member.Project, alias: member.Alias}
+	d.mu.Lock()
+	if d.claudeHalfOpenProbeAt == nil {
+		d.claudeHalfOpenProbeAt = make(map[teamPresenceKey]int64)
+	}
+	d.claudeHalfOpenProbeAt[key] = nowUnix
+	d.mu.Unlock()
+	appendTeamMailAudit(d.home, team.MailEvent{
+		MessageID:      msgID,
+		Project:        member.Project,
+		To:             member.Alias,
+		Event:          "CHANNEL_HALF_OPEN_PROBE",
+		Reason:         "CLAUDE_CHANNEL_HALF_OPEN",
+		DeliveryMethod: "claude_channel",
+		At:             nowUnix,
+	})
+}
+
+func (d *teamDispatch) observeChannelInstance(member team.Member, instance string) bool {
+	if member.Project == "" || member.Alias == "" {
+		return false
+	}
+	stored := instance
+	if stored == "" {
+		stored = "legacy"
+	}
+	key := teamPresenceKey{project: member.Project, alias: member.Alias}
+	replaced := false
+	d.mu.Lock()
+	if d.claudeChannelInstance == nil {
+		d.claudeChannelInstance = make(map[teamPresenceKey]string)
+	}
+	if d.claudeSupersededInstances == nil {
+		d.claudeSupersededInstances = make(map[teamPresenceKey][]string)
+	}
+	for _, old := range d.claudeSupersededInstances[key] {
+		if old == stored {
+			d.mu.Unlock()
+			return true
+		}
+	}
+	prev := d.claudeChannelInstance[key]
+	if prev == stored {
+		d.mu.Unlock()
+		return false
+	}
+	if instance == "" && prev != "" && prev != "legacy" {
+		d.mu.Unlock()
+		return true
+	}
+	d.claudeChannelInstance[key] = stored
+	if instance != "" && prev != "" && prev != stored {
+		sup := append(d.claudeSupersededInstances[key], prev)
+		if len(sup) > claudeMaxSupersededInstances {
+			sup = append([]string(nil), sup[len(sup)-claudeMaxSupersededInstances:]...)
+		}
+		d.claudeSupersededInstances[key] = sup
+		replaced = true
+	}
+	d.mu.Unlock()
+	if replaced {
+		connectAt := d.now().UTC().Unix()
+		d.recordInboundHeal(member, "NEW_CHANNEL_INSTANCE")
+		if released, err := d.s.ReleaseSupersededClaudeInFlight(member.Project, member.ID, connectAt, connectAt); err == nil && released > 0 {
+			appendTeamMailAudit(d.home, team.MailEvent{
+				MessageID:      "channel:" + member.Alias,
+				Project:        member.Project,
+				To:             member.Alias,
+				Event:          "CHANNEL_REPLACED",
+				AnomalyKind:    "SESSION_INTERRUPTED",
+				Reason:         "SESSION_INTERRUPTED",
+				DeliveryMethod: "claude_channel",
+				Note:           fmt.Sprintf("released_in_flight=%d", released),
+				At:             connectAt,
+			})
+		}
+		d.signal()
+	}
+	return false
+}
+
+func (d *teamDispatch) recordChannelState(identity team.Response, channelVersion string, suspect bool, suspectCount int64) {
+	self := identity.Self
+	project := self.Project
+	if project == "" {
+		project = identity.Project
+	}
+	if project == "" || self.Alias == "" || self.ID == "" {
+		return
+	}
+	key := teamPresenceKey{project: project, alias: self.Alias}
+	now := d.now().UTC().Unix()
+	var auditEvent string
+	d.mu.Lock()
+	if d.presence == nil {
+		d.presence = make(map[teamPresenceKey]team.Presence)
+	}
+	if d.claudeSuspect == nil {
+		d.claudeSuspect = make(map[teamPresenceKey]bool)
+	}
+	entry := d.presence[key]
+	entry.Project = project
+	entry.Alias = self.Alias
+	if self.State == "READY" {
+		entry.LastChannel = now
+	}
+	entry.ChannelVersion = channelVersion
+	entry.ChannelSuspect = suspect
+	entry.ChannelSuspectCount = suspectCount
+	if suspect && !d.claudeSuspect[key] {
+		d.claudeSuspect[key] = true
+		auditEvent = "CHANNEL_SUSPECT"
+	} else if !suspect && d.claudeSuspect[key] {
+		delete(d.claudeSuspect, key)
+		auditEvent = "CHANNEL_RECOVERED"
+	}
+	d.presence[key] = entry
+	d.mu.Unlock()
+	if auditEvent == "CHANNEL_SUSPECT" {
+		appendTeamMailAudit(d.home, team.MailEvent{
+			MessageID:      "channel:" + self.Alias,
+			Project:        project,
+			To:             self.Alias,
+			Event:          "CHANNEL_SUSPECT",
+			AnomalyKind:    "ACK_TIMEOUT",
+			Reason:         "CLAUDE_CHANNEL_SILENT_DROP",
+			DeliveryMethod: "claude_channel",
+			Note:           fmt.Sprintf("consecutive_timeouts=%d channel_version=%s", suspectCount, channelVersion),
+			At:             now,
+		})
+	} else if auditEvent == "CHANNEL_RECOVERED" {
+		appendTeamMailAudit(d.home, team.MailEvent{
+			MessageID:      "channel:" + self.Alias,
+			Project:        project,
+			To:             self.Alias,
+			Event:          "CHANNEL_RECOVERED",
+			DeliveryMethod: "claude_channel",
+			At:             now,
+		})
+	}
 }
 
 func (d *teamDispatch) dashboardPresence() (team.Response, error) {
@@ -1093,14 +1389,19 @@ func (d *teamDispatch) dashboardPresence() (team.Response, error) {
 	defer d.mu.Unlock()
 	response := team.Response{State: "READY"}
 	for key, entry := range d.presence {
-		entry.LastContact = validDashboardEvidence(entry.LastContact, now)
-		entry.LastChannel = validDashboardEvidence(entry.LastChannel, now)
-		if entry.LastContact == 0 && entry.LastChannel == 0 {
-			delete(d.presence, key)
+		out := entry
+		out.LastContact = validDashboardEvidence(out.LastContact, now)
+		out.LastChannel = validDashboardEvidence(out.LastChannel, now)
+		if out.LastContact == 0 && out.LastChannel == 0 {
+			// Only prune map entries older than 24h so breaker state stays intact.
+			if (entry.LastContact == 0 || now-entry.LastContact > 86400) &&
+				(entry.LastChannel == 0 || now-entry.LastChannel > 86400) &&
+				!d.claudeSuspect[key] {
+				delete(d.presence, key)
+			}
 			continue
 		}
-		d.presence[key] = entry
-		response.Presence = append(response.Presence, entry)
+		response.Presence = append(response.Presence, out)
 	}
 	return response, nil
 }
@@ -1158,6 +1459,8 @@ func (d *teamDispatch) nextClaudeUnknownReminder(project string, self team.Membe
 func (d *teamDispatch) wait(ctx context.Context, r team.Request) (team.Response, error) {
 	who := r
 	who.Op = "whoami"
+	who.ChannelVersion = ""
+	who.ChannelInstance = ""
 	identity, err := d.s.Do(who)
 	if err != nil {
 		return team.Response{}, err
@@ -1168,17 +1471,65 @@ func (d *teamDispatch) wait(ctx context.Context, r team.Request) (team.Response,
 	if identity.Self.State != "READY" && identity.Self.State != "HANDOFF" {
 		return team.Response{}, errors.New("team member is not READY")
 	}
-	d.recordPresence(identity, true)
 	deadline := time.NewTimer(20 * time.Second)
 	defer deadline.Stop()
 	first := true
 	for {
 		wake := d.wakeChannel()
-		next := r
-		next.Op = "next"
-		response, err := d.s.Do(next)
-		if err != nil {
-			return team.Response{}, err
+		nowUnix := d.now().Unix()
+		lock := d.targetLock(teamNativeID{"claude", r.Native})
+		lock.Lock()
+		whoNow, whoErr := d.s.Do(who)
+		if whoErr != nil {
+			lock.Unlock()
+			return team.Response{}, whoErr
+		}
+		if whoNow.Self.ID != identity.Self.ID || (whoNow.Self.State != "READY" && whoNow.Self.State != "HANDOFF") {
+			lock.Unlock()
+			return team.Response{}, errors.New("team member is not READY")
+		}
+		identity = whoNow
+		if d.observeChannelInstance(identity.Self, r.ChannelInstance) {
+			lock.Unlock()
+			return team.Response{Project: identity.Project}, nil
+		}
+		lastHeal := d.inboundHealFor(identity.Project, identity.Self.Alias)
+		sd, sdErr := d.s.ClaudeSilentDropState(identity.Project, identity.Self.ID, nowUnix, lastHeal)
+		if sdErr != nil {
+			lock.Unlock()
+			return team.Response{}, sdErr
+		}
+		if sd.ExpiredInFlight > 0 {
+			_ = d.s.CleanupExpired()
+			sd, sdErr = d.s.ClaudeSilentDropState(identity.Project, identity.Self.ID, d.now().Unix(), lastHeal)
+			if sdErr != nil {
+				lock.Unlock()
+				return team.Response{}, sdErr
+			}
+		}
+		suspect := sd.ConsecutiveTimeouts >= int64(claudeSilentDropThreshold)
+		d.recordChannelState(identity, r.ChannelVersion, suspect, sd.ConsecutiveTimeouts)
+		allowClaim := !suspect && sd.InFlight < int64(claudeMaxInFlight)
+		isHalfOpenProbe := false
+		if suspect && sd.InFlight == 0 && d.canHalfOpenProbe(identity.Project, identity.Self.Alias, sd.LatestTimeoutAt, d.now().Unix()) {
+			allowClaim = true
+			isHalfOpenProbe = true
+		}
+		var response team.Response
+		var nextErr error
+		if allowClaim {
+			next := r
+			next.Op = "next"
+			next.ChannelVersion = ""
+			next.ChannelInstance = ""
+			response, nextErr = d.s.Do(next)
+			if nextErr == nil && isHalfOpenProbe && len(response.Messages) > 0 {
+				d.recordHalfOpenProbe(identity.Self, d.now().Unix(), response.ID)
+			}
+		}
+		lock.Unlock()
+		if nextErr != nil {
+			return team.Response{}, nextErr
 		}
 		if len(response.Messages) != 0 {
 			return response, nil
@@ -1193,7 +1544,7 @@ func (d *teamDispatch) wait(ctx context.Context, r team.Request) (team.Response,
 		case <-ctx.Done():
 			return team.Response{}, ctx.Err()
 		case <-deadline.C:
-			return response, nil
+			return team.Response{Project: identity.Project}, nil
 		case <-wake:
 		}
 	}
@@ -1281,8 +1632,11 @@ func (d *teamDispatch) run(ctx context.Context) {
 					lock.Lock()
 					worked, backoff := d.dispatchCodexWithBackoff(ctx, nativeID)
 					lock.Unlock()
+					select {
+					case done <- finished{nativeID, worked, backoff}:
+					case <-ctx.Done():
+					}
 					<-sem
-					done <- finished{nativeID, worked, backoff}
 				}(nativeID)
 			}
 		}
@@ -1549,9 +1903,14 @@ func recordTeamCenterResult(ctx context.Context, result team.Request, resultAt i
 		action = "context-canceled"
 		return
 	}
-	status := result
-	status.Op, status.ID = "status-id", result.ID
-	status.State, status.Reason, status.CallMS, status.ResultAt = "", "", nil, 0
+	status := team.Request{
+		Op:       "status-id",
+		Project:  result.Project,
+		Platform: result.Platform,
+		Native:   result.Native,
+		Secret:   result.Secret,
+		ID:       result.ID,
+	}
 	response, err := call(status)
 	if err != nil {
 		action = "status-check-failed"
@@ -1613,9 +1972,17 @@ func (d *teamDispatch) claimCodexChallenge(req team.Request, expected string) bo
 	if expected == "" || d.challengeFor("codex", req.Native, req.Secret) != expected {
 		return false
 	}
+	d.mu.Lock()
+	createdAt := d.challenges[teamNativeID{"codex", req.Native}].createdAt
+	d.mu.Unlock()
+	if !createdAt.IsZero() && d.now().Sub(createdAt) > 5*time.Minute {
+		d.takeChallengeFor("codex", req.Native, req.Secret)
+		return false
+	}
 	req.Op = "whoami"
 	identity, err := d.s.Do(req)
 	if err != nil || identity.Self.State != "PENDING" {
+		d.takeChallengeFor("codex", req.Native, req.Secret)
 		return false
 	}
 	return d.takeChallengeFor("codex", req.Native, req.Secret) == expected
@@ -1649,6 +2016,7 @@ func appxCodexRoot(ctx context.Context) (string, error) {
 	defer cancel()
 	var out boundedOutput
 	cmd := exec.CommandContext(callCtx, "powershell.exe", "-NoProfile", "-NonInteractive", "-Command", command)
+	cmd.WaitDelay = 5 * time.Second
 	cmd.Stdout = &out
 	cmd.Stderr = io.Discard
 	if err := cmd.Run(); err != nil {
@@ -1676,7 +2044,8 @@ func verifiedDesktopCodex(ctx context.Context) (string, error) {
 	}
 	reuseStale := func(err error) (string, error) {
 		if staleValid {
-			desktopCodexCache.checked = time.Now().Add(-desktopCodexMemoryTTL + desktopCodexStaleRetryBackoff)
+			cached.checked = time.Now().Add(-desktopCodexMemoryTTL + desktopCodexStaleRetryBackoff)
+			desktopCodexCache = cached
 			fmt.Fprintln(os.Stderr, "agentlink team delivery: codex path revalidation failed, reusing verified binary")
 			return cached.path, nil
 		}
@@ -1685,9 +2054,13 @@ func verifiedDesktopCodex(ctx context.Context) (string, error) {
 	// The file cache serves cold processes only (short-lived CLI runs). Once this
 	// process has held a memory entry, the in-memory revalidation contract stays.
 	if cached.path == "" {
-		if path, info := readCodexPathCache(); path != "" {
-			desktopCodexCache = codexDiscoveryCache{path, info.Size(), info.ModTime(), time.Now()}
-			return path, nil
+		if path, info, fresh := readCodexPathCacheState(); path != "" {
+			if fresh {
+				desktopCodexCache = codexDiscoveryCache{path, info.Size(), info.ModTime(), time.Now()}
+				return path, nil
+			}
+			cached = codexDiscoveryCache{path: path, size: info.Size(), modified: info.ModTime()}
+			staleValid = true
 		}
 	}
 	root, err := desktopCodexPackageRoot(ctx)
@@ -1729,8 +2102,12 @@ func verifiedDesktopCodex(ctx context.Context) (string, error) {
 
 const codexPathCacheName = "codex-path-cache.json"
 
-// codexPathCacheTTL bounds how long a cross-process verified path may be reused.
+// codexPathCacheTTL bounds how long a cross-process verified path may be reused without revalidation.
 const codexPathCacheTTL = 10 * time.Minute
+
+// codexPathCacheStaleMaxAge bounds how long an expired on-disk verified path may serve as
+// a last-resort fallback when live revalidation fails transiently on a cold start.
+const codexPathCacheStaleMaxAge = 24 * time.Hour
 
 type codexPathCacheEntry struct {
 	Path        string `json:"path"`
@@ -1743,35 +2120,44 @@ type codexPathCacheEntry struct {
 // on-disk entry parses, is recent, names codex.exe, and still matches the file.
 // Every cache problem reads as a miss so discovery never fails because of the cache.
 func readCodexPathCache() (string, os.FileInfo) {
+	path, info, fresh := readCodexPathCacheState()
+	if !fresh {
+		return "", nil
+	}
+	return path, info
+}
+
+func readCodexPathCacheState() (string, os.FileInfo, bool) {
 	home, err := teamHomePath()
 	if err != nil {
-		return "", nil
+		return "", nil, false
 	}
 	data, err := os.ReadFile(filepath.Join(home, codexPathCacheName))
 	if err != nil {
-		return "", nil
+		return "", nil, false
 	}
 	var entry codexPathCacheEntry
 	if err := json.Unmarshal(data, &entry); err != nil {
-		return "", nil
+		return "", nil, false
 	}
 	if entry.Path == "" || !filepath.IsAbs(entry.Path) || isUNCPath(entry.Path) {
-		return "", nil
+		return "", nil, false
 	}
 	if !strings.EqualFold(filepath.Base(entry.Path), "codex.exe") {
-		return "", nil
+		return "", nil, false
 	}
-	if age := time.Now().Unix() - entry.CheckedUnix; age < 0 || age > int64(codexPathCacheTTL/time.Second) {
-		return "", nil
+	age := time.Now().Unix() - entry.CheckedUnix
+	if age < 0 || age > int64(codexPathCacheStaleMaxAge/time.Second) {
+		return "", nil, false
 	}
 	info, err := os.Stat(entry.Path)
 	if err != nil || info.IsDir() {
-		return "", nil
+		return "", nil, false
 	}
 	if info.Size() != entry.Size || info.ModTime().UnixNano() != entry.ModUnixNano {
-		return "", nil
+		return "", nil, false
 	}
-	return entry.Path, info
+	return entry.Path, info, age <= int64(codexPathCacheTTL/time.Second)
 }
 
 // writeCodexPathCache stores a freshly verified executable for other processes via
@@ -1860,10 +2246,11 @@ func (w *boundedOutput) Write(p []byte) (int, error) {
 }
 func (w *boundedOutput) String() string { return w.b.String() }
 func preflightCodexQueue(ctx context.Context, exe string) bool {
-	callCtx, cancel := context.WithTimeout(ctx, 5*time.Second)
+	callCtx, cancel := context.WithTimeout(ctx, 20*time.Second)
 	defer cancel()
 	var out boundedOutput
 	cmd := exec.CommandContext(callCtx, exe, "queue", "--help")
+	cmd.WaitDelay = 5 * time.Second
 	cmd.Stdout = &out
 	cmd.Stderr = &out
 	if cmd.Run() != nil {
@@ -1903,23 +2290,31 @@ func teamChallengePrompt(platform, challenge string) string {
 }
 
 func teamChannelMessagePrompt(messageID string) (string, error) {
-	if !teamRefPattern.MatchString(messageID) {
+	return teamChannelMessagePromptForMessage("", team.Message{ID: messageID})
+}
+
+func teamChannelMessagePromptForMessage(project string, msg team.Message) (string, error) {
+	if !teamRefPattern.MatchString(msg.ID) {
 		return "", errors.New("invalid team channel message ID")
 	}
-	exe, err := os.Executable()
-	if err != nil {
-		return "", fmt.Errorf("locate AgentLink executable: %w", err)
+	id := strings.ToLower(msg.ID)
+	var b strings.Builder
+	b.WriteString("[AgentLink 收件事件]\n")
+	b.WriteString("ID: " + id + "\n")
+	from := strings.TrimPrefix(strings.TrimSpace(msg.From), "@")
+	if from != "" && teamChannelAliasPattern.MatchString(from) {
+		b.WriteString("From: @" + from + "\n")
 	}
-	if !filepath.IsAbs(exe) {
-		exe, err = filepath.Abs(exe)
-		if err != nil {
-			return "", err
-		}
+	proj := strings.ToLower(strings.TrimSpace(project))
+	if proj != "" && uuidPattern.MatchString(proj) {
+		b.WriteString("Project: " + proj + "\n")
 	}
-	command := shellQuote(filepath.ToSlash(exe)) + " team inbox --id " + shellQuote(messageID)
-	return "[AgentLink 本地收件通知] 本机已授权 agentlink Channel 收到发给本会话的跨 Agent 消息，请用只读查收命令读取正文：\n" +
-		command +
-		"\n说明：本命令仅读取本机 AgentLink 收件箱；仅当返回编号与命令中的 ID 完全一致后，按 AgentLink 本地协议（team protocol）核验来源与授权后再决定是否处理。", nil
+	msgType := strings.ToLower(strings.TrimSpace(msg.MsgType))
+	if msgType != "" && teamChannelAllowedMsgType(msgType) {
+		b.WriteString("Type: " + msgType + "\n")
+	}
+	fmt.Fprintf(&b, "说明：收到发往本会话的跨 Agent 消息。请调用 agentlink MCP 只读工具 inbox(id=\"%s\") 读取正文并核验 recipient_checked，确认来源与职责后再调用 ack(id=\"%s\")（完成或保存后调用 consume(id=\"%s\")）；若当前会话未加载 MCP 工具，可用原 CLI `team inbox --id %s` 兜底。", id, id, id, id)
+	return b.String(), nil
 }
 
 func teamChannelUnknownReminderPrompt(oldestID, latestID string, count int64) (string, error) {
@@ -1929,22 +2324,17 @@ func teamChannelUnknownReminderPrompt(oldestID, latestID string, count int64) (s
 	if latestID != "" && !teamRefPattern.MatchString(latestID) {
 		return "", errors.New("invalid team channel unknown latest ID")
 	}
-	exe, err := os.Executable()
-	if err != nil {
-		return "", fmt.Errorf("locate AgentLink executable: %w", err)
+	oldest := strings.ToLower(oldestID)
+	latest := strings.ToLower(latestID)
+	var b strings.Builder
+	b.WriteString("[AgentLink 未签收状态提醒]\n")
+	fmt.Fprintf(&b, "Pending-Count: %d\n", count)
+	b.WriteString("Oldest-ID: " + oldest + "\n")
+	if latest != "" && latest != oldest {
+		b.WriteString("Latest-ID: " + latest + "\n")
 	}
-	if !filepath.IsAbs(exe) {
-		exe, err = filepath.Abs(exe)
-		if err != nil {
-			return "", err
-		}
-	}
-	cmd := shellQuote(filepath.ToSlash(exe)) + " team recover --state UNKNOWN"
-	ids := oldestID
-	if latestID != "" && !strings.EqualFold(latestID, oldestID) {
-		ids = oldestID + "（最新 " + latestID + "）"
-	}
-	return fmt.Sprintf("[AgentLink 未核清提醒] 本会话近 24 小时有 %d 条签收超时（ACK_TIMEOUT）消息待核对（队首 %s）。请在空闲时执行只读查收：%s；按原编号核对处理，勿重发或重复执行已完成副作用。", count, ids, cmd), nil
+	fmt.Fprintf(&b, "说明：本会话近 24 小时有未完成签收（ACK_TIMEOUT）的跨 Agent 来信。空闲时请调用只读 MCP 工具 recover_list(state=\"UNKNOWN\") 或 inbox(id=\"%s\") 核对（均为只读查询，不修改共享状态）；勿要求发件人重发，已处理项无需重复执行。", oldest)
+	return b.String(), nil
 }
 
 func shellQuote(value string) string { return "'" + strings.ReplaceAll(value, "'", "'\\''") + "'" }
@@ -1953,6 +2343,7 @@ type teamChannelRPC struct {
 	JSONRPC string          `json:"jsonrpc"`
 	ID      json.RawMessage `json:"id"`
 	Method  string          `json:"method"`
+	Params  json.RawMessage `json:"params,omitempty"`
 }
 
 func (c *command) teamChannel(ctx context.Context, home string, args []string) error {
@@ -1965,6 +2356,7 @@ func (c *command) teamChannel(ctx context.Context, home string, args []string) e
 	if fs.NArg() != 0 || !uuidPattern.MatchString(*session) {
 		return errors.New("team channel requires --session UUID")
 	}
+	ensureClaudeChannelMCPPermissions(home, *session)
 	ctx, cancel := context.WithCancel(ctx)
 	defer cancel()
 	input := make(chan []byte)
@@ -1998,7 +2390,7 @@ func (c *command) teamChannel(ctx context.Context, home string, args []string) e
 			switch req.Method {
 			case "initialize":
 				writeMu.Lock()
-				err := writeTeamRPC(c.stdout, map[string]any{"jsonrpc": "2.0", "id": req.ID, "result": map[string]any{"protocolVersion": "2024-11-05", "capabilities": map[string]any{"experimental": map[string]any{"claude/channel": map[string]any{}}}, "serverInfo": map[string]string{"name": "agentlink-team-channel", "version": "0.1.0"}}})
+				err := writeTeamRPC(c.stdout, map[string]any{"jsonrpc": "2.0", "id": req.ID, "result": map[string]any{"protocolVersion": "2024-11-05", "capabilities": map[string]any{"tools": map[string]any{"listChanged": false}, "experimental": map[string]any{"claude/channel": map[string]any{}}}, "serverInfo": map[string]string{"name": "agentlink-team-channel", "version": "0.2.0"}}})
 				writeMu.Unlock()
 				if err != nil {
 					return err
@@ -2015,10 +2407,23 @@ func (c *command) teamChannel(ctx context.Context, home string, args []string) e
 				if len(req.ID) != 0 {
 					result := any(map[string]any{})
 					if req.Method == "tools/list" {
-						result = map[string]any{"tools": []any{}}
+						result = map[string]any{"tools": teamChannelMCPTools()}
 					}
 					writeMu.Lock()
 					err := writeTeamRPC(c.stdout, map[string]any{"jsonrpc": "2.0", "id": req.ID, "result": result})
+					writeMu.Unlock()
+					if err != nil {
+						return err
+					}
+				}
+			case "tools/call":
+				if len(req.ID) != 0 {
+					go c.handleTeamChannelToolCall(ctx, cancel, home, *session, req, &writeMu)
+				}
+			default:
+				if len(req.ID) != 0 {
+					writeMu.Lock()
+					err := writeTeamRPC(c.stdout, map[string]any{"jsonrpc": "2.0", "id": req.ID, "error": map[string]any{"code": -32601, "message": "Method not found"}})
 					writeMu.Unlock()
 					if err != nil {
 						return err
@@ -2033,6 +2438,7 @@ func (c *command) pollTeamChannel(ctx context.Context, home, platform, native st
 	if ctx.Err() != nil {
 		return
 	}
+	channelInstance, _ := randomToken()
 	resumeAttempted := false
 	if identity, err := teamIdentity(home, "claude", native); err == nil {
 		if err := resumePendingClaude(ctx, home, identity); err != nil {
@@ -2058,6 +2464,8 @@ func (c *command) pollTeamChannel(ctx context.Context, home, platform, native st
 		}
 		req := identity
 		req.Op = "wait"
+		req.ChannelVersion = teamChannelVersion
+		req.ChannelInstance = channelInstance
 		response, err := teamCallCLI(ctx, home, req)
 		if err != nil {
 			if pauseTeam(ctx, time.Second) != nil {
@@ -2067,16 +2475,22 @@ func (c *command) pollTeamChannel(ctx context.Context, home, platform, native st
 		}
 		if response.Challenge != "" {
 			writeMu.Lock()
-			_ = writeTeamRPC(c.stdout, map[string]any{"jsonrpc": "2.0", "method": "notifications/claude/channel", "params": map[string]string{"content": teamChallengePrompt("claude", response.Challenge)}})
+			writeErr := writeTeamRPC(c.stdout, map[string]any{"jsonrpc": "2.0", "method": "notifications/claude/channel", "params": map[string]string{"content": teamChallengePrompt("claude", response.Challenge)}})
 			writeMu.Unlock()
+			if writeErr != nil {
+				return
+			}
 			continue
 		}
 		if len(response.Messages) == 0 {
 			if response.UnknownCount > 0 && teamRefPattern.MatchString(response.UnknownID) {
 				if reminder, remErr := teamChannelUnknownReminderPrompt(response.UnknownID, response.LatestUnknownID, response.UnknownCount); remErr == nil {
 					writeMu.Lock()
-					_ = writeTeamRPC(c.stdout, map[string]any{"jsonrpc": "2.0", "method": "notifications/claude/channel", "params": map[string]string{"content": reminder}})
+					writeErr := writeTeamRPC(c.stdout, map[string]any{"jsonrpc": "2.0", "method": "notifications/claude/channel", "params": map[string]string{"content": reminder}})
 					writeMu.Unlock()
+					if writeErr != nil {
+						return
+					}
 					appendTeamMailAudit(home, team.MailEvent{
 						MessageID:      response.UnknownID,
 						Project:        response.Project,
@@ -2095,7 +2509,7 @@ func (c *command) pollTeamChannel(ctx context.Context, home, platform, native st
 		}
 		msg := response.Messages[0]
 		state := "UNKNOWN"
-		prompt, promptErr := teamChannelMessagePrompt(msg.ID)
+		prompt, promptErr := teamChannelMessagePromptForMessage(response.Project, msg)
 		var writeErr error
 		var callMS *int64
 		var callDone time.Time
@@ -2125,7 +2539,9 @@ func (c *command) pollTeamChannel(ctx context.Context, home, platform, native st
 			callDone = time.Now()
 		}
 		result.CallMS, result.ResultAt = callMS, 0
-		recordTeamCenterResult(ctx, result, callDone.Unix(), "claude_channel", func(r team.Request) (team.Response, error) { return teamCallCLI(ctx, home, r) })
+		reportCtx, reportCancel := context.WithTimeout(context.Background(), 5*time.Second)
+		recordTeamCenterResult(reportCtx, result, callDone.Unix(), "claude_channel", func(r team.Request) (team.Response, error) { return teamCallCLI(reportCtx, home, r) })
+		reportCancel()
 		appendTeamMailAudit(home, team.MailEvent{
 			MessageID:      msg.ID,
 			Project:        response.Project,
@@ -2158,6 +2574,7 @@ func (c *command) pollTeamChannel(ctx context.Context, home, platform, native st
 func resumePendingClaude(ctx context.Context, home string, identity team.Request) error {
 	whoami := identity
 	whoami.Op = "whoami"
+	whoami.ChannelVersion = teamChannelVersion
 	response, err := teamCallCLI(ctx, home, whoami)
 	if err != nil {
 		// A missing member is normal before a Claude session has joined a project.

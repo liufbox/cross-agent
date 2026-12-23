@@ -328,11 +328,36 @@ func (d *teamDispatch) checkOwnerRunning(project, alias, platform, native string
 				return true, "antigravity session is currently busy"
 			}
 		}
+		d.mu.Lock()
+		entry := d.presence[teamPresenceKey{project: project, alias: alias}]
+		d.mu.Unlock()
+		if entry.LastContact > 0 && nowUnix >= entry.LastContact && nowUnix-entry.LastContact <= int64(teamTakeoverCodexActiveWindow.Seconds()) {
+			return true, fmt.Sprintf("antigravity session contacted service %ds ago", nowUnix-entry.LastContact)
+		}
 	}
 	return false, ""
 }
 
-func (c *command) teamTakeover(ctx context.Context, fs *flag.FlagSet, project, id, from, to, reason, anomaly string, expectedEpoch int64, preview, authorize, escalate bool) error {
+func resolveTakeoverGitContext(workDir, worktree, branch string) (string, string, string) {
+	wd := strings.TrimSpace(workDir)
+	wt := strings.TrimSpace(worktree)
+	br := strings.TrimSpace(branch)
+	if wd == "" || wt == "" || br == "" {
+		detWD, detWT, detBR := detectLocalGitContext(wd)
+		if wd == "" {
+			wd = detWD
+		}
+		if wt == "" {
+			wt = detWT
+		}
+		if br == "" {
+			br = detBR
+		}
+	}
+	return wd, wt, br
+}
+
+func (c *command) teamTakeover(ctx context.Context, fs *flag.FlagSet, project, id, from, to, reason, anomaly string, expectedEpoch int64, preview, authorize, escalate bool, workDir, worktree, branch string) error {
 	allowed := map[string]bool{
 		"project": true, "id": true, "from": true, "to": true, "reason": true, "anomaly": true,
 		"expected-epoch": true, "preview": true, "authorize": true, "escalate": true,
@@ -398,7 +423,7 @@ func (c *command) teamTakeover(ctx context.Context, fs *flag.FlagSet, project, i
 			// authorization so agent shells never block on a hidden Windows popup.
 			req.Op = "session-takeover"
 			req.Target = from
-			wd, wt, br := detectLocalGitContext("")
+			wd, wt, br := resolveTakeoverGitContext(workDir, worktree, branch)
 			req.WorkingDir, req.Worktree, req.GitBranch = wd, wt, br
 			return c.teamCallPrint(ctx, req)
 		}
@@ -425,7 +450,7 @@ func (c *command) teamTakeover(ctx context.Context, fs *flag.FlagSet, project, i
 		return c.teamCallPrint(ctx, req)
 	case escalate:
 		req.Op = "takeover-escalate"
-		wd, wt, br := detectLocalGitContext("")
+		wd, wt, br := resolveTakeoverGitContext(workDir, worktree, branch)
 		req.WorkingDir, req.Worktree, req.GitBranch = wd, wt, br
 		return c.teamCallPrint(ctx, req)
 	}
@@ -463,7 +488,7 @@ func (c *command) teamTakeover(ctx context.Context, fs *flag.FlagSet, project, i
 	execReq := req
 	execReq.Op = "takeover"
 	execReq.ExpectedEpoch = epoch
-	wd, wt, br := detectLocalGitContext("")
+	wd, wt, br := resolveTakeoverGitContext(workDir, worktree, branch)
 	execReq.WorkingDir, execReq.Worktree, execReq.GitBranch = wd, wt, br
 	if !hasMasterGrant {
 		projLabel := pv.ProjectName

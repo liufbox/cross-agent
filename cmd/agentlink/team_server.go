@@ -15,6 +15,7 @@ import (
 	"os"
 	"path/filepath"
 	"strings"
+	"sync"
 	"time"
 
 	"agentlink/internal/team"
@@ -98,7 +99,7 @@ func teamCall(ctx context.Context, home string, r team.Request) (team.Response, 
 	readOnlyDiagnostic := (strings.HasPrefix(r.Op, "agy-") && !agyRegistration) || r.Op == "status-id" || r.Op == "status-unknown" || r.Op == "recover" || r.Op == "result-retry" || r.Op == "busy-schedule" || r.Op == "busy-check" || r.Op == "departures" || (r.Op == "remove" && r.ID == "")
 	// Long-poll wait must not spawn a Team service during a planned restart or
 	// upgrade window; otherwise an older Claude Channel can restart its old exe.
-	noAutoStart := readOnlyDiagnostic || r.Op == "wait"
+	noAutoStart := readOnlyDiagnostic || r.Op == "wait" || (r.Op == "whoami" && r.ChannelVersion != "")
 	discovery, err := readTeamDiscovery(file)
 	if err != nil {
 		if noAutoStart {
@@ -186,8 +187,17 @@ func urlParseLoopback(address string) (string, error) {
 	return "http://" + address, nil
 }
 
+var teamLoopbackTransport = func() *http.Transport {
+	if base, ok := http.DefaultTransport.(*http.Transport); ok && base != nil {
+		tr := base.Clone()
+		tr.Proxy = nil
+		return tr
+	}
+	return &http.Transport{Proxy: nil}
+}()
+
 func teamHTTPClient() *http.Client {
-	return &http.Client{Timeout: 30 * time.Second, CheckRedirect: func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse }}
+	return &http.Client{Timeout: 30 * time.Second, Transport: teamLoopbackTransport, CheckRedirect: func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse }}
 }
 
 func teamHandshakeMAC(secret, nonce string) string {
@@ -258,18 +268,43 @@ func teamHTTPCall(ctx context.Context, client *http.Client, d teamDiscovery, val
 	return nil
 }
 
+func cleanSamePlatformField(s string, maxLen int) string {
+	s = strings.TrimSpace(s)
+	var b strings.Builder
+	b.Grow(len(s))
+	for _, r := range s {
+		if r < 0x20 || r == 0x7f {
+			continue
+		}
+		b.WriteRune(r)
+		if b.Len() >= maxLen {
+			break
+		}
+	}
+	return b.String()
+}
+
 func teamHTTPStatusError(status int, body []byte) error {
 	var envelope struct {
-		Error string `json:"error"`
+		Error    string `json:"error"`
+		Platform string `json:"platform,omitempty"`
+		Alias    string `json:"alias,omitempty"`
+		Peer     string `json:"peer,omitempty"`
+		Native   string `json:"native,omitempty"`
 	}
 	if json.Unmarshal(body, &envelope) == nil {
 		switch envelope.Error {
+		case "same_platform_native":
+			return errors.New(team.FormatSamePlatformNativeMessage(
+				cleanSamePlatformField(envelope.Platform, 32),
+				cleanSamePlatformField(envelope.Alias, 128),
+				cleanSamePlatformField(envelope.Peer, 256),
+				cleanSamePlatformField(envelope.Native, 256),
+			))
 		case "credential_retired":
 			return team.ErrRetiredCredential
 		case "project_retired":
 			return errors.New("project has been migrated and retired on this machine")
-		case "same_platform_native":
-			return errors.New("same-machine same-agent communication must use native messaging directly")
 		case "leave_identity_mismatch":
 			return errors.New("team leave project and member ID must match the current identity")
 		case "leave_not_started":
@@ -312,6 +347,10 @@ func teamHTTPStatusError(status int, body []byte) error {
 			return errors.New("team request ID is invalid; check its status before retrying")
 		case "schedule_inactive":
 			return errors.New(agyBusyScheduleStop)
+		case "sidecar_superseded":
+			return errors.New("superseded Sidecar instance")
+		case "ownership_taken_over":
+			return errors.New("message ownership was transferred to another session; stop immediately and do not duplicate work")
 		case "task_not_found":
 			return errors.New("task was not found in this project")
 		case "task_duplicate_id":
@@ -336,6 +375,74 @@ func teamHTTPStatusError(status int, body []byte) error {
 			return errors.New("target member is not READY in this project")
 		case "task_terminal_state":
 			return errors.New("task is DONE or CANCELLED; only @master can modify or reopen it")
+		case "owner_still_running":
+			return errors.New("original agent is still running (OWNER_STILL_RUNNING); stop or close the previous session before taking over")
+		case "active_delivery_lease":
+			return errors.New("active delivery lease blocks takeover (ACTIVE_DELIVERY_LEASE); wait for the lease to expire or release ATTEMPTED leases from Dashboard after confirming the previous session has stopped")
+		case "takeover_auth_required":
+			return errors.New("session takeover requires dashboard pre-authorization or master authorization")
+		case "takeover_already_owner":
+			return errors.New("caller already owns this message or session (ALREADY_OWNER)")
+		case "takeover_already_closed":
+			return errors.New("message is already closed or consumed and cannot be taken over (ALREADY_CLOSED)")
+		case "takeover_not_dispatched":
+			return errors.New("message has not yet been dispatched (NOT_YET_DISPATCHED)")
+		case "takeover_body_unavailable":
+			return errors.New("message body is unavailable and cannot be taken over (BODY_UNAVAILABLE)")
+		case "takeover_epoch_mismatch":
+			return errors.New("takeover owner_epoch mismatch; refresh takeover --preview before retrying")
+		case "takeover_conflict":
+			return errors.New("takeover conflicted with a concurrent update; refresh preview and retry")
+		case "takeover_master_only":
+			return errors.New("only the current project master may authorize a session takeover")
+		case "consume_blocked_work_stage":
+			return errors.New("cannot consume message while work_stage is BLOCKED, NEEDS_VERIFICATION, INTERRUPTED, or ESCALATED; verify and update checkpoint to SAVED before consuming")
+		case "closed_unknown_unconsumable":
+			return errors.New("CLOSED_UNKNOWN message cannot be consumed as a delivered message")
+		case "agy_queued_unreadable":
+			return errors.New("QUEUED AGY message cannot be acknowledged or consumed; pull or claim it first")
+		case "agy_read_required":
+			return errors.New("AGY message must be read by exact ID with team inbox --id before acknowledgment")
+		case "agy_ack_required":
+			return errors.New("AGY message must be acknowledged with team ack before consumption")
+		case "agy_claim_required":
+			return errors.New("AGY message must be claimed or pulled before it can be read")
+		case "recipient_only":
+			return errors.New("only the actual recipient may acknowledge, consume, or record a checkpoint for this message")
+		case "checkpoint_consumed":
+			return errors.New("CONSUMED message cannot accept new checkpoints")
+		case "checkpoint_closed_unknown":
+			return errors.New("CLOSED_UNKNOWN message cannot accept new checkpoints")
+		case "checkpoint_invalid_state":
+			return errors.New("checkpoint requires ATTEMPTED, UNKNOWN, or ACKED state")
+		case "checkpoint_unacked_stage":
+			return errors.New("unacknowledged message may only record work_stage BLOCKED, NEEDS_VERIFICATION, INTERRUPTED, or ESCALATED")
+		case "self_send":
+			return errors.New("self-send is not allowed; choose a different member address")
+		case "member_in_handoff":
+			return errors.New("member is in handoff; new mail or registration operations are blocked")
+		case "identity_already_registered":
+			return errors.New("native identity is already registered with a different project or credential")
+		case "member_already_ready":
+			return errors.New("member is already READY")
+		case "member_not_pending":
+			return errors.New("member is not PENDING")
+		case "invalid_challenge":
+			return errors.New("verification challenge is invalid or expired; re-run join to get a fresh challenge")
+		case "no_verification_message":
+			return errors.New("no current verification message is available")
+		case "member_not_found":
+			return errors.New("target member was not found or is already retired in this project")
+		case "member_not_active":
+			return errors.New("target member is not active")
+		case "main_required":
+			return errors.New("a READY current main in the same project is required")
+		case "sender_only":
+			return errors.New("only the original sender may close this notification")
+		case "close_unknown_invalid_state":
+			return errors.New("only UNKNOWN notifications can be closed")
+		case "too_large":
+			return errors.New("request payload exceeds service limit")
 		case "unauthorized":
 			return errors.New("team request was rejected")
 		}
@@ -551,22 +658,38 @@ func serveTeamMode(ctx context.Context, home string, existing bool) error {
 	defer cancel()
 	d.lan.Start(dispatchCtx)
 	defer d.lan.Stop()
-	go d.run(dispatchCtx)
+	var wg sync.WaitGroup
+	wg.Add(1)
+	go func() {
+		defer wg.Done()
+		d.run(dispatchCtx)
+	}()
 	adminHandle := teamAdminHandler(s, mainAdminKey, d.handle)
 	handle := teamStorageHandler(home, diskAvailableBytes, adminHandle)
 	httpHandler := teamLanLocalHTTPHandler(secret, mainAdminKey, d.lan, teamHTTPHandler(secret, handle))
-	server := &http.Server{Handler: httpHandler, ReadHeaderTimeout: 5 * time.Second, ReadTimeout: 30 * time.Second, WriteTimeout: 30 * time.Second, IdleTimeout: 60 * time.Second}
+	server := &http.Server{
+		Handler:           httpHandler,
+		BaseContext:       func(net.Listener) context.Context { return dispatchCtx },
+		ReadHeaderTimeout: 5 * time.Second,
+		ReadTimeout:       30 * time.Second,
+		WriteTimeout:      30 * time.Second,
+		IdleTimeout:       60 * time.Second,
+	}
 	errCh := make(chan error, 1)
 	go func() { errCh <- server.Serve(listener) }()
 	select {
 	case <-ctx.Done():
+		cancel()
+		d.signal()
 		shutdown, stop := context.WithTimeout(context.Background(), 5*time.Second)
 		defer stop()
-		if err := server.Shutdown(shutdown); err != nil {
-			return err
-		}
-		return nil
+		err := server.Shutdown(shutdown)
+		wg.Wait()
+		return err
 	case err := <-errCh:
+		cancel()
+		d.signal()
+		wg.Wait()
 		if errors.Is(err, http.ErrServerClosed) {
 			return nil
 		}
@@ -683,7 +806,7 @@ func teamAdminHandler(s *team.Store, adminKey string, handle func(context.Contex
 			if r.Platform != "" || r.Native != "" || r.Secret != "" || !hmac.Equal([]byte(r.AdminSecret), []byte(adminKey)) {
 				return team.Response{}, errors.New("unauthorized member removal")
 			}
-			return s.AdminRemove(r.Project, r.ID, int64(r.Limit), r.Op == "admin-remove-preview")
+			return handle(ctx, r)
 		}
 		if r.Op == "admin-session-takeover-preview" || r.Op == "admin-session-takeover-authorize" {
 			if r.Platform != "" || r.Native != "" || r.Secret != "" || !hmac.Equal([]byte(r.AdminSecret), []byte(adminKey)) {
@@ -867,6 +990,24 @@ func teamHTTPHandler(installSecret string, handle func(context.Context, team.Req
 		}
 		response, err := handle(r.Context(), request)
 		if err != nil {
+			var samePlat *team.SamePlatformNativeError
+			if errors.As(err, &samePlat) {
+				payload := map[string]string{"error": "same_platform_native"}
+				if v := cleanSamePlatformField(samePlat.Platform, 32); v != "" {
+					payload["platform"] = v
+				}
+				if v := cleanSamePlatformField(samePlat.Alias, 128); v != "" {
+					payload["alias"] = v
+				}
+				if v := cleanSamePlatformField(samePlat.Peer, 256); v != "" {
+					payload["peer"] = v
+				}
+				if v := cleanSamePlatformField(samePlat.Native, 256); v != "" {
+					payload["native"] = v
+				}
+				teamJSON(w, http.StatusBadRequest, payload)
+				return
+			}
 			teamHTTPError(w, http.StatusBadRequest, publicTeamErrorCode(err))
 			return
 		}
@@ -887,6 +1028,10 @@ func publicTeamErrorCode(err error) string {
 	if code := team.TaskErrorCode(err); code != "" {
 		return code
 	}
+	var samePlat *team.SamePlatformNativeError
+	if errors.As(err, &samePlat) {
+		return "same_platform_native"
+	}
 	message := err.Error()
 	if strings.HasPrefix(message, "target not found or not READY:") {
 		return "target_not_ready"
@@ -900,24 +1045,77 @@ func publicTeamErrorCode(err error) string {
 	if strings.HasPrefix(message, "reference ") {
 		return "invalid_reference"
 	}
+	if strings.Contains(message, "ownership was taken over") || strings.Contains(message, "stop immediately and do not duplicate work") {
+		return "ownership_taken_over"
+	}
+	if strings.Contains(message, "is still running") {
+		return "owner_still_running"
+	}
+	if strings.Contains(message, "ACTIVE_DELIVERY_LEASE") {
+		return "active_delivery_lease"
+	}
+	if strings.Contains(message, "requires dashboard pre-authorization") || strings.Contains(message, "takeover requires master authorization") {
+		return "takeover_auth_required"
+	}
+	if strings.Contains(message, "ALREADY_OWNER") {
+		return "takeover_already_owner"
+	}
+	if strings.Contains(message, "ALREADY_CLOSED") {
+		return "takeover_already_closed"
+	}
+	if strings.Contains(message, "NOT_YET_DISPATCHED") {
+		return "takeover_not_dispatched"
+	}
+	if strings.Contains(message, "BODY_UNAVAILABLE") {
+		return "takeover_body_unavailable"
+	}
+	if strings.Contains(message, "stale owner_epoch") || strings.Contains(message, "owner_epoch mismatch") {
+		return "takeover_epoch_mismatch"
+	}
+	if strings.HasPrefix(message, "takeover conflict:") || strings.HasPrefix(message, "session takeover conflict:") || strings.HasPrefix(message, "session takeover lease release conflict:") {
+		return "takeover_conflict"
+	}
+	if strings.Contains(message, "only the current project master may authorize") {
+		return "takeover_master_only"
+	}
+	if strings.HasPrefix(message, "cannot consume message while work_stage is ") {
+		return "consume_blocked_work_stage"
+	}
+	if strings.HasPrefix(message, "checkpoint requires ATTEMPTED, UNKNOWN, or ACKED state") {
+		return "checkpoint_invalid_state"
+	}
+	if strings.Contains(message, "may only record BLOCKED, NEEDS_VERIFICATION, INTERRUPTED, or ESCALATED") {
+		return "checkpoint_unacked_stage"
+	}
+	if strings.Contains(message, "not found or already retired in project") || message == "target member not found" {
+		return "member_not_found"
+	}
+	if strings.Contains(message, "is not READY (state=") {
+		return "member_not_ready"
+	}
 	switch err.Error() {
+	case "superseded Sidecar instance", "superseded Sidecar attempt":
+		return "sidecar_superseded"
 	case agyBusyScheduleStop:
 		return "schedule_inactive"
 	case "project and member ID must match authenticated member":
 		return "leave_identity_mismatch"
-	case "member is not in handoff":
-		return "leave_not_started"
+	case "member is not in handoff", "member is in handoff", "member is in handoff; new mail operations are blocked":
+		if message == "member is not in handoff" {
+			return "leave_not_started"
+		}
+		return "member_in_handoff"
 	case "only a pending member can withdraw":
 		return "withdraw_not_pending"
 	case "event not found":
 		return "event_not_found"
 	case "event ID must be numeric":
 		return "event_id_invalid"
-	case "current main must transfer first", "cannot remove the current main; transfer main first":
+	case "current main must transfer first", "cannot remove the current main; transfer main first", "cannot remove yourself or the current main":
 		return "main_transfer_required"
 	case "unsettled messages block exit":
 		return "unsettled_messages"
-	case "member is not READY":
+	case "member is not READY", "session takeover requires a READY member", "session takeover preview requires a READY member", "session takeover authorization requires the active READY master", "mail requires an authenticated READY member":
 		return "member_not_ready"
 	case "not authorized to confirm member events":
 		return "events_for_main_only"
@@ -925,13 +1123,13 @@ func publicTeamErrorCode(err error) string {
 		return "project_not_found"
 	case "project name is ambiguous":
 		return "project_name_ambiguous"
-	case "target not found or not READY":
+	case "target not found or not READY", "target takeover member is not an active READY member":
 		return "target_not_ready"
 	case "native target has no verified peer address", "member has no verified native peer":
 		return "native_peer_unavailable"
 	case "stale project version":
 		return "stale_version"
-	case "unauthorized main change", "unauthorized member removal", "not authorized to remove members":
+	case "unauthorized main change", "unauthorized member removal", "not authorized to remove members", "unauthorized session takeover request", "unauthorized takeover approval", "unexpected administrator credential":
 		return "unauthorized"
 	case "stale project version or target member ID":
 		return "stale_version"
@@ -941,6 +1139,42 @@ func publicTeamErrorCode(err error) string {
 		return "request_id_expired"
 	case "request ID must be Unix-seconds followed by a unique suffix":
 		return "request_id_invalid"
+	case "CLOSED_UNKNOWN cannot be consumed as a delivered message":
+		return "closed_unknown_unconsumable"
+	case "QUEUED AGY message cannot be acknowledged or consumed":
+		return "agy_queued_unreadable"
+	case "AGY message must be read by exact ID before acknowledgment":
+		return "agy_read_required"
+	case "AGY message must be acknowledged before consumption":
+		return "agy_ack_required"
+	case "AGY message must be claimed before it can be read":
+		return "agy_claim_required"
+	case "only the actual recipient may acknowledge or consume this message", "only the actual recipient may record a checkpoint for this message":
+		return "recipient_only"
+	case "CONSUMED message cannot accept new checkpoints":
+		return "checkpoint_consumed"
+	case "CLOSED_UNKNOWN message cannot accept new checkpoints":
+		return "checkpoint_closed_unknown"
+	case "self-send is not allowed":
+		return "self_send"
+	case "native identity is already registered":
+		return "identity_already_registered"
+	case "member is already READY":
+		return "member_already_ready"
+	case "member is not PENDING":
+		return "member_not_pending"
+	case "invalid or expired challenge":
+		return "invalid_challenge"
+	case "no current verification message":
+		return "no_verification_message"
+	case "target member is not active":
+		return "member_not_active"
+	case "a READY current main in the same project is required":
+		return "main_required"
+	case "only the original sender may close this notification":
+		return "sender_only"
+	case "only UNKNOWN notifications can be closed":
+		return "close_unknown_invalid_state"
 	default:
 		return "request_rejected"
 	}

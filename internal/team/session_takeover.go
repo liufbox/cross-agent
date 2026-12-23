@@ -10,6 +10,14 @@ import (
 
 const sessionTakeoverGrantTTLSeconds int64 = 1800
 
+func hasActiveSessionTakeoverGrantTx(tx *sql.Tx, project, memberID string, now int64) (bool, error) {
+	var exists bool
+	err := tx.QueryRow(`SELECT EXISTS(SELECT 1 FROM session_takeover_grants
+		WHERE project=? AND from_member_id=? AND authorized_until>=?)`,
+		project, memberID, now).Scan(&exists)
+	return exists, err
+}
+
 func isUnassignedRole(role string) bool {
 	switch strings.ToLower(strings.TrimSpace(role)) {
 	case "", "default", "待分配", "未分配", "unassigned", "unset", "未设置", "未设置职责":
@@ -100,11 +108,17 @@ func loadSessionTakeoverPreviewTx(tx *sql.Tx, project, rawFromAlias, callerID st
 			preview.QueuedCount++
 		case "UNKNOWN":
 			preview.UnknownCount++
-		case "CLAIMED":
-			preview.ActiveLeaseCount++
-		case "ATTEMPTED":
+		case "CLAIMED", "ATTEMPTED":
 			if claimUntil > now {
 				preview.ActiveLeaseCount++
+				if task.State == "CLAIMED" {
+					preview.ActiveClaimedLeaseCount++
+				} else {
+					preview.ActiveAttemptedLeaseCount++
+				}
+				if claimUntil > preview.ActiveLeaseMaxUntil {
+					preview.ActiveLeaseMaxUntil = claimUntil
+				}
 			}
 		}
 		if (task.WorkingDir != "" || task.Worktree != "" || task.GitBranch != "") && wsUpdatedAt >= latestCtxAt {
@@ -123,6 +137,9 @@ func loadSessionTakeoverPreviewTx(tx *sql.Tx, project, rawFromAlias, callerID st
 	}
 	if err := rows.Err(); err != nil {
 		return nil, Member{}, false, err
+	}
+	if preview.ActiveLeaseMaxUntil > now {
+		preview.ActiveLeaseRemainingSeconds = preview.ActiveLeaseMaxUntil - now
 	}
 
 	var grantTo string
@@ -146,6 +163,7 @@ func loadSessionTakeoverPreviewTx(tx *sql.Tx, project, rawFromAlias, callerID st
 	case preview.ActiveLeaseCount > 0:
 		preview.CanTakeover = false
 		preview.BlockReason = "ACTIVE_DELIVERY_LEASE"
+		preview.CanReleaseAttemptedLease = preview.ActiveClaimedLeaseCount == 0 && preview.ActiveAttemptedLeaseCount > 0
 	}
 	return preview, from, fromIsMaster, nil
 }
@@ -251,6 +269,13 @@ func mailSessionTakeoverAuthorize(tx *sql.Tx, r Request, me Member, now int64) (
 // AdminSessionTakeoverAuthorize issues a single-use open grant (30m TTL) when
 // the user clicks Copy Takeover Prompt or Launch Claude Takeover in Dashboard.
 func (s *Store) AdminSessionTakeoverAuthorize(project, fromAlias, reason string) (Response, error) {
+	return s.AdminSessionTakeoverAuthorizeWithOptions(project, fromAlias, reason, false)
+}
+
+// AdminSessionTakeoverAuthorizeWithOptions issues a single-use open grant (30m TTL)
+// for a stopped session, optionally releasing active ATTEMPTED delivery leases
+// to UNKNOWN (never QUEUED) when no CLAIMED leases remain.
+func (s *Store) AdminSessionTakeoverAuthorizeWithOptions(project, fromAlias, reason string, releaseAttemptedLease bool) (Response, error) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	if strings.TrimSpace(project) == "" {
@@ -265,9 +290,81 @@ func (s *Store) AdminSessionTakeoverAuthorize(project, fromAlias, reason string)
 		return Response{}, err
 	}
 	now := time.Now().Unix()
+	_ = mailHousekeeping(tx, now)
 	pv, from, _, err := loadSessionTakeoverPreviewTx(tx, project, fromAlias, "", now)
 	if err != nil {
 		return Response{}, err
+	}
+	if !pv.CanTakeover && releaseAttemptedLease && pv.BlockReason == "ACTIVE_DELIVERY_LEASE" && pv.ActiveClaimedLeaseCount == 0 && pv.ActiveAttemptedLeaseCount > 0 {
+		type attemptedRow struct {
+			id             string
+			senderID       string
+			deliveryMethod string
+			deliveryFormat string
+			bodyDigest     string
+			deliveryDigest string
+			updatedAt      int64
+		}
+		rows, err := tx.Query(`SELECT id,sender_id,delivery_method,delivery_format,digest,delivery_digest,updated_at
+			FROM mail_messages
+			WHERE project=? AND target_id=? AND state='ATTEMPTED' AND claim_until>? AND consumed_at=0`,
+			project, from.ID, now)
+		if err != nil {
+			return Response{}, err
+		}
+		var attempted []attemptedRow
+		for rows.Next() {
+			var row attemptedRow
+			if err := rows.Scan(&row.id, &row.senderID, &row.deliveryMethod, &row.deliveryFormat, &row.bodyDigest, &row.deliveryDigest, &row.updatedAt); err != nil {
+				rows.Close()
+				return Response{}, err
+			}
+			attempted = append(attempted, row)
+		}
+		if err := rows.Err(); err != nil {
+			rows.Close()
+			return Response{}, err
+		}
+		rows.Close()
+		for _, row := range attempted {
+			res, err := tx.Exec(`UPDATE mail_messages SET state='UNKNOWN', claim_until=0, updated_at=?, unknown_at=?, unknown_reason='TAKEOVER_LEASE_RELEASED', anomaly_kind=CASE WHEN anomaly_kind='' THEN 'SESSION_INTERRUPTED' ELSE anomaly_kind END, unknown_from='ATTEMPTED', unknown_wait_seconds=MAX(0, ?-updated_at) WHERE id=? AND project=? AND target_id=? AND state='ATTEMPTED' AND claim_until>? AND consumed_at=0`,
+				now, now, now, row.id, project, from.ID, now)
+			if err != nil {
+				return Response{}, err
+			}
+			if n, err := res.RowsAffected(); err != nil {
+				return Response{}, err
+			} else if n != 1 {
+				return Response{}, fmt.Errorf("session takeover lease release conflict: message %s changed concurrently", row.id)
+			}
+			fromAliasMsg, toAliasMsg := lookupMailAliasesTx(tx, project, row.senderID, from.ID)
+			if err := recordMailEventTx(tx, MailEvent{
+				MessageID:      row.id,
+				Project:        project,
+				From:           fromAliasMsg,
+				To:             toAliasMsg,
+				Event:          "UNKNOWN",
+				FromState:      "ATTEMPTED",
+				ToState:        "UNKNOWN",
+				Reason:         "TAKEOVER_LEASE_RELEASED",
+				AnomalyKind:    "SESSION_INTERRUPTED",
+				DeliveryMethod: row.deliveryMethod,
+				DeliveryFormat: row.deliveryFormat,
+				BodyDigest:     row.bodyDigest,
+				DeliveryDigest: row.deliveryDigest,
+				Note:           "dashboard_takeover_release_attempted_lease",
+				At:             now,
+			}); err != nil {
+				return Response{}, err
+			}
+		}
+		pv, from, _, err = loadSessionTakeoverPreviewTx(tx, project, fromAlias, "", now)
+		if err != nil {
+			return Response{}, err
+		}
+		if !pv.CanTakeover {
+			return Response{}, fmt.Errorf("session takeover cannot be authorized after lease release (%s)", pv.BlockReason)
+		}
 	}
 	if !pv.CanTakeover {
 		return Response{}, fmt.Errorf("session takeover cannot be authorized (%s)", pv.BlockReason)

@@ -160,13 +160,21 @@ func (s *Store) mail(r Request, me Member) (Response, error) {
 		return Response{}, errors.New("project mismatch")
 	}
 	if r.Op == "resolve" {
-		return s.mailResolve(r, me)
+		out, err := s.mailResolve(r, me)
+		if err == nil {
+			out.ContactMember = publicMember(me)
+		}
+		return out, err
 	}
 	if r.Op == "status-id" || r.Op == "status-unknown" {
 		return s.mailDiagnostic(r, me)
 	}
 	if r.Op == "recover" {
-		return s.mailRecover(r, me)
+		out, err := s.mailRecover(r, me)
+		if err == nil {
+			out.ContactMember = publicMember(me)
+		}
+		return out, err
 	}
 	if strings.EqualFold(me.Platform, "antigravity") && (r.Op == "next" || r.Op == "wait" || r.Op == "result" || r.Op == "result-retry") {
 		return Response{}, errors.New("Antigravity messages use the AGY sidecar queue")
@@ -250,6 +258,9 @@ func (s *Store) mail(r Request, me Member) (Response, error) {
 			return Response{}, err
 		}
 	}
+	if r.Op != "next" && r.Op != "result" && r.Op != "result-retry" {
+		out.ContactMember = publicMember(me)
+	}
 	return out, nil
 }
 
@@ -257,7 +268,7 @@ func (s *Store) mailDiagnostic(r Request, me Member) (Response, error) {
 	if r.Text != "" || r.Ref != "" || r.Target != "" || r.Query != "" || r.Route != "" || r.Digest != "" || r.Reason != "" ||
 		r.MsgType != "" || r.Scope != "" || r.Acceptance != "" || r.WorkStage != "" || r.AnomalyKind != "" || r.WorkNote != "" ||
 		r.DeliveryDigest != "" || r.DeliveryFormat != "" ||
-		r.TaskID != "" || r.Task != nil || r.WorkingDir != "" || r.Worktree != "" || r.GitBranch != "" || r.Summary != "" || r.Remaining != "" || r.Verification != "" || r.ExpectedEpoch != 0 {
+		r.TaskID != "" || r.Task != nil || r.WorkingDir != "" || r.Worktree != "" || r.GitBranch != "" || r.Summary != "" || r.Remaining != "" || r.Verification != "" || r.ExpectedEpoch != 0 || r.ChannelVersion != "" || r.ChannelInstance != "" {
 		return Response{}, errors.New("diagnostic status does not accept message content or routing fields")
 	}
 	switch r.Op {
@@ -398,7 +409,7 @@ func (s *Store) mailRecover(r Request, me Member) (Response, error) {
 	if (r.Project != "" && r.Project != me.Project) || r.Text != "" || r.Ref != "" || r.Target != "" || r.Query != "" || r.Route != "" || r.Digest != "" || (r.State != "" && r.State != "UNKNOWN") || r.Reason != "" || r.ID != "" || r.Peer != "" || r.Alias != "" || r.Role != "" || r.Challenge != "" || r.DeliveryMethod != "" || r.CallMS != nil || r.ResultAt != 0 || r.Attempt != "" || r.EventAt != 0 ||
 		r.MsgType != "" || r.Scope != "" || r.Acceptance != "" || r.WorkStage != "" || r.AnomalyKind != "" || r.WorkNote != "" ||
 		r.DeliveryDigest != "" || r.DeliveryFormat != "" ||
-		r.TaskID != "" || r.Task != nil || r.WorkingDir != "" || r.Worktree != "" || r.GitBranch != "" || r.Summary != "" || r.Remaining != "" || r.Verification != "" || r.ExpectedEpoch != 0 {
+		r.TaskID != "" || r.Task != nil || r.WorkingDir != "" || r.Worktree != "" || r.GitBranch != "" || r.Summary != "" || r.Remaining != "" || r.Verification != "" || r.ExpectedEpoch != 0 || r.ChannelVersion != "" || r.ChannelInstance != "" {
 		return Response{}, errors.New("recover accepts only cursor, limit and the UNKNOWN filter for this project")
 	}
 	limit := r.Limit
@@ -547,20 +558,42 @@ func mailHousekeeping(tx *sql.Tx, now int64) error {
 			return err
 		}
 	}
-	if _, err := tx.Exec(`DELETE FROM mail_events WHERE message_id IN (SELECT id FROM mail_messages WHERE expires_at>0 AND expires_at<=? AND (consumed_at>0 OR state='CLOSED_UNKNOWN') ORDER BY expires_at LIMIT 100)`, now); err != nil {
+	expRows, err := tx.Query(`SELECT id FROM mail_messages WHERE expires_at>0 AND expires_at<=? AND (consumed_at>0 OR state='CLOSED_UNKNOWN') ORDER BY expires_at,id LIMIT 100`, now)
+	if err != nil {
 		return err
 	}
-	if _, err := tx.Exec(`DELETE FROM mail_work_state WHERE message_id IN (SELECT id FROM mail_messages WHERE expires_at>0 AND expires_at<=? AND (consumed_at>0 OR state='CLOSED_UNKNOWN') ORDER BY expires_at LIMIT 100)`, now); err != nil {
+	var expiredIDs []any
+	for expRows.Next() {
+		var id string
+		if err := expRows.Scan(&id); err != nil {
+			_ = expRows.Close()
+			return err
+		}
+		expiredIDs = append(expiredIDs, id)
+	}
+	if err := expRows.Err(); err != nil {
+		_ = expRows.Close()
 		return err
 	}
-	if _, err := tx.Exec(`DELETE FROM mail_ownership_history WHERE message_id IN (SELECT id FROM mail_messages WHERE expires_at>0 AND expires_at<=? AND (consumed_at>0 OR state='CLOSED_UNKNOWN') ORDER BY expires_at LIMIT 100)`, now); err != nil {
+	if err := expRows.Close(); err != nil {
 		return err
 	}
-	if _, err := tx.Exec(`DELETE FROM mail_late_acks WHERE message_id IN (SELECT id FROM mail_messages WHERE expires_at>0 AND expires_at<=? AND (consumed_at>0 OR state='CLOSED_UNKNOWN') ORDER BY expires_at LIMIT 100)`, now); err != nil {
-		return err
+	if len(expiredIDs) == 0 {
+		return nil
 	}
-	_, err = tx.Exec(`DELETE FROM mail_messages WHERE id IN (SELECT id FROM mail_messages WHERE expires_at>0 AND expires_at<=? AND (consumed_at>0 OR state='CLOSED_UNKNOWN') ORDER BY expires_at LIMIT 100)`, now)
-	return err
+	placeholders := strings.TrimSuffix(strings.Repeat("?,", len(expiredIDs)), ",")
+	for _, stmt := range []string{
+		`DELETE FROM mail_events WHERE message_id IN (` + placeholders + `)`,
+		`DELETE FROM mail_work_state WHERE message_id IN (` + placeholders + `)`,
+		`DELETE FROM mail_ownership_history WHERE message_id IN (` + placeholders + `)`,
+		`DELETE FROM mail_late_acks WHERE message_id IN (` + placeholders + `)`,
+		`DELETE FROM mail_messages WHERE id IN (` + placeholders + `)`,
+	} {
+		if _, err := tx.Exec(stmt, expiredIDs...); err != nil {
+			return err
+		}
+	}
+	return nil
 }
 
 const walTruncateThresholdBytes int64 = 4 << 20
@@ -598,12 +631,35 @@ func (s *Store) checkpointWAL() {
 	_ = conn.QueryRowContext(bg, `PRAGMA wal_checkpoint(TRUNCATE)`).Scan(&tBusy, &tLog, &tCkpt)
 }
 
-func (s *Store) Cleanup() error {
+// CleanupExpired transitions expired claims and deletes retained expired rows
+// without running WAL checkpointing, safe to call from HTTP long-poll paths.
+func (s *Store) CleanupExpired() error {
+	s.mu.Lock()
+	defer s.mu.Unlock()
 	tx, err := s.db.Begin()
 	if err != nil {
 		return err
 	}
 	defer tx.Rollback()
+	if err := mailHousekeeping(tx, time.Now().Unix()); err != nil {
+		return err
+	}
+	return tx.Commit()
+}
+
+func (s *Store) Cleanup() error {
+	s.mu.Lock()
+	tx, err := s.db.Begin()
+	if err != nil {
+		s.mu.Unlock()
+		return err
+	}
+	defer func() {
+		if tx != nil {
+			_ = tx.Rollback()
+			s.mu.Unlock()
+		}
+	}()
 	if err := mailHousekeeping(tx, time.Now().Unix()); err != nil {
 		return err
 	}
@@ -613,6 +669,8 @@ func (s *Store) Cleanup() error {
 	if err := tx.Commit(); err != nil {
 		return err
 	}
+	tx = nil
+	s.mu.Unlock()
 	s.checkpointWAL()
 	return nil
 }
@@ -667,6 +725,9 @@ func (s *Store) mailResolve(r Request, me Member) (Response, error) {
 	if err != nil {
 		return Response{}, err
 	}
+	if target.ID == me.ID {
+		return Response{}, errors.New("self-send is not allowed")
+	}
 	if !knownMailPlatform(target.Platform) {
 		return Response{}, errors.New("unrecognized target platform")
 	}
@@ -685,26 +746,60 @@ func (s *Store) mailResolve(r Request, me Member) (Response, error) {
 	return Response{Project: me.Project, Target: target.ID, Route: route, Peer: peer, NativeBody: false, Self: self}, nil
 }
 
-func samePlatformNativeError(platform, alias, peer, native string) error {
-	targetLabel := "@" + alias
-	switch strings.ToLower(platform) {
+// SamePlatformNativeError reports a refused same-machine, same-agent route
+// together with the recipient's native addressing metadata so the HTTP service
+// can forward actionable guidance without leaking arbitrary error strings.
+type SamePlatformNativeError struct {
+	Platform string
+	Alias    string
+	Peer     string
+	Native   string
+}
+
+func (e *SamePlatformNativeError) Error() string {
+	return FormatSamePlatformNativeMessage(e.Platform, e.Alias, e.Peer, e.Native)
+}
+
+func FormatSamePlatformNativeMessage(platform, alias, peer, native string) string {
+	cleanPlatform := strings.ToLower(strings.TrimSpace(platform))
+	cleanAlias := strings.TrimPrefix(strings.TrimSpace(alias), "@")
+	targetLabel := "@" + cleanAlias
+	if cleanAlias == "" {
+		targetLabel = cleanPlatform
+		if targetLabel == "" {
+			targetLabel = "target"
+		}
+	}
+	switch cleanPlatform {
 	case "codex":
 		if peer != "" {
-			return fmt.Errorf("same-machine same-agent communication (codex -> %s) must use native Codex messaging (send_message_to_thread, threadId=%s) directly instead of agentlink team send", targetLabel, peer)
+			return fmt.Sprintf("same-machine same-agent communication (codex -> %s) must use native Codex messaging (send_message_to_thread, threadId=%s) directly instead of agentlink team send", targetLabel, peer)
 		}
-		return fmt.Errorf("same-machine same-agent communication (codex -> %s) must use native Codex messaging directly instead of agentlink team send", targetLabel)
+		return fmt.Sprintf("same-machine same-agent communication (codex -> %s) must use native Codex messaging directly instead of agentlink team send", targetLabel)
 	case "claude":
 		if peer != "" {
-			return fmt.Errorf("same-machine same-agent communication (claude -> %s) must use native Claude messaging (ListAgents / SendMessage, peer=%s) directly instead of agentlink team send", targetLabel, peer)
+			return fmt.Sprintf("same-machine same-agent communication (claude -> %s) must use native Claude messaging (ListAgents / SendMessage, peer=%s) directly instead of agentlink team send", targetLabel, peer)
 		}
-		return fmt.Errorf("same-machine same-agent communication (claude -> %s) must use native Claude messaging directly instead of agentlink team send", targetLabel)
+		return fmt.Sprintf("same-machine same-agent communication (claude -> %s) must use native Claude messaging directly instead of agentlink team send", targetLabel)
 	case "antigravity":
 		if native != "" {
-			return fmt.Errorf("same-machine same-agent communication (antigravity -> %s) must use native Antigravity messaging (send_message, conversation_id=%s) directly instead of agentlink team send", targetLabel, native)
+			return fmt.Sprintf("same-machine same-agent communication (antigravity -> %s) must use native Antigravity messaging (send_message, conversation_id=%s) directly instead of agentlink team send", targetLabel, native)
 		}
-		return fmt.Errorf("same-machine same-agent communication (antigravity -> %s) must use native Antigravity messaging directly instead of agentlink team send", targetLabel)
+		return fmt.Sprintf("same-machine same-agent communication (antigravity -> %s) must use native Antigravity messaging directly instead of agentlink team send", targetLabel)
 	default:
-		return fmt.Errorf("same-machine same-agent communication (%s -> %s) must use native messaging directly instead of agentlink team send", platform, targetLabel)
+		if cleanPlatform == "" {
+			cleanPlatform = "same-agent"
+		}
+		return fmt.Sprintf("same-machine same-agent communication (%s -> %s) must use native messaging directly instead of agentlink team send", cleanPlatform, targetLabel)
+	}
+}
+
+func samePlatformNativeError(platform, alias, peer, native string) error {
+	return &SamePlatformNativeError{
+		Platform: strings.ToLower(strings.TrimSpace(platform)),
+		Alias:    alias,
+		Peer:     peer,
+		Native:   native,
 	}
 }
 
@@ -919,6 +1014,11 @@ func mailSend(tx *sql.Tx, r Request, me Member, now int64) (Response, error) {
 	warning := ""
 	if targetAckTimeouts >= 2 {
 		warning = fmt.Sprintf("Target @%s has %d unrecovered ACK_TIMEOUT message(s) in the last 24h and may be awaiting confirmation, unresponsive, or refusing delivery; check the dashboard or target session (do not resend existing message IDs).", target.Alias, targetAckTimeouts)
+		if strings.EqualFold(target.Platform, "claude") {
+			if sd, sdErr := claudeSilentDropStateTx(tx, me.Project, target.ID, now, 0); sdErr == nil && sd.ConsecutiveTimeouts >= 2 {
+				warning += " Claude channel delivery is paused (message remains safely QUEUED) until the session responds or is recovered."
+			}
+		}
 	}
 	return Response{Project: me.Project, ID: serverID, Route: route, Peer: peer, State: state, Warning: warning, UnknownID: unknownID, LatestUnknownID: latestUnknownID, UnknownCount: unknownCount}, nil
 }
@@ -981,24 +1081,167 @@ func (s *Store) ClaudeAckTimeoutUnknown(project, memberID string, now int64) (Cl
 	return info, nil
 }
 
+// ClaudeSilentDropInfo summarizes consecutive unrecovered ACK_TIMEOUTs after
+// the last observed sign of life from a Claude session.
+type ClaudeSilentDropInfo struct {
+	ConsecutiveTimeouts int64
+	OldestTimeoutAt     int64
+	LatestTimeoutAt     int64
+	InFlight            int64
+	ExpiredInFlight     int64
+	LastLifeAt          int64
+}
+
+type sqlRowQueryer interface {
+	QueryRow(query string, args ...any) *sql.Row
+}
+
+func claudeSilentDropStateTx(q sqlRowQueryer, project, memberID string, now, lastInboundHealAt int64) (ClaudeSilentDropInfo, error) {
+	if project == "" || memberID == "" {
+		return ClaudeSilentDropInfo{}, nil
+	}
+	if now <= 0 {
+		now = time.Now().Unix()
+	}
+	// Only real inbound ACK evidence (or an explicit new channel instance /
+	// recovery timestamp passed via lastInboundHealAt) proves the inbound
+	// MCP channel works. Outbound send/consume/CLI calls do NOT heal it.
+	var lastAck int64
+	if err := q.QueryRow(`SELECT COALESCE(MAX(acked_at),0) FROM mail_messages WHERE project=? AND target_id=? AND acked_at>0`, project, memberID).Scan(&lastAck); err != nil {
+		return ClaudeSilentDropInfo{}, err
+	}
+	lastLifeAt := lastInboundHealAt
+	if lastAck > lastLifeAt {
+		lastLifeAt = lastAck
+	}
+	cutoff := now - 86400
+	minUnknownAt := cutoff
+	if lastLifeAt >= minUnknownAt {
+		minUnknownAt = lastLifeAt + 1
+	}
+	info := ClaudeSilentDropInfo{LastLifeAt: lastLifeAt}
+	if err := q.QueryRow(`SELECT COUNT(*), COALESCE(MIN(unknown_at),0), COALESCE(MAX(unknown_at),0)
+		FROM mail_messages
+		WHERE project=? AND target_id=? AND route='center'
+		  AND state='UNKNOWN' AND consumed_at=0
+		  AND unknown_reason='ACK_TIMEOUT'
+		  AND unknown_at>0 AND unknown_at>=?
+		  AND (claimed_at=0 OR claimed_at>?)`, project, memberID, minUnknownAt, lastLifeAt).Scan(&info.ConsecutiveTimeouts, &info.OldestTimeoutAt, &info.LatestTimeoutAt); err != nil {
+		return ClaudeSilentDropInfo{}, err
+	}
+	// Active unexpired InFlight must NOT be hidden by an inbound ACK on an older
+	// UNKNOWN message (superseded old-channel rows are already released by
+	// ReleaseSupersededClaudeInFlight when a new ChannelInstance connects).
+	if err := q.QueryRow(`SELECT
+		COALESCE(SUM(CASE WHEN claim_until=0 OR claim_until>? THEN 1 ELSE 0 END),0),
+		COALESCE(SUM(CASE WHEN state='ATTEMPTED' AND claim_until>0 AND claim_until<=? AND claim_until>? AND (claimed_at=0 OR claimed_at>?) THEN 1 ELSE 0 END),0)
+		FROM mail_messages
+		WHERE project=? AND target_id=? AND route='center'
+		  AND consumed_at=0 AND state IN ('CLAIMED','ATTEMPTED')`, now, now, lastLifeAt, lastLifeAt, project, memberID).Scan(&info.InFlight, &info.ExpiredInFlight); err != nil {
+		return ClaudeSilentDropInfo{}, err
+	}
+	info.ConsecutiveTimeouts += info.ExpiredInFlight
+	return info, nil
+}
+
+// ClaudeSilentDropState computes whether a Claude session's MCP channel appears
+// to be silently dropping deliveries (consecutive ACK_TIMEOUTs after last life sign).
+func (s *Store) ClaudeSilentDropState(project, memberID string, now, lastContact int64) (ClaudeSilentDropInfo, error) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return claudeSilentDropStateTx(s.db, project, memberID, now, lastContact)
+}
+
+// ReleaseSupersededClaudeInFlight transitions stranded CLAIMED/ATTEMPTED center
+// deliveries claimed by a previous Claude channel instance (claimed_at<=beforeUnix)
+// into UNKNOWN(SESSION_INTERRUPTED) so the replacement channel can immediately
+// receive new QUEUED messages without ever re-queuing ATTEMPTED deliveries.
+func (s *Store) ReleaseSupersededClaudeInFlight(project, memberID string, beforeUnix, now int64) (int64, error) {
+	if project == "" || memberID == "" {
+		return 0, nil
+	}
+	if now <= 0 {
+		now = time.Now().Unix()
+	}
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	tx, err := s.db.Begin()
+	if err != nil {
+		return 0, err
+	}
+	defer tx.Rollback()
+	rows, err := tx.Query(`SELECT id,sender_id,target_id,state,delivery_method,delivery_format,digest,delivery_digest
+		FROM mail_messages
+		WHERE project=? AND target_id=? AND route='center'
+		  AND consumed_at=0 AND state IN ('CLAIMED','ATTEMPTED')
+		  AND (claimed_at=0 OR claimed_at<=?)`, project, memberID, beforeUnix)
+	if err != nil {
+		return 0, err
+	}
+	type strandedRow struct {
+		id, senderID, targetID, state, deliveryMethod, deliveryFormat, bodyDigest, deliveryDigest string
+	}
+	var stranded []strandedRow
+	for rows.Next() {
+		var row strandedRow
+		if err := rows.Scan(&row.id, &row.senderID, &row.targetID, &row.state, &row.deliveryMethod, &row.deliveryFormat, &row.bodyDigest, &row.deliveryDigest); err != nil {
+			_ = rows.Close()
+			return 0, err
+		}
+		stranded = append(stranded, row)
+	}
+	if err := rows.Err(); err != nil {
+		_ = rows.Close()
+		return 0, err
+	}
+	if err := rows.Close(); err != nil {
+		return 0, err
+	}
+	for _, row := range stranded {
+		if _, err := tx.Exec(`UPDATE mail_messages SET state='UNKNOWN',claim_until=0,updated_at=?,unknown_at=?,unknown_reason='SESSION_INTERRUPTED',anomaly_kind=CASE WHEN anomaly_kind='' THEN 'SESSION_INTERRUPTED' ELSE anomaly_kind END,unknown_from=?,unknown_wait_seconds=MAX(0,?-updated_at) WHERE id=? AND state IN ('CLAIMED','ATTEMPTED') AND consumed_at=0`, now, now, row.state, now, row.id); err != nil {
+			return 0, err
+		}
+		fromAlias, toAlias := lookupMailAliasesTx(tx, project, row.senderID, row.targetID)
+		if err := recordMailEventTx(tx, MailEvent{
+			MessageID: row.id, Project: project, From: fromAlias, To: toAlias,
+			Event: "UNKNOWN", FromState: row.state, ToState: "UNKNOWN",
+			AnomalyKind: "SESSION_INTERRUPTED", Reason: "SESSION_INTERRUPTED",
+			DeliveryMethod: row.deliveryMethod, DeliveryFormat: row.deliveryFormat,
+			BodyDigest: row.bodyDigest, DeliveryDigest: row.deliveryDigest, At: now,
+		}); err != nil {
+			return 0, err
+		}
+	}
+	if err := tx.Commit(); err != nil {
+		return 0, err
+	}
+	return int64(len(stranded)), nil
+}
+
 func mailTarget(tx *sql.Tx, project, address string) (Member, error) {
 	var target Member
 	var mainID string
 	if address == "@master" {
 		if err := tx.QueryRow(`SELECT main_id FROM projects WHERE id=?`, project).Scan(&mainID); err != nil {
-			return Member{}, err
+			return Member{}, fmt.Errorf("target not found or not READY: %w", err)
 		}
 		if mainID == "" {
-			return Member{}, errors.New("project has no master")
+			return Member{}, errors.New("target not found or not READY: project has no master")
 		}
 		err := tx.QueryRow(`SELECT id,project,platform,alias,role,peer,state,machine_id,machine_name FROM members WHERE project=? AND id=? AND state='READY' AND native NOT LIKE 'retired:%' AND NOT EXISTS (SELECT 1 FROM member_exits x WHERE x.member_id=members.id AND x.state='HANDOFF')`, project, mainID).Scan(&target.ID, &target.Project, &target.Platform, &target.Alias, &target.Role, &target.Peer, &target.State, &target.MachineID, &target.MachineName)
-		return target, err
+		if err != nil {
+			return Member{}, fmt.Errorf("target not found or not READY: %w", err)
+		}
+		return target, nil
 	}
 	if !strings.HasPrefix(address, "@") || len(address) == 1 {
 		return Member{}, errors.New("target must be @master or a member address")
 	}
 	err := tx.QueryRow(`SELECT id,project,platform,alias,role,peer,state,machine_id,machine_name FROM members WHERE project=? AND alias=? AND state='READY' AND native NOT LIKE 'retired:%' AND NOT EXISTS (SELECT 1 FROM member_exits x WHERE x.member_id=members.id AND x.state='HANDOFF')`, project, strings.TrimPrefix(address, "@")).Scan(&target.ID, &target.Project, &target.Platform, &target.Alias, &target.Role, &target.Peer, &target.State, &target.MachineID, &target.MachineName)
-	return target, err
+	if err != nil {
+		return Member{}, fmt.Errorf("target not found or not READY: %w", err)
+	}
+	return target, nil
 }
 
 func validateMailRef(tx *sql.Tx, project, senderID, targetID, ref string, now int64) error {
@@ -1064,6 +1307,11 @@ func mailCenterDeliveryMethod(platform string) string {
 }
 
 func mailNext(tx *sql.Tx, me Member, now int64) (Response, error) {
+	if paused, err := hasActiveSessionTakeoverGrantTx(tx, me.Project, me.ID, now); err != nil {
+		return Response{}, err
+	} else if paused {
+		return Response{Project: me.Project}, nil
+	}
 	var id string
 	err := tx.QueryRow(`SELECT id FROM mail_messages WHERE project=? AND target_id=? AND route='center' AND state='QUEUED' AND consumed_at=0 ORDER BY seq LIMIT 1`, me.Project, me.ID).Scan(&id)
 	if errors.Is(err, sql.ErrNoRows) {
@@ -1275,7 +1523,7 @@ func mailResult(tx *sql.Tx, r Request, me Member, now int64) error {
 	if r.State == "ATTEMPTED" {
 		result, err = tx.Exec(`UPDATE mail_messages SET state=?,claim_until=?,updated_at=?,call_ms=CASE WHEN ?>=0 THEN ? ELSE call_ms END,delivery_digest=CASE WHEN ?<>'' THEN ? ELSE delivery_digest END,delivery_format=CASE WHEN ?<>'' THEN ? ELSE delivery_format END WHERE id=? AND state='CLAIMED' AND consumed_at=0`, r.State, nextClaimUntil, now, callMS, callMS, r.DeliveryDigest, r.DeliveryDigest, r.DeliveryFormat, r.DeliveryFormat, r.ID)
 	} else {
-		result, err = tx.Exec(`UPDATE mail_messages SET state='UNKNOWN',claim_until=0,updated_at=?,unknown_reason=?,anomaly_kind=CASE WHEN ?<>'' THEN ? ELSE anomaly_kind END,unknown_at=?,unknown_from=?,unknown_wait_seconds=MAX(0,?-updated_at),call_ms=CASE WHEN ?>=0 THEN ? ELSE call_ms END,delivery_digest=CASE WHEN ?<>'' THEN ? ELSE delivery_digest END,delivery_format=CASE WHEN ?<>'' THEN ? ELSE delivery_format END WHERE id=? AND state='CLAIMED' AND consumed_at=0`, now, reason, anomalyKind, anomalyKind, now, unknownFrom, now, callMS, callMS, r.DeliveryDigest, r.DeliveryDigest, r.DeliveryFormat, r.DeliveryFormat, r.ID)
+		result, err = tx.Exec(`UPDATE mail_messages SET state='UNKNOWN',claim_until=0,updated_at=?,unknown_reason=?,anomaly_kind=CASE WHEN ?<>'' THEN ? ELSE anomaly_kind END,work_stage=CASE WHEN ? IN ('RESPONSE_BLOCKED','MODEL_REFUSAL') THEN 'NEEDS_VERIFICATION' ELSE work_stage END,unknown_at=?,unknown_from=?,unknown_wait_seconds=MAX(0,?-updated_at),call_ms=CASE WHEN ?>=0 THEN ? ELSE call_ms END,delivery_digest=CASE WHEN ?<>'' THEN ? ELSE delivery_digest END,delivery_format=CASE WHEN ?<>'' THEN ? ELSE delivery_format END WHERE id=? AND state='CLAIMED' AND consumed_at=0`, now, reason, anomalyKind, anomalyKind, anomalyKind, now, unknownFrom, now, callMS, callMS, r.DeliveryDigest, r.DeliveryDigest, r.DeliveryFormat, r.DeliveryFormat, r.ID)
 	}
 	if err != nil {
 		return err
@@ -1358,7 +1606,7 @@ func mailUnknownReason(input, route, sender, target string, me Member) (string, 
 func mailResultRetry(tx *sql.Tx, r Request, me Member, now int64) error {
 	if r.Project != me.Project || r.Text != "" || r.Ref != "" || r.Target != "" || r.Query != "" || r.Route != "" || r.Digest != "" || r.Peer != "" || r.Alias != "" || r.Role != "" || r.Challenge != "" || r.Cursor != "" || r.Limit != 0 || r.DeliveryMethod != "" ||
 		r.MsgType != "" || r.Scope != "" || r.Acceptance != "" || r.WorkStage != "" || r.WorkNote != "" ||
-		r.TaskID != "" || r.Task != nil || r.WorkingDir != "" || r.Worktree != "" || r.GitBranch != "" || r.Summary != "" || r.Remaining != "" || r.Verification != "" || r.ExpectedEpoch != 0 {
+		r.TaskID != "" || r.Task != nil || r.WorkingDir != "" || r.Worktree != "" || r.GitBranch != "" || r.Summary != "" || r.Remaining != "" || r.Verification != "" || r.ExpectedEpoch != 0 || r.ChannelVersion != "" || r.ChannelInstance != "" {
 		return errors.New("result-retry requires the exact project and accepts only original result fields")
 	}
 	if r.DeliveryDigest != "" && !validDigest(r.DeliveryDigest) {
@@ -1422,6 +1670,7 @@ func mailResultRetry(tx *sql.Tx, r Request, me Member, now int64) error {
 	result, err := tx.Exec(`UPDATE mail_messages SET state=?,claim_until=?,updated_at=?,result_retried=1,
 	unknown_reason=CASE WHEN ?='UNKNOWN' THEN ? ELSE unknown_reason END,
 	anomaly_kind=CASE WHEN ?='UNKNOWN' AND ?<>'' THEN ? ELSE anomaly_kind END,
+	work_stage=CASE WHEN ?='UNKNOWN' AND ? IN ('RESPONSE_BLOCKED','MODEL_REFUSAL') THEN 'NEEDS_VERIFICATION' ELSE work_stage END,
 	unknown_at=CASE WHEN ?='UNKNOWN' THEN ? ELSE unknown_at END,
 	unknown_from=CASE WHEN ?='UNKNOWN' THEN 'CLAIMED' ELSE unknown_from END,
 	unknown_wait_seconds=CASE WHEN ?='UNKNOWN' THEN MAX(0,?-updated_at) ELSE unknown_wait_seconds END,
@@ -1429,7 +1678,7 @@ func mailResultRetry(tx *sql.Tx, r Request, me Member, now int64) error {
 	delivery_digest=CASE WHEN ?<>'' THEN ? ELSE delivery_digest END,
 	delivery_format=CASE WHEN ?<>'' THEN ? ELSE delivery_format END
 	WHERE id=? AND project=? AND target_id=? AND route='center' AND state='CLAIMED' AND consumed_at=0 AND claimed_at>0 AND claimed_at<=? AND claim_until>?`,
-		r.State, claimUntilNext, r.ResultAt, r.State, reason, r.State, anomalyKind, anomalyKind, r.State, r.ResultAt, r.State, r.State, r.ResultAt, callMS, callMS, r.DeliveryDigest, r.DeliveryDigest, r.DeliveryFormat, r.DeliveryFormat,
+		r.State, claimUntilNext, r.ResultAt, r.State, reason, r.State, anomalyKind, anomalyKind, r.State, anomalyKind, r.State, r.ResultAt, r.State, r.State, r.ResultAt, callMS, callMS, r.DeliveryDigest, r.DeliveryDigest, r.DeliveryFormat, r.DeliveryFormat,
 		r.ID, me.Project, me.ID, r.ResultAt, now)
 	if err != nil {
 		return err

@@ -210,9 +210,7 @@ func TestTeamDashboardMemberRemoveRequiresNativeConfirmation(t *testing.T) {
 	}
 	_, _ = s.Do(team.Request{Op: "verify", Platform: "claude", Native: "22222222-2222-4222-8222-222222222222", Secret: "s2", Challenge: jResp.Challenge})
 
-	handler := teamHTTPHandler("disc-secret", teamAdminHandler(s, adminKey, func(ctx context.Context, r team.Request) (team.Response, error) {
-		return s.Do(r)
-	}))
+	handler := teamHTTPHandler("disc-secret", teamAdminHandler(s, adminKey, newTeamDispatch(home, s).handle))
 	srv := httptest.NewServer(handler)
 	defer srv.Close()
 	addr := strings.TrimPrefix(srv.URL, "http://")
@@ -295,9 +293,7 @@ func TestTeamDashboardMemberRemoveUsesFreshContextAfterSlowDialog(t *testing.T) 
 	}
 	_, _ = s.Do(team.Request{Op: "verify", Platform: "codex", Native: "22222222-2222-4222-8222-222222222221", Secret: "s2", Challenge: jResp.Challenge})
 
-	handler := teamHTTPHandler("disc-secret", teamAdminHandler(s, adminKey, func(ctx context.Context, r team.Request) (team.Response, error) {
-		return s.Do(r)
-	}))
+	handler := teamHTTPHandler("disc-secret", teamAdminHandler(s, adminKey, newTeamDispatch(home, s).handle))
 	srv := httptest.NewServer(handler)
 	defer srv.Close()
 	addr := strings.TrimPrefix(srv.URL, "http://")
@@ -462,5 +458,439 @@ func TestTeamDashboardTakeoverPrepareAndLaunchClaude(t *testing.T) {
 	}))
 	if rrLaunch.Code != http.StatusOK || !strings.Contains(rrLaunch.Body.String(), `"ok":true`) || launchedDir != projDir || !strings.Contains(launchedPrompt, "--from '@old-dev'") {
 		t.Fatalf("takeover/launch-claude failed: code=%d body=%s dir=%q", rrLaunch.Code, rrLaunch.Body.String(), launchedDir)
+	}
+}
+
+func TestFormatTakeoverLeaseRemaining(t *testing.T) {
+	cases := []struct {
+		sec  int64
+		want string
+	}{
+		{-5, "1 秒"},
+		{0, "1 秒"},
+		{1, "1 秒"},
+		{45, "45 秒"},
+		{60, "1 分钟"},
+		{120, "2 分钟"},
+		{425, "7 分 5 秒"},
+	}
+	for _, tc := range cases {
+		if got := formatTakeoverLeaseRemaining(tc.sec); got != tc.want {
+			t.Errorf("formatTakeoverLeaseRemaining(%d) = %q, want %q", tc.sec, got, tc.want)
+		}
+	}
+}
+
+func TestTeamDashboardTakeoverActiveLeaseReleaseFlow(t *testing.T) {
+	oldInspect, oldLaunch := teamDashboardInspectClaude, teamDashboardLaunchClaude
+	t.Cleanup(func() {
+		teamDashboardInspectClaude, teamDashboardLaunchClaude = oldInspect, oldLaunch
+	})
+
+	home := t.TempDir()
+	projDir := t.TempDir()
+	const projectID = "33333333-3333-4333-8333-333333333333"
+	const adminKey = "0123456789abcdef0123456789abcdef"
+	if err := os.WriteFile(filepath.Join(home, teamMainAdminName), []byte(adminKey+"\n"), 0600); err != nil {
+		t.Fatal(err)
+	}
+	if err := setProjectWorkspace(home, projectID, projDir); err != nil {
+		t.Fatal(err)
+	}
+
+	var authorizeCalls atomic.Int32
+	var lastAuthorizeRelease atomic.Bool
+	var previewMode atomic.Value
+	previewMode.Store("attempted")
+
+	mockAdmin := func(ctx context.Context, req team.Request) (team.Response, error) {
+		switch req.Op {
+		case "admin-session-takeover-preview":
+			mode, _ := previewMode.Load().(string)
+			if mode == "claimed" {
+				return team.Response{
+					SessionTakeoverPreview: &team.SessionTakeoverPreview{
+						Project:                     projectID,
+						FromAlias:                   "old-dev",
+						FromPlatform:                "claude",
+						CanTakeover:                 false,
+						BlockReason:                 "ACTIVE_DELIVERY_LEASE",
+						ActiveLeaseCount:            1,
+						ActiveClaimedLeaseCount:     1,
+						ActiveLeaseRemainingSeconds: 45,
+						CanReleaseAttemptedLease:    false,
+					},
+				}, nil
+			}
+			return team.Response{
+				SessionTakeoverPreview: &team.SessionTakeoverPreview{
+					Project:                     projectID,
+					FromAlias:                   "old-dev",
+					FromPlatform:                "claude",
+					FromRole:                    "payments",
+					MasterAlias:                 "lead",
+					UnsettledCount:              2,
+					WorkingDir:                  projDir,
+					CanTakeover:                 false,
+					BlockReason:                 "ACTIVE_DELIVERY_LEASE",
+					ActiveLeaseCount:            1,
+					ActiveAttemptedLeaseCount:   1,
+					ActiveLeaseRemainingSeconds: 425,
+					CanReleaseAttemptedLease:    true,
+				},
+			}, nil
+		case "admin-session-takeover-authorize":
+			authorizeCalls.Add(1)
+			lastAuthorizeRelease.Store(req.ReleaseAttemptedLease)
+			if !req.ReleaseAttemptedLease {
+				return team.Response{}, errors.New("ACTIVE_DELIVERY_LEASE")
+			}
+			return team.Response{
+				SessionTakeoverPreview: &team.SessionTakeoverPreview{
+					Project:         projectID,
+					FromAlias:       "old-dev",
+					FromPlatform:    "claude",
+					FromRole:        "payments",
+					MasterAlias:     "lead",
+					UnsettledCount:  2,
+					WorkingDir:      projDir,
+					CanTakeover:     true,
+					AuthorizedUntil: 1900001800,
+				},
+			}, nil
+		default:
+			return team.Response{}, errors.New("unexpected op: " + req.Op)
+		}
+	}
+
+	srv := httptest.NewServer(teamHTTPHandler("disc-secret", teamAdminHandler(nil, adminKey, mockAdmin)))
+	defer srv.Close()
+	addr := strings.TrimPrefix(srv.URL, "http://")
+	if err := writeTeamDiscovery(filepath.Join(home, teamDiscoveryName), teamDiscovery{Address: addr, Secret: "disc-secret"}); err != nil {
+		t.Fatal(err)
+	}
+
+	var last atomic.Int64
+	dash := teamDashboardHandler("tok", "127.0.0.1:43127", home, &last)
+
+	// 1. First POST without release_attempted_lease returns block metadata and Chinese countdown.
+	rr1 := httptest.NewRecorder()
+	dash.ServeHTTP(rr1, postDashboardAPI("http://127.0.0.1:43127/tok/api/takeover/prepare", "127.0.0.1:43127", "http://127.0.0.1:43127", true, map[string]any{
+		"project": projectID,
+		"alias":   "old-dev",
+	}))
+	var blockResp struct {
+		OK                        bool   `json:"ok"`
+		Code                      string `json:"code"`
+		Error                     string `json:"error"`
+		ActiveLeaseCount          int    `json:"active_lease_count"`
+		ActiveAttemptedLeaseCount int    `json:"active_attempted_lease_count"`
+		ActiveClaimedLeaseCount   int    `json:"active_claimed_lease_count"`
+		LeaseRemainingSeconds     int64  `json:"lease_remaining_seconds"`
+		CanReleaseAttemptedLease  bool   `json:"can_release_attempted_lease"`
+	}
+	if err := json.Unmarshal(rr1.Body.Bytes(), &blockResp); err != nil {
+		t.Fatalf("decode blockResp failed: %v body=%s", err, rr1.Body.String())
+	}
+	if blockResp.OK || blockResp.Code != "ACTIVE_DELIVERY_LEASE" || !blockResp.CanReleaseAttemptedLease ||
+		blockResp.ActiveLeaseCount != 1 || blockResp.ActiveAttemptedLeaseCount != 1 || blockResp.ActiveClaimedLeaseCount != 0 ||
+		blockResp.LeaseRemainingSeconds != 425 || !strings.Contains(blockResp.Error, "7 分 5 秒") {
+		t.Fatalf("unexpected blockResp: %+v", blockResp)
+	}
+	if authorizeCalls.Load() != 0 {
+		t.Fatalf("expected 0 authorize calls before explicit release confirmation, got %d", authorizeCalls.Load())
+	}
+
+	// 2. Second POST with release_attempted_lease: true forwards flag to authorize and returns prompt.
+	rr2 := httptest.NewRecorder()
+	dash.ServeHTTP(rr2, postDashboardAPI("http://127.0.0.1:43127/tok/api/takeover/prepare", "127.0.0.1:43127", "http://127.0.0.1:43127", true, map[string]any{
+		"project":                 projectID,
+		"alias":                   "old-dev",
+		"release_attempted_lease": true,
+	}))
+	var okResp struct {
+		OK     bool   `json:"ok"`
+		Prompt string `json:"prompt"`
+	}
+	if err := json.Unmarshal(rr2.Body.Bytes(), &okResp); err != nil || !okResp.OK || !strings.Contains(okResp.Prompt, "--from '@old-dev'") {
+		t.Fatalf("expected ok response with prompt, got code=%d body=%s", rr2.Code, rr2.Body.String())
+	}
+	if authorizeCalls.Load() != 1 || !lastAuthorizeRelease.Load() {
+		t.Fatalf("expected authorize called once with ReleaseAttemptedLease=true, got calls=%d flag=%v", authorizeCalls.Load(), lastAuthorizeRelease.Load())
+	}
+
+	// 3. CLAIMED lease remains non-releasable even when release_attempted_lease is true.
+	previewMode.Store("claimed")
+	rr3 := httptest.NewRecorder()
+	dash.ServeHTTP(rr3, postDashboardAPI("http://127.0.0.1:43127/tok/api/takeover/launch-claude", "127.0.0.1:43127", "http://127.0.0.1:43127", true, map[string]any{
+		"project":                 projectID,
+		"alias":                   "old-dev",
+		"release_attempted_lease": true,
+	}))
+	var claimedResp struct {
+		OK                       bool   `json:"ok"`
+		Code                     string `json:"code"`
+		Error                    string `json:"error"`
+		ActiveClaimedLeaseCount  int    `json:"active_claimed_lease_count"`
+		LeaseRemainingSeconds    int64  `json:"lease_remaining_seconds"`
+		CanReleaseAttemptedLease bool   `json:"can_release_attempted_lease"`
+	}
+	if err := json.Unmarshal(rr3.Body.Bytes(), &claimedResp); err != nil {
+		t.Fatalf("decode claimedResp failed: %v body=%s", err, rr3.Body.String())
+	}
+	if claimedResp.OK || claimedResp.Code != "ACTIVE_DELIVERY_LEASE" || claimedResp.CanReleaseAttemptedLease ||
+		claimedResp.ActiveClaimedLeaseCount != 1 || claimedResp.LeaseRemainingSeconds != 45 ||
+		!strings.Contains(claimedResp.Error, "45 秒") {
+		t.Fatalf("unexpected claimedResp: %+v", claimedResp)
+	}
+	if authorizeCalls.Load() != 1 {
+		t.Fatalf("claimed lease must not call authorize, got %d", authorizeCalls.Load())
+	}
+
+	// 4. Verify dashboard.html contracts for lease release modal.
+	html, err := os.ReadFile("dashboard.html")
+	if err != nil {
+		t.Fatal(err)
+	}
+	src := string(html)
+	if strings.Contains(src, "innerHTML") {
+		t.Fatal("dashboard.html must not use innerHTML")
+	}
+	if got := strings.Count(src, "sessionNameDisplay(m)"); got != 3 {
+		t.Fatalf("sessionNameDisplay(m) count = %d, want 3", got)
+	}
+	for _, want := range []string{"release_attempted_lease", "takeover-lease"} {
+		if !strings.Contains(src, want) {
+			t.Errorf("dashboard.html missing %q", want)
+		}
+	}
+}
+
+func TestTeamDashboardTakeoverFixesAndContracts(t *testing.T) {
+	// 1. Verify buildDashboardTakeoverPrompt emits --target (never --to).
+	prompt := buildDashboardTakeoverPrompt(`C:\agentlink.exe`, "33333333-3333-4333-8333-333333333333", "old-dev", "claude", "dev", "lead", `C:\repo`, "main", 2, false)
+	if !strings.Contains(prompt, "--target '@lead'") {
+		t.Fatalf("buildDashboardTakeoverPrompt must emit --target '@lead', got: %s", prompt)
+	}
+	if strings.Contains(prompt, " --to ") || strings.Contains(prompt, "--to '@") {
+		t.Fatalf("buildDashboardTakeoverPrompt must not emit --to, got: %s", prompt)
+	}
+
+	// 2. Verify launch-claude returns DIR_REQUIRED with zero authorize calls when no directory is configured.
+	home := t.TempDir()
+	const projectID = "44444444-4444-4444-8444-444444444444"
+	const adminKey = "0123456789abcdef0123456789abcdef"
+	if err := os.WriteFile(filepath.Join(home, teamMainAdminName), []byte(adminKey+"\n"), 0600); err != nil {
+		t.Fatal(err)
+	}
+	var authorizeCalls atomic.Int32
+	mockAdmin := func(ctx context.Context, req team.Request) (team.Response, error) {
+		switch req.Op {
+		case "admin-session-takeover-preview":
+			return team.Response{
+				SessionTakeoverPreview: &team.SessionTakeoverPreview{
+					Project:                     projectID,
+					FromAlias:                   "old-dev",
+					FromPlatform:                "claude",
+					FromRole:                    "payments",
+					MasterAlias:                 "lead",
+					UnsettledCount:              1,
+					CanTakeover:                 false,
+					BlockReason:                 "ACTIVE_DELIVERY_LEASE",
+					ActiveLeaseCount:            1,
+					ActiveAttemptedLeaseCount:   1,
+					ActiveLeaseRemainingSeconds: 300,
+					CanReleaseAttemptedLease:    true,
+				},
+			}, nil
+		case "admin-session-takeover-authorize":
+			authorizeCalls.Add(1)
+			return team.Response{}, errors.New("authorize must not be called when DIR_REQUIRED")
+		default:
+			return team.Response{}, errors.New("unexpected op: " + req.Op)
+		}
+	}
+	srv := httptest.NewServer(teamHTTPHandler("disc-secret", teamAdminHandler(nil, adminKey, mockAdmin)))
+	defer srv.Close()
+	addr := strings.TrimPrefix(srv.URL, "http://")
+	if err := writeTeamDiscovery(filepath.Join(home, teamDiscoveryName), teamDiscovery{Address: addr, Secret: "disc-secret"}); err != nil {
+		t.Fatal(err)
+	}
+	var last atomic.Int64
+	dash := teamDashboardHandler("tok", "127.0.0.1:43127", home, &last)
+	rr := httptest.NewRecorder()
+	dash.ServeHTTP(rr, postDashboardAPI("http://127.0.0.1:43127/tok/api/takeover/launch-claude", "127.0.0.1:43127", "http://127.0.0.1:43127", true, map[string]any{
+		"project":                 projectID,
+		"alias":                   "old-dev",
+		"release_attempted_lease": true,
+	}))
+	if !strings.Contains(rr.Body.String(), `"code":"DIR_REQUIRED"`) {
+		t.Fatalf("expected DIR_REQUIRED without dir, got: %s", rr.Body.String())
+	}
+	if authorizeCalls.Load() != 0 {
+		t.Fatalf("expected 0 authorize calls when DIR_REQUIRED, got %d", authorizeCalls.Load())
+	}
+
+	// 3. Verify dashboard.html takeover-lease handler and historicalUnknownCloseoutPrompt.
+	html, err := os.ReadFile("dashboard.html")
+	if err != nil {
+		t.Fatal(err)
+	}
+	src := string(html)
+	if strings.Contains(src, "innerHTML") {
+		t.Fatal("dashboard.html must not use innerHTML")
+	}
+	if got := strings.Count(src, "sessionNameDisplay(m)"); got != 3 {
+		t.Fatalf("sessionNameDisplay(m) count = %d, want 3", got)
+	}
+	leaseIdx := strings.Index(src, "if(state.ctrlPanel==='takeover-lease'){")
+	if leaseIdx < 0 {
+		t.Fatal("dashboard.html missing takeover-lease handler")
+	}
+	leaseEnd := leaseIdx + 1200
+	if leaseEnd > len(src) {
+		leaseEnd = len(src)
+	}
+	leaseBlock := src[leaseIdx:leaseEnd]
+	callIdx := strings.Index(leaseBlock, "triggerLaunchClaudeTakeover(")
+	if callIdx < 0 {
+		t.Fatal("takeover-lease block missing triggerLaunchClaudeTakeover call")
+	}
+	beforeCall := leaseBlock[:callIdx]
+	if strings.Contains(beforeCall, "confirmBtn.disabled=true") {
+		t.Fatalf("takeover-lease handler must not set confirmBtn.disabled=true before calling takeover triggers")
+	}
+	if strings.Contains(src, "仅供原发件人或主控使用") {
+		t.Fatal("historicalUnknownCloseoutPrompt still contains misleading text '仅供原发件人或主控使用'")
+	}
+	if !strings.Contains(src, "仅供原发件人使用（仅原发件人可执行 team close-unknown；收件人请按原编号核对）") {
+		t.Fatal("historicalUnknownCloseoutPrompt missing corrected sender-only guidance")
+	}
+}
+
+func TestTeamDashboardControlsHumanWaitAndUIContract(t *testing.T) {
+	oldInspectClaude, oldInspectHW := teamDashboardInspectClaude, teamDashboardInspectHumanWait
+	t.Cleanup(func() {
+		teamDashboardInspectClaude = oldInspectClaude
+		teamDashboardInspectHumanWait = oldInspectHW
+	})
+
+	home := t.TempDir()
+	s, err := team.Open(filepath.Join(home, "team.db"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = s.Close() })
+	const (
+		codexNative  = "11111111-1111-4111-8111-111111111141"
+		claudeNative = "22222222-2222-4222-8222-222222222241"
+		agyNative    = "33333333-3333-4333-8333-333333333341"
+	)
+	cResp, err := s.Do(team.Request{Op: "create", Project: "HumanWaitProj", Platform: "codex", Native: codexNative, Secret: "s1", Alias: "lead", Role: "lead"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := s.Do(team.Request{Op: "verify", Platform: "codex", Native: codexNative, Secret: "s1", Challenge: cResp.Challenge}); err != nil {
+		t.Fatal(err)
+	}
+	jClaude, err := s.Do(team.Request{Op: "join", Project: cResp.Project, Platform: "claude", Native: claudeNative, Secret: "s2", Alias: "claude-dev", Role: "dev"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := s.Do(team.Request{Op: "verify", Platform: "claude", Native: claudeNative, Secret: "s2", Challenge: jClaude.Challenge}); err != nil {
+		t.Fatal(err)
+	}
+	jAgy, err := s.Do(team.Request{Op: "join", Project: cResp.Project, Platform: "antigravity", Native: agyNative, Secret: "s3", Alias: "agy-dev", Role: "qa"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	ctrlID, err := s.BeginAGYChallenge(jAgy.Self.ID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	ctrlMsg, err := s.Do(team.Request{Op: "inbox", Platform: "antigravity", Native: agyNative, Secret: "s3", ID: ctrlID})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := s.Do(team.Request{Op: "verify", Platform: "antigravity", Native: agyNative, Secret: "s3", Challenge: ctrlMsg.Challenge}); err != nil {
+		t.Fatal(err)
+	}
+	_ = s.Close()
+
+	teamDashboardInspectClaude = func(native string) claudeLocalSessionInfo {
+		if strings.EqualFold(native, claudeNative) {
+			return claudeLocalSessionInfo{Running: true, PID: 9876}
+		}
+		return claudeLocalSessionInfo{}
+	}
+	var gotClaudeAlive bool
+	teamDashboardInspectHumanWait = func(platform, native string, claudeAlive bool, now time.Time) memberHumanWaitState {
+		switch native {
+		case codexNative:
+			return memberHumanWaitState{Waiting: true, Kind: "request_user_input", Since: 1900000100}
+		case claudeNative:
+			gotClaudeAlive = claudeAlive
+			return memberHumanWaitState{Waiting: true, Kind: "ask_user_question", Since: 1900000200}
+		default:
+			return memberHumanWaitState{}
+		}
+	}
+
+	snap := teamDashboardSnapshot{
+		Projects: []team.DashboardProject{
+			{
+				Project: cResp.Project,
+				Name:    "HumanWaitProj",
+				Members: []team.DashboardMember{
+					{ID: cResp.Self.ID, Alias: "lead", Platform: "codex", State: "READY", Main: true},
+					{ID: jClaude.Self.ID, Alias: "claude-dev", Platform: "claude", State: "READY"},
+					{ID: jAgy.Self.ID, Alias: "agy-dev", Platform: "antigravity", State: "READY"},
+				},
+			},
+		},
+	}
+
+	controls := buildTeamDashboardControls(context.Background(), home, snap)
+	if !gotClaudeAlive {
+		t.Fatal("expected claudeAlive=true when local Claude process is running")
+	}
+
+	leadMC := controls.Members[dashboardControlMemberKey(cResp.Project, "lead")]
+	if !leadMC.AwaitingHuman || leadMC.AwaitingHumanKind != "request_user_input" || leadMC.AwaitingHumanSince != 1900000100 {
+		t.Fatalf("unexpected lead human-wait control: %+v", leadMC)
+	}
+	claudeMC := controls.Members[dashboardControlMemberKey(cResp.Project, "claude-dev")]
+	if !claudeMC.AwaitingHuman || claudeMC.AwaitingHumanKind != "ask_user_question" || claudeMC.AwaitingHumanSince != 1900000200 {
+		t.Fatalf("unexpected claude-dev human-wait control: %+v", claudeMC)
+	}
+	agyMC := controls.Members[dashboardControlMemberKey(cResp.Project, "agy-dev")]
+	if agyMC.AwaitingHuman || agyMC.AwaitingHumanKind != "" || agyMC.AwaitingHumanSince != 0 {
+		t.Fatalf("expected agy-dev not waiting for human, got: %+v", agyMC)
+	}
+	rawAgy, err := json.Marshal(agyMC)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, omitted := range []string{"awaiting_human", "awaiting_human_kind", "awaiting_human_since"} {
+		if strings.Contains(string(rawAgy), omitted) {
+			t.Errorf("non-waiting member JSON must omit %q, got %s", omitted, string(rawAgy))
+		}
+	}
+
+	html, err := os.ReadFile("dashboard.html")
+	if err != nil {
+		t.Fatal(err)
+	}
+	src := string(html)
+	if got := strings.Count(src, "innerHTML"); got != 0 {
+		t.Fatalf("dashboard.html innerHTML count = %d, want 0", got)
+	}
+	if got := strings.Count(src, "sessionNameDisplay(m)"); got != 3 {
+		t.Fatalf("dashboard.html sessionNameDisplay(m) count = %d, want 3", got)
+	}
+	for _, want := range []string{"awaiting_human", "等待人工确认", ".human-wait-badge"} {
+		if !strings.Contains(src, want) {
+			t.Errorf("dashboard.html missing %q", want)
+		}
 	}
 }

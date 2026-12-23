@@ -9,6 +9,7 @@ import (
 	"os"
 	"path/filepath"
 	"regexp"
+	"runtime"
 	"sort"
 	"strings"
 )
@@ -257,6 +258,104 @@ func canonicalProjectRoot(dir string) string {
 	return candidate
 }
 
+func pathHasSegment(dir, segment string) bool {
+	vol := filepath.VolumeName(dir)
+	rest := strings.TrimLeft(strings.TrimPrefix(dir, vol), `\/`)
+	if rest == "" {
+		return false
+	}
+	for _, seg := range strings.FieldsFunc(rest, func(r rune) bool { return r == '\\' || r == '/' }) {
+		if strings.EqualFold(seg, segment) {
+			return true
+		}
+	}
+	return false
+}
+
+func isSubdirOf(parent, child string) bool {
+	p, pOK := cleanOrdinaryLocalDir(parent)
+	c, cOK := cleanOrdinaryLocalDir(child)
+	if !pOK || !cOK {
+		return false
+	}
+	if runtime.GOOS == "windows" {
+		p = strings.ToLower(p)
+		c = strings.ToLower(c)
+	}
+	rel, err := filepath.Rel(p, c)
+	return err == nil && rel != "." && rel != ".." && !strings.HasPrefix(rel, ".."+string(filepath.Separator)) && !filepath.IsAbs(rel)
+}
+
+func isLinkedGitWorktreeRoot(dir string) bool {
+	dotGit := filepath.Join(dir, ".git")
+	info, err := os.Lstat(dotGit)
+	if err != nil || !info.Mode().IsRegular() || info.Mode()&os.ModeSymlink != 0 || info.Size() > 4096 {
+		return false
+	}
+	data, err := os.ReadFile(dotGit)
+	if err != nil {
+		return false
+	}
+	for _, line := range strings.Split(string(data), "\n") {
+		trimmed := strings.TrimSpace(line)
+		if len(trimmed) > 7 && strings.EqualFold(trimmed[:7], "gitdir:") {
+			gitdir := strings.TrimSpace(trimmed[7:])
+			if gitdir != "" && !filepath.IsAbs(gitdir) {
+				gitdir = filepath.Join(dir, gitdir)
+			}
+			norm := strings.ToLower(filepath.ToSlash(filepath.Clean(gitdir)))
+			if strings.Contains(norm, "/.git/worktrees/") {
+				return true
+			}
+			break
+		}
+	}
+	return false
+}
+
+func isPollutedSubdir(projDir, dir string) bool {
+	if pathHasSegment(dir, ".worktrees") || isLinkedGitWorktreeRoot(dir) {
+		return false
+	}
+	if projDir != "" && isSubdirOf(projDir, dir) {
+		return true
+	}
+	return pathHasSegment(dir, ".claude") || pathHasSegment(dir, ".local")
+}
+
+func setClaudeSessionWorkspace(home, projectID, nativeID, dir string) {
+	cleaned, ok := cleanOrdinaryLocalDir(dir)
+	if !ok {
+		return
+	}
+	projectID = strings.ToLower(strings.TrimSpace(projectID))
+	nativeID = strings.ToLower(strings.TrimSpace(nativeID))
+	hasProject := uuidPattern.MatchString(projectID)
+	hasSession := uuidPattern.MatchString(nativeID)
+	if !hasProject && !hasSession {
+		return
+	}
+	_ = updateTeamWorkspaceConfig(home, func(cfg *teamWorkspaceConfig) error {
+		if hasProject {
+			if cfg.Projects == nil {
+				cfg.Projects = map[string]string{}
+			}
+			if _, existingOK := cleanOrdinaryLocalDir(cfg.Projects[projectID]); !existingOK {
+				if root := canonicalProjectRoot(cleaned); root != "" {
+					cfg.Projects[projectID] = root
+				}
+			}
+		}
+		if hasSession {
+			if cfg.Sessions == nil {
+				cfg.Sessions = map[string]string{}
+			}
+			cfg.Sessions[nativeID] = cleaned
+		}
+		return nil
+	})
+}
+
 func recordTeamWorkspace(home, projectID, platform, nativeID, dir string) {
 	cleaned, ok := cleanOrdinaryLocalDir(dir)
 	if !ok {
@@ -268,6 +367,10 @@ func recordTeamWorkspace(home, projectID, platform, nativeID, dir string) {
 	hasSession := strings.EqualFold(platform, "claude") && uuidPattern.MatchString(nativeID)
 	if !hasProject && !hasSession {
 		return
+	}
+	histCwd := ""
+	if hasSession {
+		histCwd = readClaudeHistorySessionCwd(nativeID)
 	}
 	_ = updateTeamWorkspaceConfig(home, func(cfg *teamWorkspaceConfig) error {
 		if hasProject {
@@ -285,7 +388,30 @@ func recordTeamWorkspace(home, projectID, platform, nativeID, dir string) {
 			if cfg.Sessions == nil {
 				cfg.Sessions = map[string]string{}
 			}
-			cfg.Sessions[nativeID] = cleaned
+			// Never overwrite an already-valid session root on passive CLI/hook calls;
+			// mid-session `cd` into subdirectories must not pollute resume targets.
+			if _, existingOK := cleanOrdinaryLocalDir(cfg.Sessions[nativeID]); existingOK {
+				return nil
+			}
+			target := cleaned
+			if histCwd != "" {
+				target = histCwd
+			} else {
+				projDir := ""
+				if hasProject {
+					if pd, pdOK := cleanOrdinaryLocalDir(cfg.Projects[projectID]); pdOK {
+						projDir = pd
+					}
+				}
+				if isPollutedSubdir(projDir, target) {
+					if projDir != "" && isSubdirOf(projDir, target) {
+						target = projDir
+					} else if root := canonicalProjectRoot(target); root != "" {
+						target = root
+					}
+				}
+			}
+			cfg.Sessions[nativeID] = target
 		}
 		return nil
 	})
@@ -419,25 +545,45 @@ func resolveClaudeSessionDir(home, projectID, nativeUUID string) (string, string
 	cfg := readTeamWorkspaceConfig(home)
 	projectID = strings.ToLower(strings.TrimSpace(projectID))
 	nativeUUID = strings.ToLower(strings.TrimSpace(nativeUUID))
+	projDir := ""
+	projOK := false
+	if projectID != "" {
+		projDir, projOK = cleanOrdinaryLocalDir(cfg.Projects[projectID])
+	}
 	if nativeUUID != "" {
-		if cleaned, ok := cleanOrdinaryLocalDir(cfg.Sessions[nativeUUID]); ok {
-			return cleaned, "session"
+		if sessDir, ok := cleanOrdinaryLocalDir(cfg.Sessions[nativeUUID]); ok && projOK && strings.EqualFold(sessDir, projDir) {
+			return sessDir, "session"
+		}
+		if histCwd := readClaudeHistorySessionCwd(nativeUUID); histCwd != "" {
+			if sessDir, ok := cleanOrdinaryLocalDir(cfg.Sessions[nativeUUID]); ok && strings.EqualFold(sessDir, histCwd) {
+				return sessDir, "session"
+			}
+			setClaudeSessionWorkspace(home, "", nativeUUID, histCwd)
+			return histCwd, "claude_history"
+		}
+		if sessDir, ok := cleanOrdinaryLocalDir(cfg.Sessions[nativeUUID]); ok {
+			if projOK && isPollutedSubdir(projDir, sessDir) && isSubdirOf(projDir, sessDir) {
+				return projDir, "project"
+			}
+			return sessDir, "session"
 		}
 	}
-	if projectID != "" {
-		if cleaned, ok := cleanOrdinaryLocalDir(cfg.Projects[projectID]); ok {
-			return cleaned, "project"
-		}
+	if projOK {
+		return projDir, "project"
 	}
 	if nativeUUID != "" {
 		local := teamDashboardInspectClaude(nativeUUID)
 		if cleaned, ok := cleanOrdinaryLocalDir(local.Cwd); ok {
-			recordTeamWorkspace(home, projectID, "claude", nativeUUID, cleaned)
-			return cleaned, "claude_running"
-		}
-		if cwd := readClaudeHistorySessionCwd(nativeUUID); cwd != "" {
-			recordTeamWorkspace(home, "", "claude", nativeUUID, cwd)
-			return cwd, "claude_history"
+			target := cleaned
+			if projOK && isPollutedSubdir(projDir, target) && isSubdirOf(projDir, target) {
+				target = projDir
+			} else if !projOK && isPollutedSubdir("", target) {
+				if root := canonicalProjectRoot(target); root != "" {
+					target = root
+				}
+			}
+			recordTeamWorkspace(home, projectID, "claude", nativeUUID, target)
+			return target, "claude_running"
 		}
 	}
 	return "", ""

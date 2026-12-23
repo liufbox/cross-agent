@@ -87,6 +87,16 @@ func (s *Store) PullAGY(r Request) (Response, error) {
 		}
 	}
 	out := Response{Project: project, Self: publicMember(me)}
+	if paused, err := hasActiveSessionTakeoverGrantTx(tx, project, me.ID, now); err != nil {
+		return Response{}, err
+	} else if paused {
+		out.State = "EMPTY"
+		out.AwaitingConsumption = awaitingConsumptionCountTx(tx, project, me.ID)
+		if err := tx.Commit(); err != nil {
+			return Response{}, err
+		}
+		return out, nil
+	}
 	var id, headState string
 	err = tx.QueryRow(`SELECT id,state FROM mail_messages WHERE project=? AND target_id=? AND route='agy_sidecar' AND consumed_at=0 AND state NOT IN ('CONSUMED','CLOSED_UNKNOWN','ACKED') ORDER BY seq LIMIT 1`, project, me.ID).Scan(&id, &headState)
 	if errors.Is(err, sql.ErrNoRows) {
@@ -483,6 +493,14 @@ func (s *Store) ClaimAGY(memberID, attempt string) (string, error) {
 	}
 	if err := mailHousekeeping(tx, now); err != nil {
 		return "", err
+	}
+	if paused, err := hasActiveSessionTakeoverGrantTx(tx, project, memberID, now); err != nil {
+		return "", err
+	} else if paused {
+		if err := tx.Commit(); err != nil {
+			return "", err
+		}
+		return "", nil
 	}
 	var id, state string
 	err = tx.QueryRow(`SELECT id,state FROM mail_messages WHERE project=? AND target_id=? AND route='agy_sidecar' AND consumed_at=0 AND state NOT IN ('CONSUMED','CLOSED_UNKNOWN','ACKED') ORDER BY seq LIMIT 1`, project, memberID).Scan(&id, &state)

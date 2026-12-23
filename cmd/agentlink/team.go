@@ -218,6 +218,7 @@ func (c *command) teamOperation(ctx context.Context, op string, args []string) e
 	reason := fs.String("reason", "", "delivery unknown reason for result or takeover reason")
 	file := fs.String("file", "", "shared project file to reference in a message")
 	id := fs.String("id", "", "message ID")
+	ids := fs.String("ids", "", "comma-separated message UUIDs for batch consume (1-16, consume only)")
 	ref := fs.String("ref", "", "reply to the original sender; omit for a new task to another member")
 	state := fs.String("state", "", "delivery state")
 	challenge := fs.String("challenge", "", "verification challenge")
@@ -234,11 +235,14 @@ func (c *command) teamOperation(ctx context.Context, op string, args []string) e
 		return errors.New(teamUsage)
 	}
 	fileUsed := false
+	consumeOnlyUsed := false
 	var sendOnlyUsed, checkpointOnlyUsed, sendOrCheckpointUsed, checkpointOrTakeoverUsed, takeoverOnlyUsed, resultOrTakeoverUsed string
 	fs.Visit(func(f *flag.Flag) {
 		switch f.Name {
 		case "file":
 			fileUsed = true
+		case "ids":
+			consumeOnlyUsed = true
 		case "type", "scope", "acceptance", "task":
 			if sendOnlyUsed == "" {
 				sendOnlyUsed = f.Name
@@ -267,6 +271,9 @@ func (c *command) teamOperation(ctx context.Context, op string, args []string) e
 	})
 	if fileUsed && op != "send" {
 		return fmt.Errorf("team %s does not accept --file", op)
+	}
+	if consumeOnlyUsed && op != "consume" {
+		return fmt.Errorf("team %s does not accept --ids", op)
 	}
 	if sendOnlyUsed != "" && op != "send" {
 		return fmt.Errorf("team %s does not accept --%s", op, sendOnlyUsed)
@@ -355,7 +362,7 @@ func (c *command) teamOperation(ctx context.Context, op string, args []string) e
 		return c.teamCheckpoint(ctx, fs, *id, *stage, *anomaly, *note, *taskID, *workDir, *worktree, *branch, *summary, *remaining, *verification)
 	}
 	if op == "takeover" {
-		return c.teamTakeover(ctx, fs, *project, *id, *takeoverFrom, *takeoverTo, *reason, *anomaly, *expectedEpoch, *takeoverPreview, *takeoverAuthorize, *takeoverEscalate)
+		return c.teamTakeover(ctx, fs, *project, *id, *takeoverFrom, *takeoverTo, *reason, *anomaly, *expectedEpoch, *takeoverPreview, *takeoverAuthorize, *takeoverEscalate, *workDir, *worktree, *branch)
 	}
 	if op == "leave" {
 		return c.teamLeave(ctx, *state, *project, *id, *version)
@@ -480,15 +487,39 @@ func (c *command) teamOperation(ctx context.Context, op string, args []string) e
 			}
 			req.ID = *id
 		}
-	case "ack", "consume":
+	case "ack":
 		if !teamRefPattern.MatchString(*id) {
-			return fmt.Errorf("team %s requires a message UUID --id", op)
+			return errors.New("team ack requires a message UUID --id")
 		}
 		req.ID = *id
-		if op == "ack" {
-			wd, wt, br := detectLocalGitContext("")
-			req.WorkingDir, req.Worktree, req.GitBranch = wd, wt, br
+		wd, wt, br := detectLocalGitContext("")
+		req.WorkingDir, req.Worktree, req.GitBranch = wd, wt, br
+	case "consume":
+		if consumeOnlyUsed {
+			if *id != "" {
+				return errors.New("team consume accepts only one of --id and --ids")
+			}
+			parsedIDs, err := validateBatchConsumeIDs(strings.Split(*ids, ","))
+			if err != nil {
+				return fmt.Errorf("team consume --ids: %w", err)
+			}
+			home, err := teamHomeCLI()
+			if err != nil {
+				return err
+			}
+			res := runBatchConsume(ctx, home, req, parsedIDs)
+			if err := printTeamValue(c.stdout, res); err != nil {
+				return err
+			}
+			if res.Failed > 0 {
+				return fmt.Errorf("batch consume finished with %d failed and %d consumed", res.Failed, res.Consumed)
+			}
+			return nil
 		}
+		if !teamRefPattern.MatchString(*id) {
+			return errors.New("team consume requires a message UUID --id")
+		}
+		req.ID = *id
 	case "close-unknown":
 		if !teamRefPattern.MatchString(*id) {
 			return errors.New("team close-unknown requires a message UUID --id")
@@ -1387,6 +1418,7 @@ func runTeamCodex(ctx context.Context, exe, peer, body string) error {
 	defer cancel()
 	var out boundedOutput
 	cmd := exec.CommandContext(callCtx, exe, "queue", "--thread", peer, "--message", body)
+	cmd.WaitDelay = 5 * time.Second
 	cmd.Stdout = &out
 	cmd.Stderr = &out
 	err := cmd.Run()
@@ -1631,7 +1663,7 @@ func printTeamRecovery(w io.Writer, response team.Response) error {
 
 func safeTeamReason(reason string) string {
 	switch reason {
-	case "AGY_CALL_UNKNOWN", "SERVICE_RESTART", "CODEX_QUEUE_TIMEOUT", "CODEX_QUEUE_FAILED", "CLAUDE_CHANNEL_FAILED", "ACK_TIMEOUT", "CLAIM_TIMEOUT", "SENDER_REPORTED_UNKNOWN", "CENTER_REPORTED_UNKNOWN", "MODEL_REFUSAL", "RESPONSE_BLOCKED", "SESSION_INTERRUPTED", "AGENT_CRASHED", "PROCESS_EXITED", "CONTEXT_ERROR", "QUOTA_EXHAUSTED":
+	case "AGY_CALL_UNKNOWN", "SERVICE_RESTART", "TAKEOVER_LEASE_RELEASED", "CODEX_QUEUE_TIMEOUT", "CODEX_QUEUE_FAILED", "CLAUDE_CHANNEL_FAILED", "ACK_TIMEOUT", "CLAIM_TIMEOUT", "SENDER_REPORTED_UNKNOWN", "CENTER_REPORTED_UNKNOWN", "MODEL_REFUSAL", "RESPONSE_BLOCKED", "SESSION_INTERRUPTED", "AGENT_CRASHED", "PROCESS_EXITED", "CONTEXT_ERROR", "QUOTA_EXHAUSTED":
 		return reason
 	default:
 		return "UNKNOWN"

@@ -11,27 +11,38 @@ import (
 	"time"
 )
 
+// ClaudeSilentDropSummary reports a READY Claude member whose channel shows
+// consecutive unrecovered ACK_TIMEOUT deliveries with no newer session activity.
+type ClaudeSilentDropSummary struct {
+	Alias               string `json:"alias"`
+	ConsecutiveTimeouts int64  `json:"consecutive_timeouts"`
+	OldestTimeoutAt     int64  `json:"oldest_timeout_at,omitempty"`
+	LatestTimeoutAt     int64  `json:"latest_timeout_at,omitempty"`
+	QueuedWaiting       int64  `json:"queued_waiting,omitempty"`
+}
+
 type HealthProject struct {
-	Project              string           `json:"project"`
-	Name                 string           `json:"name"`
-	Ready                int64            `json:"ready"`
-	Joining              int64            `json:"joining"`
-	Handoff              int64            `json:"handoff"`
-	Queued               int64            `json:"queued"`
-	QueuedOver120        int64            `json:"queued_over_120s,omitempty"`
-	Stalled              int64            `json:"stalled"`
-	Unconfirmed          int64            `json:"unconfirmed"`
-	Unknown              int64            `json:"unknown"`
-	AwaitingConsumption  int64            `json:"awaiting_consumption"`
-	OldestQueuedSeconds   int64            `json:"oldest_queued_seconds"`
-	StalledInFlight       int64            `json:"stalled_in_flight,omitempty"`
-	OldestInFlightSeconds int64            `json:"oldest_in_flight_seconds,omitempty"`
-	HighDuplicateAcks     int64            `json:"high_duplicate_acks,omitempty"`
-	MaxDuplicateAcks      int64            `json:"max_duplicate_acks,omitempty"`
-	RoleReminders         int64            `json:"role_reminders"`
-	Anomalies            []AnomalySummary `json:"anomalies"`
-	anomalyIDs           []HealthAnomalyID
-	AnomalyDetailLimited bool `json:"anomaly_detail_limited"`
+	Project               string                    `json:"project"`
+	Name                  string                    `json:"name"`
+	Ready                 int64                     `json:"ready"`
+	Joining               int64                     `json:"joining"`
+	Handoff               int64                     `json:"handoff"`
+	Queued                int64                     `json:"queued"`
+	QueuedOver120         int64                     `json:"queued_over_120s,omitempty"`
+	Stalled               int64                     `json:"stalled"`
+	Unconfirmed           int64                     `json:"unconfirmed"`
+	Unknown               int64                     `json:"unknown"`
+	AwaitingConsumption   int64                     `json:"awaiting_consumption"`
+	OldestQueuedSeconds   int64                     `json:"oldest_queued_seconds"`
+	StalledInFlight       int64                     `json:"stalled_in_flight,omitempty"`
+	OldestInFlightSeconds int64                     `json:"oldest_in_flight_seconds,omitempty"`
+	HighDuplicateAcks     int64                     `json:"high_duplicate_acks,omitempty"`
+	MaxDuplicateAcks      int64                     `json:"max_duplicate_acks,omitempty"`
+	RoleReminders         int64                     `json:"role_reminders"`
+	SilentDropClaude      []ClaudeSilentDropSummary `json:"silent_drop_claude,omitempty"`
+	Anomalies             []AnomalySummary          `json:"anomalies"`
+	anomalyIDs            []HealthAnomalyID
+	AnomalyDetailLimited  bool `json:"anomaly_detail_limited"`
 }
 
 const departedTargetExclusionSQL = ` AND NOT EXISTS (SELECT 1 FROM member_exits departed WHERE departed.member_id=mail_messages.target_id AND departed.state IN ('LEFT','WITHDRAWN'))`
@@ -138,6 +149,11 @@ func ReadHealth(ctx context.Context, path string, now time.Time) ([]HealthProjec
 	if err := tx.QueryRowContext(bg, `SELECT EXISTS(SELECT 1 FROM pragma_table_info('mail_messages') WHERE name='duplicate_acks')`).Scan(&hasDuplicateAcks); err != nil {
 		return nil, err
 	}
+	var silentDropCols int
+	if err := tx.QueryRowContext(bg, `SELECT COUNT(*) FROM pragma_table_info('mail_messages') WHERE name IN ('unknown_reason','unknown_at','acked_at','consumed_at','claimed_at')`).Scan(&silentDropCols); err != nil {
+		return nil, err
+	}
+	hasSilentDropCols := silentDropCols == 5
 	for i := range projects {
 		if err := ctx.Err(); err != nil {
 			return nil, err
@@ -236,11 +252,65 @@ LEFT JOIN `+exitSource+` x ON x.member_id=m.id
 			return nil, err
 		}
 		project.AnomalyDetailLimited = len(project.anomalyIDs) >= healthAnomalyIDLimit
+		if hasSilentDropCols {
+			silentDrop, err := readHealthSilentDropClaude(ctx, tx, project.Project, nowUnix, exitSource)
+			if err != nil {
+				return nil, err
+			}
+			project.SilentDropClaude = silentDrop
+		}
 	}
 	if err := tx.Commit(); err != nil {
 		return nil, err
 	}
 	return projects, nil
+}
+
+func readHealthSilentDropClaude(ctx context.Context, tx *sql.Tx, project string, nowUnix int64, exitSource string) ([]ClaudeSilentDropSummary, error) {
+	if err := ctx.Err(); err != nil {
+		return nil, err
+	}
+	bg := context.Background()
+	cutoff := nowUnix - 86400
+	query := `
+WITH claude_life AS (
+	SELECT m.id AS member_id, m.alias AS alias,
+		COALESCE((SELECT MAX(acked_at) FROM mail_messages WHERE project=? AND target_id=m.id AND acked_at>0), 0) AS last_life
+	FROM members m
+	LEFT JOIN ` + exitSource + ` x ON x.member_id=m.id
+	WHERE m.project=? AND lower(m.platform)='claude' AND m.state='READY' AND x.state IS NULL
+)
+SELECT c.alias,
+	COUNT(u.id) AS consecutive_timeouts,
+	COALESCE(MIN(u.unknown_at), 0) AS oldest_timeout_at,
+	COALESCE(MAX(u.unknown_at), 0) AS latest_timeout_at,
+	COALESCE((SELECT COUNT(*) FROM mail_messages q WHERE q.project=? AND q.target_id=c.member_id AND q.route='center' AND q.state='QUEUED' AND q.consumed_at=0), 0) AS queued_waiting
+FROM claude_life c
+JOIN mail_messages u ON u.project=? AND u.target_id=c.member_id
+	AND u.route='center' AND u.state='UNKNOWN' AND u.consumed_at=0
+	AND u.unknown_reason='ACK_TIMEOUT' AND u.unknown_at>0
+	AND u.unknown_at>=CASE WHEN c.last_life>=? THEN c.last_life+1 ELSE ? END
+	AND (u.claimed_at=0 OR u.claimed_at>c.last_life)
+GROUP BY c.member_id, c.alias
+HAVING COUNT(u.id)>=2
+ORDER BY c.alias`
+	rows, err := tx.QueryContext(bg, query, project, project, project, project, cutoff, cutoff)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	var out []ClaudeSilentDropSummary
+	for rows.Next() {
+		if err := ctx.Err(); err != nil {
+			return nil, err
+		}
+		var item ClaudeSilentDropSummary
+		if err := rows.Scan(&item.Alias, &item.ConsecutiveTimeouts, &item.OldestTimeoutAt, &item.LatestTimeoutAt, &item.QueuedWaiting); err != nil {
+			return nil, err
+		}
+		out = append(out, item)
+	}
+	return out, rows.Err()
 }
 
 // memberRoleUpdatedAtColumn detects the optional R6 column without changing an

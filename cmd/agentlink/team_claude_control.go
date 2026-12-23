@@ -248,7 +248,7 @@ func launchClaudeViaStartScript(home, exePath, projectID, projectName, sessionUU
 	if err != nil {
 		return err
 	}
-	recordTeamWorkspace(home, projectID, "claude", sessionUUID, cleanedDir)
+	setClaudeSessionWorkspace(home, projectID, sessionUUID, cleanedDir)
 	cleanName := cleanWindowTitle(sessionName)
 	if teamClaudeMetadataLaunchName.MatchString(cleanName) {
 		cleanName = ""

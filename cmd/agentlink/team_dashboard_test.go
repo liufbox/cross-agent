@@ -447,3 +447,34 @@ func request(method, rawURL, host, origin string, withHeader bool) *http.Request
 	}
 	return req
 }
+
+func TestTeamDashboardSnapshotRunsProbeConcurrentlyWithDBRead(t *testing.T) {
+	oldRead, oldProbe, oldPres := teamDashboardRead, teamMonitorProbeService, teamMonitorReadPresence
+	t.Cleanup(func() {
+		teamDashboardRead, teamMonitorProbeService, teamMonitorReadPresence = oldRead, oldProbe, oldPres
+	})
+	teamDashboardRead = func(context.Context, string) ([]team.DashboardProject, error) {
+		time.Sleep(100 * time.Millisecond)
+		return []team.DashboardProject{{Project: "11111111-1111-4111-8111-111111111111", Name: "p"}}, nil
+	}
+	teamMonitorProbeService = func(context.Context, string) error {
+		time.Sleep(50 * time.Millisecond)
+		return nil
+	}
+	teamMonitorReadPresence = func(context.Context, string) ([]team.Presence, bool) {
+		time.Sleep(50 * time.Millisecond)
+		return []team.Presence{{Project: "11111111-1111-4111-8111-111111111111", Alias: "pm", LastChannel: time.Now().Unix()}}, true
+	}
+	started := time.Now()
+	snap, err := readTeamDashboardSnapshot(context.Background(), t.TempDir(), time.Now())
+	elapsed := time.Since(started)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !snap.ServiceOK || !snap.PresenceOK {
+		t.Fatalf("expected ServiceOK=true and PresenceOK=true, got %+v", snap)
+	}
+	if elapsed >= 180*time.Millisecond {
+		t.Fatalf("expected probe+presence to overlap with DB read (<180ms), elapsed=%s", elapsed)
+	}
+}

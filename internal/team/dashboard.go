@@ -201,6 +201,9 @@ type DashboardMember struct {
 	SessionStatus                    string           `json:"session_status"`
 	LastContact                      int64            `json:"last_contact"`
 	LastChannel                      int64            `json:"last_channel"`
+	ChannelSuspect                   bool             `json:"channel_suspect,omitempty"`
+	ChannelSuspectCount              int64            `json:"channel_suspect_count,omitempty"`
+	ChannelVersion                   string           `json:"channel_version,omitempty"`
 	nameTarget                       DashboardNameTarget
 	hasNameTarget                    bool
 }

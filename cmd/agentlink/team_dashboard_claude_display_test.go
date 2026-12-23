@@ -289,7 +289,7 @@ func TestDashboardStaleAckConsumePrompt(t *testing.T) {
 	source := string(html)
 	for _, want := range []string{
 		"function staleAckConsumePrompt(p,m)",
-		"team recover --state ACKED",
+		"team recover",
 		"team consume --id <原消息 UUID>",
 		"复制核对并消费旧件提示",
 		"Number(m.awaiting_consumption)>0",
@@ -402,5 +402,36 @@ func TestTeamDashboardSmoothOptimizationContracts(t *testing.T) {
 	}
 	if got := strings.Count(source, "sessionNameDisplay(m)"); got != 3 {
 		t.Fatalf("sessionNameDisplay(m) count = %d, want 3", got)
+	}
+}
+
+func TestDashboardBatchConsumeAndHistoricalCloseoutContracts(t *testing.T) {
+	html, err := os.ReadFile("dashboard.html")
+	if err != nil {
+		t.Fatal(err)
+	}
+	source := string(html)
+	start := strings.Index(source, "function staleAckConsumePrompt(p,m){")
+	end := strings.Index(source, "function historicalUnknownCloseoutPrompt(p,m,histCount){")
+	if start < 0 || end <= start {
+		t.Fatalf("could not locate staleAckConsumePrompt (start=%d end=%d)", start, end)
+	}
+	staleBody := source[start:end]
+	if strings.Contains(staleBody, "--state ACKED") {
+		t.Fatal("staleAckConsumePrompt must not use unsupported --state ACKED filter")
+	}
+	for _, want := range []string{
+		"team consume --ids",
+		"mcp__agentlink__consume(ids=",
+		"function historicalUnknownCloseoutPrompt(p,m,histCount)",
+		"team close-unknown --id",
+		"复制历史旧件结案提示",
+	} {
+		if !strings.Contains(source, want) {
+			t.Errorf("dashboard.html missing %q", want)
+		}
+	}
+	if strings.Contains(source, "innerHTML") {
+		t.Fatal("dashboard.html must not use innerHTML")
 	}
 }

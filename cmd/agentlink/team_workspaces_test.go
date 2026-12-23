@@ -43,8 +43,10 @@ func TestTeamWorkspaceStoreValidationAndPersistence(t *testing.T) {
 		t.Fatalf("unexpected persisted workspace config: %+v", cfg)
 	}
 
-	// L1 session dir overrides L2 project dir.
-	recordTeamWorkspace(home, "", "claude", sessionID, sessDir)
+	// Explicit session override wins over L2 project dir, whereas passive
+	// recordTeamWorkspace from another directory must not overwrite it.
+	setClaudeSessionWorkspace(home, "", sessionID, sessDir)
+	recordTeamWorkspace(home, projectID, "claude", sessionID, projDir)
 	dir, src := resolveClaudeSessionDir(home, projectID, sessionID)
 	if dir != filepath.Clean(sessDir) || src != "session" {
 		t.Fatalf("L1 resolve = (%q, %q), want (%q, %q)", dir, src, filepath.Clean(sessDir), "session")
@@ -236,5 +238,124 @@ func TestCanonicalProjectRootAndNoAutoOverwrite(t *testing.T) {
 	cfg = readTeamWorkspaceConfig(home)
 	if cfg.Projects[projectID] != filepath.Clean(otherDir) {
 		t.Fatalf("explicit setProjectWorkspace got %q, want %q", cfg.Projects[projectID], filepath.Clean(otherDir))
+	}
+}
+
+func TestRecordTeamWorkspaceDoesNotPolluteSessionOnSubdirCD(t *testing.T) {
+	home := t.TempDir()
+	claudeRoot := t.TempDir()
+	t.Setenv("CLAUDE_CONFIG_DIR", claudeRoot)
+
+	rootDir := t.TempDir()
+	serverSub := filepath.Join(rootDir, "CrossSure-server")
+	localSub := filepath.Join(rootDir, ".local", "claude-task-supervisor", "evidence")
+	claudeSub := filepath.Join(rootDir, ".claude", "skills", "scripts")
+	for _, p := range []string{serverSub, localSub, claudeSub} {
+		if err := os.MkdirAll(p, 0700); err != nil {
+			t.Fatal(err)
+		}
+	}
+
+	projectID := "91111111-1111-4111-8111-111111111111"
+	sid1 := "92222222-2222-4222-8222-222222222222"
+	sid2 := "93333333-3333-4333-8333-333333333333"
+	sid3 := "94444444-4444-4444-8444-444444444444"
+
+	recordTeamWorkspace(home, projectID, "claude", sid1, rootDir)
+	for _, drifted := range []string{serverSub, localSub, claudeSub} {
+		recordTeamWorkspace(home, projectID, "claude", sid1, drifted)
+	}
+	cfg := readTeamWorkspaceConfig(home)
+	if cfg.Sessions[sid1] != filepath.Clean(rootDir) {
+		t.Fatalf("session drifted after subdir CLI calls: got %q, want %q", cfg.Sessions[sid1], filepath.Clean(rootDir))
+	}
+
+	// First-time record from a subdir under an existing project root collapses to project root.
+	recordTeamWorkspace(home, projectID, "claude", sid2, serverSub)
+	recordTeamWorkspace(home, projectID, "claude", sid3, claudeSub)
+	cfg = readTeamWorkspaceConfig(home)
+	if cfg.Sessions[sid2] != filepath.Clean(rootDir) {
+		t.Fatalf("new session under project subdir got %q, want %q", cfg.Sessions[sid2], filepath.Clean(rootDir))
+	}
+	if cfg.Sessions[sid3] != filepath.Clean(rootDir) {
+		t.Fatalf("new session under .claude subdir got %q, want %q", cfg.Sessions[sid3], filepath.Clean(rootDir))
+	}
+}
+
+func TestResolveClaudeSessionDirPrefersAuthoritativeClaudeHistoryAndHealsPollution(t *testing.T) {
+	home := t.TempDir()
+	claudeRoot := t.TempDir()
+	t.Setenv("CLAUDE_CONFIG_DIR", claudeRoot)
+
+	rootDir := t.TempDir()
+	subDir := filepath.Join(rootDir, "CrossSure-doc")
+	if err := os.MkdirAll(subDir, 0700); err != nil {
+		t.Fatal(err)
+	}
+	projectID := "a1111111-1111-4111-8111-111111111111"
+	sidWithHistory := "a2222222-2222-4222-8222-222222222222"
+	sidNoHistory := "a3333333-3333-4333-8333-333333333333"
+
+	// Create authoritative transcript pointing to rootDir.
+	projBucket := filepath.Join(claudeRoot, "projects", "test-bucket")
+	if err := os.MkdirAll(projBucket, 0700); err != nil {
+		t.Fatal(err)
+	}
+	header, _ := json.Marshal(map[string]any{"type": "queue-operation", "cwd": rootDir})
+	if err := os.WriteFile(filepath.Join(projBucket, sidWithHistory+".jsonl"), append(header, '\n'), 0600); err != nil {
+		t.Fatal(err)
+	}
+
+	// Simulate polluted session records under an existing project rootDir.
+	if err := setProjectWorkspace(home, projectID, rootDir); err != nil {
+		t.Fatal(err)
+	}
+	setClaudeSessionWorkspace(home, projectID, sidWithHistory, subDir)
+	setClaudeSessionWorkspace(home, projectID, sidNoHistory, subDir)
+
+	// With transcript: returns rootDir as claude_history and self-heals disk entry.
+	dir, src := resolveClaudeSessionDir(home, projectID, sidWithHistory)
+	if dir != filepath.Clean(rootDir) || src != "claude_history" {
+		t.Fatalf("resolve polluted with history = (%q, %q), want (%q, claude_history)", dir, src, filepath.Clean(rootDir))
+	}
+	cfg := readTeamWorkspaceConfig(home)
+	if cfg.Sessions[sidWithHistory] != filepath.Clean(rootDir) {
+		t.Fatalf("disk entry not self-healed: got %q, want %q", cfg.Sessions[sidWithHistory], filepath.Clean(rootDir))
+	}
+	// Second call hits healed cache.
+	dir, src = resolveClaudeSessionDir(home, projectID, sidWithHistory)
+	if dir != filepath.Clean(rootDir) || src != "session" {
+		t.Fatalf("second resolve after heal = (%q, %q), want (%q, session)", dir, src, filepath.Clean(rootDir))
+	}
+
+	// Without transcript: polluted subdir inside project root falls back to project root.
+	dir, src = resolveClaudeSessionDir(home, projectID, sidNoHistory)
+	if dir != filepath.Clean(rootDir) || src != "project" {
+		t.Fatalf("resolve polluted without history = (%q, %q), want (%q, project)", dir, src, filepath.Clean(rootDir))
+	}
+}
+
+func TestProcessTeamClaudeTitleIgnoresUserPromptSubmitCwdDrift(t *testing.T) {
+	home := t.TempDir()
+	claudeRoot := t.TempDir()
+	t.Setenv("CLAUDE_CONFIG_DIR", claudeRoot)
+
+	rootDir := t.TempDir()
+	subDir := filepath.Join(rootDir, "CrossSure-doc")
+	if err := os.MkdirAll(subDir, 0700); err != nil {
+		t.Fatal(err)
+	}
+	sid := "b1111111-1111-4111-8111-111111111111"
+	startEvent, _ := json.Marshal(map[string]any{"hook_event_name": "SessionStart", "session_id": sid, "cwd": rootDir})
+	if err := processTeamClaudeTitle(bytes.NewReader(startEvent), home, sid); err != nil {
+		t.Fatal(err)
+	}
+	promptEvent, _ := json.Marshal(map[string]any{"hook_event_name": "UserPromptSubmit", "session_id": sid, "cwd": subDir})
+	if err := processTeamClaudeTitle(bytes.NewReader(promptEvent), home, sid); err != nil {
+		t.Fatal(err)
+	}
+	cfg := readTeamWorkspaceConfig(home)
+	if cfg.Sessions[sid] != filepath.Clean(rootDir) {
+		t.Fatalf("UserPromptSubmit drifted session cwd: got %q, want %q", cfg.Sessions[sid], filepath.Clean(rootDir))
 	}
 }

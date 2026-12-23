@@ -3,6 +3,7 @@ package main
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"os"
 	"path/filepath"
 	"runtime"
@@ -236,5 +237,62 @@ func TestCodexFileCachePermissions(t *testing.T) {
 	}
 	if perm := info.Mode().Perm(); perm != 0600 {
 		t.Fatalf("cache file permissions = %o, want 0600", perm)
+	}
+}
+
+func TestCodexFileCacheStaleFallbackWhenRevalidationFails(t *testing.T) {
+	fixture := newCodexFileCacheFixture(t)
+	if _, err := verifiedDesktopCodex(context.Background()); err != nil {
+		t.Fatal(err)
+	}
+	// Age entry past 10m TTL but within 24h stale fallback window.
+	entry := fixture.readEntry(t)
+	entry.CheckedUnix = time.Now().Add(-20 * time.Minute).Unix()
+	fixture.writeEntry(t, entry)
+	fixture.clearMemoryCache()
+
+	oldRoot, oldPreflight := desktopCodexPackageRoot, desktopCodexPreflight
+	t.Cleanup(func() {
+		desktopCodexPackageRoot, desktopCodexPreflight = oldRoot, oldPreflight
+	})
+	rootCalls := 0
+	desktopCodexPackageRoot = func(context.Context) (string, error) {
+		rootCalls++
+		return "", errors.New("transient appx failure")
+	}
+	got, err := verifiedDesktopCodex(context.Background())
+	if err != nil || got != fixture.exe || rootCalls != 1 {
+		t.Fatalf("expected stale fallback after transient root failure: path=%q err=%v rootCalls=%d", got, err, rootCalls)
+	}
+	if desktopCodexCache.path != fixture.exe {
+		t.Fatalf("expected memory cache populated from stale fallback, got %#v", desktopCodexCache)
+	}
+
+	// Preflight failure should also fall back to intact stale entry.
+	fixture.clearMemoryCache()
+	desktopCodexPackageRoot = oldRoot
+	desktopCodexPreflight = func(context.Context, string) bool { return false }
+	got, err = verifiedDesktopCodex(context.Background())
+	if err != nil || got != fixture.exe {
+		t.Fatalf("expected stale fallback after transient preflight failure: path=%q err=%v", got, err)
+	}
+
+	// Entry older than 24h must NOT be used as fallback.
+	entry.CheckedUnix = time.Now().Add(-25 * time.Hour).Unix()
+	fixture.writeEntry(t, entry)
+	fixture.clearMemoryCache()
+	if got, err := verifiedDesktopCodex(context.Background()); err == nil || got != "" {
+		t.Fatalf("expected >24h stale entry to be rejected, got path=%q err=%v", got, err)
+	}
+
+	// Modified executable must NOT be used as fallback even within 24h.
+	entry.CheckedUnix = time.Now().Add(-20 * time.Minute).Unix()
+	fixture.writeEntry(t, entry)
+	if err := os.WriteFile(fixture.exe, []byte("modified binary payload"), 0600); err != nil {
+		t.Fatal(err)
+	}
+	fixture.clearMemoryCache()
+	if got, err := verifiedDesktopCodex(context.Background()); err == nil || got != "" {
+		t.Fatalf("expected modified executable stale entry to be rejected, got path=%q err=%v", got, err)
 	}
 }

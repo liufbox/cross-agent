@@ -378,6 +378,59 @@ try {
     [void][System.IO.Directory]::CreateDirectory($emptyHome)
     [System.IO.File]::WriteAllText((Join-Path $emptyHome 'team.db'), 'partial')
     if ((Get-AgentLinkDataState) -notlike '*数据不完整*') { throw 'Partial data diagnostic did not stop safely.' }
+
+    # Verify Start-TeamClaude.ps1 sanitizes SessionName quotes/trailing backslash and merges settings.json.
+    $claudeTestRoot = Join-Path $root 'claude-sanitize-test'
+    $claudeBin = Join-Path $claudeTestRoot 'mock-bin'
+    $claudeTeamHome = Join-Path $claudeTestRoot 'team-home'
+    $claudeCapture = Join-Path $claudeTestRoot 'argv.txt'
+    $claudeSession = '123e4567-e89b-42d3-a456-426614174111'
+    $claudeSessionDir = Join-Path (Join-Path $claudeTeamHome 'claude-sessions') $claudeSession
+    [void][System.IO.Directory]::CreateDirectory($claudeBin)
+    [void][System.IO.Directory]::CreateDirectory($claudeSessionDir)
+    $existingSettingsPath = Join-Path $claudeSessionDir 'settings.json'
+    $existingSettings = '{"env":{"KEEP_ME":"1"},"permissions":{"allow":["Bash(git:*)","mcp__agentlink__inbox"],"deny":["Read(.env)"]},"hooks":{"Stop":[{"type":"command","command":"keep-stop"}]}}'
+    [System.IO.File]::WriteAllText($existingSettingsPath, $existingSettings, (New-Object System.Text.UTF8Encoding($false)))
+    $mockSrc = @"
+using System; using System.IO;
+public static class MockClaudeSanitize { public static int Main(string[] args) { File.WriteAllLines(Environment.GetEnvironmentVariable("AGENTLINK_TEST_CAPTURE"), args); return 0; } }
+"@
+    Add-Type -TypeDefinition $mockSrc -OutputAssembly (Join-Path $claudeBin 'claude.exe') -OutputType ConsoleApplication
+    $oldTestPath = $env:PATH
+    $oldTestCapture = $env:AGENTLINK_TEST_CAPTURE
+    $oldTestHome = $env:AGENTLINK_HOME
+    try {
+        $env:PATH = $claudeBin + ';' + (Join-Path $env:SystemRoot 'System32')
+        $env:AGENTLINK_TEST_CAPTURE = $claudeCapture
+        $env:AGENTLINK_HOME = $claudeTeamHome
+        & (Join-Path $PSScriptRoot 'Start-TeamClaude.ps1') -Session $claudeSession -Exe $exe -SessionName 'demo "name" \'
+        if ($LASTEXITCODE -ne 0) { throw 'Start-TeamClaude.ps1 failed for sanitized SessionName test.' }
+        $argv = [System.IO.File]::ReadAllLines($claudeCapture)
+        $nameIdx = [Array]::IndexOf($argv, '--name')
+        if ($nameIdx -lt 0 -or $argv[$nameIdx + 1] -cne 'demo name') { throw "SessionName was not sanitized properly: $($argv -join ' | ')" }
+        foreach ($flag in @('--mcp-config', '--settings', '--dangerously-load-development-channels')) {
+            if ([Array]::IndexOf($argv, $flag) -lt 0) { throw "SessionName swallowed required flag $flag`: $($argv -join ' | ')" }
+        }
+        $mergedSettings = [System.IO.File]::ReadAllText($existingSettingsPath, (New-Object System.Text.UTF8Encoding($false))) | ConvertFrom-Json
+        if ($mergedSettings.env.KEEP_ME -cne '1') { throw 'settings.json merge lost existing env key.' }
+        if (@($mergedSettings.permissions.deny) -cnotcontains 'Read(.env)') { throw 'settings.json merge lost permissions.deny.' }
+        $allowList = @($mergedSettings.permissions.allow)
+        foreach ($entry in @('Bash(git:*)', 'mcp__agentlink__inbox', 'mcp__agentlink__recover_list', 'mcp__agentlink__ack', 'mcp__agentlink__consume')) {
+            if ($allowList -cnotcontains $entry) { throw "settings.json merge missing allow entry: $entry" }
+        }
+        if (@($allowList | Where-Object { $_ -ceq 'mcp__agentlink__inbox' }).Count -ne 1) { throw 'settings.json merge duplicated mcp__agentlink__inbox.' }
+        if (-not $mergedSettings.hooks.Stop -or -not $mergedSettings.hooks.SessionStart -or -not $mergedSettings.hooks.UserPromptSubmit) { throw 'settings.json merge lost existing or required hooks.' }
+        # Invalid existing JSON falls back cleanly to a fresh valid settings.json.
+        [System.IO.File]::WriteAllText($existingSettingsPath, '{invalid json', (New-Object System.Text.UTF8Encoding($false)))
+        & (Join-Path $PSScriptRoot 'Start-TeamClaude.ps1') -Session $claudeSession -Exe $exe -SessionName 'ok'
+        if ($LASTEXITCODE -ne 0) { throw 'Start-TeamClaude.ps1 failed on invalid existing settings.json.' }
+        $recoveredSettings = [System.IO.File]::ReadAllText($existingSettingsPath, (New-Object System.Text.UTF8Encoding($false))) | ConvertFrom-Json
+        if (@($recoveredSettings.permissions.allow).Count -ne 4) { throw 'settings.json fallback did not create the 4 required allow entries.' }
+    } finally {
+        $env:PATH = $oldTestPath
+        $env:AGENTLINK_TEST_CAPTURE = $oldTestCapture
+        $env:AGENTLINK_HOME = $oldTestHome
+    }
     'Portable script UI and hook tests passed.'
 } finally {
     $env:AGENTLINK_HOME = $previousAgentLinkHome

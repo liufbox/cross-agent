@@ -43,13 +43,16 @@ type Request struct {
 	Summary        string `json:"summary,omitempty"`
 	Remaining      string `json:"remaining,omitempty"`
 	Verification   string `json:"verification,omitempty"`
-	ExpectedEpoch  int64  `json:"expected_epoch,omitempty"`
+	ExpectedEpoch         int64  `json:"expected_epoch,omitempty"`
+	ReleaseAttemptedLease bool   `json:"release_attempted_lease,omitempty"`
 	CallMS         *int64 `json:"call_ms,omitempty"`
 	ResultAt       int64  `json:"result_at,omitempty"`
-	SidecarID      string `json:"sidecar_id,omitempty"`
-	SidecarStarted int64  `json:"sidecar_started,omitempty"`
-	MachineID      string `json:"machine_id,omitempty"`
-	MachineName    string `json:"machine_name,omitempty"`
+	SidecarID       string `json:"sidecar_id,omitempty"`
+	SidecarStarted  int64  `json:"sidecar_started,omitempty"`
+	ChannelVersion  string `json:"channel_version,omitempty"`
+	ChannelInstance string `json:"channel_instance,omitempty"`
+	MachineID       string `json:"machine_id,omitempty"`
+	MachineName     string `json:"machine_name,omitempty"`
 }
 
 type Member struct {
@@ -75,6 +78,7 @@ type Response struct {
 	ExitPlatform           string                  `json:"-"`
 	ExitNative             string                  `json:"-"`
 	FromNative             string                  `json:"-"`
+	ContactMember          Member                  `json:"-"`
 	Window            string           `json:"window,omitempty"`
 	ExpiresAt         int64            `json:"expires_at,omitempty"`
 	ChecksRemaining   int              `json:"checks_remaining,omitempty"`
@@ -168,8 +172,11 @@ type Presence struct {
 	AGYState    string `json:"agy_state,omitempty"`
 	Project     string `json:"project"`
 	Alias       string `json:"alias"`
-	LastContact int64  `json:"last_contact"`
-	LastChannel int64  `json:"last_channel"`
+	LastContact         int64  `json:"last_contact"`
+	LastChannel         int64  `json:"last_channel"`
+	ChannelSuspect      bool   `json:"channel_suspect,omitempty"`
+	ChannelSuspectCount int64  `json:"channel_suspect_count,omitempty"`
+	ChannelVersion      string `json:"channel_version,omitempty"`
 }
 
 type Message struct {
@@ -373,7 +380,12 @@ type SessionTakeoverPreview struct {
 	AckedCount        int                   `json:"acked_count"`
 	QueuedCount       int                   `json:"queued_count"`
 	UnknownCount      int                   `json:"unknown_count"`
-	ActiveLeaseCount  int                   `json:"active_lease_count"`
+	ActiveLeaseCount            int                   `json:"active_lease_count"`
+	ActiveLeaseMaxUntil         int64                 `json:"active_lease_max_until,omitempty"`
+	ActiveLeaseRemainingSeconds int64                 `json:"active_lease_remaining_seconds,omitempty"`
+	ActiveClaimedLeaseCount     int                   `json:"active_claimed_lease_count,omitempty"`
+	ActiveAttemptedLeaseCount   int                   `json:"active_attempted_lease_count,omitempty"`
+	CanReleaseAttemptedLease    bool                  `json:"can_release_attempted_lease,omitempty"`
 	WorkingDir        string                `json:"working_dir,omitempty"`
 	Worktree          string                `json:"worktree,omitempty"`
 	GitBranch         string                `json:"git_branch,omitempty"`
