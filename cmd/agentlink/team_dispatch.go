@@ -47,6 +47,7 @@ var (
 	claudeUnknownHintMaxPerHead = 2
 	claudeMaxInFlight           = 2
 	claudeSilentDropThreshold   = 2
+	claudeHalfOpenCooldown      = 5 * time.Minute
 )
 
 type teamDispatch struct {
@@ -68,6 +69,7 @@ type teamDispatch struct {
 	claudeSuspect         map[teamPresenceKey]bool
 	claudeInboundHeal     map[teamPresenceKey]int64
 	claudeChannelInstance map[teamPresenceKey]string
+	claudeHalfOpenProbeAt map[teamPresenceKey]int64
 	presence              map[teamPresenceKey]team.Presence
 	wake               chan struct{}
 	locksMu            sync.Mutex
@@ -77,7 +79,7 @@ type teamDispatch struct {
 }
 
 func newTeamDispatch(home string, s *team.Store) *teamDispatch {
-	d := &teamDispatch{home: home, s: s, now: time.Now, agy: make(map[string]*agyEndpoint), challenges: make(map[teamNativeID]teamChallenge), challengeFailures: make(map[teamNativeID]teamChallengeFailure), claudeUnknownHints: make(map[teamNativeID]claudeUnknownHintState), claudeSuspect: make(map[teamPresenceKey]bool), claudeInboundHeal: make(map[teamPresenceKey]int64), claudeChannelInstance: make(map[teamPresenceKey]string), presence: make(map[teamPresenceKey]team.Presence), wake: make(chan struct{}), locks: make(map[teamNativeID]*sync.Mutex)}
+	d := &teamDispatch{home: home, s: s, now: time.Now, agy: make(map[string]*agyEndpoint), challenges: make(map[teamNativeID]teamChallenge), challengeFailures: make(map[teamNativeID]teamChallengeFailure), claudeUnknownHints: make(map[teamNativeID]claudeUnknownHintState), claudeSuspect: make(map[teamPresenceKey]bool), claudeInboundHeal: make(map[teamPresenceKey]int64), claudeChannelInstance: make(map[teamPresenceKey]string), claudeHalfOpenProbeAt: make(map[teamPresenceKey]int64), presence: make(map[teamPresenceKey]team.Presence), wake: make(chan struct{}), locks: make(map[teamNativeID]*sync.Mutex)}
 	if home != "" && s != nil {
 		d.loadAGYIdleState()
 	}
@@ -556,9 +558,46 @@ func (d *teamDispatch) inboundHealFor(project, alias string) int64 {
 	return d.claudeInboundHeal[teamPresenceKey{project: project, alias: alias}]
 }
 
-func (d *teamDispatch) observeChannelInstance(member team.Member, instance string) bool {
-	if instance == "" || member.Project == "" || member.Alias == "" {
+func (d *teamDispatch) canHalfOpenProbe(project, alias string, latestTimeoutAt, nowUnix int64) bool {
+	if claudeHalfOpenCooldown <= 0 {
 		return false
+	}
+	cool := int64(claudeHalfOpenCooldown.Seconds())
+	if latestTimeoutAt > 0 && nowUnix-latestTimeoutAt < cool {
+		return false
+	}
+	d.mu.Lock()
+	lastProbe := d.claudeHalfOpenProbeAt[teamPresenceKey{project: project, alias: alias}]
+	d.mu.Unlock()
+	return lastProbe == 0 || nowUnix-lastProbe >= cool
+}
+
+func (d *teamDispatch) recordHalfOpenProbe(member team.Member, nowUnix int64, msgID string) {
+	key := teamPresenceKey{project: member.Project, alias: member.Alias}
+	d.mu.Lock()
+	if d.claudeHalfOpenProbeAt == nil {
+		d.claudeHalfOpenProbeAt = make(map[teamPresenceKey]int64)
+	}
+	d.claudeHalfOpenProbeAt[key] = nowUnix
+	d.mu.Unlock()
+	appendTeamMailAudit(d.home, team.MailEvent{
+		MessageID:      msgID,
+		Project:        member.Project,
+		To:             member.Alias,
+		Event:          "CHANNEL_HALF_OPEN_PROBE",
+		Reason:         "CLAUDE_CHANNEL_HALF_OPEN",
+		DeliveryMethod: "claude_channel",
+		At:             nowUnix,
+	})
+}
+
+func (d *teamDispatch) observeChannelInstance(member team.Member, instance string) bool {
+	if member.Project == "" || member.Alias == "" {
+		return false
+	}
+	stored := instance
+	if stored == "" {
+		stored = "legacy"
 	}
 	key := teamPresenceKey{project: member.Project, alias: member.Alias}
 	d.mu.Lock()
@@ -566,10 +605,25 @@ func (d *teamDispatch) observeChannelInstance(member team.Member, instance strin
 		d.claudeChannelInstance = make(map[teamPresenceKey]string)
 	}
 	prev := d.claudeChannelInstance[key]
-	d.claudeChannelInstance[key] = instance
+	d.claudeChannelInstance[key] = stored
 	d.mu.Unlock()
-	if prev != "" && prev != instance {
+	if instance != "" && prev != "" && prev != stored {
+		connectAt := d.now().UTC().Unix()
 		d.recordInboundHeal(member, "NEW_CHANNEL_INSTANCE")
+		if released, err := d.s.ReleaseSupersededClaudeInFlight(member.Project, member.ID, connectAt, connectAt); err == nil && released > 0 {
+			appendTeamMailAudit(d.home, team.MailEvent{
+				MessageID:      "channel:" + member.Alias,
+				Project:        member.Project,
+				To:             member.Alias,
+				Event:          "CHANNEL_REPLACED",
+				AnomalyKind:    "SESSION_INTERRUPTED",
+				Reason:         "SESSION_INTERRUPTED",
+				DeliveryMethod: "claude_channel",
+				Note:           fmt.Sprintf("released_in_flight=%d", released),
+				At:             connectAt,
+			})
+			d.signal()
+		}
 		return true
 	}
 	return false
@@ -749,14 +803,23 @@ func (d *teamDispatch) wait(ctx context.Context, r team.Request) (team.Response,
 		}
 		suspect := sd.ConsecutiveTimeouts >= int64(claudeSilentDropThreshold)
 		d.recordChannelState(identity, r.ChannelVersion, suspect, sd.ConsecutiveTimeouts)
+		allowClaim := !suspect && sd.InFlight < int64(claudeMaxInFlight)
+		isHalfOpenProbe := false
+		if suspect && sd.InFlight == 0 && d.canHalfOpenProbe(identity.Project, identity.Self.Alias, sd.LatestTimeoutAt, d.now().Unix()) {
+			allowClaim = true
+			isHalfOpenProbe = true
+		}
 		var response team.Response
 		var nextErr error
-		if !suspect && sd.InFlight < int64(claudeMaxInFlight) {
+		if allowClaim {
 			next := r
 			next.Op = "next"
 			next.ChannelVersion = ""
 			next.ChannelInstance = ""
 			response, nextErr = d.s.Do(next)
+			if nextErr == nil && isHalfOpenProbe && len(response.Messages) > 0 {
+				d.recordHalfOpenProbe(identity.Self, d.now().Unix(), response.ID)
+			}
 		}
 		lock.Unlock()
 		if nextErr != nil {

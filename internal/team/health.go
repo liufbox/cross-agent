@@ -150,10 +150,10 @@ func ReadHealth(ctx context.Context, path string, now time.Time) ([]HealthProjec
 		return nil, err
 	}
 	var silentDropCols int
-	if err := tx.QueryRowContext(bg, `SELECT COUNT(*) FROM pragma_table_info('mail_messages') WHERE name IN ('unknown_reason','unknown_at','acked_at','consumed_at')`).Scan(&silentDropCols); err != nil {
+	if err := tx.QueryRowContext(bg, `SELECT COUNT(*) FROM pragma_table_info('mail_messages') WHERE name IN ('unknown_reason','unknown_at','acked_at','consumed_at','claimed_at')`).Scan(&silentDropCols); err != nil {
 		return nil, err
 	}
-	hasSilentDropCols := silentDropCols == 4
+	hasSilentDropCols := silentDropCols == 5
 	for i := range projects {
 		if err := ctx.Err(); err != nil {
 			return nil, err
@@ -290,6 +290,7 @@ JOIN mail_messages u ON u.project=? AND u.target_id=c.member_id
 	AND u.route='center' AND u.state='UNKNOWN' AND u.consumed_at=0
 	AND u.unknown_reason='ACK_TIMEOUT' AND u.unknown_at>0
 	AND u.unknown_at>=CASE WHEN c.last_life>=? THEN c.last_life+1 ELSE ? END
+	AND (u.claimed_at=0 OR u.claimed_at>c.last_life)
 GROUP BY c.member_id, c.alias
 HAVING COUNT(u.id)>=2
 ORDER BY c.alias`

@@ -1055,7 +1055,8 @@ func claudeSilentDropStateTx(q sqlRowQueryer, project, memberID string, now, las
 		WHERE project=? AND target_id=? AND route='center'
 		  AND state='UNKNOWN' AND consumed_at=0
 		  AND unknown_reason='ACK_TIMEOUT'
-		  AND unknown_at>0 AND unknown_at>=?`, project, memberID, minUnknownAt).Scan(&info.ConsecutiveTimeouts, &info.OldestTimeoutAt, &info.LatestTimeoutAt); err != nil {
+		  AND unknown_at>0 AND unknown_at>=?
+		  AND (claimed_at=0 OR claimed_at>?)`, project, memberID, minUnknownAt, lastLifeAt).Scan(&info.ConsecutiveTimeouts, &info.OldestTimeoutAt, &info.LatestTimeoutAt); err != nil {
 		return ClaudeSilentDropInfo{}, err
 	}
 	if err := q.QueryRow(`SELECT
@@ -1063,7 +1064,8 @@ func claudeSilentDropStateTx(q sqlRowQueryer, project, memberID string, now, las
 		COALESCE(SUM(CASE WHEN state='ATTEMPTED' AND claim_until>0 AND claim_until<=? AND claim_until>? THEN 1 ELSE 0 END),0)
 		FROM mail_messages
 		WHERE project=? AND target_id=? AND route='center'
-		  AND consumed_at=0 AND state IN ('CLAIMED','ATTEMPTED')`, now, now, lastLifeAt, project, memberID).Scan(&info.InFlight, &info.ExpiredInFlight); err != nil {
+		  AND consumed_at=0 AND state IN ('CLAIMED','ATTEMPTED')
+		  AND (claimed_at=0 OR claimed_at>?)`, now, now, lastLifeAt, project, memberID, lastLifeAt).Scan(&info.InFlight, &info.ExpiredInFlight); err != nil {
 		return ClaudeSilentDropInfo{}, err
 	}
 	info.ConsecutiveTimeouts += info.ExpiredInFlight
@@ -1076,6 +1078,72 @@ func (s *Store) ClaudeSilentDropState(project, memberID string, now, lastContact
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	return claudeSilentDropStateTx(s.db, project, memberID, now, lastContact)
+}
+
+// ReleaseSupersededClaudeInFlight transitions stranded CLAIMED/ATTEMPTED center
+// deliveries claimed by a previous Claude channel instance (claimed_at<=beforeUnix)
+// into UNKNOWN(SESSION_INTERRUPTED) so the replacement channel can immediately
+// receive new QUEUED messages without ever re-queuing ATTEMPTED deliveries.
+func (s *Store) ReleaseSupersededClaudeInFlight(project, memberID string, beforeUnix, now int64) (int64, error) {
+	if project == "" || memberID == "" {
+		return 0, nil
+	}
+	if now <= 0 {
+		now = time.Now().Unix()
+	}
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	tx, err := s.db.Begin()
+	if err != nil {
+		return 0, err
+	}
+	defer tx.Rollback()
+	rows, err := tx.Query(`SELECT id,sender_id,target_id,state,delivery_method,delivery_format,digest,delivery_digest
+		FROM mail_messages
+		WHERE project=? AND target_id=? AND route='center'
+		  AND consumed_at=0 AND state IN ('CLAIMED','ATTEMPTED')
+		  AND (claimed_at=0 OR claimed_at<=?)`, project, memberID, beforeUnix)
+	if err != nil {
+		return 0, err
+	}
+	type strandedRow struct {
+		id, senderID, targetID, state, deliveryMethod, deliveryFormat, bodyDigest, deliveryDigest string
+	}
+	var stranded []strandedRow
+	for rows.Next() {
+		var row strandedRow
+		if err := rows.Scan(&row.id, &row.senderID, &row.targetID, &row.state, &row.deliveryMethod, &row.deliveryFormat, &row.bodyDigest, &row.deliveryDigest); err != nil {
+			_ = rows.Close()
+			return 0, err
+		}
+		stranded = append(stranded, row)
+	}
+	if err := rows.Err(); err != nil {
+		_ = rows.Close()
+		return 0, err
+	}
+	if err := rows.Close(); err != nil {
+		return 0, err
+	}
+	for _, row := range stranded {
+		if _, err := tx.Exec(`UPDATE mail_messages SET state='UNKNOWN',claim_until=0,updated_at=?,unknown_at=?,unknown_reason='SESSION_INTERRUPTED',anomaly_kind=CASE WHEN anomaly_kind='' THEN 'SESSION_INTERRUPTED' ELSE anomaly_kind END,unknown_from=?,unknown_wait_seconds=MAX(0,?-updated_at) WHERE id=? AND state IN ('CLAIMED','ATTEMPTED') AND consumed_at=0`, now, now, row.state, now, row.id); err != nil {
+			return 0, err
+		}
+		fromAlias, toAlias := lookupMailAliasesTx(tx, project, row.senderID, row.targetID)
+		if err := recordMailEventTx(tx, MailEvent{
+			MessageID: row.id, Project: project, From: fromAlias, To: toAlias,
+			Event: "UNKNOWN", FromState: row.state, ToState: "UNKNOWN",
+			AnomalyKind: "SESSION_INTERRUPTED", Reason: "SESSION_INTERRUPTED",
+			DeliveryMethod: row.deliveryMethod, DeliveryFormat: row.deliveryFormat,
+			BodyDigest: row.bodyDigest, DeliveryDigest: row.deliveryDigest, At: now,
+		}); err != nil {
+			return 0, err
+		}
+	}
+	if err := tx.Commit(); err != nil {
+		return 0, err
+	}
+	return int64(len(stranded)), nil
 }
 
 func mailTarget(tx *sql.Tx, project, address string) (Member, error) {

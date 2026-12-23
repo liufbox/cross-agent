@@ -330,3 +330,130 @@ func TestTeamDashboardClaudeSilentDropDisplayContract(t *testing.T) {
 		t.Fatalf("expected sessionNameDisplay(m) count == 3, got %d", count)
 	}
 }
+
+func TestTeamDispatchNewChannelInstanceReleasesOldInFlightAndNeverBlamesNewChannel(t *testing.T) {
+	home, _, d, project, claudeNative, codexNative := setupClaudeSilentDropFixture(t)
+	now := time.Now()
+	d.now = func() time.Time { return now }
+
+	m1 := sendToPM(t, d, codexNative, "rep1")
+	m2 := sendToPM(t, d, codexNative, "rep2")
+	m3 := sendToPM(t, d, codexNative, "rep3")
+	m4 := sendToPM(t, d, codexNative, "rep4")
+
+	rawDB, err := sql.Open("sqlite", filepath.Join(home, "team.db"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer rawDB.Close()
+
+	// Legacy/inst-1 fills both in-flight slots (m1, m2 -> ATTEMPTED), leaving m3, m4 QUEUED.
+	waitOld := team.Request{Op: "wait", Platform: "claude", Native: claudeNative, Secret: "sec-c"}
+	for _, wantID := range []string{m1, m2} {
+		r, err := d.handle(context.Background(), waitOld)
+		if err != nil || r.ID != wantID {
+			t.Fatalf("old channel expected %s, got %+v err=%v", wantID, r, err)
+		}
+		if _, err := d.handle(context.Background(), team.Request{Op: "result", Project: project, Platform: "claude", Native: claudeNative, Secret: "sec-c", ID: wantID, State: "ATTEMPTED"}); err != nil {
+			t.Fatal(err)
+		}
+		// Ensure claimed_at precedes replacement connectAt.
+		if _, err := rawDB.Exec(`UPDATE mail_messages SET claimed_at=? WHERE id=?`, now.Unix()-60, wantID); err != nil {
+			t.Fatal(err)
+		}
+	}
+
+	// Simulate user restarting @pm-claude: brand-new ChannelInstance connects (legacy -> inst-new).
+	now = now.Add(10 * time.Second)
+	waitNew := team.Request{Op: "wait", Platform: "claude", Native: claudeNative, Secret: "sec-c", ChannelVersion: teamChannelVersion, ChannelInstance: "inst-new"}
+	r3, err := d.handle(context.Background(), waitNew)
+	if err != nil || r3.ID != m3 {
+		t.Fatalf("new channel must immediately receive m3 (not blocked by old ATTEMPTED!), got %+v err=%v", r3, err)
+	}
+	for _, oldID := range []string{m1, m2} {
+		var st, rsn string
+		if err := rawDB.QueryRow(`SELECT state,unknown_reason FROM mail_messages WHERE id=?`, oldID).Scan(&st, &rsn); err != nil || st != "UNKNOWN" || rsn != "SESSION_INTERRUPTED" {
+			t.Fatalf("old %s expected UNKNOWN/SESSION_INTERRUPTED, got %s/%s err=%v", oldID, st, rsn, err)
+		}
+	}
+
+	// Even if old-channel ACK_TIMEOUTs arrive with unknown_at > connectAt, they were claimed BEFORE connectAt
+	// so inst-new must NEVER be blamed or locked in CHANNEL_SUSPECT!
+	if _, err := rawDB.Exec(`UPDATE mail_messages SET unknown_reason='ACK_TIMEOUT',unknown_at=? WHERE id IN (?,?)`, now.Unix()+120, m1, m2); err != nil {
+		t.Fatal(err)
+	}
+	r4, err := d.handle(context.Background(), waitNew)
+	if err != nil || r4.ID != m4 {
+		t.Fatalf("old-channel late ACK_TIMEOUT must NOT trip breaker on new channel; expected m4, got %+v err=%v", r4, err)
+	}
+
+	// Audit log contains CHANNEL_REPLACED.
+	auditBytes, err := os.ReadFile(filepath.Join(home, "mail-audit.jsonl"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !strings.Contains(string(auditBytes), "CHANNEL_REPLACED") {
+		t.Fatalf("expected CHANNEL_REPLACED in mail-audit.jsonl, got:\n%s", string(auditBytes))
+	}
+}
+
+func TestTeamDispatchClaudeHalfOpenSingleProbeAndAckHeal(t *testing.T) {
+	home, _, d, project, claudeNative, codexNative := setupClaudeSilentDropFixture(t)
+	now := time.Now()
+	d.now = func() time.Time { return now }
+
+	m1 := sendToPM(t, d, codexNative, "ho1")
+	m2 := sendToPM(t, d, codexNative, "ho2")
+	m3 := sendToPM(t, d, codexNative, "ho3")
+	m4 := sendToPM(t, d, codexNative, "ho4")
+
+	rawDB, err := sql.Open("sqlite", filepath.Join(home, "team.db"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer rawDB.Close()
+
+	// Trip breaker with 2 ACK_TIMEOUTs 30s ago (< 5m half-open cooldown).
+	if _, err := rawDB.Exec(`UPDATE mail_messages SET state='UNKNOWN',unknown_reason='ACK_TIMEOUT',unknown_at=?,claim_until=0 WHERE id IN (?,?)`, now.Unix()-30, m1, m2); err != nil {
+		t.Fatal(err)
+	}
+	waitReq := team.Request{Op: "wait", Platform: "claude", Native: claudeNative, Secret: "sec-c", ChannelVersion: teamChannelVersion, ChannelInstance: "inst-ho"}
+	ctxShort, cancel := context.WithTimeout(context.Background(), 120*time.Millisecond)
+	defer cancel()
+	if r, err := d.handle(ctxShort, waitReq); !errors.Is(err, context.DeadlineExceeded) {
+		t.Fatalf("expected open breaker before half-open cooldown, got %+v err=%v", r, err)
+	}
+
+	// Advance past 5m cooldown: exactly ONE probe (m3) is released while m4 stays QUEUED.
+	now = now.Add(6 * time.Minute)
+	r3, err := d.handle(context.Background(), waitReq)
+	if err != nil || r3.ID != m3 {
+		t.Fatalf("expected half-open probe m3, got %+v err=%v", r3, err)
+	}
+	if _, err := d.handle(context.Background(), team.Request{Op: "result", Project: project, Platform: "claude", Native: claudeNative, Secret: "sec-c", ID: m3, State: "ATTEMPTED"}); err != nil {
+		t.Fatal(err)
+	}
+	ctxHold, cancelHold := context.WithTimeout(context.Background(), 120*time.Millisecond)
+	defer cancelHold()
+	if r, err := d.handle(ctxHold, waitReq); !errors.Is(err, context.DeadlineExceeded) {
+		t.Fatalf("expected m4 held while half-open probe in flight, got %+v err=%v", r, err)
+	}
+
+	// When probe m3 is ACKed, INBOUND_ACK closes the breaker and m4 is claimed immediately!
+	now = now.Add(5 * time.Second)
+	if _, err := d.handle(context.Background(), team.Request{Op: "ack", Project: project, Platform: "claude", Native: claudeNative, Secret: "sec-c", ID: m3}); err != nil {
+		t.Fatal(err)
+	}
+	r4, err := d.handle(context.Background(), waitReq)
+	if err != nil || r4.ID != m4 {
+		t.Fatalf("expected m4 claimed immediately after probe ACK, got %+v err=%v", r4, err)
+	}
+
+	auditBytes, err := os.ReadFile(filepath.Join(home, "mail-audit.jsonl"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !strings.Contains(string(auditBytes), "CHANNEL_HALF_OPEN_PROBE") {
+		t.Fatalf("expected CHANNEL_HALF_OPEN_PROBE in mail-audit.jsonl, got:\n%s", string(auditBytes))
+	}
+}

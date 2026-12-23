@@ -214,3 +214,62 @@ func TestReadHealthDetectsSilentDropClaudeAndLegacySchema(t *testing.T) {
 		t.Fatalf("legacy schema ReadHealth failed: %v", err)
 	}
 }
+
+func TestClaudeSilentDropClaimedAtAttributionAndReleaseSuperseded(t *testing.T) {
+	s, alice, carol := mailTestStore(t)
+	now := time.Now().Unix()
+
+	sendCenter := func(suffix string) string {
+		t.Helper()
+		r := mailRequest("send", fmt.Sprintf("%d-sup-%s", now, suffix))
+		r.Target, r.Route, r.Text = "@carol", "center", "msg "+suffix
+		out, err := s.mail(r, alice)
+		if err != nil {
+			t.Fatal(err)
+		}
+		return out.ID
+	}
+
+	old1 := sendCenter("old1")
+	old2 := sendCenter("old2")
+	new1 := sendCenter("new1")
+	connectAt := now + 10
+
+	// old1 already expired to ACK_TIMEOUT AFTER connectAt, but was CLAIMED BEFORE connectAt.
+	if _, err := s.db.Exec(`UPDATE mail_messages SET state='UNKNOWN',unknown_reason='ACK_TIMEOUT',claimed_at=?,unknown_at=?,claim_until=0 WHERE id=?`, now-500, connectAt+100, old1); err != nil {
+		t.Fatal(err)
+	}
+	// old2 is still ATTEMPTED from before connectAt.
+	if _, err := s.db.Exec(`UPDATE mail_messages SET state='ATTEMPTED',claimed_at=?,claim_until=? WHERE id=?`, now-400, connectAt+200, old2); err != nil {
+		t.Fatal(err)
+	}
+	// new1 is ATTEMPTED from AFTER connectAt.
+	if _, err := s.db.Exec(`UPDATE mail_messages SET state='ATTEMPTED',claimed_at=?,claim_until=? WHERE id=?`, connectAt+5, connectAt+605, new1); err != nil {
+		t.Fatal(err)
+	}
+
+	// Because old1 & old2 were claimed BEFORE connectAt, they must NOT blame or block the new channel!
+	st, err := s.ClaudeSilentDropState("p", carol.ID, connectAt+150, connectAt)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if st.ConsecutiveTimeouts != 0 || st.InFlight != 1 {
+		t.Fatalf("old-channel claimed_at rows must not blame/block new channel: %+v", st)
+	}
+
+	// ReleaseSupersededClaudeInFlight transitions ONLY old2 to UNKNOWN(SESSION_INTERRUPTED), leaving new1 untouched.
+	released, err := s.ReleaseSupersededClaudeInFlight("p", carol.ID, connectAt, connectAt)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if released != 1 {
+		t.Fatalf("expected 1 superseded row released, got %d", released)
+	}
+	var sOld2, rOld2, sNew1 string
+	if err := s.db.QueryRow(`SELECT state,unknown_reason FROM mail_messages WHERE id=?`, old2).Scan(&sOld2, &rOld2); err != nil || sOld2 != "UNKNOWN" || rOld2 != "SESSION_INTERRUPTED" {
+		t.Fatalf("old2 expected UNKNOWN/SESSION_INTERRUPTED, got %s/%s err=%v", sOld2, rOld2, err)
+	}
+	if err := s.db.QueryRow(`SELECT state FROM mail_messages WHERE id=?`, new1).Scan(&sNew1); err != nil || sNew1 != "ATTEMPTED" {
+		t.Fatalf("new1 must remain ATTEMPTED, got %s err=%v", sNew1, err)
+	}
+}
