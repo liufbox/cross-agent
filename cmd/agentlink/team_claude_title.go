@@ -38,7 +38,7 @@ func processTeamClaudeTitle(input io.Reader, home, session string) error {
 	if decoder.Decode(&event) != nil || (event.HookEventName != "SessionStart" && event.HookEventName != "UserPromptSubmit") || !strings.EqualFold(event.SessionID, session) {
 		return nil
 	}
-	if event.Cwd != "" {
+	if event.HookEventName == "SessionStart" && event.Cwd != "" {
 		recordTeamWorkspace(home, "", "claude", strings.ToLower(session), event.Cwd)
 	}
 	if event.SessionTitle == nil && event.HookEventName == "UserPromptSubmit" {
