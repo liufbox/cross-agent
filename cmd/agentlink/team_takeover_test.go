@@ -389,3 +389,45 @@ func TestDispatchSessionTakeoverLeaseReleaseAndRunningGuard(t *testing.T) {
 		t.Fatalf("unexpected takeover bundle: %+v", taken.SessionTakeover)
 	}
 }
+
+func TestCheckOwnerRunningAGYRecentContactAndExplicitTakeoverFlags(t *testing.T) {
+	home := t.TempDir()
+	s, err := team.Open(filepath.Join(home, "team.db"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer s.Close()
+	d := newTeamDispatch(home, s)
+	now := time.Unix(1_900_000_000, 0)
+	d.now = func() time.Time { return now }
+
+	const projectID = "55555555-5555-4555-8555-555555555555"
+	const agyNative = "123e4567-e89b-42d3-a456-426614174901"
+
+	// Recent LastContact (within 90s) blocks takeover even when d.agy has no entry (e.g., after restart).
+	d.mu.Lock()
+	d.presence[teamPresenceKey{project: projectID, alias: "agy1"}] = team.Presence{LastContact: now.Unix() - 30}
+	d.mu.Unlock()
+	if running, detail := d.checkOwnerRunning(projectID, "agy1", "antigravity", agyNative); !running || !strings.Contains(detail, "antigravity session contacted service") {
+		t.Fatalf("expected AGY recent LastContact to block takeover, got running=%v detail=%q", running, detail)
+	}
+
+	// Stale LastContact (>90s) does not block takeover.
+	d.mu.Lock()
+	d.presence[teamPresenceKey{project: projectID, alias: "agy1"}] = team.Presence{LastContact: now.Unix() - 95}
+	d.mu.Unlock()
+	if running, detail := d.checkOwnerRunning(projectID, "agy1", "antigravity", agyNative); running {
+		t.Fatalf("expected stale AGY LastContact not to block takeover, got detail=%q", detail)
+	}
+
+	// Explicit --workdir/--worktree/--branch override os.Getwd() detection.
+	wd, wt, br := resolveTakeoverGitContext(`C:\explicit\dir`, `C:\explicit\wt`, "feat/override")
+	if wd != `C:\explicit\dir` || wt != `C:\explicit\wt` || br != "feat/override" {
+		t.Fatalf("resolveTakeoverGitContext did not honor explicit flags: wd=%q wt=%q br=%q", wd, wt, br)
+	}
+
+	// safeTeamReason preserves TAKEOVER_LEASE_RELEASED.
+	if got := safeTeamReason("TAKEOVER_LEASE_RELEASED"); got != "TAKEOVER_LEASE_RELEASED" {
+		t.Fatalf("safeTeamReason(TAKEOVER_LEASE_RELEASED) = %q, want TAKEOVER_LEASE_RELEASED", got)
+	}
+}

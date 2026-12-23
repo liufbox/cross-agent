@@ -10,6 +10,14 @@ import (
 
 const sessionTakeoverGrantTTLSeconds int64 = 1800
 
+func hasActiveSessionTakeoverGrantTx(tx *sql.Tx, project, memberID string, now int64) (bool, error) {
+	var exists bool
+	err := tx.QueryRow(`SELECT EXISTS(SELECT 1 FROM session_takeover_grants
+		WHERE project=? AND from_member_id=? AND authorized_until>=?)`,
+		project, memberID, now).Scan(&exists)
+	return exists, err
+}
+
 func isUnassignedRole(role string) bool {
 	switch strings.ToLower(strings.TrimSpace(role)) {
 	case "", "default", "待分配", "未分配", "unassigned", "unset", "未设置", "未设置职责":

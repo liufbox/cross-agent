@@ -358,7 +358,7 @@ func (c *command) teamOperation(ctx context.Context, op string, args []string) e
 		return c.teamCheckpoint(ctx, fs, *id, *stage, *anomaly, *note, *taskID, *workDir, *worktree, *branch, *summary, *remaining, *verification)
 	}
 	if op == "takeover" {
-		return c.teamTakeover(ctx, fs, *project, *id, *takeoverFrom, *takeoverTo, *reason, *anomaly, *expectedEpoch, *takeoverPreview, *takeoverAuthorize, *takeoverEscalate)
+		return c.teamTakeover(ctx, fs, *project, *id, *takeoverFrom, *takeoverTo, *reason, *anomaly, *expectedEpoch, *takeoverPreview, *takeoverAuthorize, *takeoverEscalate, *workDir, *worktree, *branch)
 	}
 	if op == "leave" {
 		return c.teamLeave(ctx, *state, *project, *id, *version)
@@ -1651,7 +1651,7 @@ func printTeamRecovery(w io.Writer, response team.Response) error {
 
 func safeTeamReason(reason string) string {
 	switch reason {
-	case "AGY_CALL_UNKNOWN", "SERVICE_RESTART", "CODEX_QUEUE_TIMEOUT", "CODEX_QUEUE_FAILED", "CLAUDE_CHANNEL_FAILED", "ACK_TIMEOUT", "CLAIM_TIMEOUT", "SENDER_REPORTED_UNKNOWN", "CENTER_REPORTED_UNKNOWN", "MODEL_REFUSAL", "RESPONSE_BLOCKED", "SESSION_INTERRUPTED", "AGENT_CRASHED", "PROCESS_EXITED", "CONTEXT_ERROR", "QUOTA_EXHAUSTED":
+	case "AGY_CALL_UNKNOWN", "SERVICE_RESTART", "TAKEOVER_LEASE_RELEASED", "CODEX_QUEUE_TIMEOUT", "CODEX_QUEUE_FAILED", "CLAUDE_CHANNEL_FAILED", "ACK_TIMEOUT", "CLAIM_TIMEOUT", "SENDER_REPORTED_UNKNOWN", "CENTER_REPORTED_UNKNOWN", "MODEL_REFUSAL", "RESPONSE_BLOCKED", "SESSION_INTERRUPTED", "AGENT_CRASHED", "PROCESS_EXITED", "CONTEXT_ERROR", "QUOTA_EXHAUSTED":
 		return reason
 	default:
 		return "UNKNOWN"

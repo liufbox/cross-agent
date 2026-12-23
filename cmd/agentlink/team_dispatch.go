@@ -46,9 +46,10 @@ var (
 	claudeUnknownHintGrace      = 60 * time.Second
 	claudeUnknownHintCooldown   = 30 * time.Minute
 	claudeUnknownHintMaxPerHead = 2
-	claudeMaxInFlight           = 2
-	claudeSilentDropThreshold   = 2
-	claudeHalfOpenCooldown      = 5 * time.Minute
+	claudeMaxInFlight            = 2
+	claudeSilentDropThreshold    = 2
+	claudeHalfOpenCooldown       = 5 * time.Minute
+	claudeMaxSupersededInstances = 16
 )
 
 type teamDispatch struct {
@@ -67,12 +68,13 @@ type teamDispatch struct {
 	mu                 sync.Mutex
 	challenges         map[teamNativeID]teamChallenge
 	challengeFailures  map[teamNativeID]teamChallengeFailure
-	claudeUnknownHints    map[teamNativeID]claudeUnknownHintState
-	claudeSuspect         map[teamPresenceKey]bool
-	claudeInboundHeal     map[teamPresenceKey]int64
-	claudeChannelInstance map[teamPresenceKey]string
-	claudeHalfOpenProbeAt map[teamPresenceKey]int64
-	presence              map[teamPresenceKey]team.Presence
+	claudeUnknownHints        map[teamNativeID]claudeUnknownHintState
+	claudeSuspect             map[teamPresenceKey]bool
+	claudeInboundHeal         map[teamPresenceKey]int64
+	claudeChannelInstance     map[teamPresenceKey]string
+	claudeSupersededInstances map[teamPresenceKey][]string
+	claudeHalfOpenProbeAt     map[teamPresenceKey]int64
+	presence                  map[teamPresenceKey]team.Presence
 	wake               chan struct{}
 	locksMu            sync.Mutex
 	locks              map[teamNativeID]*sync.Mutex
@@ -81,7 +83,7 @@ type teamDispatch struct {
 }
 
 func newTeamDispatch(home string, s *team.Store) *teamDispatch {
-	d := &teamDispatch{home: home, s: s, now: time.Now, agy: make(map[string]*agyEndpoint), challenges: make(map[teamNativeID]teamChallenge), challengeFailures: make(map[teamNativeID]teamChallengeFailure), claudeUnknownHints: make(map[teamNativeID]claudeUnknownHintState), claudeSuspect: make(map[teamPresenceKey]bool), claudeInboundHeal: make(map[teamPresenceKey]int64), claudeChannelInstance: make(map[teamPresenceKey]string), claudeHalfOpenProbeAt: make(map[teamPresenceKey]int64), presence: make(map[teamPresenceKey]team.Presence), wake: make(chan struct{}), locks: make(map[teamNativeID]*sync.Mutex)}
+	d := &teamDispatch{home: home, s: s, now: time.Now, agy: make(map[string]*agyEndpoint), challenges: make(map[teamNativeID]teamChallenge), challengeFailures: make(map[teamNativeID]teamChallengeFailure), claudeUnknownHints: make(map[teamNativeID]claudeUnknownHintState), claudeSuspect: make(map[teamPresenceKey]bool), claudeInboundHeal: make(map[teamPresenceKey]int64), claudeChannelInstance: make(map[teamPresenceKey]string), claudeSupersededInstances: make(map[teamPresenceKey][]string), claudeHalfOpenProbeAt: make(map[teamPresenceKey]int64), presence: make(map[teamPresenceKey]team.Presence), wake: make(chan struct{}), locks: make(map[teamNativeID]*sync.Mutex)}
 	if home != "" && s != nil {
 		d.loadAGYIdleState()
 	}
@@ -501,6 +503,7 @@ func (d *teamDispatch) cleanupRetiredMemberLocked(project, alias, platform, nati
 		delete(d.claudeSuspect, key)
 		delete(d.claudeInboundHeal, key)
 		delete(d.claudeChannelInstance, key)
+		delete(d.claudeSupersededInstances, key)
 		delete(d.claudeHalfOpenProbeAt, key)
 	}
 	if platform != "" && native != "" {
@@ -648,14 +651,40 @@ func (d *teamDispatch) observeChannelInstance(member team.Member, instance strin
 		stored = "legacy"
 	}
 	key := teamPresenceKey{project: member.Project, alias: member.Alias}
+	replaced := false
 	d.mu.Lock()
 	if d.claudeChannelInstance == nil {
 		d.claudeChannelInstance = make(map[teamPresenceKey]string)
 	}
+	if d.claudeSupersededInstances == nil {
+		d.claudeSupersededInstances = make(map[teamPresenceKey][]string)
+	}
+	for _, old := range d.claudeSupersededInstances[key] {
+		if old == stored {
+			d.mu.Unlock()
+			return true
+		}
+	}
 	prev := d.claudeChannelInstance[key]
+	if prev == stored {
+		d.mu.Unlock()
+		return false
+	}
+	if instance == "" && prev != "" && prev != "legacy" {
+		d.mu.Unlock()
+		return true
+	}
 	d.claudeChannelInstance[key] = stored
-	d.mu.Unlock()
 	if instance != "" && prev != "" && prev != stored {
+		sup := append(d.claudeSupersededInstances[key], prev)
+		if len(sup) > claudeMaxSupersededInstances {
+			sup = append([]string(nil), sup[len(sup)-claudeMaxSupersededInstances:]...)
+		}
+		d.claudeSupersededInstances[key] = sup
+		replaced = true
+	}
+	d.mu.Unlock()
+	if replaced {
 		connectAt := d.now().UTC().Unix()
 		d.recordInboundHeal(member, "NEW_CHANNEL_INSTANCE")
 		if released, err := d.s.ReleaseSupersededClaudeInFlight(member.Project, member.ID, connectAt, connectAt); err == nil && released > 0 {
@@ -670,9 +699,8 @@ func (d *teamDispatch) observeChannelInstance(member team.Member, instance strin
 				Note:           fmt.Sprintf("released_in_flight=%d", released),
 				At:             connectAt,
 			})
-			d.signal()
 		}
-		return true
+		d.signal()
 	}
 	return false
 }
@@ -826,7 +854,6 @@ func (d *teamDispatch) wait(ctx context.Context, r team.Request) (team.Response,
 	if identity.Self.State != "READY" && identity.Self.State != "HANDOFF" {
 		return team.Response{}, errors.New("team member is not READY")
 	}
-	d.observeChannelInstance(identity.Self, r.ChannelInstance)
 	deadline := time.NewTimer(20 * time.Second)
 	defer deadline.Stop()
 	first := true
@@ -835,6 +862,20 @@ func (d *teamDispatch) wait(ctx context.Context, r team.Request) (team.Response,
 		nowUnix := d.now().Unix()
 		lock := d.targetLock(teamNativeID{"claude", r.Native})
 		lock.Lock()
+		whoNow, whoErr := d.s.Do(who)
+		if whoErr != nil {
+			lock.Unlock()
+			return team.Response{}, whoErr
+		}
+		if whoNow.Self.ID != identity.Self.ID || (whoNow.Self.State != "READY" && whoNow.Self.State != "HANDOFF") {
+			lock.Unlock()
+			return team.Response{}, errors.New("team member is not READY")
+		}
+		identity = whoNow
+		if d.observeChannelInstance(identity.Self, r.ChannelInstance) {
+			lock.Unlock()
+			return team.Response{Project: identity.Project}, nil
+		}
 		lastHeal := d.inboundHealFor(identity.Project, identity.Self.Alias)
 		sd, sdErr := d.s.ClaudeSilentDropState(identity.Project, identity.Self.ID, nowUnix, lastHeal)
 		if sdErr != nil {
@@ -967,8 +1008,11 @@ func (d *teamDispatch) run(ctx context.Context) {
 					lock.Lock()
 					worked, backoff := d.dispatchCodexWithBackoff(ctx, nativeID)
 					lock.Unlock()
+					select {
+					case done <- finished{nativeID, worked, backoff}:
+					case <-ctx.Done():
+					}
 					<-sem
-					done <- finished{nativeID, worked, backoff}
 				}(nativeID)
 			}
 		}

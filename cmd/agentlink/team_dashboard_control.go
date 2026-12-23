@@ -664,7 +664,7 @@ func buildDashboardTakeoverPrompt(exePath, project, fromAlias, fromPlatform, fro
 	if fromIsMaster {
 		masterNote = "注意：原会话是当前项目主控，接管任务后会保留其主控登记；请直接向用户汇报已接管完成，并询问是否需要将主控切换给本会话。"
 	} else if masterAlias != "" {
-		masterNote = fmt.Sprintf("完成后立即向主控 @%s 汇报接管结果（同机同 Agent 优先走原生通道，跨 Agent 用 & '%s' team send --project %s --to '@%s' --type update --text \"已接管 @%s...\"）；若遇阻碍或异常也请第一时间通知 @%s。", masterAlias, exePath, project, masterAlias, fromAlias, masterAlias)
+		masterNote = fmt.Sprintf("完成后立即向主控 @%s 汇报接管结果（同机同 Agent 优先走原生通道，跨 Agent 用 & '%s' team send --project %s --target '@%s' --type update --text \"已接管 @%s...\"）；若遇阻碍或异常也请第一时间通知 @%s。", masterAlias, exePath, project, masterAlias, fromAlias, masterAlias)
 	} else {
 		masterNote = "当前项目暂无其他在线主控；完成后请直接向用户汇报接管结果与剩余待办。"
 	}
@@ -741,7 +741,25 @@ func dashboardTakeoverErrorJSON(code, errMsg string, blockPV *team.SessionTakeov
 	return resp
 }
 
-func prepareDashboardSessionTakeover(ctx context.Context, home, project, alias string, releaseAttemptedLease bool) (*team.SessionTakeoverPreview, string, string, *team.SessionTakeoverPreview, string, string) {
+func resolveDashboardTakeoverDir(ctx context.Context, home, project string, pv *team.SessionTakeoverPreview) string {
+	dir := ""
+	if pv != nil {
+		dir = firstNonEmpty(pv.Worktree, pv.WorkingDir)
+	}
+	if dir == "" {
+		nativeByID, _ := readTeamDashboardNativeMembers(ctx, filepath.Join(home, "team.db"))
+		var claudeIDs []string
+		for _, item := range nativeByID {
+			if strings.EqualFold(item.Project, project) && strings.EqualFold(item.Platform, "claude") {
+				claudeIDs = append(claudeIDs, item.Native)
+			}
+		}
+		dir, _ = resolveProjectDefaultDir(home, project, claudeIDs)
+	}
+	return dir
+}
+
+func prepareDashboardSessionTakeover(ctx context.Context, home, project, alias string, releaseAttemptedLease, requireDir bool) (*team.SessionTakeoverPreview, string, string, *team.SessionTakeoverPreview, string, string) {
 	previewResp, err := callTeamAdminOp(ctx, home, team.Request{
 		Op:      "admin-session-takeover-preview",
 		Project: project,
@@ -777,6 +795,10 @@ func prepareDashboardSessionTakeover(ctx context.Context, home, project, alias s
 			return nil, "", "", nil, pv.BlockReason, msg
 		}
 	}
+	dir := resolveDashboardTakeoverDir(ctx, home, project, pv)
+	if requireDir && dir == "" {
+		return nil, "", "", nil, "DIR_REQUIRED", "尚未记录该项目的本地目录，请先点击上方「首次设置项目目录」保存一次（或先用「复制接管」粘贴到任意已打开会话）。"
+	}
 	authResp, err := callTeamAdminOp(ctx, home, team.Request{
 		Op:                    "admin-session-takeover-authorize",
 		Project:               project,
@@ -804,17 +826,9 @@ func prepareDashboardSessionTakeover(ctx context.Context, home, project, alias s
 	}
 	if authResp.SessionTakeoverPreview != nil {
 		pv = authResp.SessionTakeoverPreview
-	}
-	dir := firstNonEmpty(pv.Worktree, pv.WorkingDir)
-	if dir == "" {
-		nativeByID, _ := readTeamDashboardNativeMembers(ctx, filepath.Join(home, "team.db"))
-		var claudeIDs []string
-		for _, item := range nativeByID {
-			if strings.EqualFold(item.Project, project) && strings.EqualFold(item.Platform, "claude") {
-				claudeIDs = append(claudeIDs, item.Native)
-			}
+		if fresh := firstNonEmpty(pv.Worktree, pv.WorkingDir); fresh != "" {
+			dir = fresh
 		}
-		dir, _ = resolveProjectDefaultDir(home, project, claudeIDs)
 	}
 	exePath := teamDashboardExePath()
 	prompt := buildDashboardTakeoverPrompt(exePath, project, pv.FromAlias, pv.FromPlatform, pv.FromRole, pv.MasterAlias, dir, pv.GitBranch, pv.UnsettledCount, pv.FromIsMaster)
@@ -836,7 +850,7 @@ func handleDashboardTakeoverPrepare(w http.ResponseWriter, r *http.Request, home
 	}
 	ctx, cancel := context.WithTimeout(r.Context(), teamDashboardCheckTimeout)
 	defer cancel()
-	pv, dir, prompt, blockPV, code, errMsg := prepareDashboardSessionTakeover(ctx, home, req.Project, req.Alias, req.ReleaseAttemptedLease)
+	pv, dir, prompt, blockPV, code, errMsg := prepareDashboardSessionTakeover(ctx, home, req.Project, req.Alias, req.ReleaseAttemptedLease, false)
 	if pv == nil {
 		writeDashboardJSON(w, http.StatusOK, dashboardTakeoverErrorJSON(code, errMsg, blockPV))
 		return
@@ -868,7 +882,7 @@ func handleDashboardTakeoverLaunchClaude(w http.ResponseWriter, r *http.Request,
 	}
 	ctx, cancel := context.WithTimeout(r.Context(), teamDashboardCheckTimeout)
 	defer cancel()
-	pv, dir, prompt, blockPV, code, errMsg := prepareDashboardSessionTakeover(ctx, home, req.Project, req.Alias, req.ReleaseAttemptedLease)
+	pv, dir, prompt, blockPV, code, errMsg := prepareDashboardSessionTakeover(ctx, home, req.Project, req.Alias, req.ReleaseAttemptedLease, true)
 	if pv == nil {
 		writeDashboardJSON(w, http.StatusOK, dashboardTakeoverErrorJSON(code, errMsg, blockPV))
 		return

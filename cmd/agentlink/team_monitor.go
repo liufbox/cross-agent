@@ -93,15 +93,16 @@ func finalizeTeamMonitorHealth(report *teamMonitorReport) {
 			activeUnknownByProject[project.Project] = project.Unknown
 			continue
 		}
-		var activeUnknown int64
+		var activeUnknown, projectHistorical int64
 		for _, anomaly := range project.Anomalies {
 			if anomaly.Stage != "UNKNOWN" {
 				continue
 			}
 			activeUnknown += anomaly.Recent + anomaly.Undated
-			historicalTotal += anomaly.Historical
+			projectHistorical += anomaly.Historical
 		}
-		if project.Unknown > 0 && activeUnknown == 0 && historicalTotal == 0 && len(project.Anomalies) == 0 {
+		historicalTotal += projectHistorical
+		if project.Unknown > 0 && activeUnknown == 0 && projectHistorical == 0 && len(project.Anomalies) == 0 {
 			activeUnknown = project.Unknown
 		}
 		activeUnknownByProject[project.Project] = activeUnknown
@@ -315,18 +316,18 @@ func collectTeamMonitorReport(ctx context.Context, home string, now time.Time) t
 	}
 	cancelProbe()
 
-	var liveSuspect map[dashboardPresenceKey]bool
+	var livePresence map[dashboardPresenceKey]team.Presence
 	if probeErr == nil {
 		presCtx, cancelPres := context.WithTimeout(ctx, teamMonitorProbeTimeout)
 		presence, presOK := teamMonitorReadPresence(presCtx, home)
 		cancelPres()
 		if presOK {
-			liveSuspect = make(map[dashboardPresenceKey]bool, len(presence))
+			livePresence = make(map[dashboardPresenceKey]team.Presence, len(presence))
 			for _, signal := range presence {
 				if signal.AGYState == "SIDECAR" || signal.Project == "" || signal.Alias == "" {
 					continue
 				}
-				liveSuspect[dashboardPresenceKey{project: signal.Project, alias: signal.Alias}] = signal.ChannelSuspect
+				livePresence[dashboardPresenceKey{project: signal.Project, alias: signal.Alias}] = signal
 			}
 		}
 	}
@@ -338,14 +339,19 @@ func collectTeamMonitorReport(ctx context.Context, home string, now time.Time) t
 		report.Issues = append(report.Issues, teamMonitorIssue{Code: "DATABASE_UNAVAILABLE", Count: 1})
 	} else {
 		report.healthReadOK = true
-		if liveSuspect != nil {
+		if livePresence != nil {
+			nowUnix := now.UTC().Unix()
 			for i := range projects {
 				if len(projects[i].SilentDropClaude) == 0 {
 					continue
 				}
 				filtered := make([]team.ClaudeSilentDropSummary, 0, len(projects[i].SilentDropClaude))
 				for _, entry := range projects[i].SilentDropClaude {
-					if suspect, ok := liveSuspect[dashboardPresenceKey{project: projects[i].Project, alias: entry.Alias}]; ok && !suspect {
+					if signal, ok := livePresence[dashboardPresenceKey{project: projects[i].Project, alias: entry.Alias}]; ok &&
+						signal.LastChannel > 0 &&
+						nowUnix-signal.LastChannel <= 60 &&
+						signal.LastChannel >= entry.LatestTimeoutAt &&
+						!signal.ChannelSuspect {
 						continue
 					}
 					filtered = append(filtered, entry)
@@ -396,11 +402,14 @@ func collectTeamMonitorReport(ctx context.Context, home string, now time.Time) t
 }
 
 func inspectCodexStorage() *teamMonitorCodexStorage {
-	home, err := teamMonitorUserHomeDir()
-	if err != nil || home == "" {
-		return nil
+	codexDir := strings.TrimSpace(os.Getenv("CODEX_HOME"))
+	if codexDir == "" {
+		home, err := teamMonitorUserHomeDir()
+		if err != nil || home == "" {
+			return nil
+		}
+		codexDir = filepath.Join(home, ".codex")
 	}
-	codexDir := filepath.Join(home, ".codex")
 	files := []string{
 		"thread_history_1.sqlite",
 		"thread_history_1.sqlite-wal",

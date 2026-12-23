@@ -25,6 +25,8 @@ const agyIdleTTL = 24 * time.Hour
 const agyBusyTTL = 15 * time.Minute
 const agyIdleStateFile = "agy-idle-state.json"
 const agyColdStartHintDelay = 60 * time.Second
+const agyColdStartHintCooldown = 30 * time.Minute
+const agyColdStartMaxHints = 2
 const agyBusyNoticeCooldown = 180 * time.Second
 const agyIdleUnknownHintDelay = 60 * time.Second
 const agyIdleUnknownHintCooldown = 30 * time.Minute
@@ -214,6 +216,9 @@ type agyEndpoint struct {
 	busyNoticeID       string
 	busyNoticeAt       time.Time
 	busyPullID         string
+	coldStartHintID    string
+	coldStartHintAt    time.Time
+	coldStartHintCount int
 	idleUnknownHintID  string
 	idleUnknownHintAt  time.Time
 	idleUnknownHintNum int
@@ -247,6 +252,19 @@ func (e *agyEndpoint) busyNoticeActive(id string, now time.Time) bool {
 		return true
 	}
 	return now.Sub(e.busyNoticeAt) < agyBusyNoticeCooldown
+}
+
+func (e *agyEndpoint) coldStartHintEligible(id string, now time.Time) bool {
+	if e == nil || id == "" {
+		return true
+	}
+	if e.coldStartHintID != id {
+		return true
+	}
+	if e.coldStartHintCount >= agyColdStartMaxHints {
+		return false
+	}
+	return now.Sub(e.coldStartHintAt) >= agyColdStartHintCooldown
 }
 
 func (e *agyEndpoint) idleUnknownHintEligible(id string, now time.Time) bool {
@@ -304,6 +322,9 @@ func (d *teamDispatch) agyJoined(native string, m team.Member) {
 	e.busyNoticeID = ""
 	e.busyNoticeAt = time.Time{}
 	e.busyPullID = ""
+	e.coldStartHintID = ""
+	e.coldStartHintAt = time.Time{}
+	e.coldStartHintCount = 0
 	e.idleUnknownHintID = ""
 	e.idleUnknownHintAt = time.Time{}
 	e.idleUnknownHintNum = 0
@@ -356,6 +377,9 @@ func (d *teamDispatch) agyActivity(ctx context.Context, r team.Request) (team.Re
 	switch r.State {
 	case "BUSY":
 		e.busy = true
+		e.coldStartHintID = ""
+		e.coldStartHintAt = time.Time{}
+		e.coldStartHintCount = 0
 		if r.BusyNotify && r.Reason == "" {
 			e.rootPre = true
 		}
@@ -600,7 +624,7 @@ func (d *teamDispatch) agyClaimForSidecar(allowHints bool, sidecarID string) (te
 			cancel()
 			if queryErr != nil || id == "" || state != "QUEUED" || createdAt <= 0 ||
 				now.Unix()-createdAt < int64(agyColdStartHintDelay.Seconds()) ||
-				e.busyNoticeActive(id, now) {
+				e.busyNoticeActive(id, now) || !e.coldStartHintEligible(id, now) {
 				continue
 			}
 			probe, acquired, err := tryAGYClaimGuard(d.home, native)
@@ -897,7 +921,7 @@ func (d *teamDispatch) agyHintCheck(ctx context.Context, r team.Request) (team.R
 	case h.coldStart:
 		valid = current && d.agyBusyNotifyEnabled(e) && e.member.State == "READY" &&
 			e.eventAt == h.eventAt && !e.idle(now) && !e.activeBusy(now) && !e.activeBackgroundStop(now) &&
-			(e.flight == nil || !now.Before(e.flight.deadline)) && !e.busyNoticeActive(h.id, now)
+			(e.flight == nil || !now.Before(e.flight.deadline)) && !e.busyNoticeActive(h.id, now) && e.coldStartHintEligible(h.id, now)
 	default:
 		valid = current && e.activeBackgroundStop(now) && d.agyBusyNotifyEnabled(e) && e.member.State == "READY" &&
 			e.eventAt == h.eventAt &&
@@ -916,6 +940,15 @@ func (d *teamDispatch) agyHintCheck(ctx context.Context, r team.Request) (team.R
 	// Commit the one-shot number while the event, binding and queue are fixed by
 	// bindingMu. The external agentapi call happens after this lock is released.
 	e.busyNoticeID, e.busyNoticeAt, e.busyPullID = h.id, now, h.id
+	if h.coldStart {
+		if e.coldStartHintID != h.id {
+			e.coldStartHintID = h.id
+			e.coldStartHintCount = 1
+		} else {
+			e.coldStartHintCount++
+		}
+		e.coldStartHintAt = now
+	}
 	if h.idleUnknown {
 		if e.idleUnknownHintID != h.id {
 			e.idleUnknownHintID = h.id

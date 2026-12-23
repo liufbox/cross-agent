@@ -963,3 +963,199 @@ func TestTeamServerSamePlatformNativeErrorRoundTrip(t *testing.T) {
 		t.Fatalf("expected 0 mail_messages after refused sends, got %d", len(statusResp.Messages))
 	}
 }
+
+func TestTeamServerExpandedErrorCodesRoundTrip(t *testing.T) {
+	cases := []struct {
+		name     string
+		err      error
+		wantCode string
+		wantSubs []string
+	}{
+		{
+			name:     "owner_still_running",
+			err:      errors.New("original agent @carol is still running (pid 123); concurrent takeover blocked"),
+			wantCode: "owner_still_running",
+			wantSubs: []string{"OWNER_STILL_RUNNING", "still running"},
+		},
+		{
+			name:     "active_delivery_lease",
+			err:      errors.New("session takeover blocked (ACTIVE_DELIVERY_LEASE)"),
+			wantCode: "active_delivery_lease",
+			wantSubs: []string{"ACTIVE_DELIVERY_LEASE"},
+		},
+		{
+			name:     "takeover_auth_required_dashboard",
+			err:      errors.New("session takeover requires dashboard pre-authorization (click 「复制接管」 in Dashboard)"),
+			wantCode: "takeover_auth_required",
+			wantSubs: []string{"pre-authorization"},
+		},
+		{
+			name:     "takeover_auth_required_master",
+			err:      errors.New("takeover requires master authorization or explicit user confirmation"),
+			wantCode: "takeover_auth_required",
+			wantSubs: []string{"master authorization"},
+		},
+		{
+			name:     "takeover_already_owner",
+			err:      errors.New("session takeover blocked (ALREADY_OWNER)"),
+			wantCode: "takeover_already_owner",
+			wantSubs: []string{"ALREADY_OWNER"},
+		},
+		{
+			name:     "takeover_already_closed",
+			err:      errors.New("takeover blocked (ALREADY_CLOSED)"),
+			wantCode: "takeover_already_closed",
+			wantSubs: []string{"ALREADY_CLOSED"},
+		},
+		{
+			name:     "takeover_not_dispatched",
+			err:      errors.New("takeover blocked (NOT_YET_DISPATCHED)"),
+			wantCode: "takeover_not_dispatched",
+			wantSubs: []string{"NOT_YET_DISPATCHED"},
+		},
+		{
+			name:     "takeover_body_unavailable",
+			err:      errors.New("takeover blocked (BODY_UNAVAILABLE)"),
+			wantCode: "takeover_body_unavailable",
+			wantSubs: []string{"BODY_UNAVAILABLE"},
+		},
+		{
+			name:     "takeover_epoch_mismatch",
+			err:      errors.New("stale owner_epoch: expected 1, current 2"),
+			wantCode: "takeover_epoch_mismatch",
+			wantSubs: []string{"owner_epoch"},
+		},
+		{
+			name:     "takeover_conflict",
+			err:      errors.New("session takeover lease release conflict: message x changed concurrently"),
+			wantCode: "takeover_conflict",
+			wantSubs: []string{"concurrent"},
+		},
+		{
+			name:     "takeover_master_only",
+			err:      errors.New("only the current project master may authorize a session takeover"),
+			wantCode: "takeover_master_only",
+			wantSubs: []string{"project master"},
+		},
+		{
+			name:     "takeover_unauthorized",
+			err:      errors.New("unauthorized session takeover request"),
+			wantCode: "unauthorized",
+			wantSubs: []string{"rejected"},
+		},
+		{
+			name:     "consume_blocked_work_stage",
+			err:      errors.New("cannot consume message while work_stage is INTERRUPTED; verify and update checkpoint to SAVED first"),
+			wantCode: "consume_blocked_work_stage",
+			wantSubs: []string{"checkpoint", "SAVED"},
+		},
+		{
+			name:     "checkpoint_consumed",
+			err:      errors.New("CONSUMED message cannot accept new checkpoints"),
+			wantCode: "checkpoint_consumed",
+			wantSubs: []string{"CONSUMED"},
+		},
+		{
+			name:     "checkpoint_closed_unknown",
+			err:      errors.New("CLOSED_UNKNOWN message cannot accept new checkpoints"),
+			wantCode: "checkpoint_closed_unknown",
+			wantSubs: []string{"CLOSED_UNKNOWN"},
+		},
+		{
+			name:     "checkpoint_invalid_state",
+			err:      errors.New("checkpoint requires ATTEMPTED, UNKNOWN, or ACKED state, got QUEUED"),
+			wantCode: "checkpoint_invalid_state",
+			wantSubs: []string{"ATTEMPTED, UNKNOWN, or ACKED"},
+		},
+		{
+			name:     "checkpoint_unacked_stage",
+			err:      errors.New("unacknowledged ATTEMPTED message may only record BLOCKED, NEEDS_VERIFICATION, INTERRUPTED, or ESCALATED"),
+			wantCode: "checkpoint_unacked_stage",
+			wantSubs: []string{"BLOCKED, NEEDS_VERIFICATION, INTERRUPTED, or ESCALATED"},
+		},
+		{
+			name:     "self_send",
+			err:      errors.New("self-send is not allowed"),
+			wantCode: "self_send",
+			wantSubs: []string{"self-send"},
+		},
+		{
+			name:     "invalid_challenge",
+			err:      errors.New("invalid or expired challenge"),
+			wantCode: "invalid_challenge",
+			wantSubs: []string{"challenge"},
+		},
+		{
+			name:     "member_in_handoff",
+			err:      errors.New("member is in handoff; new mail operations are blocked"),
+			wantCode: "member_in_handoff",
+			wantSubs: []string{"handoff"},
+		},
+		{
+			name:     "identity_already_registered",
+			err:      errors.New("native identity is already registered"),
+			wantCode: "identity_already_registered",
+			wantSubs: []string{"already registered"},
+		},
+		{
+			name:     "member_not_ready_mail",
+			err:      errors.New("mail requires an authenticated READY member"),
+			wantCode: "member_not_ready",
+			wantSubs: []string{"not READY"},
+		},
+		{
+			name:     "compat_authentication_failed",
+			err:      errors.New("authentication failed"),
+			wantCode: "request_rejected",
+			wantSubs: []string{"team service returned HTTP 400"},
+		},
+		{
+			name:     "compat_no_visible_record",
+			err:      errors.New("no visible record"),
+			wantCode: "request_rejected",
+			wantSubs: []string{"team service returned HTTP 400"},
+		},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			if got := publicTeamErrorCode(tc.err); got != tc.wantCode {
+				t.Fatalf("publicTeamErrorCode(%q) = %q, want %q", tc.err, got, tc.wantCode)
+			}
+			srv := httptest.NewServer(teamHTTPHandler("install", func(context.Context, team.Request) (team.Response, error) {
+				return team.Response{}, tc.err
+			}))
+			defer srv.Close()
+			var resp team.Response
+			err := teamHTTPCall(context.Background(), srv.Client(), teamDiscovery{Address: srv.URL, Secret: "install"}, team.Request{Op: "whoami"}, &resp)
+			if err == nil {
+				t.Fatalf("expected HTTP error, got nil")
+			}
+			for _, sub := range tc.wantSubs {
+				if !strings.Contains(err.Error(), sub) {
+					t.Errorf("client error = %q, want substring %q", err.Error(), sub)
+				}
+			}
+		})
+	}
+
+	// Verify HTTP 413 too_large returns actionable payload limit message.
+	t.Run("http_413_too_large", func(t *testing.T) {
+		handler := teamHTTPHandler("install", func(context.Context, team.Request) (team.Response, error) {
+			return team.Response{}, nil
+		})
+		req := httptest.NewRequest(http.MethodPost, teamPath, strings.NewReader(strings.Repeat("a", teamMaxRequestBytes+1)))
+		req.Host = "127.0.0.1:1234"
+		req.Header.Set("Content-Type", "application/json")
+		req.Header.Set("Authorization", "Bearer install")
+		w := httptest.NewRecorder()
+		handler.ServeHTTP(w, req)
+		if w.Code != http.StatusRequestEntityTooLarge {
+			t.Fatalf("status = %d, want 413", w.Code)
+		}
+		err := teamHTTPStatusError(w.Code, w.Body.Bytes())
+		if err == nil || !strings.Contains(err.Error(), "request payload exceeds service limit") {
+			t.Fatalf("413 client error = %v", err)
+		}
+	})
+}

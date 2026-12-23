@@ -5,7 +5,14 @@ $ErrorActionPreference = 'Stop'
 function Get-TeamStartMenuSpecs {
     param([Parameter(Mandatory)][string]$InstallRoot)
 
-    $root = [System.IO.Path]::GetFullPath($InstallRoot).TrimEnd([char[]]@('\', '/'))
+    $root = [System.IO.Path]::GetFullPath($InstallRoot)
+    $trimmed = $root.TrimEnd([char[]]@('\', '/'))
+    $pathRoot = [System.IO.Path]::GetPathRoot($root)
+    if ($pathRoot -and $trimmed.Length -lt $pathRoot.Length) {
+        $root = $pathRoot
+    } else {
+        $root = $trimmed
+    }
     $cmd = [System.IO.Path]::GetFullPath((Join-Path $env:SystemRoot 'System32\cmd.exe'))
     $powershell = [System.IO.Path]::GetFullPath((Join-Path $env:SystemRoot 'System32\WindowsPowerShell\v1.0\powershell.exe'))
     $agentCmd = [System.IO.Path]::GetFullPath((Join-Path $root 'Start-AgentLink.cmd'))
@@ -25,7 +32,7 @@ function Test-TeamStartMenuLink {
     param([Parameter(Mandatory)]$Shortcut, [Parameter(Mandatory)]$Spec)
     try { $target = [System.IO.Path]::GetFullPath([string]$Shortcut.TargetPath) } catch { return $false }
     return [System.StringComparer]::OrdinalIgnoreCase.Equals($target, $Spec.Target) -and
-        [string]$Shortcut.Arguments -ceq [string]$Spec.Arguments
+        [string]::Equals([string]$Shortcut.Arguments, [string]$Spec.Arguments, [System.StringComparison]::OrdinalIgnoreCase)
 }
 
 function Test-TeamStartMenuLinkExact {

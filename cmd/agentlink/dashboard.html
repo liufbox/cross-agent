@@ -599,7 +599,7 @@
     }
     function historicalUnknownCloseoutPrompt(p,m,histCount){
       const exe=dashboardExePath(),proj=String(p?.project||''),alias=String(m?.alias||'');
-      return `这是超过 24 小时的历史 UNKNOWN 旧件核实结案提醒（仅供原发件人或主控使用，不会自动删除或清理任何消息）。请先用 & '${exe}' team whoami 确认项目 ${proj} 和本人发件/主控权限；不符时停止。再用 & '${exe}' team status --state UNKNOWN（满页按返回的 --cursor 翻页）查找发往 @${alias} 的超过 24 小时历史 UNKNOWN 旧件（当前约 ${safeCount(histCount)} 件），逐条运行 & '${exe}' team status --id <UUID> 核对明细。先与 @${alias} 确认这些历史旧件均已过时或被新消息取代后，再逐条执行 & '${exe}' team close-unknown --id <UUID> 结案。严禁处理近 24 小时内的活跃待核对项或尚未确认是否完成/作废的任务，禁止重发或代为消费。完成后汇报已结案编号与仍保留待核查编号。`;
+      return `这是超过 24 小时的历史 UNKNOWN 旧件核实结案提醒。仅供原发件人使用（仅原发件人可执行 team close-unknown；收件人请按原编号核对），不会自动删除或清理任何消息。请先用 & '${exe}' team whoami 确认项目 ${proj} 和本人发件权限；不符时停止。再用 & '${exe}' team status --state UNKNOWN（满页按返回的 --cursor 翻页）查找发往 @${alias} 的超过 24 小时历史 UNKNOWN 旧件（当前约 ${safeCount(histCount)} 件），逐条运行 & '${exe}' team status --id <UUID> 核对明细。先与 @${alias} 确认这些历史旧件均已过时或被新消息取代后，再逐条执行 & '${exe}' team close-unknown --id <UUID> 结案。严禁处理近 24 小时内的活跃待核对项或尚未确认是否完成/作废的任务，禁止重发或代为消费。完成后汇报已结案编号与仍保留待核查编号。`;
     }
     function renderOldMessageCheck(p,m){
       if(!p||!m||isObserved(m)||registration(m)!=='READY'||m.handoff||!(/^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i.test(p.project||''))||!(/^[a-z0-9]+(?:-[a-z0-9]+)*$/.test(m.alias||'')))return null;
@@ -1115,7 +1115,6 @@
         const confirmBtn=el('button','ctrl-btn danger','确认原会话已停止，释放租约并接管');confirmBtn.type='button';
         confirmBtn.addEventListener('click',async()=>{
           const targetMember=(p.members||[]).find(x=>x.alias===tl.alias)||{alias:tl.alias};
-          confirmBtn.disabled=true;
           const ok=tl.mode==='launch-claude'
             ? await triggerLaunchClaudeTakeover(p,targetMember,confirmBtn,true)
             : await triggerCopyTakeoverPrompt(p,targetMember,confirmBtn,true);

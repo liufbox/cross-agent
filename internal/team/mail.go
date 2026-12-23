@@ -725,6 +725,9 @@ func (s *Store) mailResolve(r Request, me Member) (Response, error) {
 	if err != nil {
 		return Response{}, err
 	}
+	if target.ID == me.ID {
+		return Response{}, errors.New("self-send is not allowed")
+	}
 	if !knownMailPlatform(target.Platform) {
 		return Response{}, errors.New("unrecognized target platform")
 	}
@@ -1218,19 +1221,25 @@ func mailTarget(tx *sql.Tx, project, address string) (Member, error) {
 	var mainID string
 	if address == "@master" {
 		if err := tx.QueryRow(`SELECT main_id FROM projects WHERE id=?`, project).Scan(&mainID); err != nil {
-			return Member{}, err
+			return Member{}, fmt.Errorf("target not found or not READY: %w", err)
 		}
 		if mainID == "" {
-			return Member{}, errors.New("project has no master")
+			return Member{}, errors.New("target not found or not READY: project has no master")
 		}
 		err := tx.QueryRow(`SELECT id,project,platform,alias,role,peer,state FROM members WHERE project=? AND id=? AND state='READY' AND native NOT LIKE 'retired:%' AND NOT EXISTS (SELECT 1 FROM member_exits x WHERE x.member_id=members.id AND x.state='HANDOFF')`, project, mainID).Scan(&target.ID, &target.Project, &target.Platform, &target.Alias, &target.Role, &target.Peer, &target.State)
-		return target, err
+		if err != nil {
+			return Member{}, fmt.Errorf("target not found or not READY: %w", err)
+		}
+		return target, nil
 	}
 	if !strings.HasPrefix(address, "@") || len(address) == 1 {
 		return Member{}, errors.New("target must be @master or a member address")
 	}
 	err := tx.QueryRow(`SELECT id,project,platform,alias,role,peer,state FROM members WHERE project=? AND alias=? AND state='READY' AND native NOT LIKE 'retired:%' AND NOT EXISTS (SELECT 1 FROM member_exits x WHERE x.member_id=members.id AND x.state='HANDOFF')`, project, strings.TrimPrefix(address, "@")).Scan(&target.ID, &target.Project, &target.Platform, &target.Alias, &target.Role, &target.Peer, &target.State)
-	return target, err
+	if err != nil {
+		return Member{}, fmt.Errorf("target not found or not READY: %w", err)
+	}
+	return target, nil
 }
 
 func validateMailRef(tx *sql.Tx, project, senderID, targetID, ref string, now int64) error {
@@ -1296,6 +1305,11 @@ func mailCenterDeliveryMethod(platform string) string {
 }
 
 func mailNext(tx *sql.Tx, me Member, now int64) (Response, error) {
+	if paused, err := hasActiveSessionTakeoverGrantTx(tx, me.Project, me.ID, now); err != nil {
+		return Response{}, err
+	} else if paused {
+		return Response{Project: me.Project}, nil
+	}
 	var id string
 	err := tx.QueryRow(`SELECT id FROM mail_messages WHERE project=? AND target_id=? AND route='center' AND state='QUEUED' AND consumed_at=0 ORDER BY seq LIMIT 1`, me.Project, me.ID).Scan(&id)
 	if errors.Is(err, sql.ErrNoRows) {

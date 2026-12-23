@@ -206,9 +206,10 @@ func (s *Store) ReadyCodex() ([]string, error) {
 }
 
 func (s *Store) QueuedCodex() ([]string, error) {
-	rows, err := s.db.Query(`SELECT m.native FROM members m WHERE m.platform='codex' AND m.state='READY' AND m.native NOT LIKE 'retired:%' AND NOT EXISTS (SELECT 1 FROM member_exits x WHERE x.member_id=m.id AND x.state IN ('LEFT','WITHDRAWN')) AND EXISTS (
+	now := time.Now().Unix()
+	rows, err := s.db.Query(`SELECT m.native FROM members m WHERE m.platform='codex' AND m.state='READY' AND m.native NOT LIKE 'retired:%' AND NOT EXISTS (SELECT 1 FROM member_exits x WHERE x.member_id=m.id AND x.state IN ('LEFT','WITHDRAWN')) AND NOT EXISTS (SELECT 1 FROM session_takeover_grants g WHERE g.project=m.project AND g.from_member_id=m.id AND g.authorized_until>=?) AND EXISTS (
 		SELECT 1 FROM mail_messages q WHERE q.project=m.project AND q.target_id=m.id AND q.route='center' AND q.state='QUEUED'
-	) ORDER BY m.native`)
+	) ORDER BY m.native`, now)
 	if err != nil {
 		return nil, err
 	}

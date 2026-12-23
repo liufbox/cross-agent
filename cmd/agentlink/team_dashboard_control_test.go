@@ -665,3 +665,105 @@ func TestTeamDashboardTakeoverActiveLeaseReleaseFlow(t *testing.T) {
 		}
 	}
 }
+
+func TestTeamDashboardTakeoverFixesAndContracts(t *testing.T) {
+	// 1. Verify buildDashboardTakeoverPrompt emits --target (never --to).
+	prompt := buildDashboardTakeoverPrompt(`C:\agentlink.exe`, "33333333-3333-4333-8333-333333333333", "old-dev", "claude", "dev", "lead", `C:\repo`, "main", 2, false)
+	if !strings.Contains(prompt, "--target '@lead'") {
+		t.Fatalf("buildDashboardTakeoverPrompt must emit --target '@lead', got: %s", prompt)
+	}
+	if strings.Contains(prompt, " --to ") || strings.Contains(prompt, "--to '@") {
+		t.Fatalf("buildDashboardTakeoverPrompt must not emit --to, got: %s", prompt)
+	}
+
+	// 2. Verify launch-claude returns DIR_REQUIRED with zero authorize calls when no directory is configured.
+	home := t.TempDir()
+	const projectID = "44444444-4444-4444-8444-444444444444"
+	const adminKey = "0123456789abcdef0123456789abcdef"
+	if err := os.WriteFile(filepath.Join(home, teamMainAdminName), []byte(adminKey+"\n"), 0600); err != nil {
+		t.Fatal(err)
+	}
+	var authorizeCalls atomic.Int32
+	mockAdmin := func(ctx context.Context, req team.Request) (team.Response, error) {
+		switch req.Op {
+		case "admin-session-takeover-preview":
+			return team.Response{
+				SessionTakeoverPreview: &team.SessionTakeoverPreview{
+					Project:                     projectID,
+					FromAlias:                   "old-dev",
+					FromPlatform:                "claude",
+					FromRole:                    "payments",
+					MasterAlias:                 "lead",
+					UnsettledCount:              1,
+					CanTakeover:                 false,
+					BlockReason:                 "ACTIVE_DELIVERY_LEASE",
+					ActiveLeaseCount:            1,
+					ActiveAttemptedLeaseCount:   1,
+					ActiveLeaseRemainingSeconds: 300,
+					CanReleaseAttemptedLease:    true,
+				},
+			}, nil
+		case "admin-session-takeover-authorize":
+			authorizeCalls.Add(1)
+			return team.Response{}, errors.New("authorize must not be called when DIR_REQUIRED")
+		default:
+			return team.Response{}, errors.New("unexpected op: " + req.Op)
+		}
+	}
+	srv := httptest.NewServer(teamHTTPHandler("disc-secret", teamAdminHandler(nil, adminKey, mockAdmin)))
+	defer srv.Close()
+	addr := strings.TrimPrefix(srv.URL, "http://")
+	if err := writeTeamDiscovery(filepath.Join(home, teamDiscoveryName), teamDiscovery{Address: addr, Secret: "disc-secret"}); err != nil {
+		t.Fatal(err)
+	}
+	var last atomic.Int64
+	dash := teamDashboardHandler("tok", "127.0.0.1:43127", home, &last)
+	rr := httptest.NewRecorder()
+	dash.ServeHTTP(rr, postDashboardAPI("http://127.0.0.1:43127/tok/api/takeover/launch-claude", "127.0.0.1:43127", "http://127.0.0.1:43127", true, map[string]any{
+		"project":                 projectID,
+		"alias":                   "old-dev",
+		"release_attempted_lease": true,
+	}))
+	if !strings.Contains(rr.Body.String(), `"code":"DIR_REQUIRED"`) {
+		t.Fatalf("expected DIR_REQUIRED without dir, got: %s", rr.Body.String())
+	}
+	if authorizeCalls.Load() != 0 {
+		t.Fatalf("expected 0 authorize calls when DIR_REQUIRED, got %d", authorizeCalls.Load())
+	}
+
+	// 3. Verify dashboard.html takeover-lease handler and historicalUnknownCloseoutPrompt.
+	html, err := os.ReadFile("dashboard.html")
+	if err != nil {
+		t.Fatal(err)
+	}
+	src := string(html)
+	if strings.Contains(src, "innerHTML") {
+		t.Fatal("dashboard.html must not use innerHTML")
+	}
+	if got := strings.Count(src, "sessionNameDisplay(m)"); got != 3 {
+		t.Fatalf("sessionNameDisplay(m) count = %d, want 3", got)
+	}
+	leaseIdx := strings.Index(src, "if(state.ctrlPanel==='takeover-lease'){")
+	if leaseIdx < 0 {
+		t.Fatal("dashboard.html missing takeover-lease handler")
+	}
+	leaseEnd := leaseIdx + 1200
+	if leaseEnd > len(src) {
+		leaseEnd = len(src)
+	}
+	leaseBlock := src[leaseIdx:leaseEnd]
+	callIdx := strings.Index(leaseBlock, "triggerLaunchClaudeTakeover(")
+	if callIdx < 0 {
+		t.Fatal("takeover-lease block missing triggerLaunchClaudeTakeover call")
+	}
+	beforeCall := leaseBlock[:callIdx]
+	if strings.Contains(beforeCall, "confirmBtn.disabled=true") {
+		t.Fatalf("takeover-lease handler must not set confirmBtn.disabled=true before calling takeover triggers")
+	}
+	if strings.Contains(src, "仅供原发件人或主控使用") {
+		t.Fatal("historicalUnknownCloseoutPrompt still contains misleading text '仅供原发件人或主控使用'")
+	}
+	if !strings.Contains(src, "仅供原发件人使用（仅原发件人可执行 team close-unknown；收件人请按原编号核对）") {
+		t.Fatal("historicalUnknownCloseoutPrompt missing corrected sender-only guidance")
+	}
+}
