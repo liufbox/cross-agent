@@ -22,6 +22,8 @@ type DashboardProject struct {
 	Native               int64                   `json:"native"`
 	Queued               int64                   `json:"queued"`
 	Unknown              int64                   `json:"unknown"`
+	UnknownActive        int64                   `json:"unknown_active,omitempty"`
+	UnknownHistorical    int64                   `json:"unknown_historical,omitempty"`
 	Pending              int64                   `json:"pending"`
 	Stalled              int64                   `json:"stalled"`
 	Unconfirmed          int64                   `json:"unconfirmed"`
@@ -467,6 +469,10 @@ ORDER BY p.id`)
 		for _, item := range anomalySummaries {
 			anomaliesByMember[item.memberID] = append(anomaliesByMember[item.memberID], item)
 			anomalyCount += item.Recent + item.Historical + item.Undated
+			if item.Stage == "UNKNOWN" {
+				p.UnknownActive += item.Recent + item.Undated
+				p.UnknownHistorical += item.Historical
+			}
 		}
 		p.AnomalyDetailLimited = anomalyCount > 256
 		members, err := dashboardMembers(ctx, db, p.Project, exitSource, roleUpdatedAt, now-120, now, activity, targetList, ackedAtAvailable, ackTimeoutColsAvailable, hasTaskTracker, anomaliesByMember)

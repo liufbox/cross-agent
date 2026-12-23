@@ -33,31 +33,44 @@ type teamChallengeFailure struct {
 	fingerprint [32]byte
 }
 
+type claudeUnknownHintState struct {
+	headID     string
+	count      int
+	lastSentAt time.Time
+}
+
+var (
+	claudeUnknownHintGrace      = 60 * time.Second
+	claudeUnknownHintCooldown   = 30 * time.Minute
+	claudeUnknownHintMaxPerHead = 2
+)
+
 type teamDispatch struct {
 	home string
 	s    *team.Store
 	now  func() time.Time
 
-	bindingMu         sync.Mutex
-	agy               map[string]*agyEndpoint
-	agyPoll           time.Time
-	agySidecarID      string
-	agySidecarStarted int64
-	agySidecarSeen    time.Time
-	agySidecarFails   int
-	mu                sync.Mutex
-	challenges        map[teamNativeID]teamChallenge
-	challengeFailures map[teamNativeID]teamChallengeFailure
-	presence          map[teamPresenceKey]team.Presence
-	wake       chan struct{}
-	locksMu      sync.Mutex
-	locks        map[teamNativeID]*sync.Mutex
-	codexQueueMu sync.Mutex
-	heartbeat    atomic.Int64
+	bindingMu          sync.Mutex
+	agy                map[string]*agyEndpoint
+	agyPoll            time.Time
+	agySidecarID       string
+	agySidecarStarted  int64
+	agySidecarSeen     time.Time
+	agySidecarFails    int
+	mu                 sync.Mutex
+	challenges         map[teamNativeID]teamChallenge
+	challengeFailures  map[teamNativeID]teamChallengeFailure
+	claudeUnknownHints map[teamNativeID]claudeUnknownHintState
+	presence           map[teamPresenceKey]team.Presence
+	wake               chan struct{}
+	locksMu            sync.Mutex
+	locks              map[teamNativeID]*sync.Mutex
+	codexQueueMu       sync.Mutex
+	heartbeat          atomic.Int64
 }
 
 func newTeamDispatch(home string, s *team.Store) *teamDispatch {
-	d := &teamDispatch{home: home, s: s, now: time.Now, agy: make(map[string]*agyEndpoint), challenges: make(map[teamNativeID]teamChallenge), challengeFailures: make(map[teamNativeID]teamChallengeFailure), presence: make(map[teamPresenceKey]team.Presence), wake: make(chan struct{}), locks: make(map[teamNativeID]*sync.Mutex)}
+	d := &teamDispatch{home: home, s: s, now: time.Now, agy: make(map[string]*agyEndpoint), challenges: make(map[teamNativeID]teamChallenge), challengeFailures: make(map[teamNativeID]teamChallengeFailure), claudeUnknownHints: make(map[teamNativeID]claudeUnknownHintState), presence: make(map[teamPresenceKey]team.Presence), wake: make(chan struct{}), locks: make(map[teamNativeID]*sync.Mutex)}
 	if home != "" && s != nil {
 		d.loadAGYIdleState()
 	}
@@ -492,6 +505,39 @@ func (d *teamDispatch) healthProbe(ctx context.Context) (team.Response, error) {
 	return team.Response{State: "READY"}, nil
 }
 
+func (d *teamDispatch) nextClaudeUnknownReminder(project string, self team.Member, native string) (string, string, int64, bool) {
+	if d.s == nil || self.Platform != "claude" || self.State != "READY" || project == "" || self.ID == "" {
+		return "", "", 0, false
+	}
+	now := d.now()
+	info, err := d.s.ClaudeAckTimeoutUnknown(project, self.ID, now.Unix())
+	if err != nil || info.Count <= 0 || !uuidPattern.MatchString(info.OldestID) {
+		return "", "", 0, false
+	}
+	if info.OldestUnknownAt <= 0 || now.Unix()-info.OldestUnknownAt < int64(claudeUnknownHintGrace.Seconds()) {
+		return "", "", 0, false
+	}
+	key := teamNativeID{platform: "claude", native: native}
+	d.mu.Lock()
+	defer d.mu.Unlock()
+	if d.claudeUnknownHints == nil {
+		d.claudeUnknownHints = make(map[teamNativeID]claudeUnknownHintState)
+	}
+	prev := d.claudeUnknownHints[key]
+	if !prev.lastSentAt.IsZero() && now.Sub(prev.lastSentAt) < claudeUnknownHintCooldown {
+		return "", "", 0, false
+	}
+	count := 1
+	if prev.headID == info.OldestID {
+		if prev.count >= claudeUnknownHintMaxPerHead {
+			return "", "", 0, false
+		}
+		count = prev.count + 1
+	}
+	d.claudeUnknownHints[key] = claudeUnknownHintState{headID: info.OldestID, count: count, lastSentAt: now}
+	return info.OldestID, info.LatestID, info.Count, true
+}
+
 func (d *teamDispatch) wait(ctx context.Context, r team.Request) (team.Response, error) {
 	who := r
 	who.Op = "whoami"
@@ -508,6 +554,7 @@ func (d *teamDispatch) wait(ctx context.Context, r team.Request) (team.Response,
 	d.recordPresence(identity, true)
 	deadline := time.NewTimer(20 * time.Second)
 	defer deadline.Stop()
+	first := true
 	for {
 		wake := d.wakeChannel()
 		next := r
@@ -518,6 +565,12 @@ func (d *teamDispatch) wait(ctx context.Context, r team.Request) (team.Response,
 		}
 		if len(response.Messages) != 0 {
 			return response, nil
+		}
+		if first {
+			first = false
+			if oldestID, latestID, count, ok := d.nextClaudeUnknownReminder(identity.Project, identity.Self, r.Native); ok {
+				return team.Response{Project: identity.Project, UnknownID: oldestID, LatestUnknownID: latestID, UnknownCount: count}, nil
+			}
 		}
 		select {
 		case <-ctx.Done():
@@ -1114,6 +1167,31 @@ func teamChannelMessagePrompt(messageID string) (string, error) {
 		"\n说明：本命令仅读取本机 AgentLink 收件箱；仅当返回编号与命令中的 ID 完全一致后，按 AgentLink 本地协议（team protocol）核验来源与授权后再决定是否处理。", nil
 }
 
+func teamChannelUnknownReminderPrompt(oldestID, latestID string, count int64) (string, error) {
+	if count <= 0 || !teamRefPattern.MatchString(oldestID) {
+		return "", errors.New("invalid team channel unknown reminder ID")
+	}
+	if latestID != "" && !teamRefPattern.MatchString(latestID) {
+		return "", errors.New("invalid team channel unknown latest ID")
+	}
+	exe, err := os.Executable()
+	if err != nil {
+		return "", fmt.Errorf("locate AgentLink executable: %w", err)
+	}
+	if !filepath.IsAbs(exe) {
+		exe, err = filepath.Abs(exe)
+		if err != nil {
+			return "", err
+		}
+	}
+	cmd := shellQuote(filepath.ToSlash(exe)) + " team recover --state UNKNOWN"
+	ids := oldestID
+	if latestID != "" && !strings.EqualFold(latestID, oldestID) {
+		ids = oldestID + "（最新 " + latestID + "）"
+	}
+	return fmt.Sprintf("[AgentLink 未核清提醒] 本会话近 24 小时有 %d 条签收超时（ACK_TIMEOUT）消息待核对（队首 %s）。请在空闲时执行只读查收：%s；按原编号核对处理，勿重发或重复执行已完成副作用。", count, ids, cmd), nil
+}
+
 func shellQuote(value string) string { return "'" + strings.ReplaceAll(value, "'", "'\\''") + "'" }
 
 type teamChannelRPC struct {
@@ -1239,6 +1317,25 @@ func (c *command) pollTeamChannel(ctx context.Context, home, platform, native st
 			continue
 		}
 		if len(response.Messages) == 0 {
+			if response.UnknownCount > 0 && teamRefPattern.MatchString(response.UnknownID) {
+				if reminder, remErr := teamChannelUnknownReminderPrompt(response.UnknownID, response.LatestUnknownID, response.UnknownCount); remErr == nil {
+					writeMu.Lock()
+					_ = writeTeamRPC(c.stdout, map[string]any{"jsonrpc": "2.0", "method": "notifications/claude/channel", "params": map[string]string{"content": reminder}})
+					writeMu.Unlock()
+					appendTeamMailAudit(home, team.MailEvent{
+						MessageID:      response.UnknownID,
+						Project:        response.Project,
+						Event:          "UNKNOWN_REMINDER",
+						FromState:      "UNKNOWN",
+						ToState:        "UNKNOWN",
+						AnomalyKind:    "ACK_TIMEOUT",
+						DeliveryMethod: "claude_channel",
+						DeliveryFormat: teamDeliveryFormatPointer,
+						Note:           fmt.Sprintf("count=%d latest=%s", response.UnknownCount, response.LatestUnknownID),
+						At:             time.Now().Unix(),
+					})
+				}
+			}
 			continue
 		}
 		msg := response.Messages[0]

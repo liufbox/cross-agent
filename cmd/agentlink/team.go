@@ -1778,6 +1778,14 @@ func (c *command) teamCallPrint(ctx context.Context, req team.Request) error {
 	if (req.Op == "pull" || req.Op == "pull-id") && response.State == "BLOCKED" && response.UnknownCount > 0 && response.UnknownID != "" && response.Warning == "" {
 		response.Warning = fmt.Sprintf("Queue head %s is UNKNOWN and blocks %d queued message(s) behind it (%d total UNKNOWN); check with `agentlink team status --id %s` and `agentlink team inbox --id %s` or `agentlink team recover --state UNKNOWN` without asking the sender to resend.", response.UnknownID, response.QueuedRemaining, response.UnknownCount, response.UnknownID, response.UnknownID)
 	}
+	if (req.Op == "pull" || req.Op == "pull-id") && response.AwaitingConsumption >= 5 {
+		nudge := fmt.Sprintf("You currently have %d ACKED message(s) awaiting consumption; run `agentlink team recover` and `agentlink team consume --id <ID>` for items already completed or reliably saved.", response.AwaitingConsumption)
+		if response.Warning == "" {
+			response.Warning = nudge
+		} else {
+			response.Warning = response.Warning + " | " + nudge
+		}
+	}
 	pending := strings.EqualFold(response.State, "PENDING") || strings.EqualFold(response.Self.State, "PENDING")
 	if !pending && response.MasterHint == "" {
 		response.MasterHint = teamMasterHint(response)
@@ -1808,6 +1816,9 @@ func (c *command) teamCallPrint(ctx context.Context, req team.Request) error {
 		}
 		if response.UnknownCount > 0 && response.LatestUnknownID != "" {
 			guidance += fmt.Sprintf(" Note: you also have %d unrecovered UNKNOWN incoming message(s) (latest %s); check latest with `agentlink team status --id %s` or list with `agentlink team recover --state UNKNOWN` without asking the sender to resend.", response.UnknownCount, response.LatestUnknownID, response.LatestUnknownID)
+		}
+		if response.AwaitingConsumption >= 5 {
+			guidance += fmt.Sprintf(" Note: you currently have %d ACKED message(s) awaiting consumption; run `agentlink team recover` and `agentlink team consume --id <ID>` for items already completed or reliably saved.", response.AwaitingConsumption)
 		}
 		return printTeamValue(c.stdout, struct {
 			team.Response

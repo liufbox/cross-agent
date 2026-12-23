@@ -82,6 +82,7 @@ func (s *Store) PullAGY(r Request) (Response, error) {
 	err = tx.QueryRow(`SELECT id,state FROM mail_messages WHERE project=? AND target_id=? AND route='agy_sidecar' AND consumed_at=0 AND state NOT IN ('CONSUMED','CLOSED_UNKNOWN','ACKED') ORDER BY seq LIMIT 1`, project, me.ID).Scan(&id, &headState)
 	if errors.Is(err, sql.ErrNoRows) {
 		out.State = "EMPTY"
+		out.AwaitingConsumption = awaitingConsumptionCountTx(tx, project, me.ID)
 		if err := tx.Commit(); err != nil {
 			return Response{}, err
 		}
@@ -92,6 +93,7 @@ func (s *Store) PullAGY(r Request) (Response, error) {
 	}
 	if conditional && !strings.EqualFold(id, r.ID) {
 		out.State = "BLOCKED"
+		out.AwaitingConsumption = awaitingConsumptionCountTx(tx, project, me.ID)
 		if err := tx.Commit(); err != nil {
 			return Response{}, err
 		}
@@ -99,6 +101,7 @@ func (s *Store) PullAGY(r Request) (Response, error) {
 	}
 	if headState != "QUEUED" {
 		out.State = "BLOCKED"
+		out.AwaitingConsumption = awaitingConsumptionCountTx(tx, project, me.ID)
 		if headState == "UNKNOWN" {
 			out.UnknownID, out.LatestUnknownID, out.UnknownCount = unknownSummaryTx(tx, project, me.ID)
 			out.QueuedRemaining = agyQueuedCountTx(tx, project, me.ID)
@@ -134,6 +137,7 @@ func (s *Store) PullAGY(r Request) (Response, error) {
 		return Response{}, err
 	}
 	out.QueuedRemaining = agyQueuedCountTx(tx, project, me.ID)
+	out.AwaitingConsumption = awaitingConsumptionCountTx(tx, project, me.ID)
 	if err := tx.Commit(); err != nil {
 		return Response{}, err
 	}

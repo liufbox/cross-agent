@@ -79,6 +79,7 @@ type Response struct {
 	UnknownID         string           `json:"unknown_id,omitempty"`
 	LatestUnknownID   string           `json:"latest_unknown_id,omitempty"`
 	UnknownCount      int64            `json:"unknown_count,omitempty"`
+	AwaitingConsumption int64          `json:"awaiting_consumption,omitempty"`
 	RecipientPlatform string           `json:"recipient_platform,omitempty"`
 	RecipientState    string           `json:"recipient_state,omitempty"`
 	RecipientChecked  bool             `json:"recipient_checked,omitempty"`

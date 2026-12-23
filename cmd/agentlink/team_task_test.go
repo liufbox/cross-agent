@@ -3,15 +3,19 @@ package main
 import (
 	"bytes"
 	"context"
+	"database/sql"
 	"encoding/json"
+	"fmt"
 	"net/http"
 	"net/http/httptest"
 	"os"
 	"path/filepath"
 	"strings"
 	"testing"
+	"time"
 
 	"agentlink/internal/team"
+	_ "modernc.org/sqlite"
 )
 
 func TestFormatStructuredTeamMessageIncludesTaskHeaderOnlyWhenSet(t *testing.T) {
@@ -199,5 +203,91 @@ func TestTeamTaskCLICommandsEndToEnd(t *testing.T) {
 	// team send --task-id alias works.
 	if _, err := run("CODEX_THREAD_ID", masterNative, "send", "--target", "@dev", "--type", "task", "--task-id", "T-001", "--text", "follow-up"); err != nil {
 		t.Fatalf("team send --task-id failed: %v", err)
+	}
+}
+
+func TestClaudeUnknownReminderBoundedAndPrompt(t *testing.T) {
+	home := t.TempDir()
+	store, err := team.Open(filepath.Join(home, "team.db"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer store.Close()
+
+	const native = "11111111-1111-4111-8111-111111111111"
+	const senderNative = "22222222-2222-4222-8222-222222222222"
+	cRes, err := store.Do(team.Request{Op: "create", Project: "RemProj", Platform: "claude", Native: native, Secret: "sec-c", Alias: "pm"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := store.Do(team.Request{Op: "verify", Platform: "claude", Native: native, Secret: "sec-c", Challenge: cRes.Challenge}); err != nil {
+		t.Fatal(err)
+	}
+	sRes, err := store.Do(team.Request{Op: "join", Project: cRes.Project, Platform: "codex", Native: senderNative, Secret: "sec-s", Alias: "dev"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := store.Do(team.Request{Op: "verify", Platform: "codex", Native: senderNative, Secret: "sec-s", Challenge: sRes.Challenge}); err != nil {
+		t.Fatal(err)
+	}
+	sent, err := store.Do(team.Request{
+		Op: "send", Platform: "codex", Native: senderNative, Secret: "sec-s",
+		Target: "@pm", ID: fmt.Sprintf("%d-aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa", time.Now().Unix()), Route: "center", MsgType: "task", Text: "check me",
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	fakeNow := time.Now()
+	rawDB, err := sql.Open("sqlite", filepath.Join(home, "team.db"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer rawDB.Close()
+	// Mark message as ACK_TIMEOUT 120s ago (past 60s grace).
+	if _, err := rawDB.Exec(`UPDATE mail_messages SET state='UNKNOWN',unknown_reason='ACK_TIMEOUT',unknown_at=?,created_at=? WHERE id=?`, fakeNow.Unix()-120, fakeNow.Unix()-720, sent.ID); err != nil {
+		t.Fatal(err)
+	}
+
+	d := newTeamDispatch(home, store)
+	d.now = func() time.Time { return fakeNow }
+	self := cRes.Self
+	self.State = "READY"
+	self.Platform = "claude"
+
+	// First reminder fires.
+	oid, _, cnt, ok := d.nextClaudeUnknownReminder(cRes.Project, self, native)
+	if !ok || oid != sent.ID || cnt != 1 {
+		t.Fatalf("expected 1st reminder ok=true id=%s cnt=1, got ok=%v id=%s cnt=%d", sent.ID, ok, oid, cnt)
+	}
+	// Immediate second check blocked by 30m cooldown.
+	if _, _, _, ok := d.nextClaudeUnknownReminder(cRes.Project, self, native); ok {
+		t.Fatal("expected cooldown suppression")
+	}
+	// After 31m, second reminder fires.
+	fakeNow = fakeNow.Add(31 * time.Minute)
+	if _, _, _, ok := d.nextClaudeUnknownReminder(cRes.Project, self, native); !ok {
+		t.Fatal("expected 2nd reminder after cooldown")
+	}
+	// After another 31m, suppressed by max-2-per-head cap.
+	fakeNow = fakeNow.Add(31 * time.Minute)
+	if _, _, _, ok := d.nextClaudeUnknownReminder(cRes.Project, self, native); ok {
+		t.Fatal("expected max-2-per-head cap suppression")
+	}
+	// HANDOFF member never gets reminders.
+	handoff := self
+	handoff.State = "HANDOFF"
+	if _, _, _, ok := d.nextClaudeUnknownReminder(cRes.Project, handoff, native); ok {
+		t.Fatal("expected HANDOFF suppression")
+	}
+
+	prompt, err := teamChannelUnknownReminderPrompt("11111111-1111-4111-8111-111111111001", "11111111-1111-4111-8111-111111111002", 3)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !strings.Contains(prompt, "team recover --state UNKNOWN") || !strings.Contains(prompt, "11111111-1111-4111-8111-111111111001") {
+		t.Fatalf("unexpected reminder prompt: %s", prompt)
+	}
+	if _, err := teamChannelUnknownReminderPrompt("not-a-uuid", "", 1); err == nil {
+		t.Fatal("expected invalid UUID rejection")
 	}
 }

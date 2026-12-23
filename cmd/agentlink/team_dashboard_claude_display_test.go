@@ -377,3 +377,30 @@ func TestTeamDashboardTasksFoldDisplayContract(t *testing.T) {
 		t.Fatal("dashboard.html must not use innerHTML")
 	}
 }
+
+func TestTeamDashboardSmoothOptimizationContracts(t *testing.T) {
+	html, err := os.ReadFile("dashboard.html")
+	if err != nil {
+		t.Fatal(err)
+	}
+	source := string(html)
+	for _, want := range []string{
+		`function memberUnknownBreakdown(m){`,
+		`function initTaskLedgerPrompt(p){`,
+		`复制初始化任务账本提示`,
+		`p.unknown_historical`,
+		`p.unknown_active`,
+		`近 24 小时活跃待核对`,
+		`超过 24 小时历史 UNKNOWN 旧件`,
+	} {
+		if !strings.Contains(source, want) {
+			t.Errorf("dashboard.html missing %q", want)
+		}
+	}
+	if strings.Contains(source, "innerHTML") {
+		t.Fatal("dashboard.html must not use innerHTML")
+	}
+	if got := strings.Count(source, "sessionNameDisplay(m)"); got != 3 {
+		t.Fatalf("sessionNameDisplay(m) count = %d, want 3", got)
+	}
+}

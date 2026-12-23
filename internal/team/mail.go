@@ -930,6 +930,55 @@ func unknownSummaryTx(tx *sql.Tx, project, targetID string) (oldestID, latestID 
 	return oldestID, latestID, count
 }
 
+func awaitingConsumptionCountTx(tx *sql.Tx, project, memberID string) int64 {
+	var count int64
+	if err := tx.QueryRow(`SELECT COUNT(*) FROM mail_messages WHERE project=? AND target_id=? AND state='ACKED' AND consumed_at=0`, project, memberID).Scan(&count); err != nil {
+		return 0
+	}
+	return count
+}
+
+// ClaudeUnknownHintInfo summarizes recent 24h ACK_TIMEOUT UNKNOWN deliveries
+// waiting for a Claude Channel session to self-recover via `team recover`.
+type ClaudeUnknownHintInfo struct {
+	OldestID        string
+	LatestID        string
+	Count           int64
+	OldestUnknownAt int64
+}
+
+// ClaudeAckTimeoutUnknown returns metadata for unrecovered center ACK_TIMEOUT
+// UNKNOWN messages from the last 24h when no center message is currently in flight.
+func (s *Store) ClaudeAckTimeoutUnknown(project, memberID string, now int64) (ClaudeUnknownHintInfo, error) {
+	if project == "" || memberID == "" {
+		return ClaudeUnknownHintInfo{}, nil
+	}
+	if now <= 0 {
+		now = time.Now().Unix()
+	}
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	var inFlight bool
+	if err := s.db.QueryRow(`SELECT EXISTS(SELECT 1 FROM mail_messages WHERE project=? AND target_id=? AND route='center' AND consumed_at=0 AND state IN ('CLAIMED','ATTEMPTED'))`, project, memberID).Scan(&inFlight); err != nil {
+		return ClaudeUnknownHintInfo{}, err
+	}
+	if inFlight {
+		return ClaudeUnknownHintInfo{}, nil
+	}
+	cutoff := now - 86400
+	var info ClaudeUnknownHintInfo
+	var minUnknownAt sql.NullInt64
+	if err := s.db.QueryRow(`SELECT COUNT(*), MIN(unknown_at) FROM mail_messages WHERE project=? AND target_id=? AND route='center' AND state='UNKNOWN' AND consumed_at=0 AND unknown_reason='ACK_TIMEOUT' AND unknown_at>0 AND unknown_at>=?`, project, memberID, cutoff).Scan(&info.Count, &minUnknownAt); err != nil || info.Count <= 0 {
+		return ClaudeUnknownHintInfo{}, err
+	}
+	if minUnknownAt.Valid {
+		info.OldestUnknownAt = minUnknownAt.Int64
+	}
+	_ = s.db.QueryRow(`SELECT id FROM mail_messages WHERE project=? AND target_id=? AND route='center' AND state='UNKNOWN' AND consumed_at=0 AND unknown_reason='ACK_TIMEOUT' AND unknown_at>0 AND unknown_at>=? ORDER BY seq ASC LIMIT 1`, project, memberID, cutoff).Scan(&info.OldestID)
+	_ = s.db.QueryRow(`SELECT id FROM mail_messages WHERE project=? AND target_id=? AND route='center' AND state='UNKNOWN' AND consumed_at=0 AND unknown_reason='ACK_TIMEOUT' AND unknown_at>0 AND unknown_at>=? ORDER BY seq DESC LIMIT 1`, project, memberID, cutoff).Scan(&info.LatestID)
+	return info, nil
+}
+
 func mailTarget(tx *sql.Tx, project, address string) (Member, error) {
 	var target Member
 	var mainID string
@@ -1508,7 +1557,8 @@ func mailReceipt(tx *sql.Tx, r Request, me Member, now int64) (Response, error) 
 			queuedRemaining = agyQueuedCountTx(tx, project, me.ID)
 		}
 		unknownID, latestUnknownID, unknownCount := unknownSummaryTx(tx, project, me.ID)
-		return Response{Project: project, ID: r.ID, State: "ACKED", Disposition: "already_acked", WorkStage: workStage, AnomalyKind: anomalyKind, WorkNote: SanitizeAuditNote(workNote), QueuedRemaining: queuedRemaining, UnknownID: unknownID, LatestUnknownID: latestUnknownID, UnknownCount: unknownCount}, nil
+		awaitingCount := awaitingConsumptionCountTx(tx, project, me.ID)
+		return Response{Project: project, ID: r.ID, State: "ACKED", Disposition: "already_acked", WorkStage: workStage, AnomalyKind: anomalyKind, WorkNote: SanitizeAuditNote(workNote), QueuedRemaining: queuedRemaining, UnknownID: unknownID, LatestUnknownID: latestUnknownID, UnknownCount: unknownCount, AwaitingConsumption: awaitingCount}, nil
 	}
 	prevState := state
 	var ws *WorkState
@@ -1549,7 +1599,8 @@ func mailReceipt(tx *sql.Tx, r Request, me Member, now int64) (Response, error) 
 		queuedRemaining = agyQueuedCountTx(tx, project, me.ID)
 	}
 	unknownID, latestUnknownID, unknownCount := unknownSummaryTx(tx, project, me.ID)
-	return Response{Project: project, ID: r.ID, State: state, Disposition: "first", WorkStage: workStage, AnomalyKind: anomalyKind, WorkNote: SanitizeAuditNote(workNote), WorkState: ws, QueuedRemaining: queuedRemaining, UnknownID: unknownID, LatestUnknownID: latestUnknownID, UnknownCount: unknownCount}, nil
+	awaitingCount := awaitingConsumptionCountTx(tx, project, me.ID)
+	return Response{Project: project, ID: r.ID, State: state, Disposition: "first", WorkStage: workStage, AnomalyKind: anomalyKind, WorkNote: SanitizeAuditNote(workNote), WorkState: ws, QueuedRemaining: queuedRemaining, UnknownID: unknownID, LatestUnknownID: latestUnknownID, UnknownCount: unknownCount, AwaitingConsumption: awaitingCount}, nil
 }
 
 func mailCloseUnknown(tx *sql.Tx, r Request, me Member, now int64) (Response, error) {

@@ -468,3 +468,86 @@ func TestTasksMailLinkageInheritanceAndSessionTakeoverHint(t *testing.T) {
 	}
 	_ = pOther
 }
+
+func TestClaudeAckTimeoutUnknownAwaitingCountAndDashboardSplit(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "smooth-opt.db")
+	s, err := Open(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer s.Close()
+
+	p := taskTestMember(t, s, "create", "OptProj", "codex", "aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaa1", "sec-m", "lead")
+	taskTestMember(t, s, "join", p.Project, "claude", "bbbbbbbb-bbbb-4bbb-8bbb-bbbbbbbbbbb2", "sec-c", "cl")
+	taskTestMember(t, s, "join", p.Project, "antigravity", "cccccccc-cccc-4ccc-8ccc-ccccccccccc3", "sec-a", "ag")
+	if _, err := s.db.Exec(`UPDATE members SET state='READY' WHERE project=?`, p.Project); err != nil {
+		t.Fatal(err)
+	}
+
+	var clID, leadID, agID string
+	_ = s.db.QueryRow(`SELECT id FROM members WHERE project=? AND alias='cl'`, p.Project).Scan(&clID)
+	_ = s.db.QueryRow(`SELECT id FROM members WHERE project=? AND alias='lead'`, p.Project).Scan(&leadID)
+	_ = s.db.QueryRow(`SELECT id FROM members WHERE project=? AND alias='ag'`, p.Project).Scan(&agID)
+
+	now := time.Now().Unix()
+	insertMsg := func(id string, seq int, target, route, state, reason string, unknownAt int64) {
+		t.Helper()
+		_, err := s.db.Exec(`INSERT INTO mail_messages(id,project,seq,sender_id,target_id,request_id,target_address,route,text,state,created_at,updated_at,unknown_reason,unknown_at) VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?)`,
+			id, p.Project, seq, leadID, target, fmt.Sprintf("%d-%s", now, id), "@"+target, route, "body", state, now-300, now-200, reason, unknownAt)
+		if err != nil {
+			t.Fatal(err)
+		}
+	}
+
+	// 1 recent ACK_TIMEOUT, 1 historical (>24h) ACK_TIMEOUT, 1 non-ACK_TIMEOUT UNKNOWN
+	insertMsg("11111111-1111-4111-8111-111111111001", 1, clID, "center", "UNKNOWN", "ACK_TIMEOUT", now-120)
+	insertMsg("11111111-1111-4111-8111-111111111002", 2, clID, "center", "UNKNOWN", "ACK_TIMEOUT", now-90000)
+	insertMsg("11111111-1111-4111-8111-111111111003", 3, clID, "center", "UNKNOWN", "SERVICE_RESTART", now-60)
+
+	info, err := s.ClaudeAckTimeoutUnknown(p.Project, clID, now)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if info.Count != 1 || info.OldestID != "11111111-1111-4111-8111-111111111001" {
+		t.Fatalf("unexpected ClaudeAckTimeoutUnknown: %+v", info)
+	}
+
+	// When a center message is currently in-flight (ATTEMPTED), suppress reminder.
+	insertMsg("11111111-1111-4111-8111-111111111004", 4, clID, "center", "ATTEMPTED", "", 0)
+	infoBlocked, err := s.ClaudeAckTimeoutUnknown(p.Project, clID, now)
+	if err != nil || infoBlocked.Count != 0 {
+		t.Fatalf("expected 0 when ATTEMPTED exists, got %+v err=%v", infoBlocked, err)
+	}
+	_, _ = s.db.Exec(`DELETE FROM mail_messages WHERE id='11111111-1111-4111-8111-111111111004'`)
+
+	// Dashboard splits active (2: seq 1 + seq 3) vs historical (1: seq 2).
+	dash, err := ReadDashboard(context.Background(), path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(dash) != 1 || dash[0].Unknown != 3 || dash[0].UnknownActive != 2 || dash[0].UnknownHistorical != 1 {
+		t.Fatalf("unexpected dashboard unknown split: %+v", dash)
+	}
+
+	// ack returns AwaitingConsumption count.
+	ackRes, err := s.Do(Request{Op: "ack", Platform: "claude", Native: "bbbbbbbb-bbbb-4bbb-8bbb-bbbbbbbbbbb2", Secret: "sec-c", ID: "11111111-1111-4111-8111-111111111001"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if ackRes.AwaitingConsumption != 1 {
+		t.Fatalf("expected ack AwaitingConsumption=1, got %d", ackRes.AwaitingConsumption)
+	}
+
+	// PullAGY returns AwaitingConsumption count on EMPTY.
+	for i := 0; i < 5; i++ {
+		mid := fmt.Sprintf("22222222-2222-4222-8222-22222222200%d", i)
+		insertMsg(mid, 10+i, agID, "agy_sidecar", "ACKED", "", 0)
+	}
+	pullRes, err := s.PullAGY(Request{Op: "pull", Platform: "antigravity", Native: "cccccccc-cccc-4ccc-8ccc-ccccccccccc3", Secret: "sec-a"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if pullRes.State != "EMPTY" || pullRes.AwaitingConsumption != 5 {
+		t.Fatalf("expected PullAGY EMPTY with AwaitingConsumption=5, got %+v", pullRes)
+	}
+}

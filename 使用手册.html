@@ -151,7 +151,7 @@ blockquote,.note{margin:12px 0;padding:13px 17px;background:#eaf5f2;border-left:
 <li><b>进度助理授权</b>：主控执行 <code>team task tracker --target '@alias' --on</code>（撤销用 <code>--off</code>，须填个人 <code>@alias</code>）。看板成员列表与详情会标注<code>助理</code>。</li>
 <li><b>独立验收</b>：任务进入 <code>IN_REVIEW</code> 后，由指定验收人（未指定时由主控）执行 <code>team task accept --id T-001 --pass</code>（置 <code>DONE</code>）或 <code>--reject --note "原因"</code>（退回 <code>IN_PROGRESS</code>）。<b>严格禁止负责人自验</b>；主控本人负责的任务须先指派其他成员担任验收人。</li>
 <li><b>查询与消息联动</b>：任意已验证成员可用 <code>team task list [--state ...] [--owner '@alias'|unassigned] [--ready]</code> 与 <code>team task show --id T-001</code>（仅含最近 20 条事件与 50 条关联消息元数据，不含正文）。<code>team send --task T-001</code> 可把消息与同项目任务关联，不隐式改写任务状态；整会话接管（<code>team takeover --from '@old'</code>）不会自动改派任务负责人，而是在返回中列出未结任务号供主控显式改派。</li>
-<li><b>看板只读视图</b>：看板会话目录下方新增可折叠「任务账本」栏（有活跃任务自动展开、空项目默认收起），支持按状态/可开工及负责人筛选，并提示等待前置及已离组成员。主控、助理与待验验收人主动运行 <code>whoami</code> / <code>status</code> 时附带 <code>task_summary</code> 计数，不主动唤醒沉默会话。</li>
+<li><b>看板只读视图</b>：看板会话目录下方新增可折叠「任务账本」栏（有活跃任务自动展开、空项目默认收起），空项目提供<b>复制初始化任务账本提示</b>按钮（粘贴到主控会话一次即可启用）；有任务时支持按状态/可开工及负责人筛选，并提示等待前置及已离组成员。主控、助理与待验验收人主动运行 <code>whoami</code> / <code>status</code> 时附带 <code>task_summary</code> 计数，不主动唤醒沉默会话。</li>
 </ul>
 <h3>正式退出或加错项目</h3>
 <p>菜单选 <kbd>3</kbd>，把退出提示粘贴到要退出的原会话。先运行 <code>team leave</code> 预览未结收发，预览不是退出确认。<code>begin</code> 只进入 HANDOFF，<code>cancel</code> 取消；旧 <code>finish</code> 仍要求未结收发均为 0。确有未结且本人明确确认把跟进责任和元数据交给当前主控时，用 <code>team leave --state transfer --project 项目UUID --id 本人UUID --version 最新版本</code> 正式退出。原信、双方和状态保留，不删信、重发、改投或伪造回执；未到期 CLAIMED/ATTEMPTED 须稍后重预览。</p>
@@ -162,7 +162,7 @@ blockquote,.note{margin:12px 0;padding:13px 17px;background:#eaf5f2;border-left:
 <p>从开始菜单重开“AgentLink 项目看板”或选 <kbd>9</kbd>。看板首屏直接展示顶部快捷操作栏与会话目录，项目统计默认收起在下方的折叠栏，重开会自动记住上次选择的项目。支持按成员/标题/职责搜索，以及按“在线 / 离线可恢复 / 有异常”快捷筛选。新增 Claude 会话、批量恢复离线、默认参数与移出预览均在居中弹窗中操作（自动刷新不清空草稿，按 <kbd>Esc</kbd> 可关闭），操作反馈以右上角悬浮提示显示。先看最新采样时间，选项目，再按原生标题和 @地址找人。重名或标题未更新时以地址为准。消息统计只说明收发情况，业务完成看交付。</p>
 <ul><li><b>刷新</b>　前台约 15 秒、后台约 60 秒自动刷新，也可手动刷新。请求超过 10 秒或失败会提示重试。快照超过 120 秒、时间异常时，旧信息不能作为当前状态。成员没出现时先检查筛选和采样时间。看板连续 24 小时无访问会自动退出；断开时顶部会提示并置灰新增/恢复/移出按钮，请从开始菜单“AgentLink 项目看板”或启动器菜单 9 重新打开。</li>
 <li><b>会话与收信</b>　“已验证”指身份。Antigravity 忙时可在授权范围内用 <code>team pull</code> 领一件，勿重发。15 分钟内有活动不保证能立即接任务。Claude 的“近 60 秒有轮询”仅表示接收程序联系过服务。Codex 不提供此轮询。长时间安静、未见信号或通道查询失败都不能证明会话已关闭。</li>
-<li><b>定位异常</b>　菜单 <kbd>6</kbd> 和看板各自采样，按收件人与阶段列出近期（异常起点距今 15 分钟内）、历史及时间未知的未结数。超过 256 条异常时仅汇总。单击成员看详情。已收待消费单列，重复确认不表示执行了两次。</li></ul>
+<li><b>定位异常</b>　菜单 <kbd>6</kbd> 和看板各自采样，顶部告警区分<b>近 24 小时活跃待核对</b>与<b>超过 24 小时历史旧件</b>，避免历史积压掩盖新问题。超过 256 条异常时仅汇总。单击成员看详情。已收待消费单列，重复确认不表示执行了两次；成员待消费满 5 条时，<code>ack</code> 与 <code>pull</code> 会附带一行清理提醒。Claude 通道在线且没有在途投递、但存在近 24 小时 <code>ACK_TIMEOUT</code> 未核清消息时，新版 Channel 会按 30 分钟冷却（同一队首最多 2 次）注入单行只读提醒，引导原会话执行 <code>team recover --state UNKNOWN</code> 自愈核对，不重发正文。</li></ul>
 <h3>确认空闲会话能否收发</h3>
 <ol><li>在目标行点<b>检测通讯</b>，核对双方。默认由主控发起。检测主控本人时选另一位已验证成员。仅观察、交接中或待验证成员不可测。</li>
 <li>点<b>复制双向检测提示</b>，在 15 分钟内粘贴给界面指定的<b>发起人原会话</b>并提交一次。失败时手动复制。同一页面再次复制沿用原编号。一次往返产生两条消息，可能消耗双方额度。</li>
