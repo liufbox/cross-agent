@@ -4,6 +4,7 @@ import (
 	"context"
 	"crypto/hmac"
 	"crypto/sha256"
+	"crypto/subtle"
 	"encoding/hex"
 	"encoding/json"
 	"errors"
@@ -20,11 +21,12 @@ import (
 )
 
 const (
-	teamProtocolVersion = 3
-	teamPath            = "/v1/team"
-	teamMaxRequestBytes = 64 << 10
-	teamDiscoveryName   = "team-service.json"
-	teamMainAdminName   = "main-admin.key"
+	teamProtocolVersion     = 3
+	teamPath                = "/v1/team"
+	teamMaxRequestBytes     = 64 << 10
+	lanMaxLocalRequestBytes = 4 << 20
+	teamDiscoveryName       = "team-service.json"
+	teamMainAdminName       = "main-admin.key"
 )
 
 const (
@@ -264,6 +266,10 @@ func teamHTTPStatusError(status int, body []byte) error {
 		switch envelope.Error {
 		case "credential_retired":
 			return team.ErrRetiredCredential
+		case "project_retired":
+			return errors.New("project has been migrated and retired on this machine")
+		case "same_platform_native":
+			return errors.New("same-machine same-agent communication must use native messaging directly")
 		case "leave_identity_mismatch":
 			return errors.New("team leave project and member ID must match the current identity")
 		case "leave_not_started":
@@ -518,6 +524,23 @@ func serveTeamMode(ctx context.Context, home string, existing bool) error {
 		return err
 	}
 	d := newTeamDispatch(home, s)
+	d.lan = newLanManager(home, s, lanManagerCallbacks{
+		localHandle:     d.handleLocal,
+		onRemotePending: d.handleRemotePending,
+		readLocalSnapshot: func(ctx context.Context, project string) (*team.DashboardProject, error) {
+			projects, err := team.ReadDashboard(ctx, dbPath)
+			if err != nil {
+				return nil, err
+			}
+			for i := range projects {
+				if strings.EqualFold(projects[i].Project, project) {
+					snap := projects[i]
+					return &snap, nil
+				}
+			}
+			return nil, errors.New("project not found")
+		},
+	})
 	discovery := teamDiscovery{Address: listener.Addr().String(), Secret: secret}
 	path := filepath.Join(home, teamDiscoveryName)
 	if err := writeTeamDiscovery(path, discovery); err != nil {
@@ -526,10 +549,13 @@ func serveTeamMode(ctx context.Context, home string, existing bool) error {
 	defer os.Remove(path)
 	dispatchCtx, cancel := context.WithCancel(ctx)
 	defer cancel()
+	d.lan.Start(dispatchCtx)
+	defer d.lan.Stop()
 	go d.run(dispatchCtx)
 	adminHandle := teamAdminHandler(s, mainAdminKey, d.handle)
 	handle := teamStorageHandler(home, diskAvailableBytes, adminHandle)
-	server := &http.Server{Handler: teamHTTPHandler(secret, handle), ReadHeaderTimeout: 5 * time.Second, ReadTimeout: 30 * time.Second, WriteTimeout: 30 * time.Second, IdleTimeout: 60 * time.Second}
+	httpHandler := teamLanLocalHTTPHandler(secret, mainAdminKey, d.lan, teamHTTPHandler(secret, handle))
+	server := &http.Server{Handler: httpHandler, ReadHeaderTimeout: 5 * time.Second, ReadTimeout: 30 * time.Second, WriteTimeout: 30 * time.Second, IdleTimeout: 60 * time.Second}
 	errCh := make(chan error, 1)
 	go func() { errCh <- server.Serve(listener) }()
 	select {
@@ -731,6 +757,64 @@ func writeTeamDiscovery(path string, d teamDiscovery) error {
 	return os.Rename(name, path)
 }
 
+func teamLanLocalHTTPHandler(installSecret, mainAdminKey string, lanMgr *lanManager, next http.Handler) http.Handler {
+	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path != teamLanLocalPath {
+			next.ServeHTTP(w, r)
+			return
+		}
+		if r.Method != http.MethodPost {
+			teamJSON(w, http.StatusMethodNotAllowed, lanLocalResponse{OK: false, Error: "method_not_allowed"})
+			return
+		}
+		host, _, err := net.SplitHostPort(r.Host)
+		if err != nil || host != "127.0.0.1" || r.Header.Get("Origin") != "" {
+			teamJSON(w, http.StatusForbidden, lanLocalResponse{OK: false, Error: "forbidden"})
+			return
+		}
+		ct := strings.ToLower(strings.TrimSpace(r.Header.Get("Content-Type")))
+		if ct != "application/json" && !strings.HasPrefix(ct, "application/json;") {
+			teamJSON(w, http.StatusUnsupportedMediaType, lanLocalResponse{OK: false, Error: "content_type"})
+			return
+		}
+		if !validTeamAuthorization(r.Header.Get("Authorization"), installSecret) {
+			teamJSON(w, http.StatusForbidden, lanLocalResponse{OK: false, Error: "unauthorized"})
+			return
+		}
+		r.Body = http.MaxBytesReader(w, r.Body, lanMaxLocalRequestBytes)
+		defer r.Body.Close()
+		var req lanLocalRequest
+		decoder := json.NewDecoder(r.Body)
+		decoder.DisallowUnknownFields()
+		if err := decoder.Decode(&req); err != nil {
+			var maxErr *http.MaxBytesError
+			if errors.As(err, &maxErr) {
+				teamJSON(w, http.StatusRequestEntityTooLarge, lanLocalResponse{OK: false, Error: "too_large"})
+			} else {
+				teamJSON(w, http.StatusBadRequest, lanLocalResponse{OK: false, Error: "invalid_json"})
+			}
+			return
+		}
+		if err := decoder.Decode(new(any)); err != io.EOF {
+			teamJSON(w, http.StatusBadRequest, lanLocalResponse{OK: false, Error: "invalid_json"})
+			return
+		}
+		if req.Op != "status" {
+			if mainAdminKey == "" || subtle.ConstantTimeCompare([]byte(req.AdminSecret), []byte(mainAdminKey)) != 1 {
+				teamJSON(w, http.StatusForbidden, lanLocalResponse{OK: false, Error: "unauthorized"})
+				return
+			}
+		}
+		req.AdminSecret = ""
+		if lanMgr == nil {
+			teamJSON(w, http.StatusInternalServerError, lanLocalResponse{OK: false, Error: "lan_unavailable"})
+			return
+		}
+		resp := lanMgr.HandleLocalOp(r.Context(), req)
+		teamJSON(w, http.StatusOK, resp)
+	})
+}
+
 func teamHTTPHandler(installSecret string, handle func(context.Context, team.Request) (team.Response, error)) http.Handler {
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		if r.Method != http.MethodPost || r.URL.Path != teamPath {
@@ -805,6 +889,12 @@ func publicTeamErrorCode(err error) string {
 	message := err.Error()
 	if strings.HasPrefix(message, "target not found or not READY:") {
 		return "target_not_ready"
+	}
+	if strings.Contains(strings.ToLower(message), "project") && strings.Contains(strings.ToLower(message), "retired") {
+		return "project_retired"
+	}
+	if strings.Contains(strings.ToLower(message), "same-machine same-agent") {
+		return "same_platform_native"
 	}
 	if strings.HasPrefix(message, "reference ") {
 		return "invalid_reference"

@@ -20,7 +20,7 @@ blockquote,.note{margin:12px 0;padding:13px 17px;background:#eaf5f2;border-left:
 @media print{#join,#roles,#change,#recover{font-size:10pt;line-height:1.32}#join h3,#roles h3,#change h3,#recover h3{margin:7px 0 3px}#join p,#roles p,#change p,#recover p{margin:3px 0 4px}#join li,#roles li,#change li,#recover li{margin:1px 0}#join{font-size:9.6pt;line-height:1.26}#join h3{margin:5px 0 2px}#join p{margin:2px 0 3px}#join ol{margin-block:3px}}
 </style></head><body><main>
 <aside><strong>AgentLink Team</strong><br><small>Windows x64 · 单机版<br>2026-12-16 · R6.6 候选版</small>
-<nav aria-label="章节"><a href="#start">01　安装与准备</a><a href="#join">02　建项与多会话加入</a><a href="#roles">03　分工与联系同事</a><a href="#change">04　派工与规格变更</a><a href="#finish">05　交付验收与收尾</a><a href="#recover">06　换人及恢复</a><a href="#status">07　看板与排障</a><a href="#menu">08　菜单速查与维护</a></nav>
+<nav aria-label="章节"><a href="#start">01　安装与准备</a><a href="#join">02　建项与多会话加入</a><a href="#roles">03　分工与联系同事</a><a href="#change">04　派工与规格变更</a><a href="#finish">05　交付验收与收尾</a><a href="#recover">06　换人及恢复</a><a href="#status">07　看板与排障</a><a href="#menu">08　菜单速查与维护</a><a href="#lan-plan">09　局域网多机协作</a></nav>
 <button type="button" onclick="window.print()">打印或另存 PDF</button></aside>
 <article>
 <section id="start"><header><span>AgentLink Team　/　使用手册</span><span>01　准备</span></header>
@@ -201,11 +201,57 @@ blockquote,.note{margin:12px 0;padding:13px 17px;background:#eaf5f2;border-left:
 <tr data-menu="15"><th>15</th><td>启用当前用户登录时启动监控</td><td>不改变服务自启</td></tr>
 <tr data-menu="16"><th>16</th><td>移除本工具的监控登录项</td><td>不停止正在运行的监控</td></tr>
 <tr data-menu="17"><th>17</th><td>打开操作说明</td><td>离线打开本手册</td></tr>
+<tr data-menu="18"><th>18</th><td>局域网跨机协作（可选，不配置则纯本机运行）</td><td>团队注册、项目共享、自动发现、热备与迁移（可选）</td></tr>
 <tr data-menu="0"><th>0</th><td>退出</td><td>只关闭菜单，不退组</td></tr>
 </tbody></table>
 <h3>升级、迁移或停用前</h3>
 <p>先暂停新任务，结清在途工作，用旧菜单取消不再需要的自启项和工作区 Hook，关闭客户端。先核对所有项目均已暂停，再由维护人员停止对应的本机监控和服务，完整备份 <code>%APPDATA%\AgentLink\team</code> 指向的实际目录，保留原访问权限。候选版三条路由均在本机保存新正文，消费或核销后逻辑清空。数据库和备份需保密。不得仅复制运行中的 team.db、删除 WAL 或共享凭据。</p>
 <p>菜单 6 只按协议号判断版本兼容（本版为 3）。客户端升级后重启对应服务，用新测试会话先做双向检测；若身份或队列检查失败，停止新发件，按原号补查。升级时按包内 SHA256SUMS.txt 核对服务、Hook 和 Sidecar 实际使用的程序，路径或哈希不一致先停止接入。停用试验时分别撤销工作区 Hook 和共享 Sidecar，后者影响同一用户的全部试验工作区。版本不兼容时，先核对原编号，切勿改道重发。统一升级到同一可信版本，重新核对 5、6、9，按需要恢复 10、13、15 和原生接收通道。13 和 15 在当前用户登录 Windows 后生效，原生会话仍需恢复。迁移前先从开始首页取消固定，在旧目录打开 PowerShell 执行 <code>powershell.exe -NoProfile -ExecutionPolicy Bypass -File .&#92;scripts&#92;Install-TeamStartMenu.ps1 -Disable</code>。到新目录重新安装入口并更新登录项、Hook 和程序路径。停用时保留数据，直到确认所有项目归档。包内 <code>docs</code> 提供命令、故障和验收说明。</p>
+</section>
+<section id="lan-plan"><header><span>AgentLink Team　/　扩展能力</span><span>09　局域网多机协作</span></header>
+<h2>局域网多机协作（可选）</h2>
+<p>跨机协作直接扩展在同一套 <code>AgentLink Team</code> 程序、数据库和看板之上。不配置远程注册服务器时保持纯本机运行；按需注册后可让办公网内多台电脑共享项目并协同作业。完整设计见仓库 <code>docs/r7-unified-spec.md</code>。</p>
+<div class="note"><b>当前验收边界</b>　本节功能已完成单元测试、双进程 9 路由模拟与 PowerShell 5.1 脚本验证。<b>真实两台物理办公电脑跨机实测、防火墙现场核验与生产服务器升级部署</b>尚列为待现场验证项；启用跨机生产协作前须先完成双机隔离复验。</div>
+<h3>1. 默认纯本机模式（零外联）</h3>
+<ul>
+<li>安装后若不指定远程注册服务器，AgentLink 仅协调本机多个 Agent：<b>零外联请求、零设备身份文件、零入站端口、零防火墙弹窗</b>。</li>
+<li>纯本地项目（<code>lan_enabled = 0</code>）严格留在本机，对团队内其他机器完全不可见。</li>
+<li>随时可在菜单 <kbd>18</kbd> 或执行 <code>team lan unregister</code> 退回纯本机模式，已有的本机项目和历史消息全部保留。</li>
+</ul>
+<h3>2. 机器级一次性注册（与项目无关）</h3>
+<ul>
+<li>每台电脑只需注册 <b>1 次</b>：在菜单 <kbd>18</kbd> 或经 stdin 执行 <code>team lan register --code-stdin</code> 粘贴一次性 <code>agt1:</code> 团队码；若使用含 <code>lan-team.txt</code> 的团队便携包，也须由用户显式确认后执行 <code>team lan register --from-package</code>（绝不静默自动注册）。</li>
+<li>设备默认显示名取 OS 主机名/用户名，无需填写建档表单。首次启用自动生成持久密钥对 <code>machine-id.{key,pem}</code>，其 SPKI SHA-256 即为 <code>machine_id</code>。重启、DHCP 换 IP 或覆盖升级后自动重签重注册且 <code>machine_id</code> 不变。</li>
+<li>公网 Linux 注册服务（<code>TCP 18670</code>，<code>cmd/agentlink-registry</code>）仅保存签名的 <code>MachineAnnouncement</code> 用于地址发现与机器注册，不保存项目名、任务、消息或凭据；业务消息、任务与控制请求全部在办公网内网经 mTLS 直连传输，不出内网。</li>
+<li><b>安全边界</b>　团队码 <code>agt1:</code>、<code>lan-team.txt</code> 与兜底加入码 <code>agl1:</code> 严禁作为命令行参数传递，也不得粘贴给大模型或写入共享文档。</li>
+</ul>
+<h3>3. 中心机一键共享与自动发现</h3>
+<table><thead><tr><th>角色</th><th>你要做什么</th><th>端口与防火墙</th><th>说明</th></tr></thead><tbody>
+<tr><th>中心机（共享项目方）</th><td>在看板点击「共享给团队」或执行 <code>team lan share --project 项目UUID</code>。可选执行 <code>team lan allowlist --project 项目UUID --machines id1,id2</code> 设置白名单（<code>--all</code> 恢复全团队可见）。</td><td>仅中心机开放 <code>TCP 46172</code></td><td>取消共享用 <code>team lan unshare --project 项目UUID</code>。只有该项目的权威账本留在本机 <code>team.db</code>。</td></tr>
+<tr><th>参与机（发现与接入）</th><td>已注册后自动发现共享项目，直接出现在看板和菜单 <kbd>2</kbd> 列表中。</td><td><b>0 入站端口 / 0 防火墙弹窗</b></td><td>通过出站 mTLS 长轮询领取待投递指针，不维护分叉业务副本。</td></tr>
+<tr><th>无目录服务兜底</th><td>中心机生成一次性 <code>agl1:</code> 加入码；参与机在菜单 <kbd>18</kbd> 或执行 <code>team lan attach --code-stdin</code>（或 <code>--file</code>）接入。</td><td>非中心机保持 0 入站端口</td><td>接入成功后自动复制菜单 <kbd>2</kbd> 通用加入提示。</td></tr>
+</tbody></table>
+<h3>4. 三端统一按需加入</h3>
+<ul>
+<li>Codex、Claude Code 与 Antigravity 在中心机和参与机上继续使用菜单 <kbd>2</kbd> 生成的<b>同一条无凭证提示</b>（不含 IP、端口、入网码或令牌），每个想加入的会话粘贴 <b>1 次</b>。</li>
+<li>同一台电脑上不同会话可分别加入不同项目，未加入会话保持纯本地，互不干扰。</li>
+<li>路由自动判定：同机同平台保持 <code>native</code> 原生直达；跨机同平台（Codex↔Codex、Claude↔Claude）及非 AGY 跨平台走 <code>center</code>；目标为 Antigravity（同机或跨机）统一走 <code>agy_sidecar</code>。</li>
+</ul>
+<h3>5. 完整继承 R6.7 协作能力</h3>
+<ul>
+<li>跨机项目原样继承 <code>team task</code> 任务账本与独立验收（禁止负责人自验）、<code>main_epoch</code> 主控代次与防失忆 <code>master_hint</code>、<code>checkpoint</code> 状态保留与跨机 <code>takeover</code>。</li>
+<li>中心离线时，参与机自动将可幂等写操作写入本地 <code>lan_outbox</code> 并返回 <code>STAGED_OFFLINE</code> 与 <code>request_id</code>；恢复连通后按原编号自动幂等补交，不丢失、不阻塞纯本地项目。投递结果不明仍遵守 <code>UNKNOWN</code> 规则，不自动重发、不换路。</li>
+<li>主控交接代次（<code>main_epoch</code>）与中心迁移代次（<code>lan_epoch</code>）相互独立、均单调递增。</li>
+</ul>
+<h3>6. 简化容灾、迁移与升级</h3>
+<table><thead><tr><th>场景</th><th>操作入口</th><th>行为与保护</th></tr></thead><tbody>
+<tr><th>可选 Pull 热备</th><td>看板 1 个热备开关，或 <code>team lan backup --project 项目UUID --on</code>（关闭 <code>--off</code>，立即拉取 <code>--now</code>）</td><td><b>0 入站端口</b>。每 10 分钟仅在中心版本变化时拉取只读快照，不做自动主备切换或脑裂仲裁。</td></tr>
+<tr><th>在线 1 步迁移</th><td>目标参与机执行 <code>team lan migrate --project 项目UUID</code>（或看板迁移入口）</td><td>旧中心在本地弹窗确认后，同一事务置 <code>lan_retired=1</code> 锁定旧中心并传出快照；新中心递增 <code>lan_epoch+1</code> 接管。</td></tr>
+<tr><th>离线迁移兜底</th><td>旧中心 <code>team lan export --project 项目UUID --out 文件 [--retire]</code>；新中心 <code>team lan import --in 文件 [--activate]</code></td><td>无在线通道时用于带外迁移并递增 <code>lan_epoch</code>。快照含敏感运行状态，仅管理员本地保管，禁止提交仓库。</td></tr>
+<tr><th>中心健康但主控失联</th><td>在中心机本机执行 <code>team main</code></td><td>受本机 <code>main-admin.key</code> 与 Windows 弹窗确认保护，将主控重授给其他已验证的 <code>READY</code> 成员。</td></tr>
+<tr><th>协议检查与升级</th><td>替换程序前核对包内 <code>SHA256SUMS.txt</code> 并备份数据目录</td><td>跨机协议为 <code>lan_protocol_version = 1</code>（与单机协议 3 独立），不兼容时拒绝写入并提示升级。采用受控手工覆盖升级，<b>保留 <code>team.db</code> 与 <code>machine-id.{key,pem}</code></b>，无需重新入网。</td></tr>
+</tbody></table>
+<p>常用排查命令：<code>team lan status [--project 项目UUID]</code> 查看本机注册状态、共享项目、<code>lan_outbox</code> 暂存计数与热备状态；退出团队或吊销失联设备可使用 <code>team lan unregister</code> 与 <code>team lan revoke-machine --machine machine_id</code>。</p>
 </section></article></main>
 <script>
 for(const box of document.querySelectorAll('.prompt')){

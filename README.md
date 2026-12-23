@@ -64,3 +64,13 @@ $exe
 - [协作验收记录](docs/team-report.md)区分真实客户端、Go 存储压力测试和模拟时间的容量试验。
 - [需求规格](docs/spec.md)与[技术方案](docs/design.md)列出正式版目标，交付边界以使用指南和实测记录为准。
 - [第一阶段操作手册](docs/probe.md)和[历史测试结果](docs/probe-report.md)适用于原有独立项目。旧探针与 Team 通讯试验独立。后者使用协议 3 和 `agy_sidecar`，只限 Windows 原生 App 的新建隔离测试会话。看板观察席位没有消息收发或主控权限。
+
+## R7 统一跨机局域网协作（可选）
+
+在同一套 `cmd/agentlink`、`internal/team` 与看板之上扩展可选的办公网多机协作能力，详见 [R7 统一跨机规格](docs/r7-unified-spec.md) 和 [使用手册第 09 章](使用手册.html#lan-plan)。
+
+- **默认纯本机运行**：不指定远程注册服务器时不外联、不生成设备身份文件、不开入站端口、无防火墙弹窗；随时可通过 `team lan unregister` 或菜单 18 退回纯本机模式。
+- **机器级一次注册与自动发现**：每台 PC 通过 `agt1:` 团队码（经 stdin / 菜单 18，或显式确认 `lan-team.txt`）注册 1 次；公网 Linux 注册服务（`TCP 18670`，`cmd/agentlink-registry`）仅存签名 `MachineAnnouncement` 用于地址发现，业务消息不出办公网内网。中心机通过「共享给团队」/ `team lan share` 开放 `TCP 46172`（支持可选 `machine_id` 白名单），非中心参与机全程 0 入站端口并自动发现共享项目；无目录服务时保留 `agl1:` 兜底。
+- **三端统一加入与能力继承**：Codex / Claude Code / Antigravity 沿用菜单 2 同一条无凭证提示，完整继承 `team task`、`main_epoch`、`checkpoint`、跨机 `takeover` 与离线暂存（`STAGED_OFFLINE` + 自动幂等补交）。
+- **简化容灾与升级**：支持 0 端口 Pull 热备（每 10 分钟仅变更拉取）、1 步在线 Pull 迁移（中心本地确认 + `lan_retired=1` + `lan_epoch+1`）、离线 `export/import` 兜底、`lan_protocol_version = 1` 协商及保留 `team.db` / `machine-id.{key,pem}` 的受控覆盖升级。
+- **当前验收边界**：已完成单元测试、双进程 9 路由模拟与 PowerShell 5.1 脚本验证；真实两台物理办公电脑跨机实测、防火墙现场核验与生产服务器升级部署仍待现场验证。

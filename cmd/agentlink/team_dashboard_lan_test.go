@@ -1,0 +1,392 @@
+package main
+
+import (
+	"bytes"
+	"context"
+	"encoding/json"
+	"errors"
+	"net/http"
+	"net/http/httptest"
+	"os"
+	"os/exec"
+	"path/filepath"
+	"strings"
+	"sync/atomic"
+	"testing"
+	"time"
+	"unicode/utf8"
+
+	"agentlink/internal/lan"
+	"agentlink/internal/team"
+)
+
+func TestTeamDashboardPureLocalSnapshotAndRemoteAppend(t *testing.T) {
+	oldProbe := teamMonitorProbeService
+	oldLanCall := teamDashboardLanCall
+	oldNow := teamDashboardNow
+	t.Cleanup(func() {
+		teamMonitorProbeService = oldProbe
+		teamDashboardLanCall = oldLanCall
+		teamDashboardNow = oldNow
+	})
+	now := time.Unix(1_900_000_000, 0)
+	teamDashboardNow = func() time.Time { return now }
+
+	home := t.TempDir()
+	s, err := team.Open(filepath.Join(home, "team.db"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	createResp, err := s.Do(team.Request{
+		Op:       "create",
+		Project:  "LocalProj",
+		Platform: "codex",
+		Native:   "11111111-1111-4111-8111-111111111111",
+		Secret:   "local-secret-value",
+		Alias:    "lead",
+		Role:     "lead",
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	_, _ = s.Do(team.Request{
+		Op:        "verify",
+		Platform:  "codex",
+		Native:    "11111111-1111-4111-8111-111111111111",
+		Secret:    "local-secret-value",
+		Challenge: createResp.Challenge,
+	})
+	_ = s.Close()
+
+	// 1. Pure-local snapshot: ServiceOK=true, LAN.Registered=false, zero identity files created.
+	var lanCalls int
+	teamMonitorProbeService = func(context.Context, string) error { return nil }
+	teamDashboardLanCall = func(ctx context.Context, gotHome string, req lanLocalRequest) (lanLocalResponse, error) {
+		lanCalls++
+		if req.Op != "status" {
+			t.Fatalf("expected status op during snapshot, got %q", req.Op)
+		}
+		return lanLocalResponse{
+			OK:                 true,
+			Registered:         false,
+			LanProtocolVersion: lanProtocolVersion,
+		}, nil
+	}
+
+	snap, err := readTeamDashboardSnapshot(context.Background(), home, now)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !snap.ServiceOK {
+		t.Fatal("expected ServiceOK=true")
+	}
+	if lanCalls != 1 {
+		t.Fatalf("expected 1 lan status call, got %d", lanCalls)
+	}
+	if snap.LAN == nil || snap.LAN.Registered {
+		t.Fatalf("expected pure-local LAN snapshot (registered=false), got %+v", snap.LAN)
+	}
+	if len(snap.Projects) != 1 {
+		t.Fatalf("expected 1 local project, got %d", len(snap.Projects))
+	}
+	entries, err := os.ReadDir(home)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, e := range entries {
+		lower := strings.ToLower(e.Name())
+		if strings.Contains(lower, "identity") || strings.Contains(lower, "lan-key") {
+			t.Fatalf("pure-local snapshot created unexpected identity file: %s", e.Name())
+		}
+	}
+
+	// 2. RemoteProjects appends new remote project without modifying local project or duplicating it.
+	localBefore := snap.Projects[0]
+	remoteProjID := "99999999-9999-4999-8999-999999999999"
+	teamDashboardLanCall = func(ctx context.Context, gotHome string, req lanLocalRequest) (lanLocalResponse, error) {
+		return lanLocalResponse{
+			OK:                 true,
+			Registered:         true,
+			MachineID:          "abcdef0123456789abcdef01",
+			MachineName:        "DevBox",
+			LanProtocolVersion: lanProtocolVersion,
+			RemoteProjects: []team.RemoteProject{
+				{Project: createResp.Project, Name: "ShouldNotOverride", LanEpoch: 99},
+				{Project: remoteProjID, Name: "RemoteAlpha", LanEpoch: 3, State: "ATTACHED"},
+			},
+		}, nil
+	}
+	snap, err = readTeamDashboardSnapshot(context.Background(), home, now)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(snap.Projects) != 2 {
+		t.Fatalf("expected 2 projects (1 local + 1 remote), got %d", len(snap.Projects))
+	}
+	gotLocal := snap.Projects[0]
+	if gotLocal.Project != localBefore.Project || gotLocal.Name != localBefore.Name || gotLocal.Version != localBefore.Version || gotLocal.LanRole != localBefore.LanRole || gotLocal.LanEpoch != localBefore.LanEpoch {
+		t.Fatalf("local project mutated: before=%+v after=%+v", localBefore, gotLocal)
+	}
+	gotRemote := snap.Projects[1]
+	if gotRemote.Project != remoteProjID || gotRemote.Name != "RemoteAlpha" || !gotRemote.LanEnabled || gotRemote.LanEpoch != 3 || gotRemote.LanRole != "participant" {
+		t.Fatalf("unexpected appended remote project: %+v", gotRemote)
+	}
+
+	// 3. Service unavailable: do not invoke teamDashboardLanCall.
+	lanCalls = 0
+	teamMonitorProbeService = func(context.Context, string) error { return errors.New("offline") }
+	teamDashboardLanCall = func(ctx context.Context, gotHome string, req lanLocalRequest) (lanLocalResponse, error) {
+		lanCalls++
+		return lanLocalResponse{}, nil
+	}
+	snap, err = readTeamDashboardSnapshot(context.Background(), home, now)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if lanCalls != 0 {
+		t.Fatalf("expected 0 lan calls when service offline, got %d", lanCalls)
+	}
+	if snap.LAN != nil {
+		t.Fatalf("expected nil LAN when service offline, got %+v", snap.LAN)
+	}
+}
+
+func TestTeamDashboardLanAPIEndpoints(t *testing.T) {
+	oldLanCall := teamDashboardLanCall
+	t.Cleanup(func() { teamDashboardLanCall = oldLanCall })
+
+	var lastReq lanLocalRequest
+	var mockResp lanLocalResponse
+	teamDashboardLanCall = func(ctx context.Context, home string, req lanLocalRequest) (lanLocalResponse, error) {
+		lastReq = req
+		if mockResp.OK || mockResp.Error != "" {
+			return mockResp, nil
+		}
+		return lanLocalResponse{OK: true, LanProtocolVersion: lanProtocolVersion}, nil
+	}
+
+	home := t.TempDir()
+	var last atomic.Int64
+	h := teamDashboardHandler("tok", "127.0.0.1:43127", home, &last)
+
+	// Origin check enforced for LAN API.
+	badReq := postDashboardAPI("http://127.0.0.1:43127/tok/api/lan/register", "127.0.0.1:43127", "http://evil.example", true, map[string]any{"code": "agt1:fake"})
+	badRR := httptest.NewRecorder()
+	h.ServeHTTP(badRR, badReq)
+	if badRR.Code != http.StatusForbidden {
+		t.Fatalf("expected 403 for bad origin, got %d", badRR.Code)
+	}
+
+	// register (empty payload -> 400)
+	rr := httptest.NewRecorder()
+	h.ServeHTTP(rr, postDashboardAPI("http://127.0.0.1:43127/tok/api/lan/register", "127.0.0.1:43127", "http://127.0.0.1:43127", true, map[string]any{}))
+	if rr.Code != http.StatusBadRequest {
+		t.Fatalf("expected 400 for empty register, got %d: %s", rr.Code, rr.Body.String())
+	}
+
+	// register with code (never echo code back)
+	secretTeamCode := "agt1:secret-team-code-payload"
+	mockResp = lanLocalResponse{OK: true, Registered: true, MachineID: "1234567890abcdef12345678", MachineName: "WorkPC"}
+	rr = httptest.NewRecorder()
+	h.ServeHTTP(rr, postDashboardAPI("http://127.0.0.1:43127/tok/api/lan/register", "127.0.0.1:43127", "http://127.0.0.1:43127", true, map[string]any{
+		"code": secretTeamCode,
+		"name": "WorkPC",
+	}))
+	if rr.Code != http.StatusOK || !strings.Contains(rr.Body.String(), `"registered":true`) {
+		t.Fatalf("register failed: code=%d body=%s", rr.Code, rr.Body.String())
+	}
+	if strings.Contains(rr.Body.String(), secretTeamCode) {
+		t.Fatal("register response leaked team code")
+	}
+	if lastReq.Op != "register" || lastReq.Code != secretTeamCode || lastReq.Name != "WorkPC" {
+		t.Fatalf("unexpected forwarded register req: %+v", lastReq)
+	}
+
+	// unregister
+	mockResp = lanLocalResponse{OK: true, Registered: false}
+	rr = httptest.NewRecorder()
+	h.ServeHTTP(rr, postDashboardAPI("http://127.0.0.1:43127/tok/api/lan/unregister", "127.0.0.1:43127", "http://127.0.0.1:43127", true, map[string]any{}))
+	if rr.Code != http.StatusOK || lastReq.Op != "unregister" {
+		t.Fatalf("unregister failed: code=%d op=%s body=%s", rr.Code, lastReq.Op, rr.Body.String())
+	}
+
+	// team-init
+	mockResp = lanLocalResponse{OK: true, Registered: true, TeamCode: "agt1:new-team"}
+	rr = httptest.NewRecorder()
+	h.ServeHTTP(rr, postDashboardAPI("http://127.0.0.1:43127/tok/api/lan/team-init", "127.0.0.1:43127", "http://127.0.0.1:43127", true, map[string]any{
+		"name":          "CoreTeam",
+		"directory_url": "https://dir.example",
+	}))
+	if rr.Code != http.StatusOK || lastReq.Op != "team-init" || lastReq.Name != "CoreTeam" || lastReq.DirectoryURL != "https://dir.example" {
+		t.Fatalf("team-init failed: code=%d req=%+v body=%s", rr.Code, lastReq, rr.Body.String())
+	}
+
+	projID := "22222222-2222-4222-8222-222222222222"
+
+	// share
+	mockResp = lanLocalResponse{OK: true, JoinCode: "agl1:dummy"}
+	rr = httptest.NewRecorder()
+	h.ServeHTTP(rr, postDashboardAPI("http://127.0.0.1:43127/tok/api/lan/share", "127.0.0.1:43127", "http://127.0.0.1:43127", true, map[string]any{
+		"project":      projID,
+		"rotate_token": true,
+	}))
+	if rr.Code != http.StatusOK || lastReq.Op != "share" || lastReq.Project != projID || !lastReq.RotateToken {
+		t.Fatalf("share failed: code=%d req=%+v body=%s", rr.Code, lastReq, rr.Body.String())
+	}
+
+	// unshare
+	mockResp = lanLocalResponse{OK: true}
+	rr = httptest.NewRecorder()
+	h.ServeHTTP(rr, postDashboardAPI("http://127.0.0.1:43127/tok/api/lan/unshare", "127.0.0.1:43127", "http://127.0.0.1:43127", true, map[string]any{
+		"project": projID,
+		"force":   true,
+	}))
+	if rr.Code != http.StatusOK || lastReq.Op != "unshare" || lastReq.Project != projID || !lastReq.Force {
+		t.Fatalf("unshare failed: code=%d req=%+v body=%s", rr.Code, lastReq, rr.Body.String())
+	}
+
+	// allowlist
+	mockResp = lanLocalResponse{OK: true}
+	rr = httptest.NewRecorder()
+	h.ServeHTTP(rr, postDashboardAPI("http://127.0.0.1:43127/tok/api/lan/allowlist", "127.0.0.1:43127", "http://127.0.0.1:43127", true, map[string]any{
+		"project":  projID,
+		"machines": []string{"m1", "m2"},
+	}))
+	if rr.Code != http.StatusOK || lastReq.Op != "allowlist" || len(lastReq.Machines) != 2 {
+		t.Fatalf("allowlist failed: code=%d req=%+v body=%s", rr.Code, lastReq, rr.Body.String())
+	}
+
+	// attach returns credential-free join_prompt
+	joinToken := "SUPERSECRETJOINTOKEN9999"
+	encodedJoin, err := lan.EncodeJoinCode(lan.JoinCode{
+		Version:     lan.JoinCodeVersion,
+		ProjectID:   projID,
+		ProjectName: "SharedProj",
+		Locator:     "loc12345",
+		CenterPin:   "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef",
+		CenterAddrs: []string{"127.0.0.1:46172"},
+		JoinToken:   joinToken,
+		LanEpoch:    2,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	mockResp = lanLocalResponse{
+		OK: true,
+		RemoteProjects: []team.RemoteProject{
+			{Project: projID, Name: "SharedProj", LanEpoch: 2},
+		},
+	}
+	rr = httptest.NewRecorder()
+	h.ServeHTTP(rr, postDashboardAPI("http://127.0.0.1:43127/tok/api/lan/attach", "127.0.0.1:43127", "http://127.0.0.1:43127", true, map[string]any{
+		"code": encodedJoin,
+	}))
+	if rr.Code != http.StatusOK {
+		t.Fatalf("attach failed: code=%d body=%s", rr.Code, rr.Body.String())
+	}
+	var attachOut struct {
+		OK         bool   `json:"ok"`
+		Project    string `json:"project"`
+		JoinPrompt string `json:"join_prompt"`
+	}
+	if err := json.Unmarshal(rr.Body.Bytes(), &attachOut); err != nil {
+		t.Fatal(err)
+	}
+	if !attachOut.OK || attachOut.Project != projID {
+		t.Fatalf("unexpected attach output: %+v", attachOut)
+	}
+	if !strings.Contains(attachOut.JoinPrompt, "team join --project "+projID) {
+		t.Fatalf("attach join_prompt missing project join command: %q", attachOut.JoinPrompt)
+	}
+	if strings.Contains(rr.Body.String(), joinToken) || strings.Contains(rr.Body.String(), encodedJoin) {
+		t.Fatal("attach response leaked join token or encoded join code")
+	}
+
+	// attach via file_path
+	codeFile := filepath.Join(home, "join.txt")
+	if err := os.WriteFile(codeFile, []byte(encodedJoin+"\n"), 0600); err != nil {
+		t.Fatal(err)
+	}
+	rr = httptest.NewRecorder()
+	h.ServeHTTP(rr, postDashboardAPI("http://127.0.0.1:43127/tok/api/lan/attach", "127.0.0.1:43127", "http://127.0.0.1:43127", true, map[string]any{
+		"file_path": codeFile,
+	}))
+	if rr.Code != http.StatusOK || lastReq.Code != encodedJoin {
+		t.Fatalf("attach via file_path failed: code=%d body=%s", rr.Code, rr.Body.String())
+	}
+
+	// backup
+	mockResp = lanLocalResponse{OK: true, BackupPath: filepath.Join(home, "snap.json")}
+	rr = httptest.NewRecorder()
+	h.ServeHTTP(rr, postDashboardAPI("http://127.0.0.1:43127/tok/api/lan/backup", "127.0.0.1:43127", "http://127.0.0.1:43127", true, map[string]any{
+		"project":    projID,
+		"backup_on":  true,
+		"backup_now": true,
+	}))
+	if rr.Code != http.StatusOK || lastReq.Op != "backup" || !lastReq.BackupOn || !lastReq.BackupNow {
+		t.Fatalf("backup failed: code=%d req=%+v body=%s", rr.Code, lastReq, rr.Body.String())
+	}
+
+	// migrate
+	mockResp = lanLocalResponse{OK: true}
+	rr = httptest.NewRecorder()
+	h.ServeHTTP(rr, postDashboardAPI("http://127.0.0.1:43127/tok/api/lan/migrate", "127.0.0.1:43127", "http://127.0.0.1:43127", true, map[string]any{
+		"project": projID,
+	}))
+	if rr.Code != http.StatusOK || lastReq.Op != "migrate" || lastReq.Project != projID {
+		t.Fatalf("migrate failed: code=%d req=%+v body=%s", rr.Code, lastReq, rr.Body.String())
+	}
+
+	// detach
+	mockResp = lanLocalResponse{OK: true}
+	rr = httptest.NewRecorder()
+	h.ServeHTTP(rr, postDashboardAPI("http://127.0.0.1:43127/tok/api/lan/detach", "127.0.0.1:43127", "http://127.0.0.1:43127", true, map[string]any{
+		"project": projID,
+	}))
+	if rr.Code != http.StatusOK || lastReq.Op != "detach" || lastReq.Project != projID {
+		t.Fatalf("detach failed: code=%d req=%+v body=%s", rr.Code, lastReq, rr.Body.String())
+	}
+}
+
+func TestDashboardHTMLStaticGuards(t *testing.T) {
+	raw, err := teamDashboardFS.ReadFile("dashboard.html")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !utf8.Valid(raw) {
+		t.Fatal("dashboard.html is not valid UTF-8")
+	}
+	if bytes.HasPrefix(raw, []byte{0xEF, 0xBB, 0xBF}) {
+		t.Fatal("dashboard.html must not contain UTF-8 BOM")
+	}
+	html := string(raw)
+	if strings.Contains(html, "innerHTML") {
+		t.Fatalf("dashboard.html must have zero innerHTML occurrences, found %d", strings.Count(html, "innerHTML"))
+	}
+	if got := strings.Count(html, "sessionNameDisplay(m)"); got != 3 {
+		t.Fatalf("dashboard.html sessionNameDisplay(m) count=%d, want 3", got)
+	}
+	for i := 0; i < len(raw); i++ {
+		if raw[i] == '\n' && (i == 0 || raw[i-1] != '\r') {
+			t.Fatalf("dashboard.html contains non-CRLF newline at byte %d", i)
+		}
+	}
+
+	// JS syntax check via node.
+	nodePath, err := exec.LookPath("node")
+	if err != nil {
+		t.Skip("node not available in PATH")
+	}
+	start := strings.Index(html, "<script>")
+	end := strings.LastIndex(html, "</script>")
+	if start < 0 || end <= start {
+		t.Fatal("dashboard.html missing <script> block")
+	}
+	script := html[start+len("<script>") : end]
+	cmd := exec.Command(nodePath, "-e", "let s='';process.stdin.setEncoding('utf8');process.stdin.on('data',c=>s+=c);process.stdin.on('end',()=>{new Function(s);console.log('JS_OK');});")
+	cmd.Stdin = strings.NewReader(script)
+	out, err := cmd.CombinedOutput()
+	if err != nil {
+		t.Fatalf("dashboard.html JS syntax error: %v\n%s", err, string(out))
+	}
+}

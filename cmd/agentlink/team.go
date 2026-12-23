@@ -21,7 +21,7 @@ import (
 	"agentlink/internal/team"
 )
 
-const teamUsage = "usage: agentlink team <create|join|verify|whoami|members|find|profile|inbox|pull|busy-notify|status|recover|ack|checkpoint|takeover|consume|close-unknown|send|result|task|protocol|main|leave|remove|departures|events|health|watch|dashboard|claude-choices|serve|channel|agy-presence|agy-event|agy-sidecar|session-name>"
+const teamUsage = "usage: agentlink team <create|join|verify|whoami|members|find|profile|inbox|pull|busy-notify|status|recover|ack|checkpoint|takeover|consume|close-unknown|send|result|task|protocol|main|leave|remove|departures|events|health|watch|dashboard|claude-choices|serve|channel|agy-presence|agy-event|agy-sidecar|session-name|lan>"
 
 const teamHelpExamples = `Examples:
   agentlink team create --project "Orders"
@@ -66,7 +66,8 @@ const teamHelpExamples = `Examples:
   agentlink team remove --project <UUID> --target '@address' --id <memberUUID> --version N
   agentlink team departures [--project <UUID>] [--id <memberUUID>] [--cursor N] [--limit N]
   agentlink team events [--project <UUID>] [--cursor <event-number>] [--limit N]
-  agentlink team events --confirm --id <event-number>`
+  agentlink team events --confirm --id <event-number>
+  agentlink team lan status`
 
 var teamCallCLI = teamCall
 var teamHomeCLI = teamHome
@@ -138,6 +139,9 @@ func (c *command) team(ctx context.Context, args []string) error {
 	}
 	if op == "claude-title" {
 		return c.teamClaudeTitle(args[1:])
+	}
+	if op == "lan" {
+		return c.teamLan(ctx, args[1:])
 	}
 	if op == "serve" || op == "channel" {
 		return c.teamService(ctx, op, args[1:])
@@ -1229,6 +1233,9 @@ func (c *command) teamSend(ctx context.Context, req team.Request, target, target
 		response, err := teamCallCLI(ctx, home, send)
 		if err != nil {
 			return fmt.Errorf("request_id %s: %w", requestID, err)
+		}
+		if response.State == "STAGED_OFFLINE" {
+			return printTeamResponse(c.stdout, response)
 		}
 		sanitizeTeamUnknownSummary(&response)
 		appendTeamSendUnknownWarning(&response)

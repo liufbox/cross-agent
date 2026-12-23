@@ -147,6 +147,31 @@
     }
     @media(max-width:1020px){.member-table tbody tr.group-row{display:block;grid-template-columns:1fr;padding:0;border:0;background:transparent}.member-table tbody tr.group-row td{display:block;border-radius:8px;border:1px solid #d9e3da!important}.member-table tbody tr.group-row td:before{display:none}.member-table tbody td.actions-cell{grid-column:1/-1;display:block}.member-table tbody td.actions-cell:before{display:block;margin-bottom:4px}.member-table.grouped-mode tbody td:nth-child(2){display:none}}
     @media(max-width:560px){.ctrl-panel{margin:0;padding:15px}.ctrl-bar{gap:6px}.ctrl-dir{max-width:100%}.ctrl-toast{left:12px;right:12px;top:12px;max-width:none}.member-search{width:100%;max-width:none}.quick-bar{padding:9px 11px}.stats-fold,.tasks-fold{padding:11px 12px}}
+    .heading-badges{display:flex;align-items:center;gap:6px;flex-wrap:wrap;justify-content:flex-end}
+    .lan-badge{display:inline-flex;align-items:center;gap:4px;border-radius:6px;padding:5px 8px;font-size:11px;font-weight:700;white-space:nowrap;border:1px solid #d9dbd3;background:#f4f5f0;color:#4f5e59}
+    .lan-badge.local{background:#f4f5f0;color:#5c6864;border-color:#d9dbd3}
+    .lan-badge.center{background:#e3f2ea;color:#1d6949;border-color:#bad9c8}
+    .lan-badge.participant{background:#e6f0fa;color:#215487;border-color:#bfd4ea}
+    .lan-badge.retired{background:#f9e8e3;color:#9a3c32;border-color:#e3c1bb}
+    .machine-badge{display:inline-block;margin-left:5px;border-radius:4px;background:#e6f0fa;color:#245685;border:1px solid #cbddef;padding:1px 5px;font-size:10px;font-weight:600;max-width:140px;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;vertical-align:middle}
+    .lan-modal-panel{width:min(640px,100%)}
+    .lan-head{display:flex;align-items:center;justify-content:space-between;gap:10px;margin-bottom:10px}
+    .lan-head h3{margin:0;font-size:15px;color:#1e3f3a}
+    .lan-status-card{padding:10px 12px;border:1px solid #d7e4dc;border-radius:8px;background:#f3f8f4;margin-bottom:12px;font-size:12px;color:#244841}
+    .lan-status-card.local{border-color:#e0e2da;background:#f7f7f2;color:#4d5b57}
+    .lan-status-card small{display:block;margin-top:4px;color:#64746d;font-size:11px;line-height:1.5}
+    .lan-section{border-top:1px solid #e4e8e1;padding-top:11px;margin-top:11px}
+    .lan-section h4{margin:0 0 7px;font-size:12.5px;color:#264640}
+    .lan-peer-list{width:100%;border-collapse:collapse;font-size:11px;margin-top:6px;background:#fff;border:1px solid #e1e8e2;border-radius:6px;overflow:hidden}
+    .lan-peer-list th,.lan-peer-list td{padding:6px 8px;border-bottom:1px solid #edf0ea;text-align:left;white-space:nowrap}
+    .lan-peer-list th{background:#f5f8f5;color:#4e6059;font-weight:600}
+    .lan-peer-list tr:last-child td{border-bottom:0}
+    .lan-textarea{width:100%;min-height:66px;resize:vertical;border:1px solid #d4ddd6;border-radius:6px;background:#fff;color:#243332;padding:7px 8px;font:11px/1.45 var(--mono)}
+    .lan-code-box{margin-top:9px;padding:9px 10px;border:1px solid #cfe0d5;border-radius:7px;background:#f4f9f5}
+    .lan-code-box textarea{width:100%;min-height:76px;resize:vertical;border:1px solid #d4ddd6;border-radius:6px;background:#fff;color:#243332;padding:7px 8px;font:10.5px/1.45 var(--mono);margin-top:5px}
+    .lan-toggle-row{display:flex;align-items:center;justify-content:space-between;gap:10px;flex-wrap:wrap;padding:7px 9px;border:1px solid #e1e8e2;border-radius:7px;background:#fff;font-size:12px;margin-top:6px}
+    .lan-scroll{overflow-x:auto}
+    .lan-btn-active{border-color:#93c1af;background:#eaf4ee;color:#1b5a44}
   </style>
 </head>
 <body>
@@ -157,9 +182,9 @@
       <div class="rail-footer"><strong>本地团队服务</strong><p>READY 表示成员已完成登记，不代表当前在线。统计依据发信记录与收件确认。</p></div>
     </aside>
     <main class="main">
-      <div class="topline"><div class="eyebrow">AgentLink / 本地团队状态</div><div class="actions"><div class="service-strip" aria-label="服务和监控状态"><div class="health-item"><i class="dot" id="service-dot"></i><span id="service-label">服务未知</span></div><div class="health-item"><i class="dot" id="watch-dot"></i><span id="watch-label">监控未知</span></div></div><button class="refresh" id="refresh" type="button"><svg width="13" height="13" viewBox="0 0 24 24" fill="none" aria-hidden="true"><path d="M20 11a8 8 0 0 0-14.8-4L3 10m0-6v6h6m-5 3a8 8 0 0 0 14.8 4L21 14m0 6v-6h-6" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round"/></svg><span>刷新</span></button></div></div>
+      <div class="topline"><div class="eyebrow">AgentLink / 本地团队状态</div><div class="actions"><div class="service-strip" aria-label="服务和监控状态"><div class="health-item"><i class="dot" id="service-dot"></i><span id="service-label">服务未知</span></div><div class="health-item"><i class="dot" id="watch-dot"></i><span id="watch-label">监控未知</span></div></div><button class="refresh" id="lan-btn" type="button"><span>局域网协作</span></button><button class="refresh" id="refresh" type="button"><svg width="13" height="13" viewBox="0 0 24 24" fill="none" aria-hidden="true"><path d="M20 11a8 8 0 0 0-14.8-4L3 10m0-6v6h6m-5 3a8 8 0 0 0 14.8 4L21 14m0 6v-6h-6" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round"/></svg><span>刷新</span></button></div></div>
       <div class="mobile-projects"><input class="mobile-project-search" id="mobile-project-search" type="search" placeholder="搜索项目名称…" aria-label="搜索项目名称" autocomplete="off"><select class="mobile-project-select" id="mobile-project" aria-label="选择项目"><option value="">选择项目</option></select></div>
-      <section class="heading"><div><h1 id="project-title">团队总览</h1><p class="subheading" id="project-subtitle">正在读取本地状态…</p><div class="ctrl-bar" id="project-dir-bar" hidden></div></div><span class="project-short" id="project-id" hidden></span></section>
+      <section class="heading"><div><h1 id="project-title">团队总览</h1><p class="subheading" id="project-subtitle">正在读取本地状态…</p><div class="ctrl-bar" id="project-dir-bar" hidden></div></div><div class="heading-badges"><span class="lan-badge" id="project-lan-badge" hidden></span><span class="project-short" id="project-lan-epoch" hidden></span><span class="project-short" id="project-id" hidden></span></div></section>
       <div class="ctrl-banner" id="service-start-bar" role="region" aria-label="服务启动控制"></div>
       <div class="error-banner" id="error-banner" role="alert"></div><div class="ctrl-toast" id="ctrl-toast" role="status" aria-live="polite"></div><div class="freshness-banner" id="freshness-banner" role="status" aria-live="polite"></div><section class="issues" id="issues" aria-live="polite"></section>
       <div class="quick-bar" id="quick-action-bar" role="region" aria-label="常用快捷操作" hidden></div>
@@ -204,6 +229,7 @@
   </div>
   <div class="detail-backdrop" id="detail-backdrop" hidden></div>
   <div class="ctrl-modal" id="ctrl-modal" hidden><div class="ctrl-panel" id="ctrl-panel" role="dialog" aria-modal="true" aria-live="polite"></div></div>
+  <div class="ctrl-modal" id="lan-modal" hidden><div class="ctrl-panel lan-modal-panel" id="lan-panel" role="dialog" aria-modal="true" aria-labelledby="lan-modal-title"></div></div>
   <script>
   (()=>{
     'use strict';
@@ -212,7 +238,7 @@
     function loadPrefs(){try{const raw=localStorage.getItem(prefsKey);return raw?JSON.parse(raw)||{}:{}}catch{return {}}}
     function savePrefs(){try{localStorage.setItem(prefsKey,JSON.stringify({projectId:state.projectId,groupByAgent:state.groupByAgent,collapsedGroups:Array.from(state.collapsedGroups),statsOpen:!!$('#stats-fold')?.open}))}catch{}}
     const savedPrefs=loadPrefs();
-    const state={snapshot:null,projectId:'',savedProjectId:typeof savedPrefs.projectId==='string'?savedPrefs.projectId:'',memberId:'',memberByProject:new Map(),filter:'all',quickFilter:'all',memberSearch:'',sessionFilter:'all',search:'',lastSuccess:0,loading:false,error:'',d1OpenMember:'',requestId:0,snapshotMark:null,freshness:'unknown',clockAnchor:null,clockSuspect:false,clockRecoverySuccesses:0,lastServerTime:0,displaySignature:'',d1Round:null,d1Rounds:new Map(),d1StartAlias:'',groupByAgent:savedPrefs.groupByAgent!==false,collapsedGroups:new Set(Array.isArray(savedPrefs.collapsedGroups)?savedPrefs.collapsedGroups:[]),ctrlPanel:'',lastJoinPrompt:'',promptTitle:'',promptText:'',removePreview:null,detailDrawerOpen:false,detailMemberKey:'',newDraft:{name:'',role:''},batchChecked:null,argsDraft:null,dirDraft:'',tasksOpenByProject:new Map(),taskStateFilter:'all',taskOwnerFilter:'all',renderingTasks:false};
+    const state={snapshot:null,projectId:'',savedProjectId:typeof savedPrefs.projectId==='string'?savedPrefs.projectId:'',memberId:'',memberByProject:new Map(),filter:'all',quickFilter:'all',memberSearch:'',sessionFilter:'all',search:'',lastSuccess:0,loading:false,error:'',d1OpenMember:'',requestId:0,snapshotMark:null,freshness:'unknown',clockAnchor:null,clockSuspect:false,clockRecoverySuccesses:0,lastServerTime:0,displaySignature:'',d1Round:null,d1Rounds:new Map(),d1StartAlias:'',groupByAgent:savedPrefs.groupByAgent!==false,collapsedGroups:new Set(Array.isArray(savedPrefs.collapsedGroups)?savedPrefs.collapsedGroups:[]),ctrlPanel:'',lastJoinPrompt:'',promptTitle:'',promptText:'',removePreview:null,detailDrawerOpen:false,detailMemberKey:'',newDraft:{name:'',role:''},batchChecked:null,argsDraft:null,dirDraft:'',tasksOpenByProject:new Map(),taskStateFilter:'all',taskOwnerFilter:'all',renderingTasks:false,lanModalOpen:false,lanCodeBox:null};
     if($('#stats-fold'))$('#stats-fold').open=savedPrefs.statsOpen===true;
     const fmt=new Intl.NumberFormat('zh-CN');
     const el=(tag,cls,text)=>{const n=document.createElement(tag);if(cls)n.className=cls;if(text!==undefined)n.textContent=String(text);return n};
@@ -1197,7 +1223,7 @@
     function buildMemberRow(p,m){
       const key=memberKey(m),mc=memberControl(m);
       const tr=el('tr');tr.tabIndex=0;tr.setAttribute('aria-selected',key===state.memberId?'true':'false');
-      const name=el('td');name.dataset.label='成员';const wrap=el('div','member-name');const av=el('span','avatar',(m.alias||'?').slice(0,2).toUpperCase());const titles=el('span','member-title');const alias=el('span','member-primary',memberLabel(m));alias.title=memberLabel(m);titles.append(alias);if(m.main){const main=el('span','member-main','主控');titles.append(main)}if(m.task_tracker){const trk=el('span','member-tracker','助理');trk.title='任务进度助理（可创建与更新非指派字段）';titles.append(trk)}const sessionInfo=el('span','member-session-info');const display=sessionNameDisplay(m);const nativeSession=el('span','native-session'+(!display.title?' native-missing':''),display.title||(display.missingClaudeTitle?'未取得 Claude 标题':'未取得原生会话名'));if(display.title){nativeSession.title=display.title;sessionInfo.append(nativeSession);if(display.source)sessionInfo.append(el('span','native-source',display.source))}else sessionInfo.append(nativeSession);titles.append(sessionInfo);
+      const name=el('td');name.dataset.label='成员';const wrap=el('div','member-name');const av=el('span','avatar',(m.alias||'?').slice(0,2).toUpperCase());const titles=el('span','member-title');const alias=el('span','member-primary',memberLabel(m));alias.title=memberLabel(m);titles.append(alias);if(m.main){const main=el('span','member-main','主控');titles.append(main)}if(m.task_tracker){const trk=el('span','member-tracker','助理');trk.title='任务进度助理（可创建与更新非指派字段）';titles.append(trk)}if(m.machine_name){const mb=el('span','machine-badge',m.machine_name);mb.title=`所在机器：${m.machine_name}`;titles.append(mb)}const sessionInfo=el('span','member-session-info');const display=sessionNameDisplay(m);const nativeSession=el('span','native-session'+(!display.title?' native-missing':''),display.title||(display.missingClaudeTitle?'未取得 Claude 标题':'未取得原生会话名'));if(display.title){nativeSession.title=display.title;sessionInfo.append(nativeSession);if(display.source)sessionInfo.append(el('span','native-source',display.source))}else sessionInfo.append(nativeSession);titles.append(sessionInfo);
       wrap.append(av,titles);name.append(wrap);
       const platform=el('td');platform.dataset.label='平台';const pp=el('span','platform');pp.append(el('i',`platform-mark ${m.platform==='claude'?'claude':m.platform==='antigravity'?'antigravity':''}`),el('span','platform-name',platformName(m.platform)));pp.title=platformName(m.platform);pp.lastChild.title=platformName(m.platform);platform.append(pp);
       const role=el('td','role');role.dataset.label='职责';role.title=m.role||'未设置';const roleText=el('span','role-text',m.role||'未设置');roleText.title=m.role||'未设置';role.append(roleText);if(!isObserved(m)){const source=roleSourceLabel(m.role_source);const detail=m.role_source==='main_default'?`${source} · 随身份变化`: `${source} · 更新 ${roleUpdatedLabel(m.role_updated_at,m)}${m.role_reminder?' · 需同步':''}`;role.append(el('span','role-meta',detail))}
@@ -1381,7 +1407,7 @@
       if(code==='UNKNOWN')return 'Antigravity 排队诊断：服务端尚未收到该会话空闲信号（如刚重启服务）；排队满 60 秒后新版 Sidecar 将补发一次安全提醒，也可点「复制恢复提示」触发一次 team pull。';
       return 'Antigravity 排队诊断：会话空闲且 Sidecar 在线，等待下一轮派发。';
     }
-    function renderDetail(m){const box=$('#detail');const key=m?memberKey(m):'';const sel=window.getSelection?.();if(m&&state.detailMemberKey===key&&sel&&!sel.isCollapsed&&box.contains(sel.anchorNode))return;const prevScroll=state.detailMemberKey===key?box.scrollTop:0;state.detailMemberKey=key;box.replaceChildren();if(!m){const empty=el('div','detail-placeholder');empty.textContent='选择一位成员查看会话详情';box.append(empty);return}const p=activeProject();const display=sessionNameDisplay(m);const head=el('div','detail-head');const headRow=el('div','detail-head-row');headRow.append(el('div','detail-kicker',isObserved(m)?'状态观察':'会话档案'));const closeDrawer=el('button','ctrl-btn detail-close','关闭');closeDrawer.type='button';closeDrawer.addEventListener('click',()=>{state.detailDrawerOpen=false;syncDetailDrawer()});headRow.append(closeDrawer);head.append(headRow);const person=el('div','detail-person');person.append(el('span','avatar',(m.alias||'?').slice(0,2).toUpperCase()));const id=el('div');id.append(el('h2','',memberLabel(m)),el('p','',`${platformName(m.platform)} · ${m.role||'未设置职责'}`));person.append(id);head.append(person);box.append(head);const body=el('div','detail-body');const addr=el('section','detail-section');addr.append(el('div','detail-label',isObserved(m)?'观察标识':'团队地址'),el('div','address',memberLabel(m)));body.append(addr);const native=el('section','detail-section');native.append(el('div','detail-label',display.source==='Antigravity 职责摘要 · 仅供识别'?'Antigravity 职责摘要':'原生会话名'));const nativeValue=el('strong','detail-native'+(!display.title?' detail-native-missing':''),display.title||(display.missingClaudeTitle?'未取得 Claude 标题':'未取得原生会话名'));if(display.title){native.append(nativeValue);if(display.source)native.append(el('div','native-source',display.source))}else native.append(nativeValue);if(m.platform==='antigravity'&&m.name_source==='agy_role')native.append(el('p','detail-note','职责摘要仅供识别；请按个人地址联系，不要按摘要寻址。'));if(display.launchName){const launch=el('div','detail-pair');launch.append(el('span','','通信启动名'),el('strong','',display.launchName));native.append(launch)}if(display.missingClaudeTitle)native.append(el('p','detail-note','请在原 Claude Code 会话核对自定义标题，再刷新看板。仍可按个人地址联系。'));body.append(native);const sess=el('section','detail-section');sess.append(el('div','detail-label','会话状态'));const code=sessionCode(m),meta=sessionMeta(code),channelNotice=claudeChannelNotice(m),queueTimeout=claudeQueueTimeout(m,channelNotice),channelStatusUnavailable=claudeChannelStatusUnavailable(channelNotice,code),sessionBox=el('div','detail-session');const status=el('strong',`detail-status ${channelStatusUnavailable?'unknown':meta[2]}`);status.append(el('i','state-dot'),document.createTextNode(channelStatusUnavailable?channelNotice.text:state.error||state.freshness==='stale'?'快照过期':state.freshness!=='fresh'?'时间待核实':meta[1]));sessionBox.append(status,el('div','session-reason',channelStatusUnavailable?'刷新失败或通道状态查询不可用，无法判断当前通道状态。':sessionReason(m,code)));const times=el('div','session-times');for(const [label,value] of isObserved(m)?[['最近原生事件',m.last_contact]]:[['最近联系',m.last_contact],['最近通道信号',m.last_channel],['最近消息',m.last_activity]])if(Number(value)>0){const row=el('div');row.append(document.createTextNode(`${label} `),el('time','',localTime(value)));times.append(row)}if(!times.childNodes.length)times.append(el('div','',isObserved(m)?'暂无钩子时间记录':'暂无联系、通道或消息时间记录'));sessionBox.append(times);if(channelNotice?.text&&!channelStatusUnavailable)sessionBox.append(el('div','channel-notice channel-'+channelNotice.kind,channelNotice.text));if(channelNotice?.kind==='missing')sessionBox.append(el('div','session-reason','服务刚重启或最近两小时未收到通道信号时也会如此，不能据此判定离线。'));if(queueTimeout){const alert=el('div','detail-channel-alert');alert.append(el('strong','',queueTimeout),el('p','',claudeRecoveryHint()));sessionBox.append(alert)}const unackedAlert=claudeUnackedAlert(m,code);if(unackedAlert){const alert=el('div','detail-channel-alert');alert.append(el('strong','',unackedAlert.title),el('p','',unackedAlert.detail));sessionBox.append(alert)}if(m.platform==='antigravity'&&registration(m)==='READY'&&!m.handoff&&!isObserved(m)&&Number(m.queued)>0){sessionBox.append(el('p','detail-note','等待空闲推送。获授权的原收件会话可执行一次 team pull，按返回编号取件，请勿重发。'))}sess.append(sessionBox);body.append(sess);const ctrlSection=renderMemberControlsSection(p,m);if(ctrlSection)body.append(ctrlSection);const facts=el('section','detail-section');facts.append(el('div','detail-label','职责与登记'));const pairs=el('div','detail-pairs');const pair=(label,value)=>{const p=el('div','detail-pair');p.append(el('span','',label),el('strong','',value));pairs.append(p)};pair('平台',platformName(m.platform));pair('职责',m.role||'未设置');if(!isObserved(m)){pair('职责来源',roleSourceLabel(m.role_source));pair('职责更新时间',roleUpdatedLabel(m.role_updated_at,m));pair('需要职责提醒',m.role_reminder?'是':'否')}pair('主控',m.main?'是':'否');if(!isObserved(m))pair('进度助理',m.task_tracker?'是':'否');const st=registration(m);const regRow=el('div','detail-pair');regRow.append(el('span','','登记状态'));const reg=el('strong',`detail-status ${st==='PENDING'?'pending':st==='OBSERVED'?'observed':st==='HANDOFF'?'handoff':''}`);reg.append(el('i','state-dot'),document.createTextNode(registrationLabel(st)));regRow.append(reg);pairs.append(regRow);facts.append(pairs);if(m.handoff)facts.append(el('p','detail-note',Number(m.transfer_blocked)>0?`交接中，暂停新收发。未结收 ${safeCount(m.pending)}、未结发 ${safeCount(m.outgoing_unsettled)}；另有 ${safeCount(m.transfer_blocked)} 条在途租约未到期，暂不能移交退出，请稍后重预览。`:`交接中，暂停新收发。未结收 ${safeCount(m.pending)}、未结发 ${safeCount(m.outgoing_unsettled)}；旧 finish 仍要求全部结清，明确移交可用 transfer。`));if(validRoleSyncTarget(p,m)){const sync=el('section','role-sync');sync.append(el('div','detail-label','同步到原会话'));const prompt=el('textarea','role-sync-text');prompt.readOnly=true;prompt.setAttribute('aria-label','职责同步提示文本');prompt.value=roleSyncPrompt(p,m);sync.append(prompt);const button=el('button','refresh','复制职责同步提示');button.disabled=snapshotUnavailable()||state.snapshot?.service_ok!==true;button.addEventListener('click',async()=>{if(button.disabled)return;prompt.select();try{if(navigator.clipboard&&navigator.clipboard.writeText){await navigator.clipboard.writeText(prompt.value);button.textContent='已复制'}else{button.textContent='文本已选中，请复制'}}catch{button.textContent='文本已选中，请复制'}setTimeout(()=>{button.textContent='复制职责同步提示'},1800)});sync.append(button);facts.append(sync)}const detection=renderDetection(p,m),oldCheck=renderOldMessageCheck(p,m);if(oldCheck&&Number(m.unknown)>0)facts.append(oldCheck);if(detection)facts.append(detection);if(oldCheck&&!(Number(m.unknown)>0))facts.append(oldCheck);body.append(facts);const traffic=el('section','detail-section');traffic.append(el('div','detail-label','消息统计'));const trafficPairs=el('div','detail-pairs');const add=(label,value)=>{const p=el('div','detail-pair');p.append(el('span','',label),el('strong','',safeCount(value)));trafficPairs.append(p)};if(!isObserved(m)){add('累计发出',m.sent);add('累计消费',m.consumed);add('跨平台发出',m.center);add('原生发出',m.native);add('发往 Antigravity',Math.max(0,Number(m.sent)-Number(m.native)-Number(m.center)||0));add('当前未结收信',m.pending);add('当前未结发信（含已退出收件人）',m.outgoing_unsettled);if(Number(m.transfer_blocked)>0)add('未到期在途租约',m.transfer_blocked);add('已收待消费',m.awaiting_consumption);const waitRow=el('div','detail-pair');waitRow.append(el('span','','已收最久等待'),el('strong','',waitSecondsLabel(m.oldest_awaiting_consumption_seconds,m.oldest_awaiting_consumption_unknown)));trafficPairs.append(waitRow);const unackedRow=el('div','detail-pair');unackedRow.append(el('span','','领取/尝试未确认最久等待'),el('strong','',waitSecondsLabel(m.oldest_unacked_seconds)));trafficPairs.append(unackedRow);add('待投递',m.queued);for(const [label,value] of [['投递超时',m.stalled],['未确认',m.unconfirmed],['消息结果未知',m.unknown]])if(Number(value)>0)add(label,value)}if(!isObserved(m)){traffic.append(trafficPairs);const agyDiag=agyQueueDiagnostic(m);if(agyDiag)traffic.append(el('p','detail-note',agyDiag));traffic.append(el('p','detail-note','已收待消费只计 ACKED 且尚未消费的消息；最久等待从首次 ACK 起算，旧库或缺少首次 ACK 时间时显示“未知”。领取/尝试未确认只计 CLAIMED、ATTEMPTED，从消息创建起算，不含排队和 UNKNOWN；无样本显示横线。待处理合计仍包含多种未消费状态。'));if(m.unknown||m.unconfirmed||m.stalled)traffic.append(el('p','detail-note','让原收件会话先用 team recover --state UNKNOWN 和 team status --id 核对未结件，在途件等待确认，禁止重发。'));body.append(traffic)}body.append(el('div','detail-note',isObserved(m)?'仅展示状态，未接入 Team 消息，无法向这个标识派发任务。':'已验证的会话可能正在等待授权或处理其他工作。请以收件确认和任务回报为准。'));box.append(body);box.scrollTop=prevScroll}
+    function renderDetail(m){const box=$('#detail');const key=m?memberKey(m):'';const sel=window.getSelection?.();if(m&&state.detailMemberKey===key&&sel&&!sel.isCollapsed&&box.contains(sel.anchorNode))return;const prevScroll=state.detailMemberKey===key?box.scrollTop:0;state.detailMemberKey=key;box.replaceChildren();if(!m){const empty=el('div','detail-placeholder');empty.textContent='选择一位成员查看会话详情';box.append(empty);return}const p=activeProject();const display=sessionNameDisplay(m);const head=el('div','detail-head');const headRow=el('div','detail-head-row');headRow.append(el('div','detail-kicker',isObserved(m)?'状态观察':'会话档案'));const closeDrawer=el('button','ctrl-btn detail-close','关闭');closeDrawer.type='button';closeDrawer.addEventListener('click',()=>{state.detailDrawerOpen=false;syncDetailDrawer()});headRow.append(closeDrawer);head.append(headRow);const person=el('div','detail-person');person.append(el('span','avatar',(m.alias||'?').slice(0,2).toUpperCase()));const id=el('div');id.append(el('h2','',memberLabel(m)),el('p','',`${platformName(m.platform)} · ${m.role||'未设置职责'}`));person.append(id);head.append(person);box.append(head);const body=el('div','detail-body');const addr=el('section','detail-section');addr.append(el('div','detail-label',isObserved(m)?'观察标识':'团队地址'),el('div','address',memberLabel(m)));body.append(addr);const native=el('section','detail-section');native.append(el('div','detail-label',display.source==='Antigravity 职责摘要 · 仅供识别'?'Antigravity 职责摘要':'原生会话名'));const nativeValue=el('strong','detail-native'+(!display.title?' detail-native-missing':''),display.title||(display.missingClaudeTitle?'未取得 Claude 标题':'未取得原生会话名'));if(display.title){native.append(nativeValue);if(display.source)native.append(el('div','native-source',display.source))}else native.append(nativeValue);if(m.platform==='antigravity'&&m.name_source==='agy_role')native.append(el('p','detail-note','职责摘要仅供识别；请按个人地址联系，不要按摘要寻址。'));if(display.launchName){const launch=el('div','detail-pair');launch.append(el('span','','通信启动名'),el('strong','',display.launchName));native.append(launch)}if(display.missingClaudeTitle)native.append(el('p','detail-note','请在原 Claude Code 会话核对自定义标题，再刷新看板。仍可按个人地址联系。'));body.append(native);const sess=el('section','detail-section');sess.append(el('div','detail-label','会话状态'));const code=sessionCode(m),meta=sessionMeta(code),channelNotice=claudeChannelNotice(m),queueTimeout=claudeQueueTimeout(m,channelNotice),channelStatusUnavailable=claudeChannelStatusUnavailable(channelNotice,code),sessionBox=el('div','detail-session');const status=el('strong',`detail-status ${channelStatusUnavailable?'unknown':meta[2]}`);status.append(el('i','state-dot'),document.createTextNode(channelStatusUnavailable?channelNotice.text:state.error||state.freshness==='stale'?'快照过期':state.freshness!=='fresh'?'时间待核实':meta[1]));sessionBox.append(status,el('div','session-reason',channelStatusUnavailable?'刷新失败或通道状态查询不可用，无法判断当前通道状态。':sessionReason(m,code)));const times=el('div','session-times');for(const [label,value] of isObserved(m)?[['最近原生事件',m.last_contact]]:[['最近联系',m.last_contact],['最近通道信号',m.last_channel],['最近消息',m.last_activity]])if(Number(value)>0){const row=el('div');row.append(document.createTextNode(`${label} `),el('time','',localTime(value)));times.append(row)}if(!times.childNodes.length)times.append(el('div','',isObserved(m)?'暂无钩子时间记录':'暂无联系、通道或消息时间记录'));sessionBox.append(times);if(channelNotice?.text&&!channelStatusUnavailable)sessionBox.append(el('div','channel-notice channel-'+channelNotice.kind,channelNotice.text));if(channelNotice?.kind==='missing')sessionBox.append(el('div','session-reason','服务刚重启或最近两小时未收到通道信号时也会如此，不能据此判定离线。'));if(queueTimeout){const alert=el('div','detail-channel-alert');alert.append(el('strong','',queueTimeout),el('p','',claudeRecoveryHint()));sessionBox.append(alert)}const unackedAlert=claudeUnackedAlert(m,code);if(unackedAlert){const alert=el('div','detail-channel-alert');alert.append(el('strong','',unackedAlert.title),el('p','',unackedAlert.detail));sessionBox.append(alert)}if(m.platform==='antigravity'&&registration(m)==='READY'&&!m.handoff&&!isObserved(m)&&Number(m.queued)>0){sessionBox.append(el('p','detail-note','等待空闲推送。获授权的原收件会话可执行一次 team pull，按返回编号取件，请勿重发。'))}sess.append(sessionBox);body.append(sess);const ctrlSection=renderMemberControlsSection(p,m);if(ctrlSection)body.append(ctrlSection);const facts=el('section','detail-section');facts.append(el('div','detail-label','职责与登记'));const pairs=el('div','detail-pairs');const pair=(label,value)=>{const p=el('div','detail-pair');p.append(el('span','',label),el('strong','',value));pairs.append(p)};pair('平台',platformName(m.platform));if(m.machine_name)pair('所在机器',m.machine_name);pair('职责',m.role||'未设置');if(!isObserved(m)){pair('职责来源',roleSourceLabel(m.role_source));pair('职责更新时间',roleUpdatedLabel(m.role_updated_at,m));pair('需要职责提醒',m.role_reminder?'是':'否')}pair('主控',m.main?'是':'否');if(!isObserved(m))pair('进度助理',m.task_tracker?'是':'否');const st=registration(m);const regRow=el('div','detail-pair');regRow.append(el('span','','登记状态'));const reg=el('strong',`detail-status ${st==='PENDING'?'pending':st==='OBSERVED'?'observed':st==='HANDOFF'?'handoff':''}`);reg.append(el('i','state-dot'),document.createTextNode(registrationLabel(st)));regRow.append(reg);pairs.append(regRow);facts.append(pairs);if(m.handoff)facts.append(el('p','detail-note',Number(m.transfer_blocked)>0?`交接中，暂停新收发。未结收 ${safeCount(m.pending)}、未结发 ${safeCount(m.outgoing_unsettled)}；另有 ${safeCount(m.transfer_blocked)} 条在途租约未到期，暂不能移交退出，请稍后重预览。`:`交接中，暂停新收发。未结收 ${safeCount(m.pending)}、未结发 ${safeCount(m.outgoing_unsettled)}；旧 finish 仍要求全部结清，明确移交可用 transfer。`));if(validRoleSyncTarget(p,m)){const sync=el('section','role-sync');sync.append(el('div','detail-label','同步到原会话'));const prompt=el('textarea','role-sync-text');prompt.readOnly=true;prompt.setAttribute('aria-label','职责同步提示文本');prompt.value=roleSyncPrompt(p,m);sync.append(prompt);const button=el('button','refresh','复制职责同步提示');button.disabled=snapshotUnavailable()||state.snapshot?.service_ok!==true;button.addEventListener('click',async()=>{if(button.disabled)return;prompt.select();try{if(navigator.clipboard&&navigator.clipboard.writeText){await navigator.clipboard.writeText(prompt.value);button.textContent='已复制'}else{button.textContent='文本已选中，请复制'}}catch{button.textContent='文本已选中，请复制'}setTimeout(()=>{button.textContent='复制职责同步提示'},1800)});sync.append(button);facts.append(sync)}const detection=renderDetection(p,m),oldCheck=renderOldMessageCheck(p,m);if(oldCheck&&Number(m.unknown)>0)facts.append(oldCheck);if(detection)facts.append(detection);if(oldCheck&&!(Number(m.unknown)>0))facts.append(oldCheck);body.append(facts);const traffic=el('section','detail-section');traffic.append(el('div','detail-label','消息统计'));const trafficPairs=el('div','detail-pairs');const add=(label,value)=>{const p=el('div','detail-pair');p.append(el('span','',label),el('strong','',safeCount(value)));trafficPairs.append(p)};if(!isObserved(m)){add('累计发出',m.sent);add('累计消费',m.consumed);add('跨平台发出',m.center);add('原生发出',m.native);add('发往 Antigravity',Math.max(0,Number(m.sent)-Number(m.native)-Number(m.center)||0));add('当前未结收信',m.pending);add('当前未结发信（含已退出收件人）',m.outgoing_unsettled);if(Number(m.transfer_blocked)>0)add('未到期在途租约',m.transfer_blocked);add('已收待消费',m.awaiting_consumption);const waitRow=el('div','detail-pair');waitRow.append(el('span','','已收最久等待'),el('strong','',waitSecondsLabel(m.oldest_awaiting_consumption_seconds,m.oldest_awaiting_consumption_unknown)));trafficPairs.append(waitRow);const unackedRow=el('div','detail-pair');unackedRow.append(el('span','','领取/尝试未确认最久等待'),el('strong','',waitSecondsLabel(m.oldest_unacked_seconds)));trafficPairs.append(unackedRow);add('待投递',m.queued);for(const [label,value] of [['投递超时',m.stalled],['未确认',m.unconfirmed],['消息结果未知',m.unknown]])if(Number(value)>0)add(label,value)}if(!isObserved(m)){traffic.append(trafficPairs);const agyDiag=agyQueueDiagnostic(m);if(agyDiag)traffic.append(el('p','detail-note',agyDiag));traffic.append(el('p','detail-note','已收待消费只计 ACKED 且尚未消费的消息；最久等待从首次 ACK 起算，旧库或缺少首次 ACK 时间时显示“未知”。领取/尝试未确认只计 CLAIMED、ATTEMPTED，从消息创建起算，不含排队和 UNKNOWN；无样本显示横线。待处理合计仍包含多种未消费状态。'));if(m.unknown||m.unconfirmed||m.stalled)traffic.append(el('p','detail-note','让原收件会话先用 team recover --state UNKNOWN 和 team status --id 核对未结件，在途件等待确认，禁止重发。'));body.append(traffic)}body.append(el('div','detail-note',isObserved(m)?'仅展示状态，未接入 Team 消息，无法向这个标识派发任务。':'已验证的会话可能正在等待授权或处理其他工作。请以收件确认和任务回报为准。'));box.append(body);box.scrollTop=prevScroll}
     function displaySignature(){
       const project=activeProject();
       const states=(project?.members||[]).map(member=>`${memberKey(member)}:${sessionCode(member)}:${receiptSummary(member)}:${activityText(latestActivityTimestamp(member))[0]}:${pollingText(member)}:${claudeChannelNotice(member)?.kind||''}:${claudeUnackedAlert(member,sessionCode(member))?1:0}:${Number(member.recent_ack_timeouts)||0}`);
@@ -1564,7 +1590,304 @@
       }
       table.append(tbody);scroll.append(table);body.append(scroll);
     }
-    function render(){const snap=state.snapshot;const hasProjects=!!snap?.projects?.length;projectOptions();const p=activeProject();const errorBanner=$('#error-banner');errorBanner.classList.toggle('show',!!state.error);errorBanner.replaceChildren();if(state.error){errorBanner.append(document.createTextNode(`${state.error}${state.lastSuccess?' 当前为上次成功快照。':''} 仅看板本地进程已退出或连接中断，不影响底层服务与现役会话；请在启动器菜单 9 重新打开看板；看板不会自动启动服务。也可从开始菜单/桌面打开「AgentLink 项目看板」（看板 24 小时无访问后会自动退出，断开期间新增/恢复/移出按钮将置灰）。 `));const retryBtn=el('button','ctrl-btn','重试连接');retryBtn.type='button';retryBtn.addEventListener('click',()=>refresh());errorBanner.append(retryBtn)}const freshness=renderFreshness();const serviceOK=!!snap&&hasProjects&&snap.service_ok&&!state.error&&freshness==='fresh';const watchOK=!!snap&&hasProjects&&snap.watch_ok&&!state.error&&freshness==='fresh';$('#service-dot').className='dot '+(serviceOK?'ok':snap?'warn':'');$('#service-label').textContent=state.error?'连接失败':!snap?'服务未知':freshness!=='fresh'?(freshness==='stale'?'快照过期':'时间待核实'):!hasProjects?'暂无项目':snap.service_ok?'服务正常':'服务不可用';$('#watch-dot').className='dot '+(watchOK?'ok':snap?'warn':'');$('#watch-label').textContent=state.error?'监控状态未知':!snap?'监控未知':freshness!=='fresh'?(freshness==='stale'?'快照过期':'时间待核实'):!hasProjects?'暂无数据':snap.watch_ok?'监控正常':snap.service_ok?'监控未就绪':'监控不可用';$('#project-title').textContent=p?.name||'团队总览';$('#project-subtitle').textContent=p?`${p.members?.length||0} 个会话 · 名册版本 ${safeCount(p.version)}${Number(p.main_epoch)>0?` · 主控代次 ${safeCount(p.main_epoch)}`:''}`:snap?(hasProjects?'请选择一个项目查看统计':'本地目录中暂无项目'):'正在读取本地状态…';const id=$('#project-id');id.hidden=!p;id.textContent=p?`项目 ${shortId(p.project)}`:'';updateMetrics(p);renderServiceAndProjectBars(p);renderChanges(p);renderCommunications(p);renderMembers(p);renderTasks(p);const issues=$('#issues');issues.replaceChildren();const alertItems=(snap?.issues||[]).map(issueMessage);if(p){if(Number(p.unknown)>0&&freshness==='fresh'){
+    function lanRoleInfo(p){
+      if(!p)return null;
+      if(p.lan_retired)return {cls:'retired',label:'已迁移停写'};
+      if(p.lan_role==='center')return {cls:'center',label:'跨机中心'};
+      if(p.lan_role==='participant')return {cls:'participant',label:'跨机参与'};
+      if(p.lan_role==='local')return {cls:'local',label:'本机'};
+      return null;
+    }
+    function shortMachineId(id){return String(id||'').replace(/[^0-9a-zA-Z]/g,'').slice(0,12)}
+    function openLanModal(){
+      state.lanModalOpen=true;
+      renderLanModal(true);
+    }
+    function closeLanModal(){
+      state.lanModalOpen=false;
+      state.lanCodeBox=null;
+      const modal=$('#lan-modal'),panel=$('#lan-panel');
+      if(modal)modal.hidden=true;
+      if(panel)panel.replaceChildren();
+    }
+    function appendLanCodeBox(parent){
+      if(!state.lanCodeBox)return;
+      const box=el('div','lan-code-box');
+      box.append(el('strong','',state.lanCodeBox.title));
+      if(state.lanCodeBox.note)box.append(el('p','detection-note',state.lanCodeBox.note));
+      const ta=el('textarea');ta.readOnly=true;ta.value=state.lanCodeBox.text||'';ta.setAttribute('aria-label',state.lanCodeBox.title);
+      const row=el('div','ctrl-actions');
+      const copy=el('button','ctrl-btn primary','复制内容');copy.type='button';
+      copy.addEventListener('click',async()=>{
+        try{
+          if(!navigator.clipboard?.writeText)throw new Error('clipboard');
+          await navigator.clipboard.writeText(ta.value);
+          copy.textContent='已复制';
+          showCtrlToast('已复制到剪贴板。','ok');
+        }catch{
+          ta.focus();ta.select();copy.textContent='已选中，请 Ctrl+C';
+        }
+      });
+      const clear=el('button','ctrl-btn','隐藏');clear.type='button';
+      clear.addEventListener('click',()=>{state.lanCodeBox=null;renderLanModal(true)});
+      row.append(copy,clear);
+      box.append(ta,row);
+      parent.append(box);
+    }
+    function renderLanModal(force=false){
+      const modal=$('#lan-modal'),panel=$('#lan-panel');
+      if(!modal||!panel)return;
+      if(!state.lanModalOpen){modal.hidden=true;return}
+      if(!force&&!modal.hidden)return;
+      modal.hidden=false;
+      panel.replaceChildren();
+      const lan=state.snapshot?.lan||null;
+      const registered=!!lan?.registered;
+      const unavailable=snapshotUnavailable()||state.snapshot?.service_ok!==true;
+      const head=el('div','lan-head');
+      const title=el('h3','','局域网协作');title.id='lan-modal-title';
+      const closeBtn=el('button','ctrl-btn','关闭');closeBtn.type='button';closeBtn.addEventListener('click',closeLanModal);
+      head.append(title,closeBtn);
+      panel.append(head);
+
+      const statusCard=el('div','lan-status-card'+(registered?'':' local'));
+      if(registered){
+        const teamName=lan.team_config?.team_name||'已注册团队';
+        const mName=lan.machine_name||lan.team_config?.machine_name||'未命名本机';
+        const mShort=shortMachineId(lan.machine_id)||'未知';
+        statusCard.append(el('strong','',`已注册团队 · ${teamName} · ${mName} · ${mShort}`));
+        statusCard.append(el('small','',lan.listen_addr?`监听地址：${lan.listen_addr}`:'局域网服务已就绪。'));
+      }else{
+        statusCard.append(el('strong','','纯本机模式（未注册远程服务器）'));
+        statusCard.append(el('small','','默认不连接任何远程地址，不生成跨机身份。如需跨机协作，请在下方显式启用。'));
+      }
+      panel.append(statusCard);
+      appendLanCodeBox(panel);
+
+      const p=activeProject();
+      if(p){
+        const pSec=el('section','lan-section');
+        const ri=lanRoleInfo(p);
+        pSec.append(el('h4','',`当前项目：${p.name||shortId(p.project)}${ri?`（${ri.label}）`:''}`));
+        const pActions=el('div','ctrl-actions');
+        if(p.lan_retired){
+          pSec.append(el('p','detection-note','此项目中心已迁移至其他机器，当前节点已停写。'));
+        }else if(p.lan_role==='participant'){
+          const backups=Array.isArray(lan?.backups)?lan.backups:[];
+          const bState=backups.find(b=>String(b.project||'').toLowerCase()===String(p.project||'').toLowerCase())||null;
+          const backupOn=!!bState?.enabled;
+          const bRow=el('div','lan-toggle-row');
+          const bLabel=el('label');
+          bLabel.style.display='inline-flex';bLabel.style.alignItems='center';bLabel.style.gap='7px';
+          const bChk=el('input');bChk.type='checkbox';bChk.checked=backupOn;bChk.disabled=unavailable;
+          bChk.addEventListener('change',async()=>{
+            const next=bChk.checked;
+            bChk.disabled=true;
+            const {data}=await postControlAPI('lan/backup',{project:p.project,backup_on:next,backup_now:false});
+            if(!data.ok){bChk.checked=!next;bChk.disabled=false;showCtrlToast(data.error||'更新备份设置失败。','err');return}
+            showCtrlToast(next?'已开启本机快照备份。':'已关闭本机快照备份。','ok');
+            await refresh();
+            renderLanModal(true);
+          });
+          bLabel.append(bChk,document.createTextNode('本机保留快照备份'));
+          const bMeta=el('small','',bState?.last_snapshot_at?`上次备份：${localTime(bState.last_snapshot_at)}`:'尚未生成快照');
+          bRow.append(bLabel,bMeta);
+          pSec.append(bRow);
+
+          const bNowBtn=el('button','ctrl-btn','立即备份');bNowBtn.type='button';bNowBtn.disabled=unavailable;
+          bNowBtn.addEventListener('click',async()=>{
+            bNowBtn.disabled=true;
+            const {data}=await postControlAPI('lan/backup',{project:p.project,backup_on:backupOn,backup_now:true});
+            if(!data.ok){bNowBtn.disabled=false;showCtrlToast(data.error||'立即备份失败。','err');return}
+            showCtrlToast('已完成快照备份。','ok');
+            await refresh();
+            renderLanModal(true);
+          });
+          const migBtn=el('button','ctrl-btn primary','将中心迁到本机');migBtn.type='button';migBtn.disabled=unavailable;
+          migBtn.addEventListener('click',async()=>{
+            migBtn.disabled=true;
+            showCtrlToast('正在发起中心迁移，请留意原中心确认…','warn');
+            const {data}=await postControlAPI('lan/migrate',{project:p.project});
+            if(!data.ok){migBtn.disabled=false;showCtrlToast(data.error||'迁移中心失败。','err');return}
+            showCtrlToast('已将项目中心迁到本机。','ok');
+            await refresh();
+            renderLanModal(true);
+          });
+          pActions.append(bNowBtn,migBtn);
+          pSec.append(pActions);
+        }else if(p.lan_enabled&&p.lan_role==='center'){
+          const copyJoinBtn=el('button','ctrl-btn primary','复制兜底加入码');copyJoinBtn.type='button';copyJoinBtn.disabled=unavailable;
+          copyJoinBtn.addEventListener('click',async()=>{
+            copyJoinBtn.disabled=true;
+            const {data}=await postControlAPI('lan/share',{project:p.project,rotate_token:true});
+            copyJoinBtn.disabled=false;
+            if(!data.ok){showCtrlToast(data.error||'获取兜底加入码失败。','err');return}
+            if(data.join_code){
+              state.lanCodeBox={title:'兜底加入码（agl1: · 已轮换）',text:data.join_code,note:'请在对方机器「局域网协作 → 兜底：粘贴 agl1: 加入码」使用。切勿公开提交。'};
+              try{if(navigator.clipboard?.writeText)await navigator.clipboard.writeText(data.join_code)}catch{}
+              showCtrlToast('已生成并尝试复制新的 agl1: 兜底加入码。','ok');
+            }
+            await refresh();
+            renderLanModal(true);
+          });
+          const unshareBtn=el('button','ctrl-btn danger','停止共享');unshareBtn.type='button';unshareBtn.disabled=unavailable;
+          unshareBtn.addEventListener('click',async()=>{
+            unshareBtn.disabled=true;
+            const {data}=await postControlAPI('lan/unshare',{project:p.project});
+            if(!data.ok){unshareBtn.disabled=false;showCtrlToast(data.error||'停止共享失败。','err');return}
+            showCtrlToast('已停止共享该项目。','ok');
+            await refresh();
+            renderLanModal(true);
+          });
+          pActions.append(copyJoinBtn,unshareBtn);
+          pSec.append(pActions);
+        }else{
+          const shareBtn=el('button','ctrl-btn primary','共享给团队');shareBtn.type='button';shareBtn.disabled=unavailable;
+          shareBtn.addEventListener('click',async()=>{
+            shareBtn.disabled=true;
+            const {data}=await postControlAPI('lan/share',{project:p.project});
+            if(!data.ok){shareBtn.disabled=false;showCtrlToast(data.error||'共享项目失败。','err');return}
+            if(data.join_code){
+              state.lanCodeBox={title:'兜底加入码（agl1:）',text:data.join_code,note:'同团队机器可在发现列表直接加入；也可用此 agl1: 加入码兜底连接。'};
+            }
+            showCtrlToast('已开启项目共享。','ok');
+            await refresh();
+            renderLanModal(true);
+          });
+          pActions.append(shareBtn);
+          pSec.append(pActions);
+        }
+        panel.append(pSec);
+      }
+
+      if(registered){
+        const peerSec=el('section','lan-section');
+        const peers=Array.isArray(lan?.team_machines)?lan.team_machines:[];
+        peerSec.append(el('h4','',`团队机器（${peers.length} 台）`));
+        if(!peers.length){
+          peerSec.append(el('p','detection-note','暂无已发现的同团队机器。'));
+        }else{
+          const wrap=el('div','lan-scroll');
+          const tbl=el('table','lan-peer-list');
+          const thd=el('thead');const htr=el('tr');
+          for(const col of ['机器名','短 ID','地址','状态'])htr.append(el('th','',col));
+          thd.append(htr);tbl.append(thd);
+          const tb=el('tbody');
+          for(const peer of peers){
+            const tr=el('tr');
+            const addr=peer.ip?(peer.port?`${peer.ip}:${peer.port}`:peer.ip):'—';
+            tr.append(el('td','',peer.machine_name||'未命名'),el('td','num',shortMachineId(peer.machine_id)||'—'),el('td','num',addr),el('td','',peer.state||'—'));
+            tb.append(tr);
+          }
+          tbl.append(tb);wrap.append(tbl);peerSec.append(wrap);
+        }
+        const unregActions=el('div','ctrl-actions');
+        const unregBtn=el('button','ctrl-btn danger','退回纯本机模式（注销）');unregBtn.type='button';unregBtn.disabled=unavailable;
+        unregBtn.addEventListener('click',async()=>{
+          unregBtn.disabled=true;
+          const {data}=await postControlAPI('lan/unregister',{});
+          if(!data.ok){unregBtn.disabled=false;showCtrlToast(data.error||'注销失败。','err');return}
+          state.lanCodeBox=null;
+          showCtrlToast('已退回纯本机模式。','ok');
+          await refresh();
+          renderLanModal(true);
+        });
+        unregActions.append(unregBtn);
+        peerSec.append(unregActions);
+        panel.append(peerSec);
+      }else{
+        const regSec=el('section','lan-section');
+        regSec.append(el('h4','','加入团队（粘贴 agt1: 团队码）'));
+        const nameField=el('label','ctrl-field','本机显示名（可选）');
+        const nameInput=el('input');nameInput.type='text';nameInput.placeholder='例如：办公台式机';
+        nameField.append(nameInput);
+        const codeField=el('label','ctrl-field','团队码（agt1:...）');
+        const codeInput=el('textarea','lan-textarea');codeInput.placeholder='粘贴 agt1: 开头的团队码';
+        codeField.append(codeInput);
+        const regActions=el('div','ctrl-actions');
+        const regBtn=el('button','ctrl-btn primary','注册加入团队');regBtn.type='button';regBtn.disabled=unavailable;
+        regBtn.addEventListener('click',async()=>{
+          const code=codeInput.value.trim();
+          if(!code){showCtrlToast('请先粘贴 agt1: 团队码。','warn');return}
+          regBtn.disabled=true;
+          const {data}=await postControlAPI('lan/register',{code,name:nameInput.value.trim()});
+          codeInput.value='';
+          if(!data.ok){regBtn.disabled=false;showCtrlToast(data.error||'加入团队失败。','err');return}
+          showCtrlToast('已注册加入团队。','ok');
+          await refresh();
+          renderLanModal(true);
+        });
+        const pkgBtn=el('button','ctrl-btn','从便携包注册');pkgBtn.type='button';pkgBtn.disabled=unavailable;
+        pkgBtn.addEventListener('click',async()=>{
+          pkgBtn.disabled=true;
+          const {data}=await postControlAPI('lan/register',{from_package:true,name:nameInput.value.trim()});
+          if(!data.ok){pkgBtn.disabled=false;showCtrlToast(data.error||'从便携包注册失败（请确认同目录存在 lan-team.txt）。','err');return}
+          showCtrlToast('已从便携包完成注册。','ok');
+          await refresh();
+          renderLanModal(true);
+        });
+        regActions.append(regBtn,pkgBtn);
+        regSec.append(nameField,codeField,regActions);
+        panel.append(regSec);
+
+        const initSec=el('section','lan-section');
+        initSec.append(el('h4','','创建团队'));
+        const initGrid=el('div','ctrl-grid');
+        const tNameField=el('label','ctrl-field','团队名称');
+        const tNameInput=el('input');tNameInput.type='text';tNameInput.placeholder='例如：研发协作团队';
+        tNameField.append(tNameInput);
+        const dirField=el('label','ctrl-field','目录服务地址（可选）');
+        const dirInput=el('input');dirInput.type='text';dirInput.placeholder='https://...';
+        dirField.append(dirInput);
+        initGrid.append(tNameField,dirField);
+        const initActions=el('div','ctrl-actions');
+        const initBtn=el('button','ctrl-btn','创建团队');initBtn.type='button';initBtn.disabled=unavailable;
+        initBtn.addEventListener('click',async()=>{
+          const name=tNameInput.value.trim();
+          if(!name){showCtrlToast('请输入团队名称。','warn');return}
+          initBtn.disabled=true;
+          const {data}=await postControlAPI('lan/team-init',{name,directory_url:dirInput.value.trim()});
+          if(!data.ok){initBtn.disabled=false;showCtrlToast(data.error||'创建团队失败。','err');return}
+          if(data.team_code){
+            state.lanCodeBox={title:'团队码（agt1: · 请妥善保管）',text:data.team_code,note:'将其发给团队内其他机器，在「加入团队」粘贴或保存为便携包同目录的 lan-team.txt。'};
+          }
+          showCtrlToast('已创建团队。','ok');
+          await refresh();
+          renderLanModal(true);
+        });
+        initActions.append(initBtn);
+        initSec.append(initGrid,initActions);
+        panel.append(initSec);
+      }
+
+      const attachSec=el('section','lan-section');
+      attachSec.append(el('h4','','兜底：粘贴 agl1: 加入码（成功后自动复制加入提示）'));
+      const attachInput=el('textarea','lan-textarea');attachInput.placeholder='粘贴 agl1: 开头的项目加入码';
+      const attachActions=el('div','ctrl-actions');
+      const attachBtn=el('button','ctrl-btn primary','连接远程项目');attachBtn.type='button';attachBtn.disabled=unavailable;
+      attachBtn.addEventListener('click',async()=>{
+        const code=attachInput.value.trim();
+        if(!code){showCtrlToast('请先粘贴 agl1: 加入码。','warn');return}
+        attachBtn.disabled=true;
+        const {data}=await postControlAPI('lan/attach',{code});
+        attachInput.value='';
+        if(!data.ok){attachBtn.disabled=false;showCtrlToast(data.error||'连接远程项目失败。','err');return}
+        if(data.join_prompt){
+          let copied=false;
+          try{if(navigator.clipboard?.writeText){await navigator.clipboard.writeText(data.join_prompt);copied=true}}catch{}
+          state.lanCodeBox={title:'已连接远程项目 · 菜单 2 加入提示',text:data.join_prompt,note:copied?'已自动复制到剪贴板，请直接粘贴到目标会话发送。':'剪贴板受限，请手动复制下方加入提示。'};
+          showCtrlToast(copied?'已连接远程项目，并自动复制加入提示。':'已连接远程项目，请在下方复制加入提示。','ok');
+        }else{
+          showCtrlToast('已连接远程项目。','ok');
+        }
+        await refresh();
+        renderLanModal(true);
+      });
+      attachActions.append(attachBtn);
+      attachSec.append(attachInput,attachActions);
+      panel.append(attachSec);
+    }
+    function render(){const snap=state.snapshot;const hasProjects=!!snap?.projects?.length;projectOptions();const p=activeProject();const lanBtn=$('#lan-btn');if(lanBtn)lanBtn.classList.toggle('lan-btn-active',!!snap?.lan?.registered);const errorBanner=$('#error-banner');errorBanner.classList.toggle('show',!!state.error);errorBanner.replaceChildren();if(state.error){errorBanner.append(document.createTextNode(`${state.error}${state.lastSuccess?' 当前为上次成功快照。':''} 仅看板本地进程已退出或连接中断，不影响底层服务与现役会话；请在启动器菜单 9 重新打开看板；看板不会自动启动服务。也可从开始菜单/桌面打开「AgentLink 项目看板」（看板 24 小时无访问后会自动退出，断开期间新增/恢复/移出按钮将置灰）。 `));const retryBtn=el('button','ctrl-btn','重试连接');retryBtn.type='button';retryBtn.addEventListener('click',()=>refresh());errorBanner.append(retryBtn)}const freshness=renderFreshness();const serviceOK=!!snap&&hasProjects&&snap.service_ok&&!state.error&&freshness==='fresh';const watchOK=!!snap&&hasProjects&&snap.watch_ok&&!state.error&&freshness==='fresh';$('#service-dot').className='dot '+(serviceOK?'ok':snap?'warn':'');$('#service-label').textContent=state.error?'连接失败':!snap?'服务未知':freshness!=='fresh'?(freshness==='stale'?'快照过期':'时间待核实'):!hasProjects?'暂无项目':snap.service_ok?'服务正常':'服务不可用';$('#watch-dot').className='dot '+(watchOK?'ok':snap?'warn':'');$('#watch-label').textContent=state.error?'监控状态未知':!snap?'监控未知':freshness!=='fresh'?(freshness==='stale'?'快照过期':'时间待核实'):!hasProjects?'暂无数据':snap.watch_ok?'监控正常':snap.service_ok?'监控未就绪':'监控不可用';$('#project-title').textContent=p?.name||'团队总览';$('#project-subtitle').textContent=p?`${p.members?.length||0} 个会话 · 名册版本 ${safeCount(p.version)}${Number(p.main_epoch)>0?` · 主控代次 ${safeCount(p.main_epoch)}`:''}`:snap?(hasProjects?'请选择一个项目查看统计':'本地目录中暂无项目'):'正在读取本地状态…';const lanBadge=$('#project-lan-badge');if(lanBadge){const ri=lanRoleInfo(p);lanBadge.hidden=!ri;if(ri){lanBadge.className='lan-badge '+ri.cls;lanBadge.textContent=ri.label}}const lanEpoch=$('#project-lan-epoch');if(lanEpoch){lanEpoch.hidden=!(p&&p.lan_enabled);if(p&&p.lan_enabled)lanEpoch.textContent=`跨机代次 ${safeCount(p.lan_epoch)}`}const id=$('#project-id');id.hidden=!p;id.textContent=p?`项目 ${shortId(p.project)}`:'';updateMetrics(p);renderServiceAndProjectBars(p);renderChanges(p);renderCommunications(p);renderMembers(p);renderTasks(p);const issues=$('#issues');issues.replaceChildren();const alertItems=(snap?.issues||[]).map(issueMessage);if(p){if(Number(p.unknown)>0&&freshness==='fresh'){
         const activeTargets=[];
         const historicalOnlyTargets=[];
         for(const m of p.members||[]){
@@ -1677,10 +2000,13 @@
     $('#task-owner-filter')?.addEventListener('change',e=>{state.taskOwnerFilter=e.target.value;renderTasks(activeProject())});
     $('#detail-backdrop')?.addEventListener('click',()=>{state.detailDrawerOpen=false;syncDetailDrawer()});
     $('#ctrl-modal')?.addEventListener('click',e=>{if(e.target===$('#ctrl-modal'))closeCtrlModal()});
+    $('#lan-btn')?.addEventListener('click',openLanModal);
+    $('#lan-modal')?.addEventListener('click',e=>{if(e.target===$('#lan-modal'))closeLanModal()});
     window.addEventListener('resize',syncDetailDrawer);
     document.addEventListener('keydown',e=>{
       if(e.key==='Escape'){
-        if(state.ctrlPanel){e.preventDefault();closeCtrlModal()}
+        if(state.lanModalOpen){e.preventDefault();closeLanModal()}
+        else if(state.ctrlPanel){e.preventDefault();closeCtrlModal()}
         else if(state.detailDrawerOpen){e.preventDefault();state.detailDrawerOpen=false;syncDetailDrawer()}
       }
     });

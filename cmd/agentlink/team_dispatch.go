@@ -48,6 +48,7 @@ var (
 type teamDispatch struct {
 	home string
 	s    *team.Store
+	lan  *lanManager
 	now  func() time.Time
 
 	bindingMu          sync.Mutex
@@ -62,6 +63,7 @@ type teamDispatch struct {
 	challengeFailures  map[teamNativeID]teamChallengeFailure
 	claudeUnknownHints map[teamNativeID]claudeUnknownHintState
 	presence           map[teamPresenceKey]team.Presence
+	remoteCodexPending map[string]string
 	wake               chan struct{}
 	locksMu            sync.Mutex
 	locks              map[teamNativeID]*sync.Mutex
@@ -195,10 +197,569 @@ func (d *teamDispatch) challengeTargets() []string {
 	return ids
 }
 
+func (d *teamDispatch) notifyLanIfMutated(op string, err error) {
+	if err == nil && d.lan != nil && isLanMutatingOp(op) {
+		d.lan.notifyRemoteWaiters()
+	}
+}
+
+func (d *teamDispatch) isHostOnlyOp(r team.Request) bool {
+	switch r.Op {
+	case "create", "agy-create-now", "health-probe", "dashboard-presence", "main", "set-main",
+		"remove", "agy-wait", "agy-check", "agy-finish", "agy-release", "agy-hint-check",
+		"busy-schedule", "busy-check", "admin-remove-preview", "admin-remove",
+		"admin-session-takeover-preview", "admin-session-takeover-authorize":
+		return true
+	default:
+		return false
+	}
+}
+
+func (d *teamDispatch) hasActiveLocalProject(ctx context.Context, projectOrName string) bool {
+	if d.s == nil || d.home == "" || strings.TrimSpace(projectOrName) == "" {
+		return false
+	}
+	if uuidPattern.MatchString(projectOrName) {
+		cfg, err := d.s.GetLanProject(projectOrName)
+		return err == nil && !cfg.Retired
+	}
+	projects, err := team.ReadHealth(ctx, filepath.Join(d.home, "team.db"), time.Now())
+	if err != nil {
+		return false
+	}
+	for _, hp := range projects {
+		if strings.EqualFold(hp.Name, strings.TrimSpace(projectOrName)) {
+			if cfg, lErr := d.s.GetLanProject(hp.Project); lErr == nil && !cfg.Retired {
+				return true
+			}
+		}
+	}
+	return false
+}
+
+func (d *teamDispatch) remoteBinding(platform, native string) (string, bool, error) {
+	if d.home == "" || platform == "" || native == "" {
+		return "", false, nil
+	}
+	proj, ok, err := readLanSessionBinding(d.home, platform, native)
+	if err != nil || !ok {
+		return "", false, err
+	}
+	if d.s != nil {
+		if cfg, lErr := d.s.GetLanProject(proj); lErr == nil && !cfg.Retired {
+			return "", false, nil
+		}
+	}
+	return proj, true, nil
+}
+
+func (d *teamDispatch) isRemoteMemberLocally(platform, native string) bool {
+	_, ok, err := d.remoteBinding(platform, native)
+	return err == nil && ok
+}
+
+func (d *teamDispatch) remoteProjectForRequest(ctx context.Context, r team.Request) (team.RemoteProject, bool, error) {
+	if d.s == nil || d.isHostOnlyOp(r) {
+		return team.RemoteProject{}, false, nil
+	}
+	if r.Project != "" {
+		if uuidPattern.MatchString(r.Project) {
+			if cfg, err := d.s.GetLanProject(r.Project); err == nil && !cfg.Retired {
+				return team.RemoteProject{}, false, nil
+			}
+			rp, err := d.s.GetRemoteProject(r.Project)
+			if err == nil {
+				return rp, true, nil
+			}
+			return team.RemoteProject{}, false, nil
+		}
+		rp, err := d.s.FindRemoteProjectByNameOrID(r.Project)
+		if err == nil {
+			if d.hasActiveLocalProject(ctx, r.Project) {
+				return team.RemoteProject{}, false, nil
+			}
+			return rp, true, nil
+		}
+		if strings.Contains(err.Error(), "ambiguous") && !d.hasActiveLocalProject(ctx, r.Project) {
+			return team.RemoteProject{}, false, err
+		}
+		if r.Op == "join" || r.Op == "agy-join-now" {
+			return team.RemoteProject{}, false, nil
+		}
+	}
+	if r.Platform != "" && r.Native != "" {
+		proj, ok, err := d.remoteBinding(r.Platform, r.Native)
+		if err != nil || !ok {
+			return team.RemoteProject{}, false, nil
+		}
+		rp, err := d.s.GetRemoteProject(proj)
+		if err != nil {
+			return team.RemoteProject{}, false, nil
+		}
+		return rp, true, nil
+	}
+	return team.RemoteProject{}, false, nil
+}
+
+func (d *teamDispatch) doStoreForRequest(ctx context.Context, r team.Request) (team.Response, string, bool, error) {
+	rp, isRemote, err := d.remoteProjectForRequest(ctx, r)
+	if err != nil {
+		return team.Response{}, "", false, err
+	}
+	if !isRemote {
+		resp, doErr := d.s.Do(r)
+		return resp, "", false, doErr
+	}
+	if d.lan == nil {
+		return team.Response{}, rp.Project, true, errors.New("LAN manager is not initialized")
+	}
+	r.Project = rp.Project
+	resp, rpcErr := d.lan.ProxyRPC(ctx, rp.Project, r)
+	return resp, rp.Project, true, rpcErr
+}
+
+func (d *teamDispatch) handleRemotePending(project string, items []team.PendingDispatch) {
+	if len(items) == 0 {
+		return
+	}
+	hasCodex := false
+	for _, item := range items {
+		if item.Platform == "codex" {
+			hasCodex = true
+			break
+		}
+	}
+	if hasCodex && d.home != "" {
+		if bindings, err := listLanSessionBindingsForProject(d.home, project); err == nil && len(bindings) > 0 {
+			d.mu.Lock()
+			if d.remoteCodexPending == nil {
+				d.remoteCodexPending = make(map[string]string)
+			}
+			for _, b := range bindings {
+				if b.Platform == "codex" {
+					d.remoteCodexPending[b.Native] = project
+				}
+			}
+			d.mu.Unlock()
+		}
+	}
+	d.signal()
+}
+
+func (d *teamDispatch) remoteCodexTargets() []string {
+	d.mu.Lock()
+	defer d.mu.Unlock()
+	if len(d.remoteCodexPending) == 0 {
+		return nil
+	}
+	ids := make([]string, 0, len(d.remoteCodexPending))
+	for native := range d.remoteCodexPending {
+		ids = append(ids, native)
+	}
+	return ids
+}
+
+func (d *teamDispatch) clearRemoteCodexPending(nativeID string) {
+	d.mu.Lock()
+	delete(d.remoteCodexPending, strings.ToLower(nativeID))
+	d.mu.Unlock()
+}
+
 func (d *teamDispatch) handle(ctx context.Context, r team.Request) (team.Response, error) {
 	if uuidPattern.MatchString(r.Native) {
 		r.Native = strings.ToLower(r.Native)
 	}
+	rp, isRemote, err := d.remoteProjectForRequest(ctx, r)
+	if err != nil {
+		return team.Response{}, err
+	}
+	if !isRemote {
+		return d.handleLocal(ctx, r)
+	}
+	if d.lan == nil {
+		return team.Response{}, errors.New("LAN manager is not initialized")
+	}
+	r.Project = rp.Project
+	switch r.Op {
+	case "join", "agy-join-now":
+		verifyNow := r.Op == "agy-join-now"
+		if verifyNow && r.Platform != "antigravity" {
+			return team.Response{}, errors.New("immediate verification is Antigravity only")
+		}
+		response, err := d.lan.ProxyRPC(ctx, rp.Project, r)
+		if err != nil {
+			return team.Response{}, err
+		}
+		if d.home != "" && r.Platform != "" && r.Native != "" {
+			if err := saveLanSessionBinding(d.home, r.Platform, r.Native, rp.Project); err != nil {
+				return team.Response{}, err
+			}
+		}
+		d.bindingMu.Lock()
+		if r.Platform == "antigravity" {
+			d.agyJoined(r.Native, response.Self)
+			if verifyNow && response.Self.State == "PENDING" {
+				if e := d.agy[r.Native]; e != nil && e.member.ID == response.Self.ID {
+					if e.flight != nil && e.flight.control && !e.flight.started {
+						e.flight = nil
+						e.challengeDue = true
+					}
+					e.verifyNowUntil = time.Now().Add(90 * time.Second)
+					e.fastInvalid = false
+				}
+			}
+		}
+		if response.Challenge != "" {
+			d.putChallengeFor(r.Platform, r.Native, response.Challenge, r.Secret)
+			response.Challenge = ""
+		}
+		d.bindingMu.Unlock()
+		d.signal()
+		d.recordPresence(response, false)
+		return response, nil
+	case "send":
+		response, err := d.lan.ProxyRPC(ctx, rp.Project, r)
+		if err != nil {
+			if isLanConnectionFailure(err) {
+				if _, stageErr := d.s.StageOutbox(team.OutboxItem{
+					RequestID:      r.ID,
+					Project:        rp.Project,
+					SenderPlatform: r.Platform,
+					SenderNative:   r.Native,
+					SenderSecret:   r.Secret,
+					Target:         r.Target,
+					TargetID:       r.Query,
+					Text:           r.Text,
+					Ref:            r.Ref,
+					TaskID:         r.TaskID,
+					MsgType:        r.MsgType,
+					Scope:          r.Scope,
+					Acceptance:     r.Acceptance,
+				}); stageErr != nil {
+					return team.Response{}, stageErr
+				}
+				return team.Response{
+					Project: rp.Project,
+					ID:      r.ID,
+					State:   "STAGED_OFFLINE",
+					Warning: "center unreachable; message staged locally and will be submitted idempotently on reconnect",
+				}, nil
+			}
+			return team.Response{}, err
+		}
+		d.signal()
+		return response, nil
+	case "leave":
+		response, err := d.lan.ProxyRPC(ctx, rp.Project, r)
+		if err == nil && (response.State == "WITHDRAWN" || response.State == "LEFT") {
+			if d.home != "" && r.Platform != "" && r.Native != "" {
+				_ = deleteLanSessionBinding(d.home, r.Platform, r.Native)
+			}
+			d.bindingMu.Lock()
+			d.takeChallengeFor(r.Platform, r.Native, r.Secret)
+			d.clearChallengeFailure(r.Platform, r.Native)
+			if r.Platform == "antigravity" {
+				delete(d.agy, r.Native)
+				d.saveAGYIdleStateLocked()
+			}
+			d.bindingMu.Unlock()
+			d.mu.Lock()
+			delete(d.presence, teamPresenceKey{project: response.Project, alias: response.Self.Alias})
+			d.mu.Unlock()
+			d.clearRemoteCodexPending(r.Native)
+			d.signal()
+		}
+		return response, err
+	case "wait":
+		if r.Platform != "claude" {
+			return team.Response{}, errors.New("wait is only supported for Claude channel sessions")
+		}
+		return d.waitRemote(ctx, rp.Project, r)
+	case "pull", "pull-id":
+		if r.Platform != "antigravity" {
+			return team.Response{}, errors.New("pull is only supported in Antigravity")
+		}
+		return d.agyPullRemote(ctx, rp.Project, r)
+	case "busy-notify":
+		if r.Platform != "antigravity" {
+			return team.Response{}, errors.New("busy-notify is only supported in Antigravity")
+		}
+		return d.agyBusyNotifyRemote(ctx, rp.Project, r)
+	case "agy-event":
+		return d.agyActivityRemote(ctx, rp.Project, r)
+	default:
+		response, err := d.lan.ProxyRPC(ctx, rp.Project, r)
+		if err == nil {
+			if r.Op == "verify" {
+				d.bindingMu.Lock()
+				d.clearChallengeFor(r.Platform, r.Native, r.Secret, r.Challenge)
+				d.clearChallengeFailure(r.Platform, r.Native)
+				if r.Platform == "antigravity" {
+					d.agyVerified(r.Native, response.Self)
+				}
+				d.bindingMu.Unlock()
+				d.recordPresence(response, false)
+				d.signal()
+			} else if clientPresenceOperation(r.Op) {
+				if r.Op == "whoami" && r.Platform == "antigravity" && response.Self.State == "READY" {
+					d.bindingMu.Lock()
+					if d.agy[r.Native] == nil {
+						d.agyEnsureMember(r.Native, response.Self)
+					}
+					d.bindingMu.Unlock()
+				}
+				if r.Op == "whoami" && response.Self.State == "PENDING" {
+					if fail, ok := d.challengeFailureFor(r.Platform, r.Native, r.Secret); ok && response.Warning == "" {
+						if fail.reason == "CODEX_CHALLENGE_TIMEOUT" {
+							response.Warning = fmt.Sprintf("Codex 验证挑战投递超时（CODEX_CHALLENGE_TIMEOUT，耗时 %dms），请检查 Codex Desktop 队列延迟或 ~/.codex 历史体积后重新执行 team join。", fail.callMS)
+						} else {
+							response.Warning = fmt.Sprintf("Codex 验证挑战投递失败（%s，耗时 %dms），请检查 Codex Desktop 状态后重新执行 team join。", fail.reason, fail.callMS)
+						}
+					}
+				}
+				d.recordPresence(response, false)
+				if r.Op == "inbox" && r.ID != "" && response.Self.State == "READY" && response.Project == response.Self.Project && len(response.Messages) == 1 {
+					m := response.Messages[0]
+					response.RecipientChecked = m.ID == r.ID && m.To == response.Self.Alias && m.To != "" && m.Text != "" && (m.State == "CLAIMED" || m.State == "ATTEMPTED")
+				}
+				if r.Op == "inbox" || r.Op == "status" {
+					response.Self = team.Member{}
+				}
+			}
+		}
+		return response, err
+	}
+}
+
+func (d *teamDispatch) waitRemote(ctx context.Context, project string, r team.Request) (team.Response, error) {
+	if challenge := d.takeChallengeFor(r.Platform, r.Native, r.Secret); challenge != "" {
+		return team.Response{Challenge: challenge}, nil
+	}
+	who := r
+	who.Op = "whoami"
+	who.Project = project
+	identity, err := d.lan.ProxyRPC(ctx, project, who)
+	if err != nil {
+		return team.Response{}, err
+	}
+	if challenge := d.takeChallengeFor(r.Platform, r.Native, r.Secret); challenge != "" {
+		return team.Response{Challenge: challenge}, nil
+	}
+	if identity.Self.State != "READY" && identity.Self.State != "HANDOFF" {
+		return team.Response{}, errors.New("team member is not READY")
+	}
+	d.recordPresence(identity, true)
+	deadline := time.NewTimer(20 * time.Second)
+	defer deadline.Stop()
+	for {
+		if challenge := d.takeChallengeFor(r.Platform, r.Native, r.Secret); challenge != "" {
+			return team.Response{Challenge: challenge}, nil
+		}
+		wake := d.wakeChannel()
+		next := team.Request{
+			Op:       "next",
+			Project:  project,
+			Platform: r.Platform,
+			Native:   r.Native,
+			Secret:   r.Secret,
+		}
+		response, err := d.lan.ProxyRPC(ctx, project, next)
+		if err != nil {
+			return team.Response{}, err
+		}
+		if len(response.Messages) != 0 {
+			return response, nil
+		}
+		select {
+		case <-ctx.Done():
+			return team.Response{}, ctx.Err()
+		case <-deadline.C:
+			return response, nil
+		case <-wake:
+		}
+	}
+}
+
+func (d *teamDispatch) agyPullRemote(ctx context.Context, project string, r team.Request) (team.Response, error) {
+	who, err := d.lan.ProxyRPC(ctx, project, team.Request{
+		Op:       "whoami",
+		Project:  project,
+		Platform: r.Platform,
+		Native:   r.Native,
+		Secret:   r.Secret,
+	})
+	if err != nil {
+		return team.Response{}, err
+	}
+	m := who.Self
+	if m.State != "READY" {
+		return team.Response{}, errors.New("pull requires a READY Antigravity recipient")
+	}
+	now := time.Now()
+	d.bindingMu.Lock()
+	e := d.agy[r.Native]
+	if r.Op == "pull-id" {
+		if e != nil && e.member.ID != m.ID {
+			e = nil
+		}
+		if e == nil || !d.agyBusyNotifyEnabled(e) || e.busyPullID != r.ID {
+			d.bindingMu.Unlock()
+			return team.Response{State: "BLOCKED", Project: m.Project}, nil
+		}
+	}
+	if e != nil && e.flight != nil && now.Before(e.flight.deadline) {
+		d.bindingMu.Unlock()
+		return team.Response{State: "BLOCKED", Project: m.Project}, nil
+	}
+	guard, acquired, err := tryAGYClaimGuard(d.home, r.Native)
+	d.bindingMu.Unlock()
+	if err != nil {
+		return team.Response{}, err
+	}
+	if !acquired {
+		return team.Response{State: "BLOCKED", Project: m.Project}, nil
+	}
+	defer guard.close()
+
+	proxyReq := team.Request{
+		Op:       "pull",
+		Project:  project,
+		Platform: r.Platform,
+		Native:   r.Native,
+		Secret:   r.Secret,
+	}
+	out, err := d.lan.ProxyRPC(ctx, project, proxyReq)
+	d.bindingMu.Lock()
+	e = d.agy[r.Native]
+	if err == nil && r.Op == "pull-id" && out.State == "BLOCKED" && e != nil && e.busyPullID == r.ID {
+		e.busyPullID = ""
+	}
+	if err == nil && out.ID != "" && e != nil {
+		e.idleAt = time.Time{}
+		e.invalidateBackground()
+		e.eventAt = time.Now().UnixNano()
+		if e.busyPullID == out.ID {
+			e.busyPullID = ""
+		}
+		if e.busyNoticeID == out.ID {
+			e.busyNoticeID = ""
+			e.busyNoticeAt = time.Time{}
+		}
+		d.saveAGYIdleStateLocked()
+	}
+	d.bindingMu.Unlock()
+	return out, err
+}
+
+func (d *teamDispatch) agyBusyNotifyRemote(ctx context.Context, project string, r team.Request) (team.Response, error) {
+	if r.State != "" && r.State != "ON" && r.State != "OFF" {
+		return team.Response{}, errors.New("busy notification state must be ON or OFF")
+	}
+	who, err := d.lan.ProxyRPC(ctx, project, team.Request{
+		Op:       "whoami",
+		Project:  project,
+		Platform: r.Platform,
+		Native:   r.Native,
+		Secret:   r.Secret,
+	})
+	if err != nil {
+		return team.Response{}, err
+	}
+	m := who.Self
+	if m.State != "READY" {
+		return team.Response{}, errors.New("busy-notify requires a READY Antigravity recipient")
+	}
+	out := team.Response{Project: m.Project, State: "OFF", Warning: agyBusyNotifyWarning}
+	d.bindingMu.Lock()
+	defer d.bindingMu.Unlock()
+	e := d.agy[r.Native]
+	if e != nil && e.member.ID != m.ID {
+		e = nil
+	}
+	if r.State == "" {
+		if d.agyBusyNotifyEnabled(e) {
+			out.State = "ON"
+		}
+		return out, nil
+	}
+	if e == nil {
+		e = &agyEndpoint{member: m}
+		d.agy[r.Native] = e
+	}
+	e.busyNotifyExplicit = true
+	e.busyNotifyOff = r.State == "OFF"
+	if e.busyNotifyOff {
+		e.invalidateBackground()
+		e.busyPullID = ""
+		e.schedule = nil
+	}
+	out.State = r.State
+	return out, nil
+}
+
+func (d *teamDispatch) agyActivityRemote(ctx context.Context, project string, r team.Request) (team.Response, error) {
+	whoCtx, cancel := context.WithTimeout(ctx, 3*time.Second)
+	who, err := d.lan.ProxyRPC(whoCtx, project, team.Request{
+		Op:       "whoami",
+		Project:  project,
+		Platform: r.Platform,
+		Native:   r.Native,
+		Secret:   r.Secret,
+	})
+	cancel()
+	if err != nil {
+		return team.Response{}, err
+	}
+	m := who.Self
+	d.bindingMu.Lock()
+	defer d.bindingMu.Unlock()
+	e := d.agy[r.Native]
+	if e == nil || e.member.ID != m.ID {
+		e = &agyEndpoint{member: m}
+		d.agy[r.Native] = e
+	}
+	now := time.Now()
+	if r.EventAt <= e.eventAt || r.EventAt > now.UnixNano() || now.Sub(time.Unix(0, r.EventAt)) > 30*time.Second {
+		e.idleAt = time.Time{}
+		e.busy = false
+		e.fastInvalid = true
+		e.verifyNowUntil = time.Time{}
+		e.invalidateBackground()
+		d.saveAGYIdleStateLocked()
+		return team.Response{}, errors.New("stale Antigravity activity")
+	}
+	previousRootPre := e.rootPre && r.EventAt-e.eventAt <= int64(15*time.Minute)
+	e.invalidateBackground()
+	e.eventAt = r.EventAt
+	e.idleAt = time.Time{}
+	switch r.State {
+	case "BUSY":
+		e.busy = true
+		if r.BusyNotify && r.Reason == "" {
+			e.rootPre = true
+		}
+		if !r.BusyNotify && r.Reason == agyBackgroundStopReason && previousRootPre {
+			e.backgroundStop = true
+		}
+	case "IDLE":
+		e.idleAt = now
+		e.busy = false
+	default:
+		e.busy = false
+		e.fastInvalid = true
+	}
+	d.saveAGYIdleStateLocked()
+	d.signal()
+	return team.Response{Project: project, State: "RECORDED"}, nil
+}
+
+func (d *teamDispatch) handleLocal(ctx context.Context, r team.Request) (resp team.Response, err error) {
+	if uuidPattern.MatchString(r.Native) {
+		r.Native = strings.ToLower(r.Native)
+	}
+	defer func() {
+		d.notifyLanIfMutated(r.Op, err)
+	}()
 	// Binding changes and their challenge cache changes must be ordered together.
 	// Neither a long poll nor a native subprocess runs under this lock.
 	switch r.Op {
@@ -243,7 +804,7 @@ func (d *teamDispatch) handle(ctx context.Context, r team.Request) (team.Respons
 		if err != nil {
 			return team.Response{}, err
 		}
-		if r.Platform == "antigravity" {
+		if r.Platform == "antigravity" && r.MachineID == "" {
 			d.agyJoined(r.Native, response.Self)
 			if verifyNow && response.Self.State == "PENDING" {
 				if e := d.agy[r.Native]; e != nil && e.member.ID == response.Self.ID && e.flight != nil && e.flight.control && !e.flight.started {
@@ -256,7 +817,10 @@ func (d *teamDispatch) handle(ctx context.Context, r team.Request) (team.Respons
 				d.agy[r.Native].fastInvalid = false
 			}
 		}
-		if response.Challenge != "" {
+		if r.MachineID == "" && d.home != "" && r.Platform != "" && r.Native != "" {
+			_ = deleteLanSessionBinding(d.home, r.Platform, r.Native)
+		}
+		if response.Challenge != "" && r.MachineID == "" {
 			d.putChallengeFor(r.Platform, r.Native, response.Challenge, r.Secret)
 			response.Challenge = ""
 		}
@@ -363,10 +927,12 @@ func (d *teamDispatch) handle(ctx context.Context, r team.Request) (team.Respons
 			}
 			response.FromNative = ""
 			if r.Op == "verify" {
-				d.clearChallengeFor(r.Platform, r.Native, r.Secret, r.Challenge)
-				d.clearChallengeFailure(r.Platform, r.Native)
-				if r.Platform == "antigravity" {
-					d.agyVerified(r.Native, response.Self)
+				if r.MachineID == "" {
+					d.clearChallengeFor(r.Platform, r.Native, r.Secret, r.Challenge)
+					d.clearChallengeFailure(r.Platform, r.Native)
+					if r.Platform == "antigravity" {
+						d.agyVerified(r.Native, response.Self)
+					}
 				}
 				d.recordPresence(response, false)
 			} else if r.Op != "result" && r.Op != "takeover-preview" && r.Op != "session-takeover-preview" {
@@ -397,7 +963,7 @@ func (d *teamDispatch) handle(ctx context.Context, r team.Request) (team.Respons
 		}
 		return response, err
 	case "next":
-		if r.Platform != "codex" {
+		if r.Platform != "codex" && !(r.MachineID != "" && r.Platform == "claude") {
 			return team.Response{}, errors.New("next is reserved for Codex dispatch")
 		}
 		return d.s.Do(r)
@@ -409,7 +975,7 @@ func (d *teamDispatch) handle(ctx context.Context, r team.Request) (team.Respons
 	default:
 		response, err := d.s.Do(r)
 		if err == nil && clientPresenceOperation(r.Op) {
-			if r.Op == "whoami" && r.Platform == "antigravity" && response.Self.State == "READY" && d.agy[r.Native] == nil {
+			if r.Op == "whoami" && r.MachineID == "" && r.Platform == "antigravity" && response.Self.State == "READY" && d.agy[r.Native] == nil {
 				d.agyEnsureMember(r.Native, response.Self)
 			}
 			if r.Op == "whoami" && response.Self.State == "PENDING" {
@@ -631,6 +1197,13 @@ func (d *teamDispatch) run(ctx context.Context) {
 			}
 			for _, id := range d.challengeTargets() {
 				if !seen[id] {
+					seen[id] = true
+					ids = append(ids, id)
+				}
+			}
+			for _, id := range d.remoteCodexTargets() {
+				if !seen[id] {
+					seen[id] = true
 					ids = append(ids, id)
 				}
 			}
@@ -705,6 +1278,11 @@ func (d *teamDispatch) dispatchCodex(ctx context.Context, nativeID string) bool 
 }
 
 func (d *teamDispatch) dispatchCodexWithBackoff(ctx context.Context, nativeID string) (bool, time.Duration) {
+	if d.lan != nil {
+		if rpProject, ok, _ := d.remoteBinding("codex", nativeID); ok {
+			return d.dispatchRemoteCodexWithBackoff(ctx, rpProject, nativeID)
+		}
+	}
 	req, err := teamIdentity(d.home, "codex", nativeID)
 	if err != nil {
 		return false, 2 * time.Second
@@ -799,6 +1377,114 @@ func (d *teamDispatch) dispatchCodexWithBackoff(ctx context.Context, nativeID st
 	return true, backoff
 }
 
+func (d *teamDispatch) dispatchRemoteCodexWithBackoff(ctx context.Context, rpProject, nativeID string) (bool, time.Duration) {
+	if d.lan == nil {
+		return false, 2 * time.Second
+	}
+	req, err := teamIdentity(d.home, "codex", nativeID)
+	if err != nil {
+		return false, 2 * time.Second
+	}
+	challenge := d.challengeFor("codex", nativeID, req.Secret)
+	if challenge != "" {
+		exe, err := d.codexExecutable(ctx)
+		if err != nil || ctx.Err() != nil {
+			return false, 2 * time.Second
+		}
+		if !d.claimCodexChallenge(req, challenge) {
+			return false, 2 * time.Second
+		}
+		callStarted := time.Now()
+		d.codexQueueMu.Lock()
+		err = teamRunCodex(ctx, exe, nativeID, teamChallengePrompt("codex", challenge))
+		d.codexQueueMu.Unlock()
+		callMS := time.Since(callStarted).Milliseconds()
+		if err != nil {
+			reason := "CODEX_CHALLENGE_FAILED"
+			if errors.Is(err, errTeamCodexQueueTimeout) {
+				reason = "CODEX_CHALLENGE_TIMEOUT"
+			}
+			d.recordChallengeFailure("codex", nativeID, req.Secret, reason, callMS)
+			fmt.Fprintf(os.Stderr, "agentlink team delivery: challenge path=codex_queue error=%s call_ms=%d\n", reason, callMS)
+			return true, 10 * time.Second
+		}
+		d.clearChallengeFailure("codex", nativeID)
+		return true, 0
+	}
+	exe, err := d.codexExecutable(ctx)
+	if err != nil || ctx.Err() != nil {
+		return false, 2 * time.Second
+	}
+	next := req
+	next.Op = "next"
+	next.Project = rpProject
+	response, err := d.lan.ProxyRPC(ctx, rpProject, next)
+	if err != nil {
+		if isLanConnectionFailure(err) {
+			return false, 5 * time.Second
+		}
+		return false, 2 * time.Second
+	}
+	if len(response.Messages) == 0 {
+		d.clearRemoteCodexPending(nativeID)
+		return false, 0
+	}
+	msg := response.Messages[0]
+	agentlinkExe, _ := os.Executable()
+	payload := formatCodexPointerNotice(agentlinkExe, response.Name, msg.ID, msg.From, msg.MsgType)
+	deliveryDigest := sha256Hex(payload)
+	state := "UNKNOWN"
+	reason := "CODEX_QUEUE_FAILED"
+	anomalyKind := "DELIVERY_FAILED"
+	callStarted := time.Now()
+	d.codexQueueMu.Lock()
+	err = teamRunCodex(ctx, exe, nativeID, payload)
+	d.codexQueueMu.Unlock()
+	callMS := time.Since(callStarted).Milliseconds()
+	callDone := time.Now()
+	backoff := time.Duration(0)
+	if err == nil {
+		state = "ATTEMPTED"
+		reason = ""
+		anomalyKind = ""
+	} else {
+		backoff = 10 * time.Second
+		if errors.Is(err, errTeamModelResponseBlocked) {
+			reason = "RESPONSE_BLOCKED"
+			anomalyKind = "RESPONSE_BLOCKED"
+		} else if errors.Is(err, errTeamCodexQueueTimeout) {
+			reason = "CODEX_QUEUE_TIMEOUT"
+			anomalyKind = "DELIVERY_TIMEOUT"
+		}
+	}
+	result := req
+	result.Op, result.Project, result.ID, result.State, result.Reason = "result", response.Project, msg.ID, state, reason
+	result.DeliveryDigest, result.DeliveryFormat, result.AnomalyKind = deliveryDigest, teamDeliveryFormatPointer, anomalyKind
+	result.CallMS, result.ResultAt = &callMS, 0
+	recordTeamCenterResult(ctx, result, callDone.Unix(), "codex_queue", func(rr team.Request) (team.Response, error) {
+		rr.Project = rpProject
+		return d.lan.ProxyRPC(ctx, rpProject, rr)
+	})
+	appendTeamMailAudit(d.home, team.MailEvent{
+		MessageID:      msg.ID,
+		Project:        response.Project,
+		From:           msg.From,
+		To:             msg.To,
+		Event:          state,
+		FromState:      "CLAIMED",
+		ToState:        state,
+		AnomalyKind:    anomalyKind,
+		Reason:         reason,
+		DeliveryMethod: "codex_queue",
+		DeliveryFormat: teamDeliveryFormatPointer,
+		BodyDigest:     msg.BodyDigest,
+		DeliveryDigest: deliveryDigest,
+		CallMS:         &callMS,
+		At:             callDone.Unix(),
+	})
+	return true, backoff
+}
+
 type teamRequestCaller func(team.Request) (team.Response, error)
 
 func recordTeamCenterResult(ctx context.Context, result team.Request, resultAt int64, path string, call teamRequestCaller) {
@@ -853,6 +1539,24 @@ func logTeamDeliveryResult(id, path, category, action string) {
 }
 
 func (d *teamDispatch) claimCodexChallenge(req team.Request, expected string) bool {
+	if rpProject, ok, err := d.remoteBinding("codex", req.Native); err == nil && ok {
+		if d.lan == nil || expected == "" {
+			return false
+		}
+		who := req
+		who.Op = "whoami"
+		who.Project = rpProject
+		identity, err := d.lan.ProxyRPC(context.Background(), rpProject, who)
+		if err != nil || identity.Self.State != "PENDING" {
+			return false
+		}
+		d.bindingMu.Lock()
+		defer d.bindingMu.Unlock()
+		if d.challengeFor("codex", req.Native, req.Secret) != expected {
+			return false
+		}
+		return d.takeChallengeFor("codex", req.Native, req.Secret) == expected
+	}
 	d.bindingMu.Lock()
 	defer d.bindingMu.Unlock()
 	if expected == "" || d.challengeFor("codex", req.Native, req.Secret) != expected {

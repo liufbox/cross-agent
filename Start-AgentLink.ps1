@@ -403,6 +403,384 @@ function Start-AgentLinkAntigravityMenu {
     }
 }
 
+function Format-AgentLinkProcessArg([string]$Arg) {
+    if ($null -eq $Arg) { return '""' }
+    if ($Arg.Length -gt 0 -and $Arg -notmatch '[\s"]') { return $Arg }
+    $escaped = $Arg -replace '(\\*)"', '$1$1\"'
+    $escaped = $escaped -replace '(\\+)$', '$1$1'
+    return '"' + $escaped + '"'
+}
+
+function Invoke-AgentLinkLanCommand([string[]]$Arguments, [string]$StdinText = $null) {
+    $utf8 = New-Object System.Text.UTF8Encoding($false)
+    $hasStdin = $PSBoundParameters.ContainsKey('StdinText') -and $StdinText.Length -gt 0
+    $psi = New-Object System.Diagnostics.ProcessStartInfo
+    $psi.FileName = $script:AgentLinkExe
+    $psi.Arguments = (($Arguments | ForEach-Object { Format-AgentLinkProcessArg $_ }) -join ' ')
+    $psi.UseShellExecute = $false
+    $psi.CreateNoWindow = $true
+    $psi.RedirectStandardInput = $hasStdin
+    $psi.RedirectStandardOutput = $true
+    $psi.RedirectStandardError = $true
+    $psi.StandardOutputEncoding = $utf8
+    $psi.StandardErrorEncoding = $utf8
+
+    $proc = New-Object System.Diagnostics.Process
+    $proc.StartInfo = $psi
+    try {
+        [void]$proc.Start()
+        $stdoutTask = $proc.StandardOutput.ReadToEndAsync()
+        $stderrTask = $proc.StandardError.ReadToEndAsync()
+        if ($hasStdin) {
+            $bytes = $utf8.GetBytes($StdinText)
+            $proc.StandardInput.BaseStream.Write($bytes, 0, $bytes.Length)
+            $proc.StandardInput.BaseStream.Flush()
+            $proc.StandardInput.Close()
+        }
+        $proc.WaitForExit()
+        $stdoutText = $stdoutTask.GetAwaiter().GetResult()
+        $stderrText = $stderrTask.GetAwaiter().GetResult()
+        return [pscustomobject]@{
+            ExitCode = $proc.ExitCode
+            StdOut   = $stdoutText
+            StdErr   = $stderrText
+        }
+    } finally {
+        $proc.Dispose()
+    }
+}
+
+function Invoke-AgentLinkLanJson([string[]]$Arguments, [string]$StdinText = $null) {
+    $res = Invoke-AgentLinkLanCommand -Arguments $Arguments -StdinText $StdinText
+    $raw = [string]$res.StdOut
+    if ($res.ExitCode -ne 0) {
+        $msg = ([string]$res.StdErr).Trim()
+        if (-not $msg) { $msg = $raw.Trim() }
+        if (-not $msg) { $msg = "局域网命令执行失败（退出码 $($res.ExitCode)）。" }
+        throw $msg
+    }
+    try {
+        $parsed = $raw | ConvertFrom-Json -ErrorAction Stop
+    } catch {
+        throw '局域网命令没有返回有效 JSON。'
+    }
+    if ($null -ne $parsed.PSObject.Properties['ok'] -and $parsed.ok -eq $false) {
+        $errMsg = if ($parsed.error) { [string]$parsed.error } else { '局域网操作失败。' }
+        throw $errMsg
+    }
+    return $parsed
+}
+
+function Get-AgentLinkLanStatusSilent {
+    try {
+        if (-not (Test-Path -LiteralPath $script:AgentLinkExe -PathType Leaf)) { return $null }
+        $res = Invoke-AgentLinkLanCommand -Arguments @('team', 'lan', 'status')
+        if ($res.ExitCode -ne 0 -or [string]::IsNullOrWhiteSpace($res.StdOut)) { return $null }
+        $status = $res.StdOut | ConvertFrom-Json -ErrorAction Stop
+        if ($status -and $status.ok -eq $true) { return $status }
+    } catch {}
+    return $null
+}
+
+function Merge-AgentLinkJoinProjects($LocalProjects, $LanStatus) {
+    $merged = New-Object System.Collections.Generic.List[object]
+    $seen = @{}
+    foreach ($p in @($LocalProjects)) {
+        if ($p -and $p.Project -and $p.Name) {
+            $id = ([string]$p.Project).Trim().ToLowerInvariant()
+            if (-not $seen.ContainsKey($id)) {
+                $seen[$id] = $true
+                $merged.Add([pscustomobject]@{
+                    Project  = [string]$p.Project
+                    Name     = Get-AgentLinkSafeDisplay ([string]$p.Name)
+                    IsRemote = $false
+                })
+            }
+        }
+    }
+    if ($LanStatus -and $LanStatus.remote_projects) {
+        foreach ($rp in @($LanStatus.remote_projects)) {
+            if ($rp -and $rp.project) {
+                $id = ([string]$rp.project).Trim().ToLowerInvariant()
+                if (-not $seen.ContainsKey($id)) {
+                    $seen[$id] = $true
+                    $name = Get-AgentLinkSafeDisplay ([string]$rp.name)
+                    if (-not $name) { $name = $id.Substring(0, [Math]::Min(8, $id.Length)) }
+                    $merged.Add([pscustomobject]@{
+                        Project  = [string]$rp.project
+                        Name     = "[跨机] $name"
+                        IsRemote = $true
+                    })
+                }
+            }
+        }
+    }
+    return $merged.ToArray()
+}
+
+function Read-AgentLinkSecretLine([string]$Prompt) {
+    $secure = Read-Host -Prompt $Prompt -AsSecureString
+    $ptr = [System.IntPtr]::Zero
+    try {
+        $ptr = [System.Runtime.InteropServices.Marshal]::SecureStringToBSTR($secure)
+        $plain = [System.Runtime.InteropServices.Marshal]::PtrToStringBSTR($ptr)
+        if ($null -eq $plain) { return '' }
+        return $plain.Trim()
+    } finally {
+        if ($ptr -ne [System.IntPtr]::Zero) { [System.Runtime.InteropServices.Marshal]::ZeroFreeBSTR($ptr) }
+    }
+}
+
+function Get-AgentLinkJoinCodeProjectId([string]$JoinCode) {
+    try {
+        $trimmed = $JoinCode.Trim()
+        if (-not $trimmed.StartsWith('agl1:', [StringComparison]::Ordinal)) { return '' }
+        $b64 = $trimmed.Substring(5).Replace('-', '+').Replace('_', '/')
+        switch ($b64.Length % 4) {
+            2 { $b64 += '==' }
+            3 { $b64 += '=' }
+        }
+        $json = [System.Text.Encoding]::UTF8.GetString([System.Convert]::FromBase64String($b64))
+        $obj = $json | ConvertFrom-Json -ErrorAction Stop
+        if ($obj.project_id -match '^[0-9a-fA-F-]{36}$') { return ([string]$obj.project_id).ToLowerInvariant() }
+    } catch {}
+    return ''
+}
+
+function Copy-AgentLinkSecret([string]$Value, [string]$Label) {
+    $copied = $false
+    try {
+        Set-Clipboard -Value $Value -ErrorAction Stop
+        $copied = $true
+        Write-Host ("{0}已复制到剪贴板，请通过安全方式分发，勿提交到仓库或公开群聊。" -f $Label) -ForegroundColor Green
+    } catch {
+        Write-Host ("无法访问剪贴板，请手动复制下方{0}（勿提交到仓库或公开群聊）：" -f $Label) -ForegroundColor Yellow
+        Write-Host $Value
+    }
+    if ($copied) {
+        if ((Read-Host ("是否在当前终端显示{0}？输入 1 显示，其他跳过" -f $Label)).Trim() -eq '1') {
+            Write-Host $Value
+        }
+    }
+}
+
+function Show-AgentLinkLanStatus($Status) {
+    if ($Status.registered -eq $true -and $Status.team_config) {
+        $teamName = Get-AgentLinkSafeDisplay ([string]$Status.team_config.team_name)
+        $dirUrl = Get-AgentLinkSafeDisplay ([string]$Status.team_config.directory_url)
+        $dirText = if ($dirUrl) { $dirUrl } else { '未指定（纯局域网/手动加入码）' }
+        Write-Host ("团队注册：已注册 · 团队：{0} · 注册服务器：{1}" -f $teamName, $dirText) -ForegroundColor Green
+    } else {
+        Write-Host '团队注册：未注册（纯本机模式，零外联、零端口）' -ForegroundColor Yellow
+    }
+    if ($Status.machine_id -or $Status.machine_name) {
+        Write-Host ("本机：{0} [{1}]" -f (Get-AgentLinkSafeDisplay ([string]$Status.machine_name)), (Get-AgentLinkSafeDisplay ([string]$Status.machine_id)))
+    }
+    if ($Status.listen_addr) {
+        Write-Host ("局域网监听：{0}" -f (Get-AgentLinkSafeDisplay ([string]$Status.listen_addr)))
+    }
+    $shared = @($Status.shared_projects)
+    Write-Host ("本机已共享项目：{0} 个" -f $shared.Count)
+    foreach ($sp in $shared) {
+        Write-Host ("  - {0} [{1}] (epoch {2})" -f (Get-AgentLinkSafeDisplay ([string]$sp.name)), $sp.project.Substring(0,8), $sp.epoch)
+    }
+    $remote = @($Status.remote_projects)
+    Write-Host ("已发现/挂载远端项目：{0} 个" -f $remote.Count)
+    foreach ($rp in $remote) {
+        $rpName = Get-AgentLinkSafeDisplay ([string]$rp.name)
+        $rpState = Get-AgentLinkSafeDisplay ([string]$rp.state)
+        $rpErr = if ($rp.last_error) { ' · ' + (Get-AgentLinkSafeDisplay ([string]$rp.last_error)) } else { '' }
+        Write-Host ("  - [跨机] {0} [{1}] · {2}{3}" -f $rpName, $rp.project.Substring(0,8), $rpState, $rpErr)
+    }
+    $backups = @($Status.backups)
+    if ($backups.Count -gt 0) {
+        Write-Host ("已启用备份项目：{0} 个" -f $backups.Count)
+        foreach ($bk in $backups) {
+            $bkErr = if ($bk.last_error) { ' · ' + (Get-AgentLinkSafeDisplay ([string]$bk.last_error)) } else { '' }
+            Write-Host ("  - {0} · enabled={1} · version={2}{3}" -f $bk.project.Substring(0,8), $bk.enabled, $bk.last_version, $bkErr)
+        }
+    }
+}
+
+function Start-AgentLinkLanMenu {
+    while ($true) {
+        Write-Host ''
+        Write-Host '局域网跨机协作（可选）' -ForegroundColor Cyan
+        Write-Host '不指定远程注册服务器时仅做本机多 Agent 协调，零外联、零端口。' -ForegroundColor DarkGray
+        Write-Host '1. 查看本机局域网状态'
+        Write-Host '2. 注册本机到团队'
+        Write-Host '3. 创建新团队并生成 agt1: 团队码'
+        Write-Host '4. 共享本机项目给团队'
+        Write-Host '5. 兜底：粘贴 agl1: 项目加入码'
+        Write-Host '6. 本机快照备份开关（备机 Pull）或在线迁移中心'
+        Write-Host '7. 注销团队注册并退回纯本机模式'
+        Write-Host '0. 返回主菜单'
+        $lanChoice = (Read-Host '请选择局域网操作').Trim()
+        if ($lanChoice -eq '0') { return }
+        try {
+            switch ($lanChoice) {
+                '1' {
+                    $status = Invoke-AgentLinkLanJson -Arguments @('team', 'lan', 'status')
+                    Show-AgentLinkLanStatus $status
+                }
+                '2' {
+                    Write-Host '1. 粘贴 agt1: 团队码（经 stdin 传入）'
+                    Write-Host '2. 使用同目录 lan-team.txt（需显式确认）'
+                    Write-Host '0. 返回'
+                    $regMode = (Read-Host '请选择注册方式').Trim()
+                    if ($regMode -eq '0') { continue }
+                    if ($regMode -eq '1') {
+                        $teamCode = Read-AgentLinkSecretLine '请粘贴 agt1: 团队码（输入不回显）'
+                        if (-not $teamCode) { Write-Host '未输入团队码，已取消。' -ForegroundColor Yellow; continue }
+                        if (-not $teamCode.StartsWith('agt1:', [StringComparison]::Ordinal)) { Write-Host '团队码须以 agt1: 开头。' -ForegroundColor Red; continue }
+                        $machineName = (Read-Host '本机显示名称（回车使用默认主机名）').Trim()
+                        $regArgs = @('team', 'lan', 'register', '--code-stdin')
+                        if ($machineName) { $regArgs += @('--name', $machineName) }
+                        try {
+                            $res = Invoke-AgentLinkLanJson -Arguments $regArgs -StdinText $teamCode
+                        } finally {
+                            $teamCode = $null
+                        }
+                        Write-Host ("本机已注册到团队：{0}" -f (Get-AgentLinkSafeDisplay ([string]$res.team_config.team_name))) -ForegroundColor Green
+                    } elseif ($regMode -eq '2') {
+                        $rootTeamFile = Join-Path $PSScriptRoot 'lan-team.txt'
+                        $binTeamFile = Join-Path (Split-Path -Parent $script:AgentLinkExe) 'lan-team.txt'
+                        $usePath = ''
+                        $useFromPackage = $false
+                        if (Test-Path -LiteralPath $rootTeamFile -PathType Leaf) {
+                            $usePath = $rootTeamFile
+                        } elseif (Test-Path -LiteralPath $binTeamFile -PathType Leaf) {
+                            $usePath = $binTeamFile
+                            $useFromPackage = $true
+                        } else {
+                            Write-Host "未找到同目录 lan-team.txt（已检查 $rootTeamFile 和 $binTeamFile）。" -ForegroundColor Yellow
+                            continue
+                        }
+                        Write-Host ("检测到团队配置文件：{0}" -f $usePath) -ForegroundColor Yellow
+                        if ((Read-Host '确认使用该文件注册本机？输入 1 继续，其他取消').Trim() -ne '1') { continue }
+                        $machineName = (Read-Host '本机显示名称（回车使用默认主机名）').Trim()
+                        $regArgs = if ($useFromPackage) { @('team', 'lan', 'register', '--from-package') } else { @('team', 'lan', 'register', '--file', $usePath) }
+                        if ($machineName) { $regArgs += @('--name', $machineName) }
+                        $res = Invoke-AgentLinkLanJson -Arguments $regArgs
+                        Write-Host ("本机已注册到团队：{0}" -f (Get-AgentLinkSafeDisplay ([string]$res.team_config.team_name))) -ForegroundColor Green
+                    } else {
+                        Write-Host '选择无效。' -ForegroundColor Yellow
+                    }
+                }
+                '3' {
+                    $teamName = (Read-Host '输入新团队名称').Trim()
+                    if (-not $teamName) { Write-Host '团队名称不能为空。' -ForegroundColor Yellow; continue }
+                    $dirUrl = (Read-Host '可选注册服务器 URL（回车留空，仅纯局域网/手动加入码）').Trim()
+                    $initArgs = @('team', 'lan', 'team-init', '--name', $teamName)
+                    if ($dirUrl) { $initArgs += @('--directory', $dirUrl) }
+                    $res = Invoke-AgentLinkLanJson -Arguments $initArgs
+                    Write-Host ("团队已创建：{0}" -f (Get-AgentLinkSafeDisplay ([string]$res.team_config.team_name))) -ForegroundColor Green
+                    if ($res.team_code) {
+                        Copy-AgentLinkSecret -Value ([string]$res.team_code) -Label 'agt1: 团队码'
+                    }
+                }
+                '4' {
+                    $health = Get-AgentLinkHealth
+                    Assert-AgentLinkCompatible $health
+                    $pick = Select-AgentLinkProject $health.projects
+                    $shareMode = (Read-Host '1. 启用/共享该项目  2. 轮换加入码（旧码失效）  0. 返回').Trim()
+                    if ($shareMode -notin @('1', '2')) { continue }
+                    $shareArgs = @('team', 'lan', 'share', '--project', [string]$pick.Project)
+                    if ($shareMode -eq '2') { $shareArgs += '--rotate-token' }
+                    $res = Invoke-AgentLinkLanJson -Arguments $shareArgs
+                    Write-Host ("项目已共享：{0} · 监听：{1}" -f (Get-AgentLinkSafeDisplay ([string]$pick.Name)), (Get-AgentLinkSafeDisplay ([string]$res.listen_addr))) -ForegroundColor Green
+                    if ($res.join_code) {
+                        Copy-AgentLinkSecret -Value ([string]$res.join_code) -Label 'agl1: 项目加入码'
+                    }
+                }
+                '5' {
+                    $joinCode = Read-AgentLinkSecretLine '请粘贴 agl1: 项目加入码（输入不回显）'
+                    if (-not $joinCode) { Write-Host '未输入加入码，已取消。' -ForegroundColor Yellow; continue }
+                    if (-not $joinCode.StartsWith('agl1:', [StringComparison]::Ordinal)) { Write-Host '项目加入码须以 agl1: 开头。' -ForegroundColor Red; continue }
+                    $codeProjectId = Get-AgentLinkJoinCodeProjectId $joinCode
+                    $beforeIds = @{}
+                    $beforeStatus = Get-AgentLinkLanStatusSilent
+                    if ($beforeStatus -and $beforeStatus.remote_projects) {
+                        foreach ($rp in @($beforeStatus.remote_projects)) {
+                            if ($rp -and $rp.project) { $beforeIds[([string]$rp.project).ToLowerInvariant()] = $true }
+                        }
+                    }
+                    try {
+                        $res = Invoke-AgentLinkLanJson -Arguments @('team', 'lan', 'attach', '--code-stdin') -StdinText $joinCode
+                    } finally {
+                        $joinCode = $null
+                    }
+                    $projectId = $codeProjectId
+                    if (-not $projectId -and $res.remote_projects) {
+                        $added = @($res.remote_projects | Where-Object { $_.project -and -not $beforeIds.ContainsKey(([string]$_.project).ToLowerInvariant()) })
+                        if ($added.Count -eq 1) {
+                            $projectId = ([string]$added[0].project).ToLowerInvariant()
+                        } elseif (@($res.remote_projects).Count -eq 1) {
+                            $projectId = ([string]$res.remote_projects[0].project).ToLowerInvariant()
+                        } else {
+                            $choices = @($res.remote_projects | ForEach-Object { [pscustomobject]@{ Project = [string]$_.project; Name = "[跨机] $(Get-AgentLinkSafeDisplay ([string]$_.name))" } })
+                            $projectId = (Select-AgentLinkProject $choices).Project
+                        }
+                    }
+                    if (-not $projectId) { throw '已执行 attach，但未能确定挂载的项目 UUID；请在菜单 2 选择项目。' }
+                    Write-Host ("已挂载远端项目 [{0}]。" -f $projectId) -ForegroundColor Green
+                    Copy-AgentLinkPrompt (Get-AgentLinkPromptForKind -Kind 'Join' -Project $projectId)
+                }
+                '6' {
+                    Write-Host '1. 开启定期备份 Pull'
+                    Write-Host '2. 关闭定期备份'
+                    Write-Host '3. 立即拉取一次备份快照'
+                    Write-Host '4. 查看备份状态'
+                    Write-Host '5. 在线迁移中心（将远端项目迁到本机）'
+                    Write-Host '0. 返回'
+                    $bmMode = (Read-Host '请选择操作').Trim()
+                    if ($bmMode -eq '0') { continue }
+                    if ($bmMode -notin @('1','2','3','4','5')) { Write-Host '选择无效。' -ForegroundColor Yellow; continue }
+                    $status = Invoke-AgentLinkLanJson -Arguments @('team', 'lan', 'status')
+                    $remoteChoices = @($status.remote_projects | Where-Object { $_.project } | ForEach-Object {
+                        [pscustomobject]@{ Project = [string]$_.project; Name = "[跨机] $(Get-AgentLinkSafeDisplay ([string]$_.name))" }
+                    })
+                    if ($remoteChoices.Count -eq 0) { Write-Host '当前没有已挂载的远端项目。' -ForegroundColor Yellow; continue }
+                    $pick = Select-AgentLinkProject $remoteChoices
+                    $projId = [string]$pick.Project
+                    if ($bmMode -eq '5') {
+                        Write-Host ("即将请求将远端项目 {0} [{1}] 的中心在线迁移到本机；源主机需确认放行。" -f $pick.Name, $projId.Substring(0,8)) -ForegroundColor Yellow
+                        if ((Read-Host '确认迁移？输入 1 继续，其他取消').Trim() -ne '1') { continue }
+                        $res = Invoke-AgentLinkLanJson -Arguments @('team', 'lan', 'migrate', '--project', $projId)
+                        Write-Host ("迁移完成，本机监听：{0}" -f (Get-AgentLinkSafeDisplay ([string]$res.listen_addr))) -ForegroundColor Green
+                    } else {
+                        $flag = @{ '1'='--on'; '2'='--off'; '3'='--now'; '4'='--status' }[$bmMode]
+                        $res = Invoke-AgentLinkLanJson -Arguments @('team', 'lan', 'backup', '--project', $projId, $flag)
+                        if ($bmMode -eq '3' -and $res.backup_path) {
+                            Write-Host ("备份快照已保存：{0}" -f (Get-AgentLinkSafeDisplay ([string]$res.backup_path))) -ForegroundColor Green
+                        } elseif ($bmMode -eq '4') {
+                            $bks = @($res.backups)
+                            if ($bks.Count -eq 0) { Write-Host '该项目暂无备份记录。' }
+                            foreach ($bk in $bks) {
+                                $bkErr = if ($bk.last_error) { ' · ' + (Get-AgentLinkSafeDisplay ([string]$bk.last_error)) } else { '' }
+                                Write-Host ("备份状态：enabled={0} · version={1} · path={2}{3}" -f $bk.enabled, $bk.last_version, (Get-AgentLinkSafeDisplay ([string]$bk.snapshot_path)), $bkErr)
+                            }
+                        } else {
+                            Write-Host '备份开关已更新。' -ForegroundColor Green
+                        }
+                    }
+                }
+                '7' {
+                    Write-Host '注销将清除本机团队注册并退回纯本机模式，不影响本机已有项目数据。' -ForegroundColor Yellow
+                    if ((Read-Host '确认注销？输入 1 继续，其他取消').Trim() -ne '1') { continue }
+                    $null = Invoke-AgentLinkLanJson -Arguments @('team', 'lan', 'unregister')
+                    Write-Host '已注销团队注册，已退回纯本机模式。' -ForegroundColor Green
+                }
+                default {
+                    Write-Host '选择无效。' -ForegroundColor Yellow
+                }
+            }
+        } catch {
+            Write-Host $_.Exception.Message -ForegroundColor Red
+        }
+    }
+}
+
 function Start-AgentLinkMenu {
     Assert-AgentLinkDefaultHome
     if (-not (Test-Path -LiteralPath $script:AgentLinkExe -PathType Leaf)) { throw "缺少程序文件：$script:AgentLinkExe。请重新解压完整 ZIP。" }
@@ -426,6 +804,7 @@ function Start-AgentLinkMenu {
         Write-Host '15. 启用当前用户登录时启动监控'
         Write-Host '16. 移除本工具的监控登录项'
         Write-Host '17. 打开操作说明'
+        Write-Host '18. 局域网跨机协作（可选，不配置则纯本机运行）'
         Write-Host '0. 退出'
         $choice = Read-Host '请选择'
         if ($choice -eq '0') { return }
@@ -487,11 +866,24 @@ function Start-AgentLinkMenu {
             else { Write-Host "缺少使用手册：$manual。请重新解压完整 ZIP。" -ForegroundColor Red; [void](Read-Host '回车返回') }
             continue
         }
+        if ($choice -eq '18') {
+            Start-AgentLinkLanMenu
+            [void](Read-Host '回车返回'); continue
+        }
         if ($choice -notin @('1','2','3','4')) { continue }
         $project = ''
         if ($choice -eq '1' -and -not (Get-AgentLinkDataState -CheckCreate)) { Write-Host (Get-AgentLinkDataState) -ForegroundColor Red; [void](Read-Host '回车返回'); continue }
         if ($choice -eq '2') {
-            try { $health = Get-AgentLinkHealth; Assert-AgentLinkCompatible $health; $project = (Select-AgentLinkProject $health.projects).Project }
+            try {
+                $health = Get-AgentLinkHealth
+                Assert-AgentLinkCompatible $health
+                $joinProjects = @($health.projects)
+                if ($health.service_compatible -eq $true) {
+                    $lanStatus = Get-AgentLinkLanStatusSilent
+                    $joinProjects = Merge-AgentLinkJoinProjects -LocalProjects $health.projects -LanStatus $lanStatus
+                }
+                $project = (Select-AgentLinkProject $joinProjects).Project
+            }
             catch { Write-Host $_.Exception.Message -ForegroundColor Yellow; [void](Read-Host '回车返回'); continue }
         }
         $kind = @{ '1'='Create'; '2'='Join'; '3'='Leave'; '4'='Events' }[$choice]

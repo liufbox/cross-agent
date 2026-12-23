@@ -1,0 +1,1988 @@
+package main
+
+import (
+	"bytes"
+	"context"
+	"crypto/rand"
+	"crypto/tls"
+	"encoding/hex"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"io"
+	"net"
+	"net/http"
+	"net/url"
+	"os"
+	"path/filepath"
+	"strconv"
+	"strings"
+	"sync"
+	"syscall"
+	"time"
+	"unicode"
+	"unicode/utf8"
+
+	"agentlink/internal/directory"
+	"agentlink/internal/lan"
+	"agentlink/internal/team"
+)
+
+const (
+	lanMaxBodyBytes        = 4 << 20
+	lanDefaultSyncInterval = 60 * time.Second
+	lanDefaultBackupPeriod = 10 * time.Minute
+	lanMaxPollTimeoutMS    = 15000
+	lanDefaultPollMS       = 15000
+	lanRPCTimeout          = 10 * time.Second
+	lanPollHTTPTimeout     = 25 * time.Second
+	lanBackupHTTPTimeout   = 30 * time.Second
+	lanDirTimeout          = 5 * time.Second
+	lanMaxMachineNameRunes = 64
+	lanTeamFileName        = "lan-team.txt"
+	lanBackupsDirName      = "lan-backups"
+)
+
+var (
+	teamConfirmLanMigrate = confirmTeamLanMigrate
+
+	lanBlockedRemoteOps = map[string]struct{}{
+	"create":                           {},
+	"agy-create-now":                   {},
+	"main":                             {},
+	"remove":                           {},
+	"admin-session-takeover-preview":   {},
+	"admin-session-takeover-authorize": {},
+	"health-probe":                     {},
+	"dashboard-presence":               {},
+}
+)
+
+type lanProtocolMismatchError struct {
+	LocalVersion  int
+	RemoteVersion int
+}
+
+func (e *lanProtocolMismatchError) Error() string {
+	return fmt.Sprintf("LAN protocol version mismatch (local=%d remote=%d); upgrade required", e.LocalVersion, e.RemoteVersion)
+}
+
+type lanHTTPError struct {
+	StatusCode int
+	Message    string
+}
+
+func (e *lanHTTPError) Error() string {
+	if e.Message != "" {
+		return e.Message
+	}
+	return fmt.Sprintf("LAN request failed with HTTP %d", e.StatusCode)
+}
+
+type lanManager struct {
+	home  string
+	store *team.Store
+	cb    lanManagerCallbacks
+
+	mu     sync.Mutex
+	id     *lan.Identity
+	ln     net.Listener
+	srv    *http.Server
+	addr   string
+	port   int
+	ctx    context.Context
+	cancel context.CancelFunc
+	pumps  map[string]context.CancelFunc
+	wg     sync.WaitGroup
+
+	syncWake   chan struct{}
+	regMu      sync.Mutex
+	wakeMu     sync.Mutex
+	remoteWake chan struct{}
+}
+
+func newLanManager(home string, s *team.Store, cb lanManagerCallbacks) *lanManager {
+	if cb.now == nil {
+		cb.now = time.Now
+	}
+	if cb.confirmMigrate == nil {
+		cb.confirmMigrate = teamConfirmLanMigrate
+	}
+	return &lanManager{
+		home:       home,
+		store:      s,
+		cb:         cb,
+		pumps:      make(map[string]context.CancelFunc),
+		syncWake:   make(chan struct{}, 1),
+		remoteWake: make(chan struct{}),
+	}
+}
+
+func lanLoopbackMode() bool {
+	return strings.TrimSpace(os.Getenv("AGENTLINK_LAN_LOOPBACK")) == "1"
+}
+
+func lanListenAddr() string {
+	if addr := strings.TrimSpace(os.Getenv("AGENTLINK_LAN_ADDR")); addr != "" {
+		return addr
+	}
+	if lanLoopbackMode() {
+		return "127.0.0.1:0"
+	}
+	return lanDefaultListenAddr
+}
+
+func lanSyncInterval() time.Duration {
+	if raw := strings.TrimSpace(os.Getenv("AGENTLINK_LAN_SYNC_INTERVAL_MS")); raw != "" {
+		if ms, err := strconv.Atoi(raw); err == nil && ms > 0 {
+			return time.Duration(ms) * time.Millisecond
+		}
+	}
+	return lanDefaultSyncInterval
+}
+
+func lanBackupInterval() time.Duration {
+	if raw := strings.TrimSpace(os.Getenv("AGENTLINK_LAN_BACKUP_INTERVAL_MS")); raw != "" {
+		if ms, err := strconv.Atoi(raw); err == nil && ms > 0 {
+			return time.Duration(ms) * time.Millisecond
+		}
+	}
+	return lanDefaultBackupPeriod
+}
+
+func (m *lanManager) now() time.Time {
+	if m.cb.now != nil {
+		return m.cb.now()
+	}
+	return time.Now()
+}
+
+func (m *lanManager) defaultMachineName() string {
+	if cfg, ok, err := m.store.GetLanTeamConfig(); err == nil && ok {
+		if cleaned := sanitizeLanMachineName(cfg.MachineName); cleaned != "" {
+			return cleaned
+		}
+	}
+	if host, err := os.Hostname(); err == nil {
+		if cleaned := sanitizeLanMachineName(host); cleaned != "" {
+			return cleaned
+		}
+	}
+	return "agentlink-pc"
+}
+
+func sanitizeLanMachineName(name string) string {
+	var b strings.Builder
+	b.Grow(len(name))
+	for _, r := range strings.TrimSpace(name) {
+		if unicode.IsControl(r) || r == utf8.RuneError {
+			continue
+		}
+		b.WriteRune(r)
+	}
+	cleaned := strings.TrimSpace(b.String())
+	if utf8.RuneCountInString(cleaned) > lanMaxMachineNameRunes {
+		runes := []rune(cleaned)
+		cleaned = strings.TrimSpace(string(runes[:lanMaxMachineNameRunes]))
+	}
+	return cleaned
+}
+
+func (m *lanManager) identityDir() string {
+	return filepath.Join(m.home, "lan")
+}
+
+// ensureIdentity lazily loads or creates machine-id.{key,pem}.
+// MUST NEVER be called in pure-local mode.
+func (m *lanManager) ensureIdentity() (*lan.Identity, error) {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	if m.id != nil {
+		return m.id, nil
+	}
+	id, err := lan.LoadOrCreateIdentity(m.identityDir())
+	if err != nil {
+		return nil, err
+	}
+	m.id = id
+	return id, nil
+}
+
+// peekIdentity returns the machine identity only if already cached or both
+// identity files already exist on disk. It never creates files.
+func (m *lanManager) peekIdentity() *lan.Identity {
+	m.mu.Lock()
+	if m.id != nil {
+		id := m.id
+		m.mu.Unlock()
+		return id
+	}
+	m.mu.Unlock()
+
+	dir := m.identityDir()
+	keyPath := filepath.Join(dir, "machine-id.key")
+	certPath := filepath.Join(dir, "machine-id.pem")
+	if _, err := os.Lstat(keyPath); err != nil {
+		return nil
+	}
+	if _, err := os.Lstat(certPath); err != nil {
+		return nil
+	}
+	id, err := m.ensureIdentity()
+	if err != nil {
+		return nil
+	}
+	return id
+}
+
+func (m *lanManager) hasLanActivity() (bool, error) {
+	if _, ok, err := m.store.GetLanTeamConfig(); err != nil {
+		return false, err
+	} else if ok {
+		return true, nil
+	}
+	if shared, err := m.store.ListLanSharedProjects(); err != nil {
+		return false, err
+	} else if len(shared) > 0 {
+		return true, nil
+	}
+	if remote, err := m.store.ListRemoteProjects(); err != nil {
+		return false, err
+	} else if len(remote) > 0 {
+		return true, nil
+	}
+	if backups, err := m.store.ListEnabledBackups(); err != nil {
+		return false, err
+	} else if len(backups) > 0 {
+		return true, nil
+	}
+	return false, nil
+}
+
+func (m *lanManager) listenPort() int {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	return m.port
+}
+
+func (m *lanManager) listenAddr() string {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	return m.addr
+}
+
+func (m *lanManager) ensureListener() error {
+	id, err := m.ensureIdentity()
+	if err != nil {
+		return err
+	}
+
+	m.mu.Lock()
+	if m.srv != nil {
+		m.mu.Unlock()
+		return nil
+	}
+	ln, err := net.Listen("tcp", lanListenAddr())
+	if err != nil {
+		m.mu.Unlock()
+		return err
+	}
+	tlsLn := tls.NewListener(ln, lan.ServerTLSConfig(id))
+	srv := &http.Server{
+		Handler:           m.lanHandler(),
+		ReadHeaderTimeout: 10 * time.Second,
+		IdleTimeout:       60 * time.Second,
+	}
+	m.ln = ln
+	m.srv = srv
+	m.addr = ln.Addr().String()
+	if tcpAddr, ok := ln.Addr().(*net.TCPAddr); ok {
+		m.port = tcpAddr.Port
+	}
+	m.mu.Unlock()
+
+	go func() {
+		_ = srv.Serve(tlsLn)
+	}()
+	return nil
+}
+
+func (m *lanManager) stopListenerIfIdle() {
+	shared, err := m.store.ListLanSharedProjects()
+	if err != nil || len(shared) > 0 {
+		return
+	}
+	m.stopListener()
+}
+
+func (m *lanManager) stopListener() {
+	m.mu.Lock()
+	srv := m.srv
+	ln := m.ln
+	m.srv = nil
+	m.ln = nil
+	m.addr = ""
+	m.port = 0
+	m.mu.Unlock()
+
+	if srv != nil {
+		ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
+		_ = srv.Shutdown(ctx)
+		cancel()
+		_ = srv.Close()
+	}
+	if ln != nil {
+		_ = ln.Close()
+	}
+}
+
+func (m *lanManager) remoteWakeChan() <-chan struct{} {
+	m.wakeMu.Lock()
+	ch := m.remoteWake
+	m.wakeMu.Unlock()
+	return ch
+}
+
+func (m *lanManager) notifyRemoteWaiters() {
+	m.wakeMu.Lock()
+	old := m.remoteWake
+	m.remoteWake = make(chan struct{})
+	m.wakeMu.Unlock()
+	close(old)
+}
+
+func (m *lanManager) wakeSync() {
+	select {
+	case m.syncWake <- struct{}{}:
+	default:
+	}
+}
+
+func (m *lanManager) Start(ctx context.Context) {
+	m.mu.Lock()
+	if m.cancel != nil {
+		m.mu.Unlock()
+		return
+	}
+	childCtx, cancel := context.WithCancel(ctx)
+	m.ctx = childCtx
+	m.cancel = cancel
+	m.mu.Unlock()
+
+	m.wg.Add(2)
+	go m.supervisorLoop(childCtx)
+	go m.backupLoop(childCtx)
+}
+
+func (m *lanManager) Stop() {
+	m.mu.Lock()
+	cancel := m.cancel
+	m.cancel = nil
+	m.ctx = nil
+	for proj, pumpCancel := range m.pumps {
+		pumpCancel()
+		delete(m.pumps, proj)
+	}
+	m.mu.Unlock()
+
+	if cancel != nil {
+		cancel()
+	}
+	m.wg.Wait()
+	m.stopListener()
+}
+
+func (m *lanManager) supervisorLoop(ctx context.Context) {
+	defer m.wg.Done()
+	m.syncOnce(ctx)
+
+	ticker := time.NewTicker(lanSyncInterval())
+	defer ticker.Stop()
+
+	for {
+		select {
+		case <-ctx.Done():
+			return
+		case <-m.syncWake:
+			m.syncOnce(ctx)
+		case <-ticker.C:
+			m.syncOnce(ctx)
+		}
+	}
+}
+
+func (m *lanManager) backupLoop(ctx context.Context) {
+	defer m.wg.Done()
+	ticker := time.NewTicker(lanBackupInterval())
+	defer ticker.Stop()
+
+	for {
+		select {
+		case <-ctx.Done():
+			return
+		case <-ticker.C:
+			backups, err := m.store.ListEnabledBackups()
+			if err != nil || len(backups) == 0 {
+				continue
+			}
+			for _, b := range backups {
+				if ctx.Err() != nil {
+					return
+				}
+				_, _ = m.pullBackupOnce(ctx, b.Project)
+			}
+		}
+	}
+}
+
+func (m *lanManager) syncOnce(ctx context.Context) {
+	active, err := m.hasLanActivity()
+	if err != nil || !active {
+		m.stopListener()
+		m.reconcilePumps(ctx, nil)
+		return
+	}
+
+	shared, err := m.store.ListLanSharedProjects()
+	if err == nil {
+		if len(shared) > 0 {
+			_ = m.ensureListener()
+		} else {
+			m.stopListener()
+		}
+	}
+
+	if cfg, ok, err := m.store.GetLanTeamConfig(); err == nil && ok && cfg.DirectoryURL != "" {
+		_ = m.registerAndDiscover(ctx, cfg)
+	}
+
+	remote, err := m.store.ListRemoteProjects()
+	if err == nil {
+		m.reconcilePumps(ctx, remote)
+	}
+}
+
+func (m *lanManager) reconcilePumps(ctx context.Context, remote []team.RemoteProject) {
+	want := make(map[string]struct{}, len(remote))
+	for _, rp := range remote {
+		want[rp.Project] = struct{}{}
+	}
+
+	m.mu.Lock()
+	if m.ctx == nil || ctx.Err() != nil {
+		for proj, cancel := range m.pumps {
+			cancel()
+			delete(m.pumps, proj)
+		}
+		m.mu.Unlock()
+		return
+	}
+	for proj, cancel := range m.pumps {
+		if _, ok := want[proj]; !ok {
+			cancel()
+			delete(m.pumps, proj)
+		}
+	}
+	for proj := range want {
+		if _, exists := m.pumps[proj]; exists {
+			continue
+		}
+		pumpCtx, pumpCancel := context.WithCancel(m.ctx)
+		m.pumps[proj] = pumpCancel
+		m.wg.Add(1)
+		go m.runRemotePump(pumpCtx, proj)
+	}
+	m.mu.Unlock()
+}
+
+func (m *lanManager) detectAnnouncementIP(port int) (string, error) {
+	if lanLoopbackMode() {
+		if port > 0 {
+			return "127.0.0.1", nil
+		}
+		return "", nil
+	}
+	ips, err := lan.LocalPrivateIPv4s()
+	if err == nil && len(ips) > 0 {
+		return ips[0], nil
+	}
+	if port == 0 {
+		return "", nil
+	}
+	if err != nil {
+		return "", err
+	}
+	return "", errors.New("no RFC 1918 private IPv4 address found for LAN listener")
+}
+
+func (m *lanManager) registerAndDiscover(ctx context.Context, cfg team.LanTeamConfig) error {
+	m.regMu.Lock()
+	defer m.regMu.Unlock()
+	id, err := m.ensureIdentity()
+	if err != nil {
+		return err
+	}
+	client, err := directory.NewClient(cfg.DirectoryURL, lanDirTimeout)
+	if err != nil {
+		return err
+	}
+	port := m.listenPort()
+	ip, err := m.detectAnnouncementIP(port)
+	if err != nil {
+		return err
+	}
+	name := m.defaultMachineName()
+	now := m.now()
+	loopback := lanLoopbackMode()
+
+	ann, err := directory.SignMachine(id.PrivKey, cfg.TeamKey, name, ip, port, now, false, loopback)
+	if err != nil {
+		return err
+	}
+	if err := client.RegisterMachine(ctx, ann); err != nil {
+		return err
+	}
+	_ = m.store.UpdateLanTeamRegistration(ip, now.Unix())
+
+	if err := m.refreshMachines(ctx, client, id, cfg.TeamKey, now, loopback); err != nil {
+		return err
+	}
+	m.discoverPeerProjects(ctx, id, cfg)
+	return nil
+}
+
+func (m *lanManager) refreshMachines(ctx context.Context, client *directory.Client, id *lan.Identity, teamKey string, now time.Time, loopback bool) error {
+	machines, err := client.ListMachines(ctx, teamKey, now, loopback)
+	if err != nil {
+		return err
+	}
+	for _, ma := range machines {
+		if strings.EqualFold(ma.MachineID, id.MachineID) {
+			continue
+		}
+		lastSeen := ma.Issued / 1000
+		if lastSeen <= 0 {
+			lastSeen = now.Unix()
+		}
+		_ = m.store.UpsertLanMachine(team.LanMachine{
+			MachineID:   ma.MachineID,
+			MachineName: ma.MachineName,
+			PublicKey:   ma.PublicKey,
+			IP:          ma.IP,
+			Port:        ma.Port,
+			State:       "ACTIVE",
+			LastSeenAt:  lastSeen,
+			UpdatedAt:   now.Unix(),
+		})
+	}
+	return nil
+}
+
+func (m *lanManager) discoverPeerProjects(ctx context.Context, id *lan.Identity, cfg team.LanTeamConfig) {
+	machines, err := m.store.ListLanMachines()
+	if err != nil {
+		return
+	}
+	for _, ma := range machines {
+		if ctx.Err() != nil {
+			return
+		}
+		if ma.State != "ACTIVE" || ma.Port <= 0 || ma.IP == "" || strings.EqualFold(ma.MachineID, id.MachineID) {
+			continue
+		}
+		addr := net.JoinHostPort(ma.IP, strconv.Itoa(ma.Port))
+		var reply lanProjectsReply
+		if err := m.doLANJSON(ctx, id, ma.MachineID, addr, "/v1/lan/projects", struct{}{}, lanDirTimeout, &reply); err != nil {
+			continue
+		}
+		nowUnix := m.now().Unix()
+		for _, sum := range reply.Projects {
+			if sum.Project == "" {
+				continue
+			}
+			// Never register our own active local project as a remote project.
+			if localCfg, err := m.store.GetLanProject(sum.Project); err == nil && !localCfg.Retired {
+				continue
+			}
+			existing, err := m.store.GetRemoteProject(sum.Project)
+			if err != nil {
+				_ = m.store.SaveRemoteProject(team.RemoteProject{
+					Project:         sum.Project,
+					Name:            sum.Name,
+					Locator:         sum.Locator,
+					CenterPin:       ma.MachineID,
+					CenterAddrs:     []string{addr},
+					DirectoryURL:    cfg.DirectoryURL,
+					LanEpoch:        sum.LanEpoch,
+					State:           "DISCOVERED",
+					LastConnectedAt: nowUnix,
+				})
+				continue
+			}
+			if strings.EqualFold(existing.CenterPin, ma.MachineID) {
+				addrs := mergeAddrFront(existing.CenterAddrs, addr)
+				_ = m.store.UpdateRemoteProjectStatus(sum.Project, addrs, sum.LanEpoch, nowUnix, "")
+			} else if sum.LanEpoch > existing.LanEpoch {
+				existing.Name = sum.Name
+				existing.Locator = sum.Locator
+				existing.CenterPin = ma.MachineID
+				existing.CenterAddrs = []string{addr}
+				existing.DirectoryURL = cfg.DirectoryURL
+				existing.LanEpoch = sum.LanEpoch
+				existing.LastConnectedAt = nowUnix
+				existing.LastError = ""
+				_ = m.store.SaveRemoteProject(existing)
+			}
+		}
+	}
+}
+
+func mergeAddrFront(existing []string, front string) []string {
+	out := make([]string, 0, len(existing)+1)
+	if front != "" {
+		out = append(out, front)
+	}
+	for _, a := range existing {
+		if a == "" || a == front {
+			continue
+		}
+		out = append(out, a)
+	}
+	return out
+}
+
+func (m *lanManager) runRemotePump(ctx context.Context, project string) {
+	defer m.wg.Done()
+	backoff := time.Second
+	for {
+		if ctx.Err() != nil {
+			return
+		}
+		m.flushOutboxForProject(ctx, project)
+
+		rp, err := m.store.GetRemoteProject(project)
+		if err != nil {
+			return
+		}
+		id, err := m.ensureIdentity()
+		if err != nil {
+			if !sleepCtx(ctx, backoff) {
+				return
+			}
+			backoff = nextBackoff(backoff)
+			continue
+		}
+
+		req := lanPollDispatchRequest{Project: project, TimeoutMS: lanDefaultPollMS}
+		var reply lanPollDispatchReply
+		err = m.callRemoteWithRetry(ctx, id, rp, "/v1/lan/poll-dispatch", req, lanPollHTTPTimeout, &reply)
+		if err != nil {
+			if ctx.Err() != nil {
+				return
+			}
+			_ = m.store.UpdateRemoteProjectStatus(project, nil, 0, 0, err.Error())
+			wait := backoff
+			if !isLanConnectionFailure(err) {
+				wait = 5 * time.Second
+			}
+			if !sleepCtx(ctx, wait) {
+				return
+			}
+			backoff = nextBackoff(backoff)
+			continue
+		}
+		backoff = time.Second
+		_ = m.store.UpdateRemoteProjectStatus(project, nil, reply.LanEpoch, m.now().Unix(), "")
+		if len(reply.Pending) > 0 && m.cb.onRemotePending != nil {
+			m.cb.onRemotePending(project, reply.Pending)
+		}
+	}
+}
+
+func (m *lanManager) flushOutboxForProject(ctx context.Context, project string) {
+	items, err := m.store.ListStagedOutbox(project)
+	if err != nil || len(items) == 0 {
+		return
+	}
+	for _, item := range items {
+		if ctx.Err() != nil {
+			return
+		}
+		route := "center"
+		targetID := item.TargetID
+		resolved, err := m.ProxyRPC(ctx, project, team.Request{
+			Op:       "resolve",
+			Project:  item.Project,
+			Platform: item.SenderPlatform,
+			Native:   item.SenderNative,
+			Secret:   item.SenderSecret,
+			Target:   item.Target,
+			TaskID:   item.TaskID,
+		})
+		if err != nil {
+			if isLanConnectionFailure(err) {
+				return
+			}
+			_ = m.store.MarkOutboxFailed(item.RequestID, err.Error())
+			continue
+		}
+		if resolved.Route != "" {
+			route = resolved.Route
+		}
+		if resolved.Target != "" {
+			targetID = resolved.Target
+		}
+		sendResp, err := m.ProxyRPC(ctx, project, team.Request{
+			Op:         "send",
+			Project:    item.Project,
+			Platform:   item.SenderPlatform,
+			Native:     item.SenderNative,
+			Secret:     item.SenderSecret,
+			ID:         item.RequestID,
+			Target:     item.Target,
+			Query:      targetID,
+			Route:      route,
+			Text:       item.Text,
+			Ref:        item.Ref,
+			TaskID:     item.TaskID,
+			MsgType:    item.MsgType,
+			Scope:      item.Scope,
+			Acceptance: item.Acceptance,
+		})
+		if err != nil {
+			if isLanConnectionFailure(err) {
+				return
+			}
+			_ = m.store.MarkOutboxFailed(item.RequestID, err.Error())
+			continue
+		}
+		_ = m.store.MarkOutboxSubmitted(item.RequestID, sendResp.ID)
+	}
+}
+
+func sleepCtx(ctx context.Context, d time.Duration) bool {
+	timer := time.NewTimer(d)
+	defer timer.Stop()
+	select {
+	case <-ctx.Done():
+		return false
+	case <-timer.C:
+		return true
+	}
+}
+
+func nextBackoff(cur time.Duration) time.Duration {
+	cur *= 2
+	if cur > 5*time.Second {
+		return 5 * time.Second
+	}
+	return cur
+}
+
+func (m *lanManager) lanHandler() http.Handler {
+	mux := http.NewServeMux()
+	mux.HandleFunc("/v1/lan/projects", m.handleLANProjects)
+	mux.HandleFunc("/v1/lan/attach", m.handleLANAttach)
+	mux.HandleFunc("/v1/lan/rpc", m.handleLANRPC)
+	mux.HandleFunc("/v1/lan/poll-dispatch", m.handleLANPollDispatch)
+	mux.HandleFunc("/v1/lan/snapshot", m.handleLANSnapshot)
+	mux.HandleFunc("/v1/lan/backup-pull", m.handleLANBackupPull)
+	mux.HandleFunc("/v1/lan/migrate-pull", m.handleLANMigratePull)
+	mux.HandleFunc("/v1/lan/agy-begin-challenge", m.handleLANAGYBeginChallenge)
+
+	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.Method != http.MethodPost {
+			writeLANJSON(w, http.StatusMethodNotAllowed, map[string]any{"error": "method_not_allowed"})
+			return
+		}
+		rawProto := strings.TrimSpace(r.Header.Get(lanProtocolHeader))
+		remoteProto, err := strconv.Atoi(rawProto)
+		if err != nil || remoteProto != lanProtocolVersion {
+			if err != nil {
+				remoteProto = 0
+			}
+			writeLANJSON(w, http.StatusUpgradeRequired, map[string]any{
+				"error":          "upgrade_required",
+				"local_version":  lanProtocolVersion,
+				"remote_version": remoteProto,
+			})
+			return
+		}
+		if _, _, ok := lan.PeerMachineID(r); !ok {
+			writeLANJSON(w, http.StatusUnauthorized, map[string]any{"error": "missing or invalid peer certificate"})
+			return
+		}
+		mux.ServeHTTP(w, r)
+	})
+}
+
+func (m *lanManager) handleLANProjects(w http.ResponseWriter, r *http.Request) {
+	peerID, _, _ := lan.PeerMachineID(r)
+	projects, err := m.store.ListDiscoverableLanProjects(peerID)
+	if err != nil {
+		writeLANJSON(w, http.StatusInternalServerError, map[string]any{"error": err.Error()})
+		return
+	}
+	writeLANJSON(w, http.StatusOK, lanProjectsReply{Projects: projects})
+}
+
+func (m *lanManager) handleLANAttach(w http.ResponseWriter, r *http.Request) {
+	peerID, peerSPKI, _ := lan.PeerMachineID(r)
+	var req lanAttachRequest
+	if err := decodeLANJSON(r, &req); err != nil {
+		writeLANJSON(w, http.StatusBadRequest, map[string]any{"error": err.Error()})
+		return
+	}
+	tokenHash := sha256Hex(strings.TrimSpace(req.JoinToken))
+	_, cfg, err := m.store.AttachLanPeer(req.Project, peerID, req.MachineName, peerSPKI, tokenHash)
+	if err != nil {
+		writeLANJSON(w, http.StatusForbidden, map[string]any{"error": err.Error()})
+		return
+	}
+	cfg.TokenHash = ""
+	writeLANJSON(w, http.StatusOK, lanAttachReply{ProjectConfig: cfg})
+}
+
+func (m *lanManager) handleLANRPC(w http.ResponseWriter, r *http.Request) {
+	peerID, _, _ := lan.PeerMachineID(r)
+	var req team.Request
+	if err := decodeLANJSON(r, &req); err != nil {
+		writeLANJSON(w, http.StatusBadRequest, map[string]any{"error": err.Error()})
+		return
+	}
+	if _, blocked := lanBlockedRemoteOps[req.Op]; blocked {
+		writeLANJSON(w, http.StatusForbidden, map[string]any{"error": "operation is restricted to host admin"})
+		return
+	}
+	ok, err := m.store.CanMachineAccessProject(req.Project, peerID)
+	if err != nil {
+		writeLANJSON(w, http.StatusInternalServerError, map[string]any{"error": err.Error()})
+		return
+	}
+	if !ok {
+		writeLANJSON(w, http.StatusForbidden, map[string]any{"error": "machine is not authorized for this project"})
+		return
+	}
+	req.MachineID = peerID
+	if name := m.lookupPeerMachineName(req.Project, peerID); name != "" {
+		req.MachineName = name
+	} else {
+		req.MachineName = sanitizeLanMachineName(req.MachineName)
+	}
+	if m.cb.localHandle == nil {
+		writeLANJSON(w, http.StatusNotImplemented, map[string]any{"error": "local RPC handler unavailable"})
+		return
+	}
+	resp, err := m.cb.localHandle(r.Context(), req)
+	if err != nil {
+		writeLANJSON(w, http.StatusBadRequest, map[string]any{"error": err.Error()})
+		return
+	}
+	if isLanMutatingOp(req.Op) {
+		m.notifyRemoteWaiters()
+	}
+	writeLANJSON(w, http.StatusOK, resp)
+}
+
+func (m *lanManager) lookupPeerMachineName(project, machineID string) string {
+	if peers, err := m.store.ListLanPeers(project); err == nil {
+		for _, p := range peers {
+			if strings.EqualFold(p.MachineID, machineID) && p.MachineName != "" {
+				return p.MachineName
+			}
+		}
+	}
+	if ma, err := m.store.GetLanMachine(machineID); err == nil && ma.MachineName != "" {
+		return ma.MachineName
+	}
+	return ""
+}
+
+func isLanMutatingOp(op string) bool {
+	switch op {
+	case "send", "join", "agy-join-now", "verify", "ack", "consume", "leave", "checkpoint":
+		return true
+	}
+	if strings.HasPrefix(op, "task-") && op != "task-list" && op != "task-show" {
+		return true
+	}
+	if strings.HasPrefix(op, "takeover") || strings.HasPrefix(op, "profile") {
+		return true
+	}
+	return false
+}
+
+func (m *lanManager) handleLANPollDispatch(w http.ResponseWriter, r *http.Request) {
+	peerID, _, _ := lan.PeerMachineID(r)
+	var req lanPollDispatchRequest
+	if err := decodeLANJSON(r, &req); err != nil {
+		writeLANJSON(w, http.StatusBadRequest, map[string]any{"error": err.Error()})
+		return
+	}
+	ok, err := m.store.CanMachineAccessProject(req.Project, peerID)
+	if err != nil {
+		writeLANJSON(w, http.StatusInternalServerError, map[string]any{"error": err.Error()})
+		return
+	}
+	if !ok {
+		writeLANJSON(w, http.StatusForbidden, map[string]any{"error": "machine is not authorized for this project"})
+		return
+	}
+	timeoutMS := req.TimeoutMS
+	if timeoutMS <= 0 {
+		timeoutMS = lanDefaultPollMS
+	} else if timeoutMS > lanMaxPollTimeoutMS {
+		timeoutMS = lanMaxPollTimeoutMS
+	}
+
+	wakeCh := m.remoteWakeChan()
+	pending, err := m.store.ListPendingDispatchesForMachine(req.Project, peerID, 32)
+	if err != nil {
+		writeLANJSON(w, http.StatusInternalServerError, map[string]any{"error": err.Error()})
+		return
+	}
+	if len(pending) == 0 && timeoutMS > 0 {
+		timer := time.NewTimer(time.Duration(timeoutMS) * time.Millisecond)
+		select {
+		case <-wakeCh:
+		case <-timer.C:
+		case <-r.Context().Done():
+			timer.Stop()
+			return
+		}
+		timer.Stop()
+		pending, err = m.store.ListPendingDispatchesForMachine(req.Project, peerID, 32)
+		if err != nil {
+			writeLANJSON(w, http.StatusInternalServerError, map[string]any{"error": err.Error()})
+			return
+		}
+	}
+	cfg, _ := m.store.GetLanProject(req.Project)
+	writeLANJSON(w, http.StatusOK, lanPollDispatchReply{
+		Pending:  pending,
+		Version:  cfg.Version,
+		LanEpoch: cfg.Epoch,
+	})
+}
+
+func (m *lanManager) handleLANSnapshot(w http.ResponseWriter, r *http.Request) {
+	peerID, _, _ := lan.PeerMachineID(r)
+	var req lanSnapshotRequest
+	if err := decodeLANJSON(r, &req); err != nil {
+		writeLANJSON(w, http.StatusBadRequest, map[string]any{"error": err.Error()})
+		return
+	}
+	ok, err := m.store.CanMachineAccessProject(req.Project, peerID)
+	if err != nil {
+		writeLANJSON(w, http.StatusInternalServerError, map[string]any{"error": err.Error()})
+		return
+	}
+	if !ok {
+		writeLANJSON(w, http.StatusForbidden, map[string]any{"error": "machine is not authorized for this project"})
+		return
+	}
+	if m.cb.readLocalSnapshot == nil {
+		writeLANJSON(w, http.StatusNotImplemented, map[string]any{"error": "snapshot reader unavailable"})
+		return
+	}
+	snap, err := m.cb.readLocalSnapshot(r.Context(), req.Project)
+	if err != nil {
+		writeLANJSON(w, http.StatusBadRequest, map[string]any{"error": err.Error()})
+		return
+	}
+	writeLANJSON(w, http.StatusOK, snap)
+}
+
+func (m *lanManager) handleLANBackupPull(w http.ResponseWriter, r *http.Request) {
+	peerID, _, _ := lan.PeerMachineID(r)
+	var req lanBackupPullRequest
+	if err := decodeLANJSON(r, &req); err != nil {
+		writeLANJSON(w, http.StatusBadRequest, map[string]any{"error": err.Error()})
+		return
+	}
+	ok, err := m.store.CanMachineAccessProject(req.Project, peerID)
+	if err != nil {
+		writeLANJSON(w, http.StatusInternalServerError, map[string]any{"error": err.Error()})
+		return
+	}
+	if !ok {
+		writeLANJSON(w, http.StatusForbidden, map[string]any{"error": "machine is not authorized for this project"})
+		return
+	}
+	cfg, err := m.store.GetLanProject(req.Project)
+	if err != nil {
+		writeLANJSON(w, http.StatusNotFound, map[string]any{"error": err.Error()})
+		return
+	}
+	if req.SinceVersion > 0 && cfg.Version == req.SinceVersion && cfg.Epoch == req.SinceLanEpoch {
+		w.WriteHeader(http.StatusNoContent)
+		return
+	}
+	snap, err := m.store.ExportProjectSnapshot(req.Project, false)
+	if err != nil {
+		writeLANJSON(w, http.StatusInternalServerError, map[string]any{"error": err.Error()})
+		return
+	}
+	writeLANJSON(w, http.StatusOK, snap)
+}
+
+func (m *lanManager) handleLANMigratePull(w http.ResponseWriter, r *http.Request) {
+	peerID, _, _ := lan.PeerMachineID(r)
+	var req lanMigratePullRequest
+	if err := decodeLANJSON(r, &req); err != nil {
+		writeLANJSON(w, http.StatusBadRequest, map[string]any{"error": err.Error()})
+		return
+	}
+	ok, err := m.store.CanMachineAccessProject(req.Project, peerID)
+	if err != nil {
+		writeLANJSON(w, http.StatusInternalServerError, map[string]any{"error": err.Error()})
+		return
+	}
+	if !ok {
+		writeLANJSON(w, http.StatusForbidden, map[string]any{"error": "machine is not authorized for this project"})
+		return
+	}
+	cfg, err := m.store.GetLanProject(req.Project)
+	if err != nil {
+		writeLANJSON(w, http.StatusNotFound, map[string]any{"error": err.Error()})
+		return
+	}
+	if m.cb.confirmMigrate == nil {
+		writeLANJSON(w, http.StatusForbidden, map[string]any{"error": "migration confirmation is not configured"})
+		return
+	}
+	if err := m.cb.confirmMigrate(cfg.Name, sanitizeLanMachineName(req.TargetMachineName), peerID); err != nil {
+		writeLANJSON(w, http.StatusForbidden, map[string]any{"error": err.Error()})
+		return
+	}
+	snap, err := m.store.ExportProjectSnapshot(req.Project, true)
+	if err != nil {
+		writeLANJSON(w, http.StatusConflict, map[string]any{"error": err.Error()})
+		return
+	}
+	// Stop listener and re-register cleanly on supervisor goroutine so we do not
+	// deadlock Shutdown inside this active HTTP handler.
+	go func() {
+		m.stopListenerIfIdle()
+		m.wakeSync()
+	}()
+	writeLANJSON(w, http.StatusOK, snap)
+}
+
+func (m *lanManager) handleLANAGYBeginChallenge(w http.ResponseWriter, r *http.Request) {
+	peerID, _, _ := lan.PeerMachineID(r)
+	var req lanAGYBeginChallengeRequest
+	if err := decodeLANJSON(r, &req); err != nil {
+		writeLANJSON(w, http.StatusBadRequest, map[string]any{"error": err.Error()})
+		return
+	}
+	ok, err := m.store.CanMachineAccessProject(req.Project, peerID)
+	if err != nil {
+		writeLANJSON(w, http.StatusInternalServerError, map[string]any{"error": err.Error()})
+		return
+	}
+	if !ok {
+		writeLANJSON(w, http.StatusForbidden, map[string]any{"error": "machine is not authorized for this project"})
+		return
+	}
+	pointer, err := m.store.BeginAGYChallengeForMachine(req.Project, req.MemberID, peerID)
+	if err != nil {
+		writeLANJSON(w, http.StatusBadRequest, map[string]any{"error": err.Error()})
+		return
+	}
+	writeLANJSON(w, http.StatusOK, lanAGYBeginChallengeReply{Pointer: pointer})
+}
+
+func (m *lanManager) BeginRemoteAGYChallenge(ctx context.Context, project, memberID string) (string, error) {
+	rp, err := m.store.GetRemoteProject(project)
+	if err != nil {
+		return "", err
+	}
+	id, err := m.ensureIdentity()
+	if err != nil {
+		return "", err
+	}
+	var reply lanAGYBeginChallengeReply
+	req := lanAGYBeginChallengeRequest{Project: rp.Project, MemberID: memberID}
+	if err := m.callRemoteWithRetry(ctx, id, rp, "/v1/lan/agy-begin-challenge", req, lanRPCTimeout, &reply); err != nil {
+		return "", err
+	}
+	if reply.Pointer == "" {
+		return "", errors.New("center returned empty Antigravity challenge pointer")
+	}
+	return reply.Pointer, nil
+}
+
+func (m *lanManager) ProxyRPC(ctx context.Context, project string, req team.Request) (team.Response, error) {
+	rp, err := m.store.GetRemoteProject(project)
+	if err != nil {
+		rp, err = m.store.FindRemoteProjectByNameOrID(project)
+		if err != nil {
+			return team.Response{}, err
+		}
+	}
+	id, err := m.ensureIdentity()
+	if err != nil {
+		return team.Response{}, err
+	}
+	req.Project = rp.Project
+	var resp team.Response
+	if err := m.callRemoteWithRetry(ctx, id, rp, "/v1/lan/rpc", req, lanRPCTimeout, &resp); err != nil {
+		return team.Response{}, err
+	}
+	return resp, nil
+}
+
+func (m *lanManager) candidateAddrs(rp team.RemoteProject) []string {
+	seen := make(map[string]struct{}, len(rp.CenterAddrs)+1)
+	out := make([]string, 0, len(rp.CenterAddrs)+1)
+	add := func(a string) {
+		a = strings.TrimSpace(a)
+		if a == "" {
+			return
+		}
+		if _, dup := seen[a]; dup {
+			return
+		}
+		seen[a] = struct{}{}
+		out = append(out, a)
+	}
+	for _, a := range rp.CenterAddrs {
+		add(a)
+	}
+	if ma, err := m.store.GetLanMachine(rp.CenterPin); err == nil && ma.IP != "" && ma.Port > 0 && ma.State == "ACTIVE" {
+		add(net.JoinHostPort(ma.IP, strconv.Itoa(ma.Port)))
+	}
+	return out
+}
+
+func (m *lanManager) refreshFromDirectoryOnce(ctx context.Context, id *lan.Identity, dirURL string) error {
+	if dirURL == "" {
+		if cfg, ok, err := m.store.GetLanTeamConfig(); err == nil && ok {
+			dirURL = cfg.DirectoryURL
+		}
+	}
+	cfg, ok, err := m.store.GetLanTeamConfig()
+	if err != nil || !ok || dirURL == "" {
+		return errors.New("directory is not configured")
+	}
+	client, err := directory.NewClient(dirURL, lanDirTimeout)
+	if err != nil {
+		return err
+	}
+	return m.refreshMachines(ctx, client, id, cfg.TeamKey, m.now(), lanLoopbackMode())
+}
+
+func (m *lanManager) callRemoteWithRetry(ctx context.Context, id *lan.Identity, rp team.RemoteProject, path string, reqBody any, timeout time.Duration, out any) error {
+	addrs := m.candidateAddrs(rp)
+	var lastErr error
+	for _, addr := range addrs {
+		err := m.doLANJSON(ctx, id, rp.CenterPin, addr, path, reqBody, timeout, out)
+		if err == nil {
+			_ = m.store.UpdateRemoteProjectStatus(rp.Project, mergeAddrFront(rp.CenterAddrs, addr), 0, m.now().Unix(), "")
+			return nil
+		}
+		lastErr = err
+		if !isLanConnectionFailure(err) {
+			return err
+		}
+	}
+	if len(addrs) == 0 || isLanConnectionFailure(lastErr) {
+		if err := m.refreshFromDirectoryOnce(ctx, id, rp.DirectoryURL); err == nil {
+			for _, addr := range m.candidateAddrs(rp) {
+				err := m.doLANJSON(ctx, id, rp.CenterPin, addr, path, reqBody, timeout, out)
+				if err == nil {
+					_ = m.store.UpdateRemoteProjectStatus(rp.Project, mergeAddrFront(rp.CenterAddrs, addr), 0, m.now().Unix(), "")
+					return nil
+				}
+				lastErr = err
+				if !isLanConnectionFailure(err) {
+					return err
+				}
+			}
+		}
+	}
+	if lastErr == nil {
+		return errors.New("no center address available for remote project")
+	}
+	return lastErr
+}
+
+func (m *lanManager) doLANJSON(ctx context.Context, id *lan.Identity, centerPin, addr, path string, reqBody any, timeout time.Duration, out any) error {
+	status, err := m.doLANJSONStatus(ctx, id, centerPin, addr, path, reqBody, timeout, out)
+	if err != nil {
+		return err
+	}
+	if status == http.StatusNoContent {
+		return nil
+	}
+	return nil
+}
+
+func (m *lanManager) doLANJSONStatus(ctx context.Context, id *lan.Identity, centerPin, addr, path string, reqBody any, timeout time.Duration, out any) (int, error) {
+	body, err := json.Marshal(reqBody)
+	if err != nil {
+		return 0, err
+	}
+	hc := lan.NewHTTPClient(id, centerPin, timeout)
+	endpoint := "https://" + addr + path
+	httpReq, err := http.NewRequestWithContext(ctx, http.MethodPost, endpoint, bytes.NewReader(body))
+	if err != nil {
+		return 0, err
+	}
+	httpReq.Header.Set("Content-Type", "application/json")
+	httpReq.Header.Set(lanProtocolHeader, strconv.Itoa(lanProtocolVersion))
+
+	resp, err := hc.Do(httpReq)
+	if err != nil {
+		return 0, err
+	}
+	defer func() {
+		_, _ = io.Copy(io.Discard, io.LimitReader(resp.Body, lanMaxBodyBytes))
+		_ = resp.Body.Close()
+	}()
+
+	if resp.StatusCode == http.StatusNoContent {
+		return resp.StatusCode, nil
+	}
+	raw, err := io.ReadAll(io.LimitReader(resp.Body, lanMaxBodyBytes+1))
+	if err != nil {
+		return resp.StatusCode, err
+	}
+	if len(raw) > lanMaxBodyBytes {
+		return resp.StatusCode, errors.New("LAN response exceeds size limit")
+	}
+	if resp.StatusCode == http.StatusUpgradeRequired {
+		var mismatch struct {
+			LocalVersion  int `json:"local_version"`
+			RemoteVersion int `json:"remote_version"`
+		}
+		_ = json.Unmarshal(raw, &mismatch)
+		return resp.StatusCode, &lanProtocolMismatchError{
+			LocalVersion:  lanProtocolVersion,
+			RemoteVersion: mismatch.LocalVersion,
+		}
+	}
+	if resp.StatusCode < 200 || resp.StatusCode >= 300 {
+		var errEnv struct {
+			Error string `json:"error"`
+		}
+		_ = json.Unmarshal(raw, &errEnv)
+		return resp.StatusCode, &lanHTTPError{StatusCode: resp.StatusCode, Message: errEnv.Error}
+	}
+	if out != nil && len(bytes.TrimSpace(raw)) > 0 {
+		if err := json.Unmarshal(raw, out); err != nil {
+			return resp.StatusCode, err
+		}
+	}
+	return resp.StatusCode, nil
+}
+
+func (m *lanManager) pullBackupOnce(ctx context.Context, project string) (string, error) {
+	rp, err := m.store.GetRemoteProject(project)
+	if err != nil {
+		_ = m.store.RecordBackupResult(project, 0, 0, 0, "", err.Error())
+		return "", err
+	}
+	id, err := m.ensureIdentity()
+	if err != nil {
+		_ = m.store.RecordBackupResult(project, 0, 0, 0, "", err.Error())
+		return "", err
+	}
+	st, _, _ := m.store.GetBackupState(project)
+	req := lanBackupPullRequest{
+		Project:       rp.Project,
+		SinceVersion:  st.LastVersion,
+		SinceLanEpoch: st.LastLanEpoch,
+	}
+
+	var snap team.ProjectSnapshot
+	var status int
+	var lastErr error
+	addrs := m.candidateAddrs(rp)
+	tryAddrs := func(list []string) bool {
+		for _, addr := range list {
+			stCode, err := m.doLANJSONStatus(ctx, id, rp.CenterPin, addr, "/v1/lan/backup-pull", req, lanBackupHTTPTimeout, &snap)
+			if err == nil {
+				status = stCode
+				lastErr = nil
+				return true
+			}
+			lastErr = err
+			if !isLanConnectionFailure(err) {
+				return true
+			}
+		}
+		return false
+	}
+	if !tryAddrs(addrs) {
+		if err := m.refreshFromDirectoryOnce(ctx, id, rp.DirectoryURL); err == nil {
+			tryAddrs(m.candidateAddrs(rp))
+		}
+	}
+	if lastErr != nil {
+		_ = m.store.RecordBackupResult(rp.Project, 0, 0, 0, "", lastErr.Error())
+		return "", lastErr
+	}
+	nowUnix := m.now().Unix()
+	if status == http.StatusNoContent {
+		_ = m.store.RecordBackupResult(rp.Project, st.LastVersion, st.LastLanEpoch, nowUnix, st.SnapshotPath, "")
+		return st.SnapshotPath, nil
+	}
+	path, err := m.backupFilePath(rp.Project)
+	if err != nil {
+		_ = m.store.RecordBackupResult(rp.Project, 0, 0, 0, "", err.Error())
+		return "", err
+	}
+	if err := writeJSONAtomic(path, snap, 0o600); err != nil {
+		_ = m.store.RecordBackupResult(rp.Project, 0, 0, 0, "", err.Error())
+		return "", err
+	}
+	_ = m.store.RecordBackupResult(rp.Project, snap.Project.Version, snap.LanEpoch, nowUnix, path, "")
+	return path, nil
+}
+
+func (m *lanManager) backupFilePath(project string) (string, error) {
+	p := strings.TrimSpace(project)
+	if p == "" || strings.ContainsAny(p, `/\`) || strings.Contains(p, "..") {
+		return "", errors.New("invalid project id for backup path")
+	}
+	return filepath.Join(m.home, lanBackupsDirName, p+".snapshot.json"), nil
+}
+
+func (m *lanManager) HandleLocalOp(ctx context.Context, req lanLocalRequest) lanLocalResponse {
+	switch req.Op {
+	case "status":
+		return m.opStatus()
+	case "team-init":
+		return m.opTeamInit(req)
+	case "register":
+		return m.opRegister(ctx, req)
+	case "unregister":
+		return m.opUnregister(ctx)
+	case "share":
+		return m.opShare(req)
+	case "unshare":
+		return m.opUnshare(req)
+	case "allowlist":
+		return m.opAllowlist(req)
+	case "attach":
+		return m.opAttach(ctx, req)
+	case "detach":
+		return m.opDetach(req)
+	case "backup":
+		return m.opBackup(ctx, req)
+	case "migrate":
+		return m.opMigrate(ctx, req)
+	case "export":
+		return m.opExport(req)
+	case "import":
+		return m.opImport(req)
+	case "revoke-machine":
+		return m.opRevokeMachine(req)
+	default:
+		return lanLocalResponse{Error: fmt.Sprintf("unsupported LAN op %q", req.Op)}
+	}
+}
+
+func (m *lanManager) opStatus() lanLocalResponse {
+	resp := lanLocalResponse{
+		OK:                 true,
+		MachineName:        m.defaultMachineName(),
+		ListenAddr:         m.listenAddr(),
+		LanProtocolVersion: lanProtocolVersion,
+	}
+	if id := m.peekIdentity(); id != nil {
+		resp.MachineID = id.MachineID
+	}
+	if cfg, ok, err := m.store.GetLanTeamConfig(); err == nil && ok {
+		resp.Registered = true
+		redacted := cfg
+		redacted.TeamSecret = ""
+		resp.TeamConfig = &redacted
+	}
+	if shared, err := m.store.ListLanSharedProjects(); err == nil {
+		for i := range shared {
+			shared[i].TokenHash = ""
+		}
+		resp.SharedProjects = shared
+	}
+	if machines, err := m.store.ListLanMachines(); err == nil {
+		resp.TeamMachines = machines
+	}
+	if remote, err := m.store.ListRemoteProjects(); err == nil {
+		for i := range remote {
+			remote[i].JoinToken = ""
+		}
+		resp.RemoteProjects = remote
+	}
+	if outbox, err := m.store.ListStagedOutbox(""); err == nil {
+		resp.StagedOutbox = outbox
+	}
+	if backups, err := m.store.ListEnabledBackups(); err == nil {
+		resp.Backups = backups
+	}
+	return resp
+}
+
+func (m *lanManager) opTeamInit(req lanLocalRequest) lanLocalResponse {
+	teamName := strings.TrimSpace(req.Name)
+	if teamName == "" {
+		teamName = "AgentLink Team"
+	}
+	secret, err := lan.GenerateTeamSecret()
+	if err != nil {
+		return lanLocalResponse{Error: err.Error()}
+	}
+	code, err := lan.EncodeTeamCode(lan.TeamCode{
+		Version:      lan.TeamCodeVersion,
+		TeamName:     teamName,
+		TeamSecret:   secret,
+		DirectoryURL: strings.TrimSpace(req.DirectoryURL),
+	})
+	if err != nil {
+		return lanLocalResponse{Error: err.Error()}
+	}
+	id, err := m.ensureIdentity()
+	if err != nil {
+		return lanLocalResponse{Error: err.Error()}
+	}
+	teamKey := directory.TeamKeyFor(secret)
+	machineName := m.defaultMachineName()
+	cfg := team.LanTeamConfig{
+		TeamName:     teamName,
+		TeamKey:      teamKey,
+		TeamSecret:   secret,
+		DirectoryURL: strings.TrimSpace(req.DirectoryURL),
+		MachineName:  machineName,
+		LanPort:      m.listenPort(),
+	}
+	if cfg.LanPort <= 0 {
+		cfg.LanPort = 46172
+	}
+	if err := m.store.SaveLanTeamConfig(cfg); err != nil {
+		return lanLocalResponse{Error: err.Error()}
+	}
+	m.wakeSync()
+	redacted := cfg
+	redacted.TeamSecret = ""
+	return lanLocalResponse{
+		OK:                 true,
+		Registered:         true,
+		MachineID:          id.MachineID,
+		MachineName:        machineName,
+		TeamCode:           code,
+		TeamConfig:         &redacted,
+		LanProtocolVersion: lanProtocolVersion,
+	}
+}
+
+func (m *lanManager) opRegister(ctx context.Context, req lanLocalRequest) lanLocalResponse {
+	rawCode := strings.TrimSpace(req.Code)
+	if rawCode == "" && strings.TrimSpace(req.FilePath) != "" {
+		data, err := os.ReadFile(strings.TrimSpace(req.FilePath))
+		if err != nil {
+			return lanLocalResponse{Error: err.Error()}
+		}
+		rawCode = string(data)
+	}
+	if rawCode == "" && req.FromPackage {
+		exe, err := os.Executable()
+		if err != nil {
+			return lanLocalResponse{Error: err.Error()}
+		}
+		data, err := os.ReadFile(filepath.Join(filepath.Dir(exe), lanTeamFileName))
+		if err != nil {
+			return lanLocalResponse{Error: err.Error()}
+		}
+		rawCode = string(data)
+	}
+	tc, err := lan.DecodeTeamCode(rawCode)
+	if err != nil {
+		return lanLocalResponse{Error: err.Error()}
+	}
+	id, err := m.ensureIdentity()
+	if err != nil {
+		return lanLocalResponse{Error: err.Error()}
+	}
+	machineName := sanitizeLanMachineName(req.Name)
+	if machineName == "" {
+		machineName = m.defaultMachineName()
+	}
+	cfg := team.LanTeamConfig{
+		TeamName:     tc.TeamName,
+		TeamKey:      directory.TeamKeyFor(tc.TeamSecret),
+		TeamSecret:   tc.TeamSecret,
+		DirectoryURL: tc.DirectoryURL,
+		MachineName:  machineName,
+		LanPort:      m.listenPort(),
+	}
+	if cfg.LanPort <= 0 {
+		cfg.LanPort = 46172
+	}
+	if err := m.store.SaveLanTeamConfig(cfg); err != nil {
+		return lanLocalResponse{Error: err.Error()}
+	}
+	if cfg.DirectoryURL != "" {
+		if err := m.registerAndDiscover(ctx, cfg); err != nil {
+			// Save succeeded; report discovery error while keeping config.
+			redacted := cfg
+			redacted.TeamSecret = ""
+			return lanLocalResponse{
+				OK:                 false,
+				Error:              err.Error(),
+				Registered:         true,
+				MachineID:          id.MachineID,
+				MachineName:        machineName,
+				TeamConfig:         &redacted,
+				LanProtocolVersion: lanProtocolVersion,
+			}
+		}
+	}
+	m.wakeSync()
+	redacted := cfg
+	redacted.TeamSecret = ""
+	resp := lanLocalResponse{
+		OK:                 true,
+		Registered:         true,
+		MachineID:          id.MachineID,
+		MachineName:        machineName,
+		TeamConfig:         &redacted,
+		LanProtocolVersion: lanProtocolVersion,
+	}
+	if machines, err := m.store.ListLanMachines(); err == nil {
+		resp.TeamMachines = machines
+	}
+	return resp
+}
+
+func (m *lanManager) opUnregister(ctx context.Context) lanLocalResponse {
+	if cfg, ok, err := m.store.GetLanTeamConfig(); err == nil && ok && cfg.DirectoryURL != "" {
+		if id := m.peekIdentity(); id != nil {
+			if client, err := directory.NewClient(cfg.DirectoryURL, lanDirTimeout); err == nil {
+				if ann, err := directory.SignMachine(id.PrivKey, cfg.TeamKey, m.defaultMachineName(), "", 0, m.now(), true, lanLoopbackMode()); err == nil {
+					_ = client.RegisterMachine(ctx, ann)
+				}
+			}
+		}
+	}
+	if err := m.store.ClearLanTeamConfig(); err != nil {
+		return lanLocalResponse{Error: err.Error()}
+	}
+	m.wakeSync()
+	return lanLocalResponse{
+		OK:                 true,
+		Registered:         false,
+		LanProtocolVersion: lanProtocolVersion,
+	}
+}
+
+func (m *lanManager) opShare(req lanLocalRequest) lanLocalResponse {
+	project := strings.TrimSpace(req.Project)
+	if project == "" {
+		return lanLocalResponse{Error: "project is required"}
+	}
+	token, err := randomHex16()
+	if err != nil {
+		return lanLocalResponse{Error: err.Error()}
+	}
+	tokenHash := sha256Hex(token)
+
+	var cfg team.LanProjectConfig
+	if req.RotateToken {
+		cfg, err = m.store.RotateLanToken(project, tokenHash)
+	} else {
+		locator, locErr := randomHex16()
+		if locErr != nil {
+			return lanLocalResponse{Error: locErr.Error()}
+		}
+		cfg, err = m.store.EnableLanSharing(project, locator, tokenHash)
+	}
+	if err != nil {
+		return lanLocalResponse{Error: err.Error()}
+	}
+
+	id, err := m.ensureIdentity()
+	if err != nil {
+		return lanLocalResponse{Error: err.Error()}
+	}
+	if err := m.ensureListener(); err != nil {
+		return lanLocalResponse{Error: err.Error()}
+	}
+	m.wakeSync()
+
+	port := m.listenPort()
+	addrs := make([]string, 0)
+	if lanLoopbackMode() {
+		if port > 0 {
+			addrs = append(addrs, net.JoinHostPort("127.0.0.1", strconv.Itoa(port)))
+		}
+	} else if ips, ipErr := lan.LocalPrivateIPv4s(); ipErr == nil && port > 0 {
+		for _, ip := range ips {
+			addrs = append(addrs, net.JoinHostPort(ip, strconv.Itoa(port)))
+		}
+	}
+	dirURL := ""
+	if teamCfg, ok, tErr := m.store.GetLanTeamConfig(); tErr == nil && ok {
+		dirURL = teamCfg.DirectoryURL
+	}
+	joinCode, err := lan.EncodeJoinCode(lan.JoinCode{
+		Version:      lan.JoinCodeVersion,
+		ProjectID:    cfg.Project,
+		ProjectName:  cfg.Name,
+		Locator:      cfg.Locator,
+		CenterPin:    id.MachineID,
+		CenterAddrs:  addrs,
+		JoinToken:    token,
+		LanEpoch:     cfg.Epoch,
+		DirectoryURL: dirURL,
+	})
+	if err != nil {
+		return lanLocalResponse{Error: err.Error()}
+	}
+	cfg.TokenHash = ""
+	return lanLocalResponse{
+		OK:                 true,
+		MachineID:          id.MachineID,
+		ListenAddr:         m.listenAddr(),
+		JoinCode:           joinCode,
+		ProjectConfig:      &cfg,
+		LanProtocolVersion: lanProtocolVersion,
+	}
+}
+
+func (m *lanManager) opUnshare(req lanLocalRequest) lanLocalResponse {
+	if err := m.store.DisableLanSharing(req.Project, req.Force); err != nil {
+		return lanLocalResponse{Error: err.Error()}
+	}
+	m.stopListenerIfIdle()
+	m.wakeSync()
+	return lanLocalResponse{OK: true, LanProtocolVersion: lanProtocolVersion}
+}
+
+func (m *lanManager) opAllowlist(req lanLocalRequest) lanLocalResponse {
+	if err := m.store.SetProjectAllowlist(req.Project, req.Machines); err != nil {
+		return lanLocalResponse{Error: err.Error()}
+	}
+	return lanLocalResponse{OK: true, LanProtocolVersion: lanProtocolVersion}
+}
+
+func (m *lanManager) opAttach(ctx context.Context, req lanLocalRequest) lanLocalResponse {
+	jc, err := lan.DecodeJoinCode(req.Code)
+	if err != nil {
+		return lanLocalResponse{Error: err.Error()}
+	}
+	id, err := m.ensureIdentity()
+	if err != nil {
+		return lanLocalResponse{Error: err.Error()}
+	}
+	attachReq := lanAttachRequest{
+		Project:     jc.ProjectID,
+		JoinToken:   jc.JoinToken,
+		MachineName: m.defaultMachineName(),
+	}
+	var reply lanAttachReply
+	rp := team.RemoteProject{
+		Project:      jc.ProjectID,
+		Name:         jc.ProjectName,
+		Locator:      jc.Locator,
+		CenterPin:    jc.CenterPin,
+		CenterAddrs:  jc.CenterAddrs,
+		DirectoryURL: jc.DirectoryURL,
+		LanEpoch:     jc.LanEpoch,
+	}
+	var lastErr error
+	addrs := m.candidateAddrs(rp)
+	tryAttach := func(list []string) (string, bool) {
+		for _, addr := range list {
+			err := m.doLANJSON(ctx, id, jc.CenterPin, addr, "/v1/lan/attach", attachReq, lanRPCTimeout, &reply)
+			if err == nil {
+				return addr, true
+			}
+			lastErr = err
+			if !isLanConnectionFailure(err) {
+				return "", true
+			}
+		}
+		return "", false
+	}
+	usedAddr, done := tryAttach(addrs)
+	if !done {
+		if err := m.refreshFromDirectoryOnce(ctx, id, jc.DirectoryURL); err == nil {
+			usedAddr, _ = tryAttach(m.candidateAddrs(rp))
+		}
+	}
+	if usedAddr == "" {
+		if lastErr != nil {
+			return lanLocalResponse{Error: lastErr.Error()}
+		}
+		return lanLocalResponse{Error: "no center address available to attach"}
+	}
+	savedAddrs := mergeAddrFront(jc.CenterAddrs, usedAddr)
+	if err := m.store.SaveRemoteProject(team.RemoteProject{
+		Project:         jc.ProjectID,
+		Name:            reply.ProjectConfig.Name,
+		Locator:         jc.Locator,
+		CenterPin:       jc.CenterPin,
+		CenterAddrs:     savedAddrs,
+		DirectoryURL:    jc.DirectoryURL,
+		LanEpoch:        reply.ProjectConfig.Epoch,
+		JoinToken:       jc.JoinToken,
+		State:           "ATTACHED",
+		LastConnectedAt: m.now().Unix(),
+	}); err != nil {
+		return lanLocalResponse{Error: err.Error()}
+	}
+	m.wakeSync()
+	remote, _ := m.store.ListRemoteProjects()
+	for i := range remote {
+		remote[i].JoinToken = ""
+	}
+	return lanLocalResponse{
+		OK:                 true,
+		MachineID:          id.MachineID,
+		RemoteProjects:     remote,
+		LanProtocolVersion: lanProtocolVersion,
+	}
+}
+
+func (m *lanManager) opDetach(req lanLocalRequest) lanLocalResponse {
+	if err := m.store.DeleteRemoteProject(req.Project); err != nil {
+		return lanLocalResponse{Error: err.Error()}
+	}
+	m.wakeSync()
+	return lanLocalResponse{OK: true, LanProtocolVersion: lanProtocolVersion}
+}
+
+func (m *lanManager) opBackup(ctx context.Context, req lanLocalRequest) lanLocalResponse {
+	project := strings.TrimSpace(req.Project)
+	if project == "" {
+		return lanLocalResponse{Error: "project is required"}
+	}
+	if !req.BackupNow || req.BackupOn {
+		if err := m.store.SetBackupEnabled(project, req.BackupOn); err != nil {
+			return lanLocalResponse{Error: err.Error()}
+		}
+	}
+	var backupPath string
+	if req.BackupNow {
+		p, err := m.pullBackupOnce(ctx, project)
+		if err != nil {
+			return lanLocalResponse{Error: err.Error()}
+		}
+		backupPath = p
+	}
+	backups, _ := m.store.ListEnabledBackups()
+	return lanLocalResponse{
+		OK:                 true,
+		BackupPath:         backupPath,
+		Backups:            backups,
+		LanProtocolVersion: lanProtocolVersion,
+	}
+}
+
+func (m *lanManager) opMigrate(ctx context.Context, req lanLocalRequest) lanLocalResponse {
+	rp, err := m.store.GetRemoteProject(req.Project)
+	if err != nil {
+		rp, err = m.store.FindRemoteProjectByNameOrID(req.Project)
+		if err != nil {
+			return lanLocalResponse{Error: err.Error()}
+		}
+	}
+	id, err := m.ensureIdentity()
+	if err != nil {
+		return lanLocalResponse{Error: err.Error()}
+	}
+	var snap team.ProjectSnapshot
+	pullReq := lanMigratePullRequest{
+		Project:           rp.Project,
+		TargetMachineName: m.defaultMachineName(),
+	}
+	if err := m.callRemoteWithRetry(ctx, id, rp, "/v1/lan/migrate-pull", pullReq, lanBackupHTTPTimeout, &snap); err != nil {
+		return lanLocalResponse{Error: err.Error()}
+	}
+	if err := m.store.ImportProjectSnapshot(snap, true); err != nil {
+		return lanLocalResponse{Error: err.Error()}
+	}
+	_ = m.store.DeleteRemoteProject(rp.Project)
+	if err := m.ensureListener(); err != nil {
+		return lanLocalResponse{Error: err.Error()}
+	}
+	m.wakeSync()
+	cfg, _ := m.store.GetLanProject(rp.Project)
+	cfg.TokenHash = ""
+	return lanLocalResponse{
+		OK:                 true,
+		MachineID:          id.MachineID,
+		ListenAddr:         m.listenAddr(),
+		ProjectConfig:      &cfg,
+		LanProtocolVersion: lanProtocolVersion,
+	}
+}
+
+func (m *lanManager) opExport(req lanLocalRequest) lanLocalResponse {
+	snap, err := m.store.ExportProjectSnapshot(req.Project, req.Retire)
+	if err != nil {
+		return lanLocalResponse{Error: err.Error()}
+	}
+	if req.Retire {
+		m.stopListenerIfIdle()
+		m.wakeSync()
+	}
+	if fp := strings.TrimSpace(req.FilePath); fp != "" {
+		if err := writeJSONAtomic(fp, snap, 0o600); err != nil {
+			return lanLocalResponse{Error: err.Error()}
+		}
+		return lanLocalResponse{OK: true, BackupPath: fp, LanProtocolVersion: lanProtocolVersion}
+	}
+	return lanLocalResponse{OK: true, Snapshot: &snap, LanProtocolVersion: lanProtocolVersion}
+}
+
+func (m *lanManager) opImport(req lanLocalRequest) lanLocalResponse {
+	var snap team.ProjectSnapshot
+	if req.Snapshot != nil {
+		snap = *req.Snapshot
+	} else if fp := strings.TrimSpace(req.FilePath); fp != "" {
+		if err := readJSONFile(fp, &snap); err != nil {
+			return lanLocalResponse{Error: err.Error()}
+		}
+	} else {
+		return lanLocalResponse{Error: "snapshot or file_path is required"}
+	}
+	if err := m.store.ImportProjectSnapshot(snap, req.Activate); err != nil {
+		return lanLocalResponse{Error: err.Error()}
+	}
+	if req.Activate {
+		if err := m.ensureListener(); err != nil {
+			return lanLocalResponse{Error: err.Error()}
+		}
+		m.wakeSync()
+	}
+	cfg, _ := m.store.GetLanProject(snap.ProjectID)
+	cfg.TokenHash = ""
+	return lanLocalResponse{
+		OK:                 true,
+		ListenAddr:         m.listenAddr(),
+		ProjectConfig:      &cfg,
+		LanProtocolVersion: lanProtocolVersion,
+	}
+}
+
+func (m *lanManager) opRevokeMachine(req lanLocalRequest) lanLocalResponse {
+	machineID := strings.ToLower(strings.TrimSpace(req.MachineID))
+	if machineID == "" {
+		return lanLocalResponse{Error: "machine_id is required"}
+	}
+	if err := m.store.RevokeLanMachine(machineID); err != nil {
+		return lanLocalResponse{Error: err.Error()}
+	}
+	if strings.TrimSpace(req.Project) != "" {
+		_ = m.store.RevokeLanPeer(req.Project, machineID)
+	} else if shared, err := m.store.ListLanSharedProjects(); err == nil {
+		for _, p := range shared {
+			_ = m.store.RevokeLanPeer(p.Project, machineID)
+		}
+	}
+	return lanLocalResponse{OK: true, LanProtocolVersion: lanProtocolVersion}
+}
+
+func randomHex16() (string, error) {
+	var buf [16]byte
+	if _, err := rand.Read(buf[:]); err != nil {
+		return "", err
+	}
+	return hex.EncodeToString(buf[:]), nil
+}
+
+func writeLANJSON(w http.ResponseWriter, status int, payload any) {
+	w.Header().Set("Content-Type", "application/json")
+	w.WriteHeader(status)
+	_ = json.NewEncoder(w).Encode(payload)
+}
+
+func decodeLANJSON(r *http.Request, dst any) error {
+	raw, err := io.ReadAll(io.LimitReader(r.Body, lanMaxBodyBytes+1))
+	if err != nil {
+		return err
+	}
+	if len(raw) > lanMaxBodyBytes {
+		return errors.New("request payload exceeds size limit")
+	}
+	if len(bytes.TrimSpace(raw)) == 0 {
+		return errors.New("empty request body")
+	}
+	return json.Unmarshal(raw, dst)
+}
+
+func writeJSONAtomic(path string, v any, mode os.FileMode) error {
+	dir := filepath.Dir(path)
+	if err := os.MkdirAll(dir, 0o700); err != nil {
+		return err
+	}
+	if info, err := os.Lstat(path); err == nil && info.Mode()&os.ModeSymlink != 0 {
+		return errors.New("refusing to overwrite symlink")
+	}
+	data, err := json.MarshalIndent(v, "", "  ")
+	if err != nil {
+		return err
+	}
+	f, err := os.CreateTemp(dir, ".lan-tmp-*")
+	if err != nil {
+		return err
+	}
+	tmp := f.Name()
+	cleanup := func() {
+		_ = f.Close()
+		_ = os.Remove(tmp)
+	}
+	if err := f.Chmod(mode); err != nil {
+		cleanup()
+		return err
+	}
+	if _, err := f.Write(data); err != nil {
+		cleanup()
+		return err
+	}
+	if err := f.Sync(); err != nil {
+		cleanup()
+		return err
+	}
+	if err := f.Close(); err != nil {
+		_ = os.Remove(tmp)
+		return err
+	}
+	if err := os.Rename(tmp, path); err != nil {
+		_ = os.Remove(tmp)
+		return err
+	}
+	return nil
+}
+
+func isLanConnectionFailure(err error) bool {
+	if err == nil {
+		return false
+	}
+	var mismatch *lanProtocolMismatchError
+	if errors.As(err, &mismatch) {
+		return false
+	}
+	var httpErr *lanHTTPError
+	if errors.As(err, &httpErr) {
+		return false
+	}
+	if errors.Is(err, io.EOF) || errors.Is(err, io.ErrUnexpectedEOF) {
+		return true
+	}
+	if errors.Is(err, syscall.ECONNREFUSED) || errors.Is(err, syscall.ECONNRESET) {
+		return true
+	}
+	var netErr net.Error
+	if errors.As(err, &netErr) {
+		return true
+	}
+	var urlErr *url.Error
+	if errors.As(err, &urlErr) {
+		return true
+	}
+	return false
+}

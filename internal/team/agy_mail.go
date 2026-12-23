@@ -22,12 +22,18 @@ func (s *Store) PullAGY(r Request) (Response, error) {
 	if r.Op != "pull" && !conditional {
 		return Response{}, errors.New("invalid AGY pull operation")
 	}
-	allowed := Request{Op: r.Op, Platform: r.Platform, Native: r.Native, Secret: r.Secret}
+	allowed := Request{
+		Op: r.Op, Platform: r.Platform, Native: r.Native, Secret: r.Secret,
+		MachineID: r.MachineID, MachineName: r.MachineName,
+	}
 	if conditional {
 		if !uuidNative.MatchString(r.ID) {
 			return Response{}, errors.New("AGY conditional pull requires a message UUID")
 		}
 		allowed.ID = r.ID
+		if r.MachineID != "" {
+			allowed.Project = r.Project
+		}
 	} else {
 		allowed.Project = r.Project
 	}

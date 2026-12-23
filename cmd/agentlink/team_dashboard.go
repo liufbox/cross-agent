@@ -34,6 +34,7 @@ const (
 	teamDashboardPresenceTimeout = 2500 * time.Millisecond
 	teamDashboardStateName       = "dashboard-session.json"
 	teamDashboardProbeTimeout    = time.Second
+	teamDashboardLanTimeout      = 2 * time.Second
 )
 
 type teamDashboardState struct {
@@ -51,6 +52,7 @@ type teamDashboardSnapshot struct {
 	DiskFreeBytes int64                   `json:"disk_free_bytes"`
 	Issues        []string                `json:"issues"`
 	Projects      []team.DashboardProject `json:"projects"`
+	LAN           *lanLocalResponse       `json:"lan,omitempty"`
 	Controls      *teamDashboardControls  `json:"controls,omitempty"`
 }
 
@@ -60,6 +62,7 @@ var (
 	teamDashboardListen      = net.Listen
 	teamDashboardNow         = time.Now
 	teamDashboardReadTimeout = teamDashboardCheckTimeout
+	teamDashboardLanCall     = teamLanCall
 )
 
 func (c *command) teamDashboard(ctx context.Context, args []string) error {
@@ -346,6 +349,13 @@ func readTeamDashboardSnapshot(ctx context.Context, home string, now time.Time) 
 	var presence []team.Presence
 	if snapshot.ServiceOK {
 		presence, snapshot.PresenceOK = readTeamDashboardPresence(ctx, home)
+		lanCtx, cancelLan := context.WithTimeout(ctx, teamDashboardLanTimeout)
+		lanResp, lanErr := teamDashboardLanCall(lanCtx, home, lanLocalRequest{Op: "status"})
+		cancelLan()
+		if lanErr == nil && lanResp.OK {
+			snapshot.LAN = &lanResp
+			snapshot.Projects = appendDiscoveredRemoteProjects(snapshot.Projects, lanResp.RemoteProjects)
+		}
 	}
 	snapshot.Now = teamDashboardNow().Unix()
 	applyTeamDashboardPresence(snapshot.Projects, presence, snapshot.Now)
@@ -355,6 +365,35 @@ func readTeamDashboardSnapshot(ctx context.Context, home string, now time.Time) 
 	snapshot.Issues = append(snapshot.Issues, teamMonitorChannelIssueCodes(home)...)
 	snapshot.Controls = buildTeamDashboardControls(ctx, home, snapshot)
 	return snapshot, nil
+}
+
+func appendDiscoveredRemoteProjects(projects []team.DashboardProject, remote []team.RemoteProject) []team.DashboardProject {
+	if len(remote) == 0 {
+		return projects
+	}
+	seen := make(map[string]struct{}, len(projects))
+	for _, p := range projects {
+		seen[strings.ToLower(strings.TrimSpace(p.Project))] = struct{}{}
+	}
+	for _, rp := range remote {
+		id := strings.TrimSpace(rp.Project)
+		if id == "" {
+			continue
+		}
+		key := strings.ToLower(id)
+		if _, exists := seen[key]; exists {
+			continue
+		}
+		seen[key] = struct{}{}
+		projects = append(projects, team.DashboardProject{
+			Project:    rp.Project,
+			Name:       rp.Name,
+			LanEnabled: true,
+			LanEpoch:   rp.LanEpoch,
+			LanRole:    "participant",
+		})
+	}
+	return projects
 }
 
 func readTeamDashboardPresence(ctx context.Context, home string) ([]team.Presence, bool) {

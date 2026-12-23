@@ -103,6 +103,10 @@ func TestTeamDashboardPresenceJoinsByProjectAliasAndKeepsOptionalFailures(t *tes
 		}, nil
 	}
 	server := presenceTestServer(t, func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path == teamLanLocalPath {
+			http.NotFound(w, r)
+			return
+		}
 		var request team.Request
 		if err := json.NewDecoder(r.Body).Decode(&request); err != nil {
 			t.Error(err)

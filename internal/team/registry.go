@@ -1116,10 +1116,32 @@ func (s *Store) pendingResponse(m Member, name string) (Response, error) {
 
 // BeginAGYChallenge returns only the lookup ID to the dispatch process.
 func (s *Store) BeginAGYChallenge(memberID string) (string, error) {
+	return s.beginAGYChallenge(memberID, "", "")
+}
+
+// BeginAGYChallengeForMachine starts an Antigravity join challenge for a
+// pending remote member owned by machineID in project and returns only the
+// opaque lookup pointer ID.
+func (s *Store) BeginAGYChallengeForMachine(project, memberID, machineID string) (string, error) {
+	project = strings.TrimSpace(project)
+	machineID = normalizeMachineID(machineID)
+	if project == "" || machineID == "" {
+		return "", errors.New("project and machine ID are required")
+	}
+	return s.beginAGYChallenge(memberID, project, machineID)
+}
+
+func (s *Store) beginAGYChallenge(memberID, project, machineID string) (string, error) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	var active bool
-	if err := s.db.QueryRow(`SELECT EXISTS(SELECT 1 FROM members WHERE id=? AND platform='antigravity' AND state='PENDING' AND native NOT LIKE 'retired:%')`, memberID).Scan(&active); err != nil {
+	var err error
+	if project != "" && machineID != "" {
+		err = s.db.QueryRow(`SELECT EXISTS(SELECT 1 FROM members WHERE id=? AND project=? AND lower(machine_id)=lower(?) AND platform='antigravity' AND state='PENDING' AND native NOT LIKE 'retired:%')`, memberID, project, machineID).Scan(&active)
+	} else {
+		err = s.db.QueryRow(`SELECT EXISTS(SELECT 1 FROM members WHERE id=? AND platform='antigravity' AND state='PENDING' AND native NOT LIKE 'retired:%')`, memberID).Scan(&active)
+	}
+	if err != nil {
 		return "", err
 	}
 	if !active {

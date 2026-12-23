@@ -54,12 +54,15 @@ try {
         if ($match.Groups['heading'].Value -ne $match.Groups['id'].Value) { throw "User manual menu item $menuID has a mismatched heading." }
         $manualItems[$menuID] = [System.Net.WebUtility]::HtmlDecode($match.Groups['label'].Value).Trim()
     }
-    foreach ($menuID in 0..17) {
+    foreach ($menuID in 0..18) {
         if (-not $menuItems.ContainsKey($menuID)) { throw "Launcher menu is missing item $menuID." }
         if (-not $manualItems.ContainsKey($menuID)) { throw "User manual is missing menu row $menuID." }
         if ($menuItems[$menuID] -cne $manualItems[$menuID]) { throw "Menu item $menuID differs: launcher='$($menuItems[$menuID])'; manual='$($manualItems[$menuID])'." }
     }
-    if ($menuItems.Count -ne 18 -or $manualItems.Count -ne 18) { throw 'Launcher and user manual must each contain exactly menu items 0 through 17.' }
+    if ($menuItems.Count -ne 19 -or $manualItems.Count -ne 19) { throw 'Launcher and user manual must each contain exactly menu items 0 through 18.' }
+    if ($menuItems[18] -notlike '局域网跨机协作*') { throw "Launcher menu item 18 must be LAN collaboration; actual='$($menuItems[18])'." }
+    if ($launcherSource -notlike '*function Start-AgentLinkLanMenu*') { throw 'Launcher is missing Start-AgentLinkLanMenu.' }
+    if ($manualHtml -notlike '*id="lan-plan"*') { throw 'User manual is missing id="lan-plan" section.' }
     $healthFixture = [pscustomobject]@{
         checked_at_utc = '2026-12-15T07:35:49Z'
         projects = @([pscustomobject]@{
