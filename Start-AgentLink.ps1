@@ -596,9 +596,17 @@ function Read-AgentLinkSecretLine([string]$Prompt) {
     }
 }
 
+function Clean-AgentLinkPastedCode([string]$Raw) {
+    if ([string]::IsNullOrEmpty($Raw)) { return '' }
+    $cleaned = $Raw.Trim()
+    $cleaned = [regex]::Replace($cleaned, '^["''`<\s]+|["''`>\s]+$', '')
+    $cleaned = [regex]::Replace($cleaned, '\s+', '')
+    return $cleaned
+}
+
 function Get-AgentLinkJoinCodeProjectId([string]$JoinCode) {
     try {
-        $trimmed = $JoinCode.Trim()
+        $trimmed = Clean-AgentLinkPastedCode $JoinCode
         if (-not $trimmed.StartsWith('agl1:', [StringComparison]::Ordinal)) { return '' }
         $b64 = $trimmed.Substring(5).Replace('-', '+').Replace('_', '/')
         switch ($b64.Length % 4) {
@@ -656,25 +664,34 @@ function Show-AgentLinkLanStatus($Status) {
     } else {
         Write-Host ("本机暂存待补交消息（staged_outbox_count）：{0} 条" -f $stagedCount)
     }
-    $shared = @($Status.shared_projects)
+    $shared = @($Status.shared_projects | Where-Object { $_ -and $_.project })
     Write-Host ("本机已共享项目：{0} 个" -f $shared.Count)
     foreach ($sp in $shared) {
-        Write-Host ("  - {0} [{1}] (epoch {2})" -f (Get-AgentLinkSafeDisplay ([string]$sp.name)), $sp.project.Substring(0,8), $sp.epoch)
+        $spId = [string]$sp.project
+        $spShort = $spId.Substring(0, [Math]::Min(8, $spId.Length))
+        $spName = Get-AgentLinkSafeDisplay ([string]$sp.name)
+        if (-not $spName) { $spName = $spShort }
+        Write-Host ("  - {0} [{1}] (epoch {2})" -f $spName, $spShort, $sp.epoch)
     }
-    $remote = @($Status.remote_projects)
+    $remote = @($Status.remote_projects | Where-Object { $_ -and $_.project })
     Write-Host ("已发现/挂载远端项目：{0} 个" -f $remote.Count)
     foreach ($rp in $remote) {
+        $rpId = [string]$rp.project
+        $rpShort = $rpId.Substring(0, [Math]::Min(8, $rpId.Length))
         $rpName = Get-AgentLinkSafeDisplay ([string]$rp.name)
+        if (-not $rpName) { $rpName = $rpShort }
         $rpState = Get-AgentLinkSafeDisplay ([string]$rp.state)
         $rpErr = if ($rp.last_error) { ' · ' + (Format-AgentLinkLanError ([string]$rp.last_error)) } else { '' }
-        Write-Host ("  - [跨机] {0} [{1}] · {2}{3}" -f $rpName, $rp.project.Substring(0,8), $rpState, $rpErr)
+        Write-Host ("  - [跨机] {0} [{1}] · {2}{3}" -f $rpName, $rpShort, $rpState, $rpErr)
     }
-    $backups = @($Status.backups)
+    $backups = @($Status.backups | Where-Object { $_ -and $_.project })
     if ($backups.Count -gt 0) {
         Write-Host ("已启用备份项目：{0} 个" -f $backups.Count)
         foreach ($bk in $backups) {
+            $bkId = [string]$bk.project
+            $bkShort = $bkId.Substring(0, [Math]::Min(8, $bkId.Length))
             $bkErr = if ($bk.last_error) { ' · ' + (Format-AgentLinkLanError ([string]$bk.last_error)) } else { '' }
-            Write-Host ("  - {0} · enabled={1} · version={2}{3}" -f $bk.project.Substring(0,8), $bk.enabled, $bk.last_version, $bkErr)
+            Write-Host ("  - {0} · enabled={1} · version={2}{3}" -f $bkShort, $bk.enabled, $bk.last_version, $bkErr)
         }
     }
 }
@@ -707,8 +724,9 @@ function Start-AgentLinkLanMenu {
                     $regMode = Read-AgentLinkTrimmed '请选择注册方式'
                     if ($null -eq $regMode -or $regMode -eq '0') { continue }
                     if ($regMode -eq '1') {
-                        $teamCode = Read-AgentLinkSecretLine '请粘贴 agt1: 团队码（输入不回显）'
+                        $teamCode = Clean-AgentLinkPastedCode (Read-AgentLinkSecretLine '请粘贴 agt1: 团队码（输入不回显）')
                         if (-not $teamCode) { Write-Host '未输入团队码，已取消。' -ForegroundColor Yellow; continue }
+                        if ($teamCode.StartsWith('agl1:', [StringComparison]::Ordinal)) { Write-Host '你粘贴的是项目加入码（agl1:），这里需要团队入网码（agt1:）；请改用菜单 18 → 5「兜底：粘贴 agl1: 项目加入码」。' -ForegroundColor Red; continue }
                         if (-not $teamCode.StartsWith('agt1:', [StringComparison]::Ordinal)) { Write-Host '团队码须以 agt1: 开头。' -ForegroundColor Red; continue }
                         $machineName = Read-AgentLinkTrimmed '本机显示名称（回车使用默认主机名）'
                         if ($null -eq $machineName) { Write-Host '已取消。' -ForegroundColor Yellow; continue }
@@ -782,8 +800,9 @@ function Start-AgentLinkLanMenu {
                     }
                 }
                 '5' {
-                    $joinCode = Read-AgentLinkSecretLine '请粘贴 agl1: 项目加入码（输入不回显）'
+                    $joinCode = Clean-AgentLinkPastedCode (Read-AgentLinkSecretLine '请粘贴 agl1: 项目加入码（输入不回显）')
                     if (-not $joinCode) { Write-Host '未输入加入码，已取消。' -ForegroundColor Yellow; continue }
+                    if ($joinCode.StartsWith('agt1:', [StringComparison]::Ordinal)) { Write-Host '你粘贴的是团队入网码（agt1:），这里需要项目加入码（agl1:）；请改用菜单 18 → 2「注册本机到团队」。' -ForegroundColor Red; continue }
                     if (-not $joinCode.StartsWith('agl1:', [StringComparison]::Ordinal)) { Write-Host '项目加入码须以 agl1: 开头。' -ForegroundColor Red; continue }
                     $codeProjectId = Get-AgentLinkJoinCodeProjectId $joinCode
                     $beforeIds = @{}
@@ -846,7 +865,7 @@ function Start-AgentLinkLanMenu {
                         if ($bmMode -eq '3' -and $res.backup_path) {
                             Write-Host ("备份快照已保存：{0}" -f (Get-AgentLinkSafeDisplay ([string]$res.backup_path))) -ForegroundColor Green
                         } elseif ($bmMode -eq '4') {
-                            $bks = @($res.backups)
+                            $bks = @($res.backups | Where-Object { $_ -and $_.project })
                             if ($bks.Count -eq 0) { Write-Host '该项目暂无备份记录。' }
                             foreach ($bk in $bks) {
                                 $bkErr = if ($bk.last_error) { ' · ' + (Format-AgentLinkLanError ([string]$bk.last_error)) } else { '' }

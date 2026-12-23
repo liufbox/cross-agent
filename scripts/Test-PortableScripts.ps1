@@ -230,6 +230,14 @@ try {
     if ($errRfc -notlike '*私网 IPv4*') { throw "Format-AgentLinkLanError did not translate no RFC 1918: $errRfc" }
     $lanStatusOutput = (& { Show-AgentLinkLanStatus ([pscustomobject]@{ registered = $false; staged_outbox_count = 3; shared_projects = @(); remote_projects = @(); backups = @() }) } 6>&1 | Out-String)
     if ($lanStatusOutput -notlike '*staged_outbox_count*' -or $lanStatusOutput -notlike '*3*' -or $lanStatusOutput -notlike '*纯本机模式（未注册远程服务器）*') { throw "Show-AgentLinkLanStatus missing expected fields: $lanStatusOutput" }
+    # Regression: Go omitempty omits empty arrays -> PS 5.1 @($null) must not throw or count as 1.
+    $lanPureOmitted = (& { Show-AgentLinkLanStatus ([pscustomobject]@{ registered = $false }) } 6>&1 | Out-String)
+    if ($lanPureOmitted -notlike '*本机已共享项目：0 个*' -or $lanPureOmitted -notlike '*已发现/挂载远端项目：0 个*') { throw "Show-AgentLinkLanStatus omitted arrays wrong: $lanPureOmitted" }
+    $lanParticipantOmitted = (& { Show-AgentLinkLanStatus ([pscustomobject]@{ registered = $true; team_config = [pscustomobject]@{ team_name = 'T'; directory_url = '' }; remote_projects = @([pscustomobject]@{ project = '11111111-2222-4333-8444-555555555555'; name = 'RemoteProj'; state = 'DISCOVERED' }) }) } 6>&1 | Out-String)
+    if ($lanParticipantOmitted -notlike '*本机已共享项目：0 个*' -or $lanParticipantOmitted -notlike '*已发现/挂载远端项目：1 个*') { throw "Show-AgentLinkLanStatus participant omitted wrong: $lanParticipantOmitted" }
+    $lanCenterOmitted = (& { Show-AgentLinkLanStatus ([pscustomobject]@{ registered = $true; team_config = [pscustomobject]@{ team_name = 'T'; directory_url = '' }; shared_projects = @([pscustomobject]@{ project = '11111111-2222-4333-8444-555555555555'; name = 'CenterProj'; epoch = 1 }) }) } 6>&1 | Out-String)
+    if ($lanCenterOmitted -notlike '*本机已共享项目：1 个*' -or $lanCenterOmitted -notlike '*已发现/挂载远端项目：0 个*') { throw "Show-AgentLinkLanStatus center omitted wrong: $lanCenterOmitted" }
+    if ((Clean-AgentLinkPastedCode "  `"<agt1:abc`r`ndef>`"  ") -cne 'agt1:abcdef') { throw 'Clean-AgentLinkPastedCode failed dirty input.' }
     $script:PortableReturnNull = $true
     try {
         if ($null -ne (Select-AgentLinkProject @([pscustomobject]@{ Name = '中文项目'; Project = '11111111-2222-4333-8444-555555555555' }))) { throw 'Select-AgentLinkProject did not return null on EOF.' }

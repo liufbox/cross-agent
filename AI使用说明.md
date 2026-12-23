@@ -189,7 +189,7 @@ Write-Output ("ok={0} team={1} machine_id={2} saved_to={3}" -f $init.ok, $init.t
 - **方式 1（推荐）**：请用户打开 `Start-AgentLink.cmd` → 进入菜单 `2`，选择自动发现的项目，将生成的同一条无凭证提示粘贴到需要加入的 Codex / Claude Code / Antigravity 会话（每个会话只需粘贴 1 次）。
 - **方式 2（用户已明确授权当前 AI 会话加入 `<项目UUID>`）**：
   - **Codex / Claude Code**：执行 `& $exe team join --project <项目UUID>`；若返回 `PENDING`、`resume_command` 或 `resume_note`，原样交付给用户在原会话恢复并等待原生验证通知（不要展示或转交挑战值，READY 前不处理业务）。
-  - **Antigravity**：执行 `& $exe team join --project <项目UUID> --verify-now`，按返回提示完成验证。
+  - **Antigravity**：在顶层 Antigravity 会话内（或显式带 `--platform antigravity`）执行 `& $exe team join --project <项目UUID> --verify-now`，按返回提示完成验证。收件时 `team pull` 返回 `pointer_v1` 消息 ID，随后依次执行 `team inbox --id <ID>`、`team ack --id <ID>`、`team consume --id <ID>`。
 
 ---
 
@@ -203,7 +203,9 @@ Write-Output ("ok={0} team={1} machine_id={2} saved_to={3}" -f $init.ok, $init.t
 | 查看项目成员与所属机器 | `& $exe team members` |
 | 任务板（创建/列表/更新/验收） | `& $exe team task create/list/update/accept` |
 | 发送跨机消息 | `& $exe team send --target '@别名' --type task --text "..."` |
-| Antigravity 拉取消息 | `& $exe team pull` |
+| Antigravity 拉取消息（返回指针 ID） | `& $exe team pull`（随后 `team inbox --id <ID>`） |
+| 安全退出当前会话（两步） | `& $exe team leave`（按指引依次执行 `begin` → `finish`） |
+| 查看离队记录（主控/中心） | `& $exe team departures` |
 | 打开本机看板（不自动开浏览器加 `--no-open`） | `& $exe team dashboard` |
 | 取消共享项目（仅中心机） | `& $exe team lan unshare --project <UUID>` |
 | 退回纯本机模式（保留本地项目和历史） | `& $exe team lan unregister` |
