@@ -5,8 +5,11 @@ import (
 	"bytes"
 	"context"
 	"encoding/json"
+	"errors"
+	"fmt"
 	"io"
 	"os"
+	"path/filepath"
 	"strings"
 	"testing"
 	"time"
@@ -344,4 +347,408 @@ func TestTeamChannelMCPAckHealsSuspectBreaker(t *testing.T) {
 	}
 	cancel()
 	<-done
+}
+
+func TestTeamChannelMCPConsumeBatch(t *testing.T) {
+	const (
+		nativeID  = "123e4567-e89b-42d3-a456-426614174501"
+		projectID = "123e4567-e89b-42d3-a456-426614174502"
+		msg1      = "123e4567-e89b-42d3-a456-426614174511"
+		msg2      = "123e4567-e89b-42d3-a456-426614174512"
+		msgFail1  = "123e4567-e89b-42d3-a456-426614174513"
+		msgFail2  = "123e4567-e89b-42d3-a456-426614174514"
+	)
+	home := t.TempDir()
+	writeClaudeTeamIdentity(t, home, nativeID, "batch-secret")
+	var calledIDs []string
+	withTeamCLIFakes(t, home, func(_ context.Context, _ string, req team.Request) (team.Response, error) {
+		switch req.Op {
+		case "whoami":
+			return team.Response{Project: projectID, Self: team.Member{Project: projectID, Platform: "claude", State: "READY", Alias: "member-c"}}, nil
+		case "wait":
+			time.Sleep(50 * time.Millisecond)
+			return team.Response{Project: projectID}, nil
+		case "consume":
+			calledIDs = append(calledIDs, req.ID)
+			if req.ID == msgFail1 || req.ID == msgFail2 {
+				return team.Response{}, errors.New("not acked")
+			}
+			return team.Response{Project: projectID, ID: req.ID, State: "CONSUMED"}, nil
+		default:
+			t.Fatalf("unexpected op: %q", req.Op)
+			return team.Response{}, nil
+		}
+	})
+
+	_, inW, outR, done, cancel := startTestChannel(t, home, nativeID)
+	defer cancel()
+
+	// Verify consume schema has optional id/ids and no required.
+	sendRPC(t, inW, `{"jsonrpc":"2.0","id":1,"method":"tools/list"}`)
+	listEnv := readRPCByID(t, outR, "1")
+	var listRes struct {
+		Tools []struct {
+			Name        string         `json:"name"`
+			InputSchema map[string]any `json:"inputSchema"`
+		} `json:"tools"`
+	}
+	if err := json.Unmarshal(listEnv.Result, &listRes); err != nil {
+		t.Fatal(err)
+	}
+	foundConsume := false
+	for _, tool := range listRes.Tools {
+		if tool.Name != "consume" {
+			continue
+		}
+		foundConsume = true
+		if _, hasReq := tool.InputSchema["required"]; hasReq {
+			t.Fatalf("consume inputSchema must not have required: %+v", tool.InputSchema)
+		}
+		props, _ := tool.InputSchema["properties"].(map[string]any)
+		idsProp, ok := props["ids"].(map[string]any)
+		if !ok || idsProp["type"] != "array" || idsProp["minItems"] != float64(1) || idsProp["maxItems"] != float64(16) {
+			t.Fatalf("unexpected consume ids schema: %+v", tool.InputSchema)
+		}
+		if _, ok := props["id"].(map[string]any); !ok {
+			t.Fatalf("missing consume id schema: %+v", tool.InputSchema)
+		}
+	}
+	if !foundConsume {
+		t.Fatal("consume tool missing from tools/list")
+	}
+
+	decodeToolPayload := func(env rpcEnvelope) (bool, string) {
+		t.Helper()
+		if env.Error != nil {
+			t.Fatalf("unexpected RPC error: %+v", env.Error)
+		}
+		var res struct {
+			IsError bool `json:"isError"`
+			Content []struct {
+				Text string `json:"text"`
+			} `json:"content"`
+		}
+		if err := json.Unmarshal(env.Result, &res); err != nil {
+			t.Fatalf("decode tool result: %v", err)
+		}
+		if len(res.Content) != 1 {
+			t.Fatalf("expected 1 content item, got %+v", res.Content)
+		}
+		return res.IsError, res.Content[0].Text
+	}
+
+	// All-ok (including uppercase + surrounding whitespace normalization).
+	calledIDs = nil
+	sendRPC(t, inW, `{"jsonrpc":"2.0","id":2,"method":"tools/call","params":{"name":"consume","arguments":{"ids":[" `+strings.ToUpper(msg1)+` ","`+msg2+`"]}}}`)
+	isErr, text := decodeToolPayload(readRPCByID(t, outR, "2"))
+	if isErr {
+		t.Fatalf("expected all-ok batch consume isError=false, got text=%s", text)
+	}
+	var allOK batchConsumeResult
+	if err := json.Unmarshal([]byte(text), &allOK); err != nil {
+		t.Fatalf("decode batch result: %v (%s)", err, text)
+	}
+	if allOK.Project != projectID || allOK.Consumed != 2 || allOK.Failed != 0 || len(allOK.Results) != 2 {
+		t.Fatalf("unexpected all-ok result: %+v", allOK)
+	}
+	if !allOK.Results[0].OK || allOK.Results[0].ID != msg1 || allOK.Results[0].State != "CONSUMED" ||
+		!allOK.Results[1].OK || allOK.Results[1].ID != msg2 || allOK.Results[1].State != "CONSUMED" {
+		t.Fatalf("unexpected all-ok items: %+v", allOK.Results)
+	}
+	if len(calledIDs) != 2 || calledIDs[0] != msg1 || calledIDs[1] != msg2 {
+		t.Fatalf("unexpected call order: %+v", calledIDs)
+	}
+
+	// Partial failure -> isError: false with structured per-ID results.
+	calledIDs = nil
+	sendRPC(t, inW, `{"jsonrpc":"2.0","id":3,"method":"tools/call","params":{"name":"consume","arguments":{"ids":["`+msg1+`","`+msgFail1+`"]}}}`)
+	isErr, text = decodeToolPayload(readRPCByID(t, outR, "3"))
+	if isErr {
+		t.Fatalf("expected partial batch consume isError=false, got text=%s", text)
+	}
+	var partial batchConsumeResult
+	if err := json.Unmarshal([]byte(text), &partial); err != nil {
+		t.Fatalf("decode partial result: %v (%s)", err, text)
+	}
+	if partial.Project != projectID || partial.Consumed != 1 || partial.Failed != 1 || len(partial.Results) != 2 {
+		t.Fatalf("unexpected partial result: %+v", partial)
+	}
+	if !partial.Results[0].OK || partial.Results[1].OK || !strings.Contains(partial.Results[1].Error, "not acked") {
+		t.Fatalf("unexpected partial items: %+v", partial.Results)
+	}
+
+	// All-failed -> isError: true with structured per-ID results.
+	calledIDs = nil
+	sendRPC(t, inW, `{"jsonrpc":"2.0","id":4,"method":"tools/call","params":{"name":"consume","arguments":{"ids":["`+msgFail1+`","`+msgFail2+`"]}}}`)
+	isErr, text = decodeToolPayload(readRPCByID(t, outR, "4"))
+	if !isErr {
+		t.Fatalf("expected all-failed batch consume isError=true, got text=%s", text)
+	}
+	var allFail batchConsumeResult
+	if err := json.Unmarshal([]byte(text), &allFail); err != nil {
+		t.Fatalf("decode all-failed result: %v (%s)", err, text)
+	}
+	if allFail.Consumed != 0 || allFail.Failed != 2 || len(allFail.Results) != 2 || allFail.Results[0].OK || allFail.Results[1].OK {
+		t.Fatalf("unexpected all-failed result: %+v", allFail)
+	}
+
+	// Validation errors must fail before any server consume call.
+	var seventeen []string
+	for i := 1; i <= 17; i++ {
+		seventeen = append(seventeen, fmt.Sprintf("123e4567-e89b-42d3-a456-42661417%04x", i))
+	}
+	seventeenJSON, err := json.Marshal(seventeen)
+	if err != nil {
+		t.Fatal(err)
+	}
+	invalidCases := []struct {
+		name string
+		args string
+	}{
+		{"duplicate", `{"ids":["` + msg1 + `","` + strings.ToUpper(msg1) + `"]}`},
+		{"invalid_uuid", `{"ids":["` + msg1 + `","not-a-uuid"]}`},
+		{"too_many", `{"ids":` + string(seventeenJSON) + `}`},
+		{"both_id_and_ids", `{"id":"` + msg1 + `","ids":["` + msg2 + `"]}`},
+		{"neither", `{}`},
+		{"empty_ids", `{"ids":[]}`},
+	}
+	for i, tc := range invalidCases {
+		calledIDs = nil
+		rpcID := fmt.Sprintf("%d", 10+i)
+		sendRPC(t, inW, `{"jsonrpc":"2.0","id":`+rpcID+`,"method":"tools/call","params":{"name":"consume","arguments":`+tc.args+`}}`)
+		isErr, text = decodeToolPayload(readRPCByID(t, outR, rpcID))
+		if !isErr {
+			t.Fatalf("case %s: expected isError=true, got text=%s", tc.name, text)
+		}
+		if len(calledIDs) != 0 {
+			t.Fatalf("case %s: expected no server consume calls, got %+v", tc.name, calledIDs)
+		}
+	}
+
+	cancel()
+	<-done
+}
+
+func TestEnsureClaudeChannelMCPPermissions(t *testing.T) {
+	const session = "123e4567-e89b-42d3-a456-426614174601"
+	home := t.TempDir()
+	sessionDir := filepath.Join(home, "claude-sessions", session)
+	settingsPath := filepath.Join(sessionDir, "settings.json")
+
+	// Missing file -> ignored silently, nothing created.
+	ensureClaudeChannelMCPPermissions(home, session)
+	if _, err := os.Stat(settingsPath); !os.IsNotExist(err) {
+		t.Fatalf("expected missing settings.json to be untouched, stat err=%v", err)
+	}
+
+	// Corrupt JSON -> ignored silently, contents preserved.
+	if err := os.MkdirAll(sessionDir, 0700); err != nil {
+		t.Fatal(err)
+	}
+	corrupt := []byte("{not valid json")
+	if err := os.WriteFile(settingsPath, corrupt, 0600); err != nil {
+		t.Fatal(err)
+	}
+	ensureClaudeChannelMCPPermissions(home, session)
+	gotCorrupt, err := os.ReadFile(settingsPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !bytes.Equal(gotCorrupt, corrupt) {
+		t.Fatalf("expected corrupt JSON untouched, got %q", string(gotCorrupt))
+	}
+
+	// Valid settings with hooks, custom keys, and one existing allow entry -> adds missing 4 tools preserving everything.
+	initial := `{
+  "hooks": {
+    "PreToolUse": [{"matcher": "Bash"}]
+  },
+  "customKey": "keep-me",
+  "permissions": {
+    "allow": ["Bash(ls:*)", "mcp__agentlink__inbox"],
+    "deny": ["Read(.env)"]
+  }
+}
+`
+	if err := os.WriteFile(settingsPath, []byte(initial), 0600); err != nil {
+		t.Fatal(err)
+	}
+	ensureClaudeChannelMCPPermissions(home, strings.ToUpper(session))
+	updatedBytes, err := os.ReadFile(settingsPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(updatedBytes) == 0 || updatedBytes[len(updatedBytes)-1] != '\n' {
+		t.Fatalf("expected trailing newline in updated settings.json: %q", string(updatedBytes))
+	}
+	var updated map[string]any
+	if err := json.Unmarshal(updatedBytes, &updated); err != nil {
+		t.Fatalf("updated settings.json invalid JSON: %v", err)
+	}
+	if updated["customKey"] != "keep-me" {
+		t.Fatalf("customKey lost: %+v", updated)
+	}
+	if _, ok := updated["hooks"].(map[string]any); !ok {
+		t.Fatalf("hooks lost: %+v", updated)
+	}
+	perms, ok := updated["permissions"].(map[string]any)
+	if !ok {
+		t.Fatalf("permissions missing: %+v", updated)
+	}
+	if deny, ok := perms["deny"].([]any); !ok || len(deny) != 1 || deny[0] != "Read(.env)" {
+		t.Fatalf("permissions.deny not preserved: %+v", perms)
+	}
+	allowRaw, ok := perms["allow"].([]any)
+	if !ok {
+		t.Fatalf("permissions.allow missing: %+v", perms)
+	}
+	wantAllow := []string{
+		"Bash(ls:*)",
+		"mcp__agentlink__inbox",
+		"mcp__agentlink__recover_list",
+		"mcp__agentlink__ack",
+		"mcp__agentlink__consume",
+	}
+	if len(allowRaw) != len(wantAllow) {
+		t.Fatalf("expected allow=%v, got %v", wantAllow, allowRaw)
+	}
+	for i, want := range wantAllow {
+		if allowRaw[i] != want {
+			t.Fatalf("allow[%d]=%v, want %q", i, allowRaw[i], want)
+		}
+	}
+
+	// Idempotent no-op: calling again must not rewrite the file (mtime and contents unchanged).
+	infoBefore, err := os.Stat(settingsPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	past := time.Now().Add(-10 * time.Second).Truncate(time.Second)
+	if err := os.Chtimes(settingsPath, past, past); err != nil {
+		t.Fatal(err)
+	}
+	infoBefore, err = os.Stat(settingsPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	ensureClaudeChannelMCPPermissions(home, session)
+	infoAfter, err := os.Stat(settingsPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	afterBytes, err := os.ReadFile(settingsPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !infoAfter.ModTime().Equal(infoBefore.ModTime()) || !bytes.Equal(afterBytes, updatedBytes) {
+		t.Fatalf("expected idempotent no-op without rewriting file: before=%v after=%v", infoBefore.ModTime(), infoAfter.ModTime())
+	}
+}
+
+func TestTeamCLIConsumeBatch(t *testing.T) {
+	const (
+		nativeID  = "123e4567-e89b-42d3-a456-426614174701"
+		projectID = "123e4567-e89b-42d3-a456-426614174702"
+		msg1      = "123e4567-e89b-42d3-a456-426614174711"
+		msg2      = "123e4567-e89b-42d3-a456-426614174712"
+		msgFail   = "123e4567-e89b-42d3-a456-426614174713"
+	)
+	home := t.TempDir()
+	writeClaudeTeamIdentity(t, home, nativeID, "cli-batch-secret")
+	var calledIDs []string
+	withTeamCLIFakes(t, home, func(_ context.Context, _ string, req team.Request) (team.Response, error) {
+		if req.Op == "recover" {
+			return team.Response{Project: projectID}, nil
+		}
+		if req.Op != "consume" {
+			t.Fatalf("unexpected op: %q", req.Op)
+		}
+		calledIDs = append(calledIDs, req.ID)
+		if req.ID == msgFail {
+			return team.Response{}, errors.New("consume rejected")
+		}
+		return team.Response{Project: projectID, ID: req.ID, State: "CONSUMED"}, nil
+	})
+	runCLI := func(args ...string) (string, error) {
+		var stdout, stderr bytes.Buffer
+		c := &command{
+			stdout: &stdout,
+			stderr: &stderr,
+			getenv: func(k string) string {
+				if k == "CLAUDE_CODE_SESSION_ID" {
+					return nativeID
+				}
+				return ""
+			},
+		}
+		err := c.team(context.Background(), args)
+		return stdout.String(), err
+	}
+
+	// Validation errors.
+	var seventeen []string
+	for i := 1; i <= 17; i++ {
+		seventeen = append(seventeen, fmt.Sprintf("123e4567-e89b-42d3-a456-42661417%04x", i))
+	}
+	validationCases := [][]string{
+		{"ack", "--ids", msg1},
+		{"consume", "--id", msg1, "--ids", msg2},
+		{"consume", "--ids", msg1 + "," + strings.ToUpper(msg1)},
+		{"consume", "--ids", msg1 + ",not-a-uuid"},
+		{"consume", "--ids", strings.Join(seventeen, ",")},
+		{"consume", "--ids", ""},
+	}
+	for _, args := range validationCases {
+		calledIDs = nil
+		if _, err := runCLI(args...); err == nil {
+			t.Fatalf("expected validation error for %v", args)
+		}
+		if len(calledIDs) != 0 {
+			t.Fatalf("expected no consume calls for invalid args %v, got %v", args, calledIDs)
+		}
+	}
+
+	// All-ok sequential execution.
+	calledIDs = nil
+	out, err := runCLI("consume", "--ids", " "+strings.ToUpper(msg1)+" , "+msg2+" ")
+	if err != nil {
+		t.Fatalf("expected all-ok batch CLI consume to succeed, got %v (out=%s)", err, out)
+	}
+	var allOK batchConsumeResult
+	if err := json.Unmarshal([]byte(out), &allOK); err != nil {
+		t.Fatalf("invalid JSON output: %v (%s)", err, out)
+	}
+	if allOK.Project != projectID || allOK.Consumed != 2 || allOK.Failed != 0 || len(allOK.Results) != 2 {
+		t.Fatalf("unexpected all-ok CLI result: %+v", allOK)
+	}
+	if len(calledIDs) != 2 || calledIDs[0] != msg1 || calledIDs[1] != msg2 {
+		t.Fatalf("unexpected sequential order: %v", calledIDs)
+	}
+
+	// Partial failure prints JSON and returns error.
+	calledIDs = nil
+	out, err = runCLI("consume", "--ids", msg1+","+msgFail)
+	if err == nil {
+		t.Fatalf("expected error on partial failure, out=%s", out)
+	}
+	var partial batchConsumeResult
+	if err := json.Unmarshal([]byte(out), &partial); err != nil {
+		t.Fatalf("invalid JSON output on partial failure: %v (%s)", err, out)
+	}
+	if partial.Project != projectID || partial.Consumed != 1 || partial.Failed != 1 || len(partial.Results) != 2 {
+		t.Fatalf("unexpected partial CLI result: %+v", partial)
+	}
+	if !partial.Results[0].OK || partial.Results[1].OK || !strings.Contains(partial.Results[1].Error, "consume rejected") {
+		t.Fatalf("unexpected partial CLI items: %+v", partial.Results)
+	}
+
+	// Single --id preserves exact existing response shape.
+	calledIDs = nil
+	out, err = runCLI("consume", "--id", msg1)
+	if err != nil {
+		t.Fatalf("expected single consume to succeed, got %v", err)
+	}
+	if strings.Contains(out, `"results"`) || !strings.Contains(out, `"CONSUMED"`) || !strings.Contains(out, msg1) {
+		t.Fatalf("unexpected single consume output: %s", out)
+	}
 }

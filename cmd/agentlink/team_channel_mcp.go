@@ -6,6 +6,8 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"os"
+	"path/filepath"
 	"regexp"
 	"strconv"
 	"strings"
@@ -115,7 +117,7 @@ func teamChannelMCPTools() []map[string]any {
 		},
 		{
 			"name":        "consume",
-			"description": "Mark an incoming AgentLink message for this Claude session as consumed after the work is completed or reliably saved. Clears the central copy of the body.",
+			"description": "Mark one incoming AgentLink message (id) or a batch of 1-16 unique messages (ids) for this Claude session as consumed after the work is completed or reliably saved. Clears the central copy of each body.",
 			"annotations": map[string]any{
 				"readOnlyHint":    false,
 				"destructiveHint": false,
@@ -125,11 +127,17 @@ func teamChannelMCPTools() []map[string]any {
 			"inputSchema": map[string]any{
 				"type":                 "object",
 				"additionalProperties": false,
-				"required":             []string{"id"},
 				"properties": map[string]any{
 					"id": map[string]any{
 						"type":        "string",
-						"description": "Exact message UUID to consume.",
+						"description": "Exact message UUID to consume (cannot be combined with ids).",
+					},
+					"ids": map[string]any{
+						"type":        "array",
+						"minItems":    1,
+						"maxItems":    16,
+						"items":       map[string]any{"type": "string"},
+						"description": "Array of 1-16 unique message UUIDs to consume sequentially (cannot be combined with id).",
 					},
 				},
 			},
@@ -207,6 +215,7 @@ func (c *command) handleTeamChannelToolCall(ctx context.Context, cancel context.
 	}
 
 	var out string
+	var isErr bool
 	switch params.Name {
 	case "inbox":
 		out, err = runTeamChannelInboxTool(callCtx, home, identity, rawArgs)
@@ -215,13 +224,13 @@ func (c *command) handleTeamChannelToolCall(ctx context.Context, cancel context.
 	case "ack":
 		out, err = runTeamChannelAckTool(callCtx, home, identity, rawArgs)
 	case "consume":
-		out, err = runTeamChannelConsumeTool(callCtx, home, identity, rawArgs)
+		out, isErr, err = runTeamChannelConsumeTool(callCtx, home, identity, rawArgs)
 	}
 	if err != nil {
 		c.writeTeamChannelToolResult(cancel, writeMu, req.ID, err.Error(), true)
 		return
 	}
-	c.writeTeamChannelToolResult(cancel, writeMu, req.ID, out, false)
+	c.writeTeamChannelToolResult(cancel, writeMu, req.ID, out, isErr)
 }
 
 func decodeStrictToolArgs(raw []byte, dst any) error {
@@ -415,28 +424,200 @@ func runTeamChannelAckTool(ctx context.Context, home string, identity team.Reque
 	}{Response: response, AckGuidance: guidance})
 }
 
-func runTeamChannelConsumeTool(ctx context.Context, home string, identity team.Request, rawArgs []byte) (string, error) {
+type batchConsumeItem struct {
+	ID    string `json:"id"`
+	OK    bool   `json:"ok"`
+	State string `json:"state,omitempty"`
+	Error string `json:"error,omitempty"`
+}
+
+type batchConsumeResult struct {
+	Project  string             `json:"project"`
+	Consumed int                `json:"consumed"`
+	Failed   int                `json:"failed"`
+	Results  []batchConsumeItem `json:"results"`
+}
+
+func validateBatchConsumeIDs(raw []string) ([]string, error) {
+	if len(raw) < 1 || len(raw) > 16 {
+		return nil, errors.New("consume ids must contain between 1 and 16 UUIDs")
+	}
+	seen := make(map[string]bool, len(raw))
+	out := make([]string, 0, len(raw))
+	for _, item := range raw {
+		id := strings.ToLower(strings.TrimSpace(item))
+		if !teamRefPattern.MatchString(id) {
+			return nil, fmt.Errorf("invalid message UUID in ids: %q", item)
+		}
+		if seen[id] {
+			return nil, fmt.Errorf("duplicate message UUID in ids: %s", id)
+		}
+		seen[id] = true
+		out = append(out, id)
+	}
+	return out, nil
+}
+
+func runBatchConsume(ctx context.Context, home string, identity team.Request, ids []string) batchConsumeResult {
+	res := batchConsumeResult{Results: make([]batchConsumeItem, 0, len(ids))}
+	for _, id := range ids {
+		req := identity
+		req.Op = "consume"
+		req.ID = id
+		resp, err := teamCallCLI(ctx, home, req)
+		if err != nil {
+			res.Failed++
+			res.Results = append(res.Results, batchConsumeItem{ID: id, OK: false, Error: err.Error()})
+			continue
+		}
+		if res.Project == "" && resp.Project != "" {
+			res.Project = resp.Project
+		}
+		res.Consumed++
+		res.Results = append(res.Results, batchConsumeItem{ID: id, OK: true, State: resp.State})
+	}
+	return res
+}
+
+func runTeamChannelConsumeTool(ctx context.Context, home string, identity team.Request, rawArgs []byte) (string, bool, error) {
 	var args struct {
-		ID string `json:"id"`
+		ID  string   `json:"id"`
+		IDs []string `json:"ids"`
 	}
 	if err := decodeStrictToolArgs(rawArgs, &args); err != nil {
-		return "", err
+		return "", true, err
+	}
+	hasID := strings.TrimSpace(args.ID) != ""
+	hasIDs := args.IDs != nil
+	if hasID && hasIDs {
+		return "", true, errors.New("consume accepts only one of id and ids")
+	}
+	if !hasID && !hasIDs {
+		return "", true, errors.New("consume requires either id or ids")
+	}
+	if hasIDs {
+		ids, err := validateBatchConsumeIDs(args.IDs)
+		if err != nil {
+			return "", true, err
+		}
+		res := runBatchConsume(ctx, home, identity, ids)
+		out, err := marshalToolJSON(res)
+		if err != nil {
+			return "", true, err
+		}
+		return out, res.Consumed == 0 && res.Failed > 0, nil
 	}
 	id := strings.ToLower(strings.TrimSpace(args.ID))
 	if !teamRefPattern.MatchString(id) {
-		return "", errors.New("consume requires a valid message UUID id")
+		return "", true, errors.New("consume requires a valid message UUID id")
 	}
 	req := identity
 	req.Op = "consume"
 	req.ID = id
 	response, err := teamCallCLI(ctx, home, req)
 	if err != nil {
-		return "", err
+		return "", true, err
 	}
 	response.Challenge, response.Peer = "", ""
 	sanitizeTeamUnknownSummary(&response)
 	if !strings.EqualFold(response.State, "PENDING") && !strings.EqualFold(response.Self.State, "PENDING") && response.MasterHint == "" {
 		response.MasterHint = teamMasterHint(response)
 	}
-	return marshalToolJSON(response)
+	out, err := marshalToolJSON(response)
+	if err != nil {
+		return "", true, err
+	}
+	return out, false, nil
+}
+
+var claudeChannelMCPPermissionTools = []string{
+	"mcp__agentlink__inbox",
+	"mcp__agentlink__recover_list",
+	"mcp__agentlink__ack",
+	"mcp__agentlink__consume",
+}
+
+func ensureClaudeChannelMCPPermissions(home, session string) {
+	if home == "" || !uuidPattern.MatchString(session) {
+		return
+	}
+	path := filepath.Join(home, "claude-sessions", strings.ToLower(session), "settings.json")
+	data, err := os.ReadFile(path)
+	if err != nil {
+		return
+	}
+	var doc map[string]any
+	if err := json.Unmarshal(data, &doc); err != nil || doc == nil {
+		return
+	}
+	var perms map[string]any
+	if rawPerms, ok := doc["permissions"]; ok && rawPerms != nil {
+		perms, ok = rawPerms.(map[string]any)
+		if !ok {
+			return
+		}
+	} else {
+		perms = make(map[string]any)
+	}
+	var allow []any
+	if rawAllow, ok := perms["allow"]; ok && rawAllow != nil {
+		allow, ok = rawAllow.([]any)
+		if !ok {
+			return
+		}
+	}
+	existing := make(map[string]bool, len(allow))
+	for _, entry := range allow {
+		if s, ok := entry.(string); ok {
+			existing[s] = true
+		}
+	}
+	added := false
+	for _, tool := range claudeChannelMCPPermissionTools {
+		if !existing[tool] {
+			allow = append(allow, tool)
+			existing[tool] = true
+			added = true
+		}
+	}
+	if !added {
+		return
+	}
+	perms["allow"] = allow
+	doc["permissions"] = perms
+	encoded, err := json.MarshalIndent(doc, "", "  ")
+	if err != nil {
+		return
+	}
+	encoded = append(encoded, '\n')
+	perm := os.FileMode(0600)
+	if info, statErr := os.Stat(path); statErr == nil {
+		perm = info.Mode().Perm()
+	}
+	tmp, err := os.CreateTemp(filepath.Dir(path), ".settings-*.tmp")
+	if err != nil {
+		return
+	}
+	tmpName := tmp.Name()
+	defer os.Remove(tmpName)
+	if err := tmp.Chmod(perm); err != nil {
+		_ = tmp.Close()
+		return
+	}
+	if _, err := tmp.Write(encoded); err != nil {
+		_ = tmp.Close()
+		return
+	}
+	if err := tmp.Sync(); err != nil {
+		_ = tmp.Close()
+		return
+	}
+	if err := tmp.Close(); err != nil {
+		return
+	}
+	if err := os.Rename(tmpName, path); err != nil {
+		if os.Remove(path) == nil {
+			_ = os.Rename(tmpName, path)
+		}
+	}
 }

@@ -37,8 +37,11 @@ var (
 	teamMonitorReadHealth    = team.ReadHealth
 	teamMonitorNotify        = notifyTeamMonitor
 	teamMonitorNow           = time.Now
-	teamMonitorLock          = lockStateFile
-	teamMonitorUserConfigDir = os.UserConfigDir
+	teamMonitorLock           = lockStateFile
+	teamMonitorUserConfigDir  = os.UserConfigDir
+	teamMonitorReadPresence   = readTeamDashboardPresence
+	teamMonitorUserHomeDir    = os.UserHomeDir
+	teamMonitorCodexWarnBytes int64 = 256 * 1024 * 1024
 )
 
 type teamMonitorIssue struct {
@@ -56,19 +59,28 @@ type teamMonitorWatchdog struct {
 	AgeSeconds     *int64 `json:"age_seconds,omitempty"`
 }
 
+type teamMonitorCodexStorage struct {
+	TotalBytes  int64  `json:"total_bytes"`
+	TotalMB     int64  `json:"total_mb"`
+	LargestFile string `json:"largest_file,omitempty"`
+	LargestMB   int64  `json:"largest_mb,omitempty"`
+	Advisory    string `json:"advisory"`
+}
+
 type teamMonitorReport struct {
-	MonitorKey        string               `json:"monitor_key,omitempty"`
-	ServiceCompatible *bool                `json:"service_compatible,omitempty"`
-	Healthy           bool                 `json:"healthy"`
-	ActiveHealthy     bool                 `json:"active_healthy"`
-	HistoricalUnknown int64                `json:"historical_unknown,omitempty"`
-	CheckedAtUTC      string               `json:"checked_at_utc"`
-	DiskKnown         bool                 `json:"disk_known"`
-	DiskFreeBytes     uint64               `json:"disk_free_bytes,omitempty"`
-	Watchdog          teamMonitorWatchdog  `json:"watchdog"`
-	Projects          []team.HealthProject `json:"projects"`
-	Issues            []teamMonitorIssue   `json:"issues"`
-	ActiveIssues      []teamMonitorIssue   `json:"active_issues,omitempty"`
+	MonitorKey        string                   `json:"monitor_key,omitempty"`
+	ServiceCompatible *bool                    `json:"service_compatible,omitempty"`
+	Healthy           bool                     `json:"healthy"`
+	ActiveHealthy     bool                     `json:"active_healthy"`
+	HistoricalUnknown int64                    `json:"historical_unknown,omitempty"`
+	CheckedAtUTC      string                   `json:"checked_at_utc"`
+	DiskKnown         bool                     `json:"disk_known"`
+	DiskFreeBytes     uint64                   `json:"disk_free_bytes,omitempty"`
+	Watchdog          teamMonitorWatchdog      `json:"watchdog"`
+	Projects          []team.HealthProject     `json:"projects"`
+	Issues            []teamMonitorIssue       `json:"issues"`
+	ActiveIssues      []teamMonitorIssue       `json:"active_issues,omitempty"`
+	CodexStorage      *teamMonitorCodexStorage `json:"codex_storage,omitempty"`
 	healthReadOK      bool
 }
 
@@ -303,6 +315,22 @@ func collectTeamMonitorReport(ctx context.Context, home string, now time.Time) t
 	}
 	cancelProbe()
 
+	var liveSuspect map[dashboardPresenceKey]bool
+	if probeErr == nil {
+		presCtx, cancelPres := context.WithTimeout(ctx, teamMonitorProbeTimeout)
+		presence, presOK := teamMonitorReadPresence(presCtx, home)
+		cancelPres()
+		if presOK {
+			liveSuspect = make(map[dashboardPresenceKey]bool, len(presence))
+			for _, signal := range presence {
+				if signal.AGYState == "SIDECAR" || signal.Project == "" || signal.Alias == "" {
+					continue
+				}
+				liveSuspect[dashboardPresenceKey{project: signal.Project, alias: signal.Alias}] = signal.ChannelSuspect
+			}
+		}
+	}
+
 	dbCtx, cancelDB := context.WithTimeout(ctx, teamMonitorDBTimeout)
 	projects, err := teamMonitorReadHealth(dbCtx, filepath.Join(home, "team.db"), now)
 	cancelDB()
@@ -310,6 +338,25 @@ func collectTeamMonitorReport(ctx context.Context, home string, now time.Time) t
 		report.Issues = append(report.Issues, teamMonitorIssue{Code: "DATABASE_UNAVAILABLE", Count: 1})
 	} else {
 		report.healthReadOK = true
+		if liveSuspect != nil {
+			for i := range projects {
+				if len(projects[i].SilentDropClaude) == 0 {
+					continue
+				}
+				filtered := make([]team.ClaudeSilentDropSummary, 0, len(projects[i].SilentDropClaude))
+				for _, entry := range projects[i].SilentDropClaude {
+					if suspect, ok := liveSuspect[dashboardPresenceKey{project: projects[i].Project, alias: entry.Alias}]; ok && !suspect {
+						continue
+					}
+					filtered = append(filtered, entry)
+				}
+				if len(filtered) == 0 {
+					projects[i].SilentDropClaude = nil
+				} else {
+					projects[i].SilentDropClaude = filtered
+				}
+			}
+		}
 		report.Projects = projects
 		for _, project := range projects {
 			if project.Unknown > 0 {
@@ -339,12 +386,55 @@ func collectTeamMonitorReport(ctx context.Context, home string, now time.Time) t
 			}
 		}
 	}
+	report.CodexStorage = inspectCodexStorage()
 	report.Watchdog = inspectTeamMonitorHeartbeat(home, now)
 	setTeamMonitorWatchdogIssue(&report)
 	setTeamMonitorChannelIssues(&report, teamMonitorChannelIssueCodes(home))
 	sortTeamMonitorReport(&report)
 	finalizeTeamMonitorHealth(&report)
 	return report
+}
+
+func inspectCodexStorage() *teamMonitorCodexStorage {
+	home, err := teamMonitorUserHomeDir()
+	if err != nil || home == "" {
+		return nil
+	}
+	codexDir := filepath.Join(home, ".codex")
+	files := []string{
+		"thread_history_1.sqlite",
+		"thread_history_1.sqlite-wal",
+		"state_5.sqlite",
+		"state_5.sqlite-wal",
+		"logs_2.sqlite",
+		"logs_2.sqlite-wal",
+	}
+	var total, largestBytes int64
+	var largestName string
+	for _, name := range files {
+		info, err := os.Stat(filepath.Join(codexDir, name))
+		if err != nil || !info.Mode().IsRegular() {
+			continue
+		}
+		size := info.Size()
+		total += size
+		if size > largestBytes {
+			largestBytes = size
+			largestName = name
+		}
+	}
+	if total < teamMonitorCodexWarnBytes {
+		return nil
+	}
+	totalMB := total / (1024 * 1024)
+	largestMB := largestBytes / (1024 * 1024)
+	return &teamMonitorCodexStorage{
+		TotalBytes:  total,
+		TotalMB:     totalMB,
+		LargestFile: largestName,
+		LargestMB:   largestMB,
+		Advisory:    fmt.Sprintf("Codex local SQLite storage totals %d MB (largest: %s, %d MB); large history DBs can slow codex_queue calls to 5-10s (client-side storage, not an AgentLink fault).", totalMB, largestName, largestMB),
+	}
 }
 
 func teamMonitorWatchIssues(report teamMonitorReport) []teamMonitorIssue {

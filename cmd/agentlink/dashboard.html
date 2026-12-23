@@ -592,7 +592,14 @@
     }
     function staleAckConsumePrompt(p,m){
       const exe=dashboardExePath(),proj=String(p?.project||''),alias=String(m?.alias||'');
-      return `请在本人原接收会话核对并消费已收未结旧件，不要发探测消息或重发。先用 & '${exe}' team whoami 确认项目 ${proj}、本人地址 @${alias} 和 READY 身份；不符或不能确认时停止。再用 & '${exe}' team recover --state ACKED（满页继续按返回的 --cursor 翻页）列出全部已确认未消费旧件。逐条核对已保存工作记录：仅对确已完成或已可靠保存的记录执行 & '${exe}' team consume --id <原消息 UUID>；未完成的保留并继续推进，禁止重复执行已完成副作用，禁止代消费他人消息。完成后汇报已消费编号、仍待处理编号及阻塞项。`;
+      if(m?.platform==='claude'){
+        return `请在本人原接收会话核对并消费已收未结旧件，不要发探测消息或重发。先用 & '${exe}' team whoami 确认项目 ${proj}、本人地址 @${alias} 和 READY 身份；不符或不能确认时停止。优先调用 agentlink MCP 只读工具 recover_list()（满页继续按返回的 cursor 翻页）列出全部未结来信，筛选已确认未消费（ACKED）旧件；逐条核对已保存工作记录，仅对确已完成或已可靠保存的记录批量调用 mcp__agentlink__consume(ids=[...])（每次最多 16 个 UUID）。若 MCP 不可用，可回退使用 CLI：& '${exe}' team recover（满页按 --cursor 翻页）并批量执行 & '${exe}' team consume --ids <UUID1,UUID2,...>（或单条 & '${exe}' team consume --id <原消息 UUID>）。未完成的保留并继续推进，禁止重复执行已完成副作用，禁止代消费他人消息。完成后汇报已消费编号、仍待处理编号及阻塞项。`;
+      }
+      return `请在本人原接收会话核对并消费已收未结旧件，不要发探测消息或重发。先用 & '${exe}' team whoami 确认项目 ${proj}、本人地址 @${alias} 和 READY 身份；不符或不能确认时停止。再用 & '${exe}' team recover（满页继续按返回的 --cursor 翻页）列出全部未结来信，筛选已确认未消费（ACKED）旧件。逐条核对已保存工作记录：仅对确已完成或已可靠保存的记录执行 & '${exe}' team consume --ids <UUID1,UUID2,...>（每次最多 16 个 UUID，或单条 & '${exe}' team consume --id <原消息 UUID>）；未完成的保留并继续推进，禁止重复执行已完成副作用，禁止代消费他人消息。完成后汇报已消费编号、仍待处理编号及阻塞项。`;
+    }
+    function historicalUnknownCloseoutPrompt(p,m,histCount){
+      const exe=dashboardExePath(),proj=String(p?.project||''),alias=String(m?.alias||'');
+      return `这是超过 24 小时的历史 UNKNOWN 旧件核实结案提醒（仅供原发件人或主控使用，不会自动删除或清理任何消息）。请先用 & '${exe}' team whoami 确认项目 ${proj} 和本人发件/主控权限；不符时停止。再用 & '${exe}' team status --state UNKNOWN（满页按返回的 --cursor 翻页）查找发往 @${alias} 的超过 24 小时历史 UNKNOWN 旧件（当前约 ${safeCount(histCount)} 件），逐条运行 & '${exe}' team status --id <UUID> 核对明细。先与 @${alias} 确认这些历史旧件均已过时或被新消息取代后，再逐条执行 & '${exe}' team close-unknown --id <UUID> 结案。严禁处理近 24 小时内的活跃待核对项或尚未确认是否完成/作废的任务，禁止重发或代为消费。完成后汇报已结案编号与仍保留待核查编号。`;
     }
     function renderOldMessageCheck(p,m){
       if(!p||!m||isObserved(m)||registration(m)!=='READY'||m.handoff||!(/^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i.test(p.project||''))||!(/^[a-z0-9]+(?:-[a-z0-9]+)*$/.test(m.alias||'')))return null;
@@ -637,6 +644,20 @@
           copyPromptWithFallback(p,'核对并消费已收旧件提示',staleAckConsumePrompt(p,m),'已复制核对并消费旧件提示，请粘贴到原接收会话。');
         });
         section.append(consumeNote,consumeBtn);
+      }
+      const histUnknown=memberUnknownBreakdown(m).historical||0;
+      if(histUnknown>0){
+        const histNote=el('p','detection-note',`@${m.alias} 有 ${safeCount(histUnknown)} 件超过 24 小时的历史 UNKNOWN 旧件（须由原发件人或主控核实后结案，不自动清理）。`);
+        const histBtn=el('button','refresh','复制历史旧件结案提示');
+        histBtn.type='button';
+        histBtn.addEventListener('click',()=>{
+          if(snapshotUnavailable()||activeProject()!==p||!p.members?.includes(m)){
+            histBtn.textContent='数据已失效，请刷新';
+            return;
+          }
+          copyPromptWithFallback(p,'历史旧件结案提示',historicalUnknownCloseoutPrompt(p,m,histUnknown),'已复制历史旧件结案提示，请粘贴给原发件人或主控会话。');
+        });
+        section.append(histNote,histBtn);
       }
       return section;
     }

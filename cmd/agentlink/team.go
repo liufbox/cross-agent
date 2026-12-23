@@ -214,6 +214,7 @@ func (c *command) teamOperation(ctx context.Context, op string, args []string) e
 	reason := fs.String("reason", "", "delivery unknown reason for result or takeover reason")
 	file := fs.String("file", "", "shared project file to reference in a message")
 	id := fs.String("id", "", "message ID")
+	ids := fs.String("ids", "", "comma-separated message UUIDs for batch consume (1-16, consume only)")
 	ref := fs.String("ref", "", "reply to the original sender; omit for a new task to another member")
 	state := fs.String("state", "", "delivery state")
 	challenge := fs.String("challenge", "", "verification challenge")
@@ -230,11 +231,14 @@ func (c *command) teamOperation(ctx context.Context, op string, args []string) e
 		return errors.New(teamUsage)
 	}
 	fileUsed := false
+	consumeOnlyUsed := false
 	var sendOnlyUsed, checkpointOnlyUsed, sendOrCheckpointUsed, checkpointOrTakeoverUsed, takeoverOnlyUsed, resultOrTakeoverUsed string
 	fs.Visit(func(f *flag.Flag) {
 		switch f.Name {
 		case "file":
 			fileUsed = true
+		case "ids":
+			consumeOnlyUsed = true
 		case "type", "scope", "acceptance", "task":
 			if sendOnlyUsed == "" {
 				sendOnlyUsed = f.Name
@@ -263,6 +267,9 @@ func (c *command) teamOperation(ctx context.Context, op string, args []string) e
 	})
 	if fileUsed && op != "send" {
 		return fmt.Errorf("team %s does not accept --file", op)
+	}
+	if consumeOnlyUsed && op != "consume" {
+		return fmt.Errorf("team %s does not accept --ids", op)
 	}
 	if sendOnlyUsed != "" && op != "send" {
 		return fmt.Errorf("team %s does not accept --%s", op, sendOnlyUsed)
@@ -476,15 +483,39 @@ func (c *command) teamOperation(ctx context.Context, op string, args []string) e
 			}
 			req.ID = *id
 		}
-	case "ack", "consume":
+	case "ack":
 		if !teamRefPattern.MatchString(*id) {
-			return fmt.Errorf("team %s requires a message UUID --id", op)
+			return errors.New("team ack requires a message UUID --id")
 		}
 		req.ID = *id
-		if op == "ack" {
-			wd, wt, br := detectLocalGitContext("")
-			req.WorkingDir, req.Worktree, req.GitBranch = wd, wt, br
+		wd, wt, br := detectLocalGitContext("")
+		req.WorkingDir, req.Worktree, req.GitBranch = wd, wt, br
+	case "consume":
+		if consumeOnlyUsed {
+			if *id != "" {
+				return errors.New("team consume accepts only one of --id and --ids")
+			}
+			parsedIDs, err := validateBatchConsumeIDs(strings.Split(*ids, ","))
+			if err != nil {
+				return fmt.Errorf("team consume --ids: %w", err)
+			}
+			home, err := teamHomeCLI()
+			if err != nil {
+				return err
+			}
+			res := runBatchConsume(ctx, home, req, parsedIDs)
+			if err := printTeamValue(c.stdout, res); err != nil {
+				return err
+			}
+			if res.Failed > 0 {
+				return fmt.Errorf("batch consume finished with %d failed and %d consumed", res.Failed, res.Consumed)
+			}
+			return nil
 		}
+		if !teamRefPattern.MatchString(*id) {
+			return errors.New("team consume requires a message UUID --id")
+		}
+		req.ID = *id
 	case "close-unknown":
 		if !teamRefPattern.MatchString(*id) {
 			return errors.New("team close-unknown requires a message UUID --id")

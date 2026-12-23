@@ -1537,6 +1537,7 @@ func (c *command) teamChannel(ctx context.Context, home string, args []string) e
 	if fs.NArg() != 0 || !uuidPattern.MatchString(*session) {
 		return errors.New("team channel requires --session UUID")
 	}
+	ensureClaudeChannelMCPPermissions(home, *session)
 	ctx, cancel := context.WithCancel(ctx)
 	defer cancel()
 	input := make(chan []byte)
