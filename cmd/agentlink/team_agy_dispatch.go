@@ -627,51 +627,67 @@ func (d *teamDispatch) agyClaimForSidecar(allowHints bool, sidecarID string) (te
 			return team.Response{State: "HINT", ID: id, Attempt: token, Peer: native}, nil
 		}
 	}
-	// IDLE UNKNOWN head recovery: when an IDLE READY Antigravity member has an
-	// UNKNOWN queue head blocking >=1 QUEUED message behind it, emit a strictly
-	// bounded pointer HINT (60s grace after unknown_at, 30m cooldown, max 2 per
-	// head ID) without skipping ordering or changing message state.
-	for native, e := range d.agy {
-		if e == nil || e.member.State != "READY" || !d.agyBusyNotifyEnabled(e) ||
-			(e.flight != nil && now.Before(e.flight.deadline)) {
-			continue
-		}
-		if !e.idle(now) && (e.activeBusy(now) || e.activeBackgroundStop(now)) {
-			continue
-		}
-		if e.hint != nil {
-			if !e.hint.started && now.Before(e.hint.deadline) {
+	// IDLE/cold-start UNKNOWN head recovery: when a READY Antigravity member
+	// (including one absent from d.agy after a service restart) has an UNKNOWN
+	// queue head blocking >=1 QUEUED message behind it, emit a strictly bounded
+	// pointer HINT (60s grace after unknown_at, 30m cooldown, max 2 per head ID)
+	// without skipping ordering or changing message state.
+	if readyErr == nil {
+		for _, m := range readyMembers {
+			native := strings.ToLower(m.Native)
+			e := d.agy[native]
+			if e != nil && e.member.ID != m.ID {
 				continue
 			}
-			e.hint = nil
+			if e != nil {
+				if e.member.State != "READY" || (e.flight != nil && now.Before(e.flight.deadline)) {
+					continue
+				}
+				if !e.idle(now) && (e.activeBusy(now) || e.activeBackgroundStop(now)) {
+					continue
+				}
+				if e.hint != nil {
+					if !e.hint.started && now.Before(e.hint.deadline) {
+						continue
+					}
+					e.hint = nil
+				}
+			}
+			if !d.agyBusyNotifyEnabled(e) {
+				continue
+			}
+			queryCtx, cancel := context.WithTimeout(context.Background(), 250*time.Millisecond)
+			id, unknownAt, hasQueued, queryErr := d.s.AGYUnknownHeadInfo(queryCtx, m.ID)
+			cancel()
+			if queryErr != nil || id == "" || !hasQueued || (e != nil && (!e.idleUnknownHintEligible(id, now) || e.busyNoticeActive(id, now))) {
+				continue
+			}
+			if unknownAt > 0 && now.Unix()-unknownAt < int64(agyIdleUnknownHintDelay.Seconds()) {
+				continue
+			}
+			probe, acquired, err := tryAGYClaimGuard(d.home, native)
+			if err != nil || !acquired {
+				continue
+			}
+			hintProbe, hintAcquired, hintErr := tryAGYHintGuard(d.home, native)
+			if hintErr == nil && hintAcquired {
+				hintProbe.close()
+			}
+			probe.close()
+			if hintErr != nil || !hintAcquired {
+				continue
+			}
+			token, err := randomToken()
+			if err != nil {
+				return team.Response{}, err
+			}
+			if e == nil {
+				e = &agyEndpoint{member: m}
+				d.agy[native] = e
+			}
+			e.hint = &agyHint{id: id, attempt: token, eventAt: e.eventAt, deadline: now.Add(120 * time.Second), idleUnknown: true}
+			return team.Response{State: "HINT", ID: id, UnknownID: id, Attempt: token, Peer: native}, nil
 		}
-		queryCtx, cancel := context.WithTimeout(context.Background(), 250*time.Millisecond)
-		id, unknownAt, hasQueued, queryErr := d.s.AGYUnknownHeadInfo(queryCtx, e.member.ID)
-		cancel()
-		if queryErr != nil || id == "" || !hasQueued || !e.idleUnknownHintEligible(id, now) || e.busyNoticeActive(id, now) {
-			continue
-		}
-		if unknownAt > 0 && now.Unix()-unknownAt < int64(agyIdleUnknownHintDelay.Seconds()) {
-			continue
-		}
-		probe, acquired, err := tryAGYClaimGuard(d.home, native)
-		if err != nil || !acquired {
-			continue
-		}
-		hintProbe, hintAcquired, hintErr := tryAGYHintGuard(d.home, native)
-		if hintErr == nil && hintAcquired {
-			hintProbe.close()
-		}
-		probe.close()
-		if hintErr != nil || !hintAcquired {
-			continue
-		}
-		token, err := randomToken()
-		if err != nil {
-			return team.Response{}, err
-		}
-		e.hint = &agyHint{id: id, attempt: token, eventAt: e.eventAt, deadline: now.Add(120 * time.Second), idleUnknown: true}
-		return team.Response{State: "HINT", ID: id, UnknownID: id, Attempt: token, Peer: native}, nil
 	}
 	return team.Response{}, firstErr
 }
