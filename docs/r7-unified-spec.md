@@ -1,0 +1,255 @@
+# R7 统一跨机局域网规格（单引擎方案）
+
+> **状态**：规格定稿（Phase A 文档基线）；本文描述的跨机能力（含 Phase B / Phase C）均处于**规划/待实现**阶段，尚未交付并完成对应验收前，**不得**写入用户手册 `使用手册.html` 作为可执行步骤。  
+> **基线**：`master` `543be22`（R6.7 阶段 1–3 已交付精简版，保留 `teamProtocolVersion = 3` 与菜单 2 统一加入流程）。  
+> **上位约束**：[AGENTS.md](../AGENTS.md)、[项目定位与设计取舍](spec.md#项目定位与设计取舍)、[R6.7 主控防失忆、安全交接与轻量任务账本](r6.7-master-tasks.md)。
+
+---
+
+## 1. 定位与设计取舍
+
+R7 统一方案在既有 R6.7 单机正式版之上直接扩展同网段/跨办公网多机协作能力，面向同一团队、可信办公网内的少量开发机，兼顾极简人工操作、最小网络暴露面与可控容灾。
+
+### 1.1 核心架构选择
+
+- **单引擎**：直接复用 `cmd/agentlink` 与 `internal/team`（R6.7），**废除独立 `cmd/lanlab` 双引擎**。
+- **机器级一次登记、项目按需发现**：
+  - 每台 PC 拥有独立于项目的持久设备身份 `machine-id.{key,pem}`，`machine_id = sha256(SPKI DER)`（小写 64 位十六进制）在**重启、DHCP 换 IP 与覆盖升级前后保持不变**。
+  - 每台 PC 通过一次性 `agt1:` 团队入网码登记 **1 次**（若使用预置 `lan-team.txt` 的团队便携包则为 **0 次粘贴**）；默认显示名自动取 OS 主机名/用户名（**0 建档表单**）。
+  - 公网 Linux 注册服务（`TCP 18670`，`cmd/agentlink-registry`）仅保存签名的 `MachineAnnouncement` 记录（并兼容旧版 `/v1/publish`、`/v1/lookup`），**不保存任何项目名、任务、消息或会话凭据**。
+- **纯本地隔离与选择性加入**：
+  - 纯本地项目（`lan_enabled = 0`）严格留在本机，对其他机器**完全不可见**。
+  - 中心机点击 1 次“共享给团队”（或 `team lan share`）后，团队成员通过 mTLS `POST /v1/lan/projects` 自动发现共享项目并呈现在看板与菜单 2 列表中（支持可选项目级 `machine_id` 白名单；无目录服务时保留 `agl1:` 加入码兜底）。
+  - 在任意 PC 上，用户按会话通过菜单 2 选择性加入 Codex / Claude Code / Antigravity；未加入会话保持纯本地；同一台 PC 的不同会话可分别加入不同项目。
+- **非中心机零入站端口**：
+  - 非中心参与机（含热备机）开放 **0 个入站端口**（`Port = 0`，**0 次 Windows Defender 防火墙弹窗**）。仅承担某个项目中心职责的 PC 开放局域网 mTLS 监听端口 `TCP 46172`。
+- **一份权威账本**：每个跨机项目仅由一台**中心机**（Center）持有该项目唯一的权威状态（仍落盘在既有 `team.db` 中）；参与机（Peer）不维护分叉业务副本，仅保留本机项目、`lan_outbox` 离线暂存队列、可选只读备份快照及设备信任信息。
+- **三端平等支持**：Codex 桌面版、Claude Code CLI、Antigravity App 在中心机与参与机上享受同等成员资格、路由可靠性、任务账本与看板可见性。
+- **原生继承 R6.7 全部能力**（零重新实现、零双套语义）：
+  - `team task` 轻量任务账本（短号、依赖 DAG、独立验收、`task_tracker` 助理权限、非侵入 `unsettled_task_ids` 提示）。
+  - 主控防失忆锚点 `master_hint` 与单调交接代次 `main_epoch`（`team main` 本地授权弹窗）。
+  - `checkpoint`、结果登记与跨机 `takeover` / `session-takeover`。
+  - 既有投递契约 `pointer_v1` / `structured_v1`（按原 ID 取件、ACK 前不消费、禁止自动重发未知件）。
+  - Antigravity `agy_sidecar` 调度、`team pull` 队首主动领取及 `UNKNOWN` 忙时核对提醒。
+  - 统一只读看板 `dashboard.html`（零 `innerHTML`、脱敏展示）。
+
+### 1.2 与旧 R7 草案相比的裁剪与简化项
+
+对照 [项目定位与设计取舍](spec.md#项目定位与设计取舍)“先说明具体故障、现有方案不足和最小验收方法”原则，本次最终定稿显式裁剪与简化以下设计：
+
+| 旧草案设计项 | 处理 | 理由与替代方案 |
+| --- | --- | --- |
+| 独立 `cmd/lanlab` 双引擎 | **废除** | 双引擎导致协议、迁移、看板与手册双重维护，且无法无缝继承 R6.7 任务账本与 AGY 调度。统一复用 `cmd/agentlink` + `internal/team`。 |
+| 每个项目单独粘贴 `agl1:` 加入码作为主路径 | **降级为兜底** | 团队多机多项目下逐项目传递加入码人工负担高。改用机器级一次性 `agt1:` 入网码（或预置 `lan-team.txt` 免粘贴）+ mTLS `POST /v1/lan/projects` 自动发现；`agl1:` 仅保留为无目录服务兜底。 |
+| 60s 异步增量主备推送 + 三阶段自动故障仲裁 | **裁剪/简化** | 办公网少量开发机不具备多数据中心脑裂诉求；推送模式还会要求热备机开放入站端口，自动仲裁则抬高误切脑裂风险。改用参与机 **Pull 热备**（`POST /v1/lan/backup-pull`，每 10 分钟仅在版本变化时拉取，1 个开关，0 入站端口），计划内迁移采用 **1 步在线 Pull 迁移**（中心本地确认并置 `lan_retired = 1`）+ 离线 `export/import` 兜底。 |
+| 类 TUF 自动更新器 | **裁剪** | 自建签名仓库、回滚保护与自动换二进制引入重型运维面。改用 `lan_protocol_version = 1` 显式协商 + 受控手动覆盖升级（保留 `team.db` 与 `machine-id.{key,pem}`）。 |
+
+### 1.3 新增复杂度与解决的已知问题
+
+按 `AGENTS.md` 评审要求，逐项说明新增机制对应的实际问题、用户操作次数与恢复路径：
+
+| 新增机制 | 解决的已知问题 | 用户操作次数 | 故障恢复方式 |
+| --- | --- | --- | --- |
+| 持久设备身份 `machine-id.{key,pem}` + mTLS 1.3 | 跨机请求无原生本机回环隔离，易被局域网伪造来源或嗅探；重启/换 IP 后身份漂移 | **0**（自动生成；默认机器名取 OS 主机名/用户名） | 证书损坏或换机时重新生成并重新登记；覆盖升级保留原密钥对 |
+| 机器级入网码 `agt1:` / 预置 `lan-team.txt` | 人工抄写 IP、端口、指纹或逐项目反复粘贴加入码易出错且有泄露风险 | 每台 PC **1 次**粘贴（便携包预置 `lan-team.txt` 时为 **0 次**） | 入网码过期或泄露可重新签发/撤销；参与机重贴新码或更新 `lan-team.txt` |
+| 公网 Linux 注册服务 `cmd/agentlink-registry`（`TCP 18670`） | 办公网 DHCP 换 IP、重启或跨网段导致机器失联，且非中心机不应开入站端口 | **0**（启动/重启/内网 IPv4 变化时自动重签重注册，非中心机 `Port=0`） | 注册服务不可达时回退至本地缓存地址；仍失败走 `lan_outbox` 暂存 |
+| 项目自动发现 `POST /v1/lan/projects` + 可选白名单 | 多项目协作下成员不知团队有哪些共享项目，同时又必须防止纯本地项目泄露 | 中心机 **1 次**“共享给团队”/ `team lan share`；参与机 **0 次**发现配置 | 无目录服务时可用 `agl1:` 兜底；不需要共享时取消共享或配置 `machine_id` 白名单 |
+| `lan_outbox` 离线暂存队列 | 中心机重启/休眠/断网时参与机消息或操作直接丢失 | **0**（自动暂存与幂等补交） | 恢复连通后按原 `request_id` 自动补交，纯本地项目不受影响 |
+| Pull 热备 `POST /v1/lan/backup-pull` + 在线 Pull 迁移 / 离线 `export/import` | 中心机损坏或需更换硬件时缺少零端口热备与无损迁移手段 | 热备 **1 个开关**（0 入站端口）；迁移 **1 步**在线 Pull（中心本地确认）或离线 2 条命令 | 旧中心事务置 `lan_retired = 1` 防双写；在线迁移受阻时退回离线 `export/import` 并核对 `lan_epoch` |
+
+---
+
+## 2. 用户操作次数对比与加入红线（守住 `AGENTS.md`）
+
+严格对照 [加入项目的固定验收条件](spec.md#项目定位与设计取舍)，**不新增任何日常会话加入步骤，不改变菜单 2 统一加入提示**。
+
+| 场景 | 旧方案 / 传统人工方式 | 本规格最终方案人工操作 | 入站端口 / 防火墙弹窗 | 凭证边界 |
+| --- | --- | --- | --- | --- |
+| **纯单机项目（`lan_enabled = 0`）** | 菜单 2 选项目，每会话粘贴 1 次提示 | **0 变化**：与 R6.7 完全一致（对其他机器完全不可见） | 0 端口 / 0 弹窗 | 无跨机凭证 |
+| **团队新 PC 首次登记（便携包预置 `lan-team.txt`）** | 手填机器名、IP、端口、逐项目贴加入码 | **0 次粘贴、0 表单**（默认机器名 = OS 主机名/用户名，自动生成 `machine-id` 并登记） | 0 端口 / 0 弹窗 | `lan-team.txt` 不进入模型上下文 |
+| **团队新 PC 首次登记（一次性 `agt1:` 入网码）** | 逐项目手填地址与令牌 | 每台 PC **1 次**粘贴 `agt1:`（经 stdin 传入，**0 表单**） | 0 端口 / 0 弹窗 | 入网码不进命令行参数、历史与模型上下文 |
+| **机器重启 / DHCP 换 IP** | 人工重查 IP、更新各机配置 | **0 次**（自动用同一 `machine_id` 重签并 `POST /v1/machines/register` 更新 IP:Port） | 非中心机保持 0 端口 | 仅上报签名地址记录，无项目数据 |
+| **中心机共享项目（A 机）** | 逐项目生成并分发 `agl1:` 加入码 | 建项或选老项目后，点击 **1 次**“共享给团队” / `team lan share`（可选设 `machine_id` 白名单） | **仅中心机**开 `TCP 46172` | 无凭据进入会话提示 |
+| **参与机发现并加入会话（B 机）** | 先贴 `agl1:` 再逐会话加入 | 共享项目**自动出现**在看板与菜单 2 列表；每个想加入的 Codex / Claude Code / Antigravity 会话粘贴 **1 次**菜单 2 统一提示（未加入会话保持纯本地，不同会话可加不同项目） | 0 端口 / 0 弹窗 | 菜单 2 提示**无凭证、无 IP、无端口** |
+| **无目录服务兜底** | 无法跨机发现 | 中心生成 `agl1:`，参与机经 stdin 粘贴 1 次 `team lan attach` | 非中心机 0 端口 | `agl1:` 不进模型上下文 |
+| **可选热备机（Standby Backup）** | 配置主备双向监听、防火墙与仲裁 | 在参与机打开 **1 个开关**（Pull 模式，每 10 分钟仅在版本变化时拉取） | **0 端口 / 0 弹窗** | 仅经已认证 mTLS 拉取，不做自动切换 |
+| **计划内中心迁移** | 多步导出/传输/修改配置/重绑 | **1 步**在线 Pull 迁移（中心机本地弹窗确认并置 `lan_retired = 1`）；离线兜底 `export/import` | 仅新中心接管后开 `TCP 46172` | 迁移快照含运行状态，禁入仓库 |
+| **中心健康 + 主控 PC 失联** | 等待旧主控上线或改库 | 中心机操作者执行 `team main`（本地弹窗确认） | 0 新增端口 | 受 `main-admin.key` 保护 |
+| **软件升级** | 维护自动更新器与回滚仓库 | 受控手动覆盖升级（保留 `team.db` 与 `machine-id.{key,pem}`）+ `lan_protocol_version = 1` 协商 | 0 新增端口 | 无额外凭据 |
+
+**加入红线**：
+1. 禁止把 `agt1:`、`lan-team.txt` 内容、`agl1:`、中心令牌、证书私钥或公网注册地址拼入菜单 2 提示或任何模型可见输出。
+2. 禁止要求用户在正常加入过程中填写建档表单、手选平台、手填 `machine_id`、手改 JSON/数据库或手配端口。
+3. 参与机完成团队登记并从看板/菜单 2 选中共享项目后，对已加入跨机项目的 `team` CLI 调用应透明代理至中心，保持会话侧命令形态与单机一致；同一台 PC 上未加入的会话及 `lan_enabled = 0` 的纯本地项目完全不受影响。
+
+---
+
+## 3. 三端 × 同机/跨机路由矩阵
+
+所有消息仍遵守 R6.6/R6.7 的唯一性、队列顺序、`pointer_v1` / `structured_v1` 指针投递与 `UNKNOWN` 不换路不重发约束。发件会话不自选通道，由 `internal/team` 按发件人与收件人的 `(machine_id, platform)` 自动判定：
+
+| 发件端 \ 收件端 | 同机 Codex | 跨机 Codex | 同机 Claude Code | 跨机 Claude Code | 同机 Antigravity | 跨机 Antigravity |
+| --- | --- | --- | --- | --- | --- | --- |
+| **Codex** | `native` | `center` | `center` | `center` | `agy_sidecar` | `agy_sidecar` |
+| **Claude Code** | `center` | `center` | `native` | `center` | `agy_sidecar` | `agy_sidecar` |
+| **Antigravity** | `center` | `center` | `center` | `center` | `agy_sidecar` | `agy_sidecar` |
+
+### 3.1 路由语义
+
+1. **目标为 Antigravity（同机或跨机）**：统一走 `agy_sidecar`。信件在中心 `team.db` 持久化排队；目标机本地 Sidecar 投递（严格遵守活动代次、新鲜顶层 `fullyIdle` `Stop`、单在途租期与 `busy-notify` 规则）或由该 AGY 根会话通过 `team pull` 主动领取队首。
+2. **同机同平台（Codex→Codex、Claude→Claude）**：保持 `native` 原生直达，业务正文不经中心中转；仅登记信封、状态与回执以支持诊断和按 ID 恢复。
+3. **跨机同平台（A Codex→B Codex、A Claude→B Claude）与全部跨平台（非 AGY）**：统一走 `center`。信件在中心 `team.db` 持久化；目标参与机（`Port = 0`，无入站端口）通过**主动出站 mTLS 长轮询** `POST /v1/lan/poll-dispatch` 拉取待投递指针（仅指针与元数据，不含正文/凭据/原生 ID），由目标机本地适配器投递至本机 Codex 队列或 Claude Channel，再由收件会话凭原 ID 取件、ACK 与消费。
+4. **单机多项目隔离**：路由判定始终限定在消息所属的 `project_id` 内；同一台 PC 上不同会话可加入不同项目，跨项目消息严格拒绝；`lan_enabled = 0` 的纯本地项目不产生任何跨机路由。
+
+### 3.2 `main_epoch` 与 `lan_epoch` 区分
+
+两个代次相互独立、均单调递增，禁止混用：
+
+| 字段 | 归属含义 | 何时递增 | 用途 |
+| --- | --- | --- | --- |
+| `main_epoch` | 项目**主控交接代次** | `team main` 将主控从旧成员切换至新成员时 | 配合 `projects.main_id` 与 `projects.version` 识别主控代次，生成防失忆 `master_hint` |
+| `lan_epoch` | 项目**中心迁移代次** | 在线 Pull 迁移或 `team lan import` 在新中心承接迁入项目时 | 标识权威中心已切换，拒绝旧代次中心的陈旧写入或陈旧长轮询代理状态 |
+
+---
+
+## 4. 安全与寻址模型
+
+### 4.1 持久设备身份、默认命名与 mTLS 1.3
+
+- 每台安装 AgentLink 的电脑在首次启用跨机能力时自动生成持久 ECDSA P-256 密钥对与自签 TLS 1.3 证书：`machine-id.key`、`machine-id.pem`（仅本机当前用户可读权限，私钥禁止导出、禁止提交仓库、禁止进入模型上下文）。
+- 设备唯一标识 `machine_id` 定义为证书 **SubjectPublicKeyInfo (SPKI) DER 编码的小写 64 位十六进制 SHA-256**，在**重启、DHCP 换 IP 与覆盖升级后保持不变**。
+- 默认机器显示名直接取 OS 主机名/用户名，无需用户填写建档表单。
+- `machine_id` 同时用于：
+  1. mTLS 1.3 双向握手中的设备身份钉扎（Peer 与 Center 互验对端证书 SPKI 哈希是否匹配登记的 `machine_id`）；
+  2. 公网 Linux 注册服务 `cmd/agentlink-registry` 中的唯一寻址键与签名校验锚点；
+  3. 项目级可选 `machine_id` 白名单与成员归属校验键。
+
+### 4.2 公网 Linux 注册服务（`cmd/agentlink-registry`，`TCP 18670`）
+
+- **主协议端点**：`POST /v1/machines/register`（提交由本机 `machine-id.key` 签名的 `MachineAnnouncement` 记录）。
+  - **自动重签重注册**：每台 PC 在启动、重启或检测到本机私网 IPv4 变更时，自动使用**同一 `machine_id`** 重新签名并调用 `POST /v1/machines/register` 更新最新 `IP:Port`。
+  - **零入站端口语义**：仅作为参与机（含热备机）的 PC 上报 `Port = 0`，不监听任何入站端口；仅承担项目中心职责的 PC 上报其局域网 mTLS 监听端口 `TCP 46172`。
+- **兼容端点**：继续兼容 `internal/directory` 既有 `POST /v1/publish` 与 `POST /v1/lookup` 地址注册协议。
+- **数据最小化**：注册服务**仅存储签名的 `MachineAnnouncement`（设备公钥/ID、默认显示名、更新时间戳/序号、最新内网 `IP:Port` 及签名）与兼容地址映射**；**严禁存储或传输任何项目名、`project_id`、任务、成员列表、消息正文、`agt1:`/`agl1:` 加入码、令牌或原生会话 ID**。
+- **端口规划**：
+  - 公网 Linux 注册服务：`TCP 18670`（`cmd/agentlink-registry`）。
+  - 中心机局域网 mTLS 监听：`TCP 46172`（仅当该 PC 共享项目担任中心机时开启）。
+  - 非中心参与机（含热备机）：**0 入站端口**（`Port = 0`，无 Windows Defender 防火墙弹窗）。
+- **边界约束**：公网注册入口**仅用于设备地址寻址**，部署侧必须配置来源访问限制（如办公网出口允许列表 / 限流 / 防滥用）；所有项目发现、业务信件、任务账本、备份拉取与控制请求一律在办公网内网经 mTLS 直连传输，**业务数据不出办公网内网**。
+- **脱敏要求**：**禁止**在代码注释、测试夹具、规格文档或用户手册中写入真实服务器 IP、公网域名、密钥或令牌。
+
+### 4.3 团队入网码 `agt1:`、项目自动发现、`agl1:` 兜底与归属校验
+
+- **团队级入网码 `agt1:` / `lan-team.txt`**（主路径，与具体项目无关）：
+  - 新 PC 通过一次性 `agt1:<base64url-payload>` 团队入网码登记 1 次（载荷仅含注册服务地址提示、一次性入网令牌及过期元数据；经 **stdin** 传入，不走命令行参数、不进 shell 历史、不进入模型上下文）。
+  - 若分发的是预置 `lan-team.txt` 的团队便携包，首次启动自动读取完成机器级登记（**0 次粘贴**）。
+  - 注册服务/中心仅保存令牌哈希、创建时间、过期时间与是否已兑换/撤销，不持久化明文令牌。
+- **项目级共享与自动发现（主路径）**：
+  - 纯本地项目默认 `lan_enabled = 0`，不对外暴露，不响应远端查询。
+  - 中心机点击“共享给团队”或执行 `team lan share` 后置 `lan_enabled = 1`，开启 `TCP 46172` mTLS 监听，并支持可选的项目级 `machine_id` 允许列表（白名单）。
+  - 已登记的团队参与机经已认证 mTLS 调用 `POST /v1/lan/projects` 自动拉取中心共享的项目摘要列表（按 `lan_enabled = 1` 及白名单过滤），直接呈现在本机看板与菜单 2 列表。
+- **无目录服务兜底 `agl1:`**：
+  - 当团队未部署或暂不可达公网注册服务时，保留项目级 `agl1:<base64url-payload>` 加入码（含中心 `machine_id` 钉扎、候选直连地址/端口、一次性/短期随机加入令牌及过期元数据）。
+  - `team lan attach` 经 **stdin** 读取 `agl1:`；中心仅保存令牌哈希，不落明文。
+- **成员归属校验（防跨机伪造 `machine_id`）**：
+  - 所有跨机业务 API 在完成 mTLS 握手后，由服务端直接从对端已验证 TLS 证书提取真实 `authenticated_machine_id`。
+  - 凡请求声称的 `machine_id` 或操作目标成员绑定的 `owner_machine_id` 与 `authenticated_machine_id` 不一致，一律以鉴权错误拒绝，**不得信任请求体自报的 `machine_id`**。
+  - 成员凭据仍与具体项目及绑定严格关联，跨项目越权访问一律拒绝。
+
+### 4.4 协议版本协商与受控升级
+
+- 定义 `lan_protocol_version = 1`（与单机 `teamProtocolVersion = 3` 独立演进，互不破坏）。
+- 在登记、项目发现 `POST /v1/lan/projects`、每次代理业务请求头、`/v1/lan/poll-dispatch` 与 `/v1/lan/backup-pull` 握手中携带/核对 `lan_protocol_version`。
+- 当参与机与中心版本不兼容时，拒绝执行可能产生语义歧义的写操作，并返回明确错误码与升级指引。
+- 升级方式采用**受控手动覆盖升级**：替换可执行文件时**保留 `team.db` 与 `machine-id.{key,pem}`**（`machine_id` 不变，无需重新入网或重新建项）。不做类 TUF 自动更新器。
+
+---
+
+## 5. 故障恢复与简化容灾
+
+### 5.1 中心离线（`lan_outbox`）
+
+- 当参与机无法连接跨机项目中心（网络中断、中心休眠/重启或暂不可达）时：
+  - 将可幂等补交的出站写操作写入参与机本地 `lan_outbox` 表，立即向调用方返回状态 `STAGED_OFFLINE` 与稳定 `request_id`（不丢失、不阻塞返回、不假报已送达）。
+  - 中心恢复可达后，后台补交按原 `request_id` 顺序幂等提交；服务端依据既有 `request_id` 去重语义保证不产生重复消息或重复状态推进。
+  - **故障隔离**：参与机上托管的纯本地项目（`lan_enabled = 0`）完全走本地 `team.db`，不受跨机中心离线影响。
+  - 对于结果已发出但网络中断、状态不明的消息，仍遵循 R6.6/R6.7 `UNKNOWN` 规则：不自动重发、不切换通道，待连通后按原 ID 核对或由发件方显式核销。
+
+### 5.2 中心健康但主控失机
+
+- 当中心机本身健康、仅原主控所在参与机宕机或离线时：
+  - 中心本机操作者无需等待旧主控上线，直接在本机执行 `team main`（仍受本机 `main-admin.key` 与 Windows 交互式弹窗确认保护），将主控重授给任一已验证的 `READY` 成员。
+  - 切换原子递增 `projects.version` 与 `projects.main_epoch`，原主控即使日后恢复上线也不再拥有主控权限；新主控按 `master_hint` 核对 `team events`、`team status` 与任务账本。
+
+### 5.3 热备机制（参与机 Pull 模式，0 入站端口）
+
+- 任一参与机可打开 **1 个热备开关**，作为指定共享项目的只读冷/热备副本机，全程**开放 0 个入站端口**（无防火墙弹窗）。
+- 热备机每 **10 分钟**发起一次出站 mTLS 请求 `POST /v1/lan/backup-pull`：携带本地已拉取的项目版本/代次；仅当中心项目版本发生变更时才下载增量或完整一致快照并原子落盘，无变更时立即返回空响应。
+- 热备副本为只读待命状态，**不做自动主备切换或三阶段仲裁**，避免办公网抖动引发误切与脑裂。
+
+### 5.4 计划内中心迁移与离线兜底
+
+- **主路径：1 步在线 Pull 迁移**：
+  - 目标参与机发起在线 Pull 迁移请求；旧中心在本机弹出**本地确认对话框**，经管理员确认后在同一事务中将该项目标记为 `lan_retired = 1`（拒绝旧中心后续一切业务写入与新派发）并向目标机返回最新一致快照。
+  - 目标机原子导入快照，递增 `lan_epoch = 旧值 + 1`，重置 `lan_retired = 0`，开启 `TCP 46172` 并以相同 `machine_id` 向注册服务更新为新中心；其余参与机通过自动发现与 `lan_epoch` 校验无感切换至新中心。
+- **兜底路径：离线文件快照 `export` / `import`**：
+  - `team lan export`：导出指定项目完整一致逻辑快照（含项目元数据、成员与绑定、主控与 `main_epoch`/`lan_epoch`、任务与事件、消息记录与 `mail_work_state` 等）。快照含敏感运行状态，仅限管理员本机妥善保存与带外迁移，禁止提交仓库。
+  - `team lan export --retire`：导出并在同一事务中将旧中心该项目标记为 `lan_retired = 1`，避免双中心并发分叉。
+  - `team lan import`：在新中心原子导入快照，递增 `lan_epoch = 旧值 + 1`，重置 `lan_retired = 0`。
+- **原中心硬件彻底损毁（未执行退休确认）**：由操作者在最近一次 Pull 热备副本机或离线快照上手动提升/导入为新中心（递增 `lan_epoch`），并核对最后一次备份时间点后的缺失时段。
+
+---
+
+## 6. 分阶段里程碑与验收矩阵
+
+> 以下 Phase A / B / C 按顺序推进。**Phase B 与 Phase C 当前均为规划/待实现状态；在对应阶段实测通过并合入前，严禁将其作为当前可执行步骤写入 `使用手册.html`。**
+
+### Phase A：规格定稿与存储/传输核心（当前阶段）
+
+- **交付物**：
+  - `docs/r7-unified-spec.md`（本规格，已完成最终设计定稿）。
+  - `internal/directory`：兼容 `POST /v1/publish`、`POST /v1/lookup` 并扩展 `POST /v1/machines/register` 客户端（签名 `MachineAnnouncement`、最小化载荷、超时与缓存回退）。
+  - `internal/lan`：ECDSA P-256 `machine-id.{key,pem}` 生成与 `machine_id = sha256(SPKI DER)` 小写 hex-64 计算、mTLS 1.3 配置构造、团队入网码 `agt1:` / `lan-team.txt` 与兜底 `agl1:` 编解码与令牌哈希、`lan_protocol_version = 1` 常量与协商结构。
+  - `internal/team` 多机扩展（保持旧 R6.7 库幂等升级）：`lan_enabled` 隔离字段、`machine_id` 归属与可选项目级白名单、`lan_epoch`/`lan_retired`、`lan_outbox` 表、路由判定矩阵扩展（同机/跨机 × 三端）、快照 `export`/`import` 核心函数。
+- **验收标准（单元测试）**：
+  - 证书生成、SPKI SHA-256 小写 hex-64 稳定性与 mTLS 钉扎；模拟重启/换 IP 后 `machine_id` 不变。
+  - `agt1:` / `lan-team.txt` 与兜底 `agl1:` 编解码、防伪与令牌哈希（不落明文）。
+  - `MachineAnnouncement` 签名校验与载荷审计（零项目名、`project_id`、任务、消息或凭据字段）。
+  - 老 R6.7 库幂等迁移、`lan_enabled = 0` 项目不可见、白名单过滤、路由矩阵 9 组合判定、跨机伪造 `machine_id` 拒绝、`lan_retired = 1` 拒绝写入、`export`/`import` 递增 `lan_epoch`、`lan_outbox` 幂等重放。
+
+### Phase B：注册服务、中心服务、代理、派发泵与双进程 E2E（规划/待实现）
+
+- **交付物**：
+  - `cmd/agentlink-registry` 公网 Linux 注册服务（`TCP 18670`）：存储签名 `MachineAnnouncement`（`POST /v1/machines/register`），兼容 `/v1/publish` 与 `/v1/lookup`，不含任何项目/业务数据。
+  - `cmd/agentlink` 中心 LAN HTTPS 服务：仅在共享项目（`lan_enabled = 1`）的中心 PC 开启 `TCP 46172`（mTLS 1.3 + `lan_protocol_version` 校验 + 证书身份提取）；参与机（含热备机）保持 `Port = 0`（0 入站端口）。
+  - 启动/重启/私网 IPv4 变更自动重签重注册（保持同一 `machine_id`）；默认机器名取 OS 主机名/用户名。
+  - 项目自动发现端点 `POST /v1/lan/projects`（按 `lan_enabled = 1` 与可选 `machine_id` 白名单过滤）。
+  - 参与机透明代理、`lan_outbox` 离线暂存（`STAGED_OFFLINE` + `request_id`）与长轮询派发泵 `POST /v1/lan/poll-dispatch`。
+  - 热备与迁移端点：`POST /v1/lan/backup-pull`（每 10 分钟仅版本变化时拉取）、1 步在线 Pull 迁移（中心本地确认 + `lan_retired = 1`）。
+  - CLI 子命令：团队登记（`agt1:` stdin / `lan-team.txt`）、`team lan share`（含可选白名单）、`team lan attach`（`agl1:` stdin 兜底）、`team lan export`（含 `--retire`）、`team lan import`、热备开关与状态诊断。
+- **验收标准（双进程 / 模拟 E2E）**：
+  - 覆盖 **9 条三端 × 跨机/同机路由**（Codex↔Codex、Claude↔Claude、AGY↔AGY、Codex↔Claude、Codex↔AGY、Claude↔AGY）。
+  - 验证非中心 PC 全程 `Port = 0`（0 监听端口）；纯本地项目（`lan_enabled = 0`）对其他 PC 不可见；同机不同会话可选择性加入不同项目、未加入会话保持纯本地。
+  - 验证重启与模拟 IPv4 变更后自动重注册且 `machine_id` 不变；验证 `STAGED_OFFLINE` 暂存与幂等补交、`UNKNOWN` 不重发不换路。
+  - 验证中心健康下 `team main` 接管离线主控、10 分钟 Pull 热备仅在版本变化时拉取、1 步在线 Pull 迁移与离线 `export/import` 递增 `lan_epoch` 并锁定旧中心 `lan_retired = 1`。
+  - 验证协议版本不兼容报错提示与覆盖升级保留 `team.db` / `machine-id.{key,pem}`。
+
+### Phase C：看板、启动器、手册同步与实机双机验收（规划/待实现）
+
+- **交付物**：
+  - `dashboard.html` 与启动器入口：
+    - 团队首次登记（预置 `lan-team.txt` 免粘贴 / `agt1:` stdin 入口），0 建档表单（默认 OS 主机名/用户名）。
+    - 中心机 1 按钮“共享给团队”与可选 `machine_id` 白名单；看板与菜单 2 自动展示发现的共享项目（过滤 `lan_enabled = 0`）。
+    - 参与机 1 开关开启 Pull 热备（注明 0 入站端口）、1 步在线 Pull 迁移入口与兜底 `agl1:` stdin 入口。
+    - 展示跨机角色（中心/参与机/热备）、`lan_epoch`、`lan_outbox` 计数、`lan_retired` 状态与版本兼容提示，绝不回显加入码明文、入网令牌或私钥。
+  - 同步修订根目录权威手册 `使用手册.html` 与受影响操作指南（菜单编号与启动器严格一致，复制示例无凭据、无真实 IP，未实测项明确标注规划/未验证）。
+  - 执行 `AGENTS.md` 规定的 Windows PowerShell 5.1 回归脚本：
+    - `scripts/Test-PortableScripts.ps1`
+    - `scripts/Test-Install-TeamStartMenu.ps1`
+    - `scripts/Test-BuildPortable.ps1`
+  - 从实际解压包复验受影响入口、手册相对路径、窄屏与打印版。
+- **验收矩阵（实机与模拟分栏）**：
+  - 分别记录：**Codex 内部**、**Claude Code 内部**、**Codex→Claude Code**、**Claude Code→Codex**，以及涉及 **Antigravity** 的同机/跨机路径（含 `agy_sidecar` 与 `team pull`）。
+  - 额外核验：非中心机 Windows 防火墙 0 弹窗、纯本地项目不可见、同机多项目选择性加入、DHCP/重启后 `machine_id` 不变与自动恢复、10 分钟 Pull 热备、1 步在线 Pull 迁移、覆盖升级保留 `team.db`。
+  - 每条记录须含：消息 ID、实际路由（`native`/`center`/`agy_sidecar`）、原生工具证据、实际收件与消费、失败重试及必要人工操作、软件版本及未验证项。
+  - 严禁在验收报告或仓库中提交真实 IP、凭据、令牌、私密聊天正文或原生身份文件。

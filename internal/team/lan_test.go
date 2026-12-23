@@ -1,0 +1,1083 @@
+package team
+
+import (
+	"context"
+	"crypto/sha256"
+	"encoding/hex"
+	"encoding/json"
+	"fmt"
+	"path/filepath"
+	"strings"
+	"testing"
+	"time"
+)
+
+func lanHashToken(raw string) string {
+	sum := sha256.Sum256([]byte(raw))
+	return hex.EncodeToString(sum[:])
+}
+
+func lanCreateAndVerify(t *testing.T, s *Store, project, platform, native, secret, alias, machineID, machineName string) (projectID string, member Member) {
+	t.Helper()
+	res, err := s.Do(Request{
+		Op: "create", Project: project, Platform: platform, Native: native,
+		Secret: secret, Alias: alias, MachineID: machineID, MachineName: machineName,
+	})
+	if err != nil {
+		t.Fatalf("create %s: %v", alias, err)
+	}
+	verifyReq := Request{
+		Op: "verify", Project: res.Project, Platform: platform, Native: native,
+		Secret: secret, Challenge: res.Challenge, MachineID: machineID,
+	}
+	if platform == "antigravity" {
+		ptr, err := s.BeginAGYChallenge(res.Self.ID)
+		if err != nil {
+			t.Fatalf("BeginAGYChallenge %s: %v", alias, err)
+		}
+		inboxRes, err := s.Do(Request{
+			Op: "inbox", Project: res.Project, Platform: platform, Native: native,
+			Secret: secret, ID: ptr, MachineID: machineID,
+		})
+		if err != nil {
+			t.Fatalf("inbox AGY challenge %s: %v", alias, err)
+		}
+		verifyReq.Challenge = inboxRes.Challenge
+	}
+	vres, err := s.Do(verifyReq)
+	if err != nil {
+		t.Fatalf("verify %s: %v", alias, err)
+	}
+	return res.Project, vres.Self
+}
+
+func lanJoinAndVerify(t *testing.T, s *Store, projectID, platform, native, secret, alias, machineID, machineName string) Member {
+	t.Helper()
+	res, err := s.Do(Request{
+		Op: "join", Project: projectID, Platform: platform, Native: native,
+		Secret: secret, Alias: alias, MachineID: machineID, MachineName: machineName,
+	})
+	if err != nil {
+		t.Fatalf("join %s: %v", alias, err)
+	}
+	verifyReq := Request{
+		Op: "verify", Project: projectID, Platform: platform, Native: native,
+		Secret: secret, Challenge: res.Challenge, MachineID: machineID,
+	}
+	if platform == "antigravity" {
+		ptr, err := s.BeginAGYChallenge(res.Self.ID)
+		if err != nil {
+			t.Fatalf("BeginAGYChallenge %s: %v", alias, err)
+		}
+		inboxRes, err := s.Do(Request{
+			Op: "inbox", Project: projectID, Platform: platform, Native: native,
+			Secret: secret, ID: ptr, MachineID: machineID,
+		})
+		if err != nil {
+			t.Fatalf("inbox AGY challenge %s: %v", alias, err)
+		}
+		verifyReq.Challenge = inboxRes.Challenge
+	}
+	vres, err := s.Do(verifyReq)
+	if err != nil {
+		t.Fatalf("verify %s: %v", alias, err)
+	}
+	return vres.Self
+}
+
+func TestLanEnableSharingPreservesLocalProject(t *testing.T) {
+	s, err := Open(filepath.Join(t.TempDir(), "lan-enable.db"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer s.Close()
+
+	pid, creator := lanCreateAndVerify(t, s, "LocalProj", "codex", uid(), "sec-1", "creator", "", "")
+	worker := lanJoinAndVerify(t, s, pid, "claude", uid(), "sec-2", "worker", "", "")
+
+	// Create a task and a message before enabling LAN sharing.
+	if _, err := s.Do(Request{
+		Op: "task-create", Project: pid, Platform: "codex", Native: lookupNative(t, s, creator.ID), Secret: "sec-1",
+		Task: &TaskRequest{Title: "Existing task"},
+	}); err != nil {
+		t.Fatalf("task-create: %v", err)
+	}
+	reqID := fmt.Sprintf("%d-pre-lan", time.Now().Unix())
+	if _, err := s.Do(Request{
+		Op: "send", Project: pid, Platform: "codex", Native: lookupNative(t, s, creator.ID), Secret: "sec-1",
+		ID: reqID, Target: "@" + worker.Alias, Route: "center", MsgType: "task", Text: "hello before LAN",
+	}); err != nil {
+		t.Fatalf("send: %v", err)
+	}
+
+	hash := lanHashToken("join-secret-1")
+	cfg1, err := s.EnableLanSharing(pid, "agentlink://lan/localproj", hash)
+	if err != nil {
+		t.Fatalf("EnableLanSharing: %v", err)
+	}
+	if !cfg1.Enabled || cfg1.Epoch != 1 || cfg1.Locator != "agentlink://lan/localproj" || cfg1.TokenHash != hash || cfg1.Retired {
+		t.Fatalf("unexpected LanProjectConfig: %+v", cfg1)
+	}
+	// Idempotent second call.
+	cfg2, err := s.EnableLanSharing(pid, "", "")
+	if err != nil {
+		t.Fatalf("second EnableLanSharing: %v", err)
+	}
+	if !cfg2.Enabled || cfg2.Epoch != 1 || cfg2.TokenHash != hash || cfg2.Locator != cfg1.Locator {
+		t.Fatalf("idempotent EnableLanSharing changed config: %+v", cfg2)
+	}
+
+	shared, err := s.ListLanSharedProjects()
+	if err != nil || len(shared) != 1 || shared[0].Project != pid {
+		t.Fatalf("ListLanSharedProjects = %+v, err=%v", shared, err)
+	}
+	gotCfg, err := s.GetLanProject(pid)
+	if err != nil || !gotCfg.Enabled {
+		t.Fatalf("GetLanProject = %+v, err=%v", gotCfg, err)
+	}
+
+	// Verify existing members, tasks, and messages remain intact.
+	var members, tasks, msgs int64
+	_ = s.db.QueryRow(`SELECT COUNT(*) FROM members WHERE project=?`, pid).Scan(&members)
+	_ = s.db.QueryRow(`SELECT COUNT(*) FROM tasks WHERE project=?`, pid).Scan(&tasks)
+	_ = s.db.QueryRow(`SELECT COUNT(*) FROM mail_messages WHERE project=?`, pid).Scan(&msgs)
+	if members != 2 || tasks != 1 || msgs != 1 {
+		t.Fatalf("expected members=2 tasks=1 msgs=1, got %d %d %d", members, tasks, msgs)
+	}
+}
+
+func lookupNative(t *testing.T, s *Store, memberID string) string {
+	t.Helper()
+	var native string
+	if err := s.db.QueryRow(`SELECT native FROM members WHERE id=?`, memberID).Scan(&native); err != nil {
+		t.Fatalf("lookupNative(%s): %v", memberID, err)
+	}
+	return native
+}
+
+func TestLanCrossMachineRoutingAndSameMachineBlocked(t *testing.T) {
+	s, err := Open(filepath.Join(t.TempDir(), "lan-route.db"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer s.Close()
+
+	aCodex1N, aCodex2N := uid(), uid()
+	bCodexN, bClaude1N, bClaude2N := uid(), uid(), uid()
+	aClaudeN, aAGYN, bAGYN := uid(), uid(), uid()
+	localCodex1N, localCodex2N := uid(), uid()
+
+	pid, _ := lanCreateAndVerify(t, s, "CrossMach", "codex", localCodex1N, "s-l1", "local-c1", "", "")
+	lanJoinAndVerify(t, s, pid, "codex", localCodex2N, "s-l2", "local-c2", "", "")
+	lanJoinAndVerify(t, s, pid, "codex", aCodex1N, "s-ac1", "a-codex-1", "MACHINE-A", "Host A")
+	lanJoinAndVerify(t, s, pid, "codex", aCodex2N, "s-ac2", "a-codex-2", "machine-a", "Host A")
+	lanJoinAndVerify(t, s, pid, "claude", aClaudeN, "s-acl", "a-claude", "machine-a", "Host A")
+	lanJoinAndVerify(t, s, pid, "antigravity", aAGYN, "s-aagy", "a-agy", "machine-a", "Host A")
+
+	lanJoinAndVerify(t, s, pid, "codex", bCodexN, "s-bc", "b-codex", "MACHINE-B", "Host B")
+	lanJoinAndVerify(t, s, pid, "claude", bClaude1N, "s-bcl1", "b-claude-1", "machine-b", "Host B")
+	lanJoinAndVerify(t, s, pid, "claude", bClaude2N, "s-bcl2", "b-claude-2", "machine-b", "Host B")
+	lanJoinAndVerify(t, s, pid, "antigravity", bAGYN, "s-bagy", "b-agy", "machine-b", "Host B")
+
+	// Cross-machine allowed cases:
+	crossCases := []struct {
+		name      string
+		platform  string
+		native    string
+		secret    string
+		machineID string
+		target    string
+		wantRoute string
+	}{
+		{"A codex -> B codex", "codex", aCodex1N, "s-ac1", "machine-a", "@b-codex", "center"},
+		{"A claude -> B claude", "claude", aClaudeN, "s-acl", "machine-a", "@b-claude-1", "center"},
+		{"A agy -> B agy", "antigravity", aAGYN, "s-aagy", "machine-a", "@b-agy", "agy_sidecar"},
+		{"A codex -> B agy", "codex", aCodex1N, "s-ac1", "machine-a", "@b-agy", "agy_sidecar"},
+		{"local codex -> B codex", "codex", localCodex1N, "s-l1", "", "@b-codex", "center"},
+	}
+
+	now := time.Now().Unix()
+	for i, tc := range crossCases {
+		res, err := s.Do(Request{
+			Op: "resolve", Project: pid, Platform: tc.platform, Native: tc.native,
+			Secret: tc.secret, MachineID: tc.machineID, Target: tc.target,
+		})
+		if err != nil {
+			t.Fatalf("%s resolve failed: %v", tc.name, err)
+		}
+		if res.Route != tc.wantRoute {
+			t.Fatalf("%s resolve route = %q, want %q", tc.name, res.Route, tc.wantRoute)
+		}
+		sres, err := s.Do(Request{
+			Op: "send", Project: pid, Platform: tc.platform, Native: tc.native,
+			Secret: tc.secret, MachineID: tc.machineID,
+			ID: fmt.Sprintf("%d-cross-%d", now, i), Target: tc.target, Route: tc.wantRoute,
+			MsgType: "task", Text: fmt.Sprintf("secret body %d", i),
+		})
+		if err != nil {
+			t.Fatalf("%s send failed: %v", tc.name, err)
+		}
+		if sres.Route != tc.wantRoute || sres.State != "QUEUED" {
+			t.Fatalf("%s send = %+v, want route=%s state=QUEUED", tc.name, sres, tc.wantRoute)
+		}
+	}
+
+	// Same-machine same-platform must still be blocked for both resolve and send.
+	blockedCases := []struct {
+		name      string
+		platform  string
+		native    string
+		secret    string
+		machineID string
+		target    string
+	}{
+		{"A codex -> A codex", "codex", aCodex1N, "s-ac1", "machine-a", "@a-codex-2"},
+		{"B claude -> B claude", "claude", bClaude1N, "s-bcl1", "machine-b", "@b-claude-2"},
+		{"local codex -> local codex", "codex", localCodex1N, "s-l1", "", "@local-c2"},
+	}
+	for i, tc := range blockedCases {
+		if _, err := s.Do(Request{
+			Op: "resolve", Project: pid, Platform: tc.platform, Native: tc.native,
+			Secret: tc.secret, MachineID: tc.machineID, Target: tc.target,
+		}); err == nil || !strings.Contains(err.Error(), "same-machine same-agent") {
+			t.Fatalf("%s resolve should return samePlatformNativeError, got: %v", tc.name, err)
+		}
+		if _, err := s.Do(Request{
+			Op: "send", Project: pid, Platform: tc.platform, Native: tc.native,
+			Secret: tc.secret, MachineID: tc.machineID,
+			ID: fmt.Sprintf("%d-block-%d", now, i), Target: tc.target, Route: "center",
+			MsgType: "task", Text: "must fail",
+		}); err == nil || !strings.Contains(err.Error(), "same-machine same-agent") {
+			t.Fatalf("%s send should return samePlatformNativeError, got: %v", tc.name, err)
+		}
+	}
+
+	// ListPendingDispatchesForMachine returns both center and agy_sidecar pointers with NO body leakage.
+	dispatches, err := s.ListPendingDispatchesForMachine(pid, "MACHINE-B", 10)
+	if err != nil {
+		t.Fatalf("ListPendingDispatchesForMachine: %v", err)
+	}
+	if len(dispatches) != 5 {
+		t.Fatalf("expected 5 queued dispatches for machine-b, got %d: %+v", len(dispatches), dispatches)
+	}
+	raw, _ := json.Marshal(dispatches)
+	if strings.Contains(string(raw), "secret body") {
+		t.Fatalf("ListPendingDispatchesForMachine leaked message body: %s", string(raw))
+	}
+	for _, d := range dispatches {
+		if d.MachineID != "machine-b" || (d.Route != "center" && d.Route != "agy_sidecar") {
+			t.Fatalf("unexpected dispatch entry: %+v", d)
+		}
+	}
+}
+
+func TestLanMachineOwnershipAntiSpoofing(t *testing.T) {
+	s, err := Open(filepath.Join(t.TempDir(), "lan-auth.db"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer s.Close()
+
+	localN, remoteN := uid(), uid()
+	pid, _ := lanCreateAndVerify(t, s, "AuthProj", "codex", localN, "s-local", "local", "", "")
+	lanJoinAndVerify(t, s, pid, "codex", remoteN, "s-remote", "remote", "Machine-A", "Box A")
+
+	// Remote member authenticated with matching MachineID (case-insensitive) succeeds.
+	res, err := s.Do(Request{Op: "whoami", Project: pid, Platform: "codex", Native: remoteN, Secret: "s-remote", MachineID: "machine-a"})
+	if err != nil || res.Self.MachineID != "machine-a" || res.Self.MachineName != "Box A" {
+		t.Fatalf("matching machine whoami = %+v, err=%v", res, err)
+	}
+	// Wrong MachineID rejected.
+	if _, err := s.Do(Request{Op: "whoami", Project: pid, Platform: "codex", Native: remoteN, Secret: "s-remote", MachineID: "machine-b"}); err == nil {
+		t.Fatal("expected wrong machine_id to be rejected")
+	}
+	// Remote RPC impersonating local-only member rejected.
+	if _, err := s.Do(Request{Op: "whoami", Project: pid, Platform: "codex", Native: localN, Secret: "s-local", MachineID: "machine-b"}); err == nil {
+		t.Fatal("expected remote RPC against local member to be rejected")
+	}
+	// Local CLI call (empty MachineID) still works for local member.
+	if _, err := s.Do(Request{Op: "whoami", Project: pid, Platform: "codex", Native: localN, Secret: "s-local"}); err != nil {
+		t.Fatalf("local whoami failed: %v", err)
+	}
+	// Reconnecting join with wrong machine_id rejected.
+	if _, err := s.Do(Request{Op: "join", Project: pid, Platform: "codex", Native: remoteN, Secret: "s-remote", MachineID: "machine-b"}); err == nil {
+		t.Fatal("expected join reconnect with wrong machine_id to be rejected")
+	}
+}
+
+func TestLanPeerLifecycleAndTokenRotation(t *testing.T) {
+	s, err := Open(filepath.Join(t.TempDir(), "lan-peers.db"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer s.Close()
+
+	pid, _ := lanCreateAndVerify(t, s, "PeerProj", "codex", uid(), "s-1", "creator", "", "")
+	hash1 := lanHashToken("tok-1")
+	hash2 := lanHashToken("tok-2")
+
+	// Disabled project rejects attach.
+	if _, _, err := s.AttachLanPeer(pid, "MACHINE-1", "DevBox", []byte{1, 2, 3}, hash1); err == nil {
+		t.Fatal("expected AttachLanPeer to fail when LAN sharing is disabled")
+	}
+	if _, err := s.EnableLanSharing(pid, "loc-1", hash1); err != nil {
+		t.Fatal(err)
+	}
+	// Wrong token rejected.
+	if _, _, err := s.AttachLanPeer(pid, "MACHINE-1", "DevBox", []byte{1, 2, 3}, hash2); err == nil {
+		t.Fatal("expected AttachLanPeer to reject wrong token hash")
+	}
+	peer, cfg, err := s.AttachLanPeer(pid, "MACHINE-1", "DevBox", []byte{1, 2, 3}, hash1)
+	if err != nil {
+		t.Fatalf("AttachLanPeer: %v", err)
+	}
+	if peer.MachineID != "machine-1" || peer.State != "ACTIVE" || cfg.Project != pid {
+		t.Fatalf("unexpected attach result: peer=%+v cfg=%+v", peer, cfg)
+	}
+
+	verified, err := s.VerifyLanPeer(pid, "machine-1")
+	if err != nil || verified.State != "ACTIVE" {
+		t.Fatalf("VerifyLanPeer = %+v, err=%v", verified, err)
+	}
+	// Token rotation invalidates old hash and enables new hash.
+	rot, err := s.RotateLanToken(pid, hash2)
+	if err != nil || rot.TokenVersion != 2 {
+		t.Fatalf("RotateLanToken = %+v, err=%v", rot, err)
+	}
+	if _, _, err := s.AttachLanPeer(pid, "machine-2", "DevBox2", []byte{4, 5}, hash1); err == nil {
+		t.Fatal("expected old token hash to be rejected after rotation")
+	}
+	if _, _, err := s.AttachLanPeer(pid, "machine-2", "DevBox2", []byte{4, 5}, hash2); err != nil {
+		t.Fatalf("AttachLanPeer with rotated token: %v", err)
+	}
+
+	// Disable without force blocked by active peers.
+	if err := s.DisableLanSharing(pid, false); err == nil {
+		t.Fatal("expected DisableLanSharing(force=false) to fail with active peers")
+	}
+	if err := s.RevokeLanPeer(pid, "machine-1"); err != nil {
+		t.Fatalf("RevokeLanPeer: %v", err)
+	}
+	if _, err := s.VerifyLanPeer(pid, "machine-1"); err == nil {
+		t.Fatal("expected revoked peer VerifyLanPeer to fail")
+	}
+	peers, err := s.ListLanPeers(pid)
+	if err != nil || len(peers) != 2 {
+		t.Fatalf("ListLanPeers = %+v, err=%v", peers, err)
+	}
+	// Force disable succeeds even with active peer machine-2.
+	if err := s.DisableLanSharing(pid, true); err != nil {
+		t.Fatalf("DisableLanSharing(force=true): %v", err)
+	}
+}
+
+func TestLanRemoteProjectsAndOutbox(t *testing.T) {
+	s, err := Open(filepath.Join(t.TempDir(), "lan-remote.db"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer s.Close()
+
+	rp1 := RemoteProject{
+		Project: "proj-1", Name: "Alpha", Locator: "loc-1", CenterPin: "pin-1",
+		CenterAddrs: []string{"192.168.1.10:8443"}, DirectoryURL: "http://dir",
+		LanEpoch: 2, JoinToken: "jt-1", State: "ATTACHED",
+	}
+	if err := s.SaveRemoteProject(rp1); err != nil {
+		t.Fatalf("SaveRemoteProject: %v", err)
+	}
+	got, err := s.GetRemoteProject("proj-1")
+	if err != nil || got.Name != "Alpha" || len(got.CenterAddrs) != 1 || got.LanEpoch != 2 {
+		t.Fatalf("GetRemoteProject = %+v, err=%v", got, err)
+	}
+	found, err := s.FindRemoteProjectByNameOrID("alpha")
+	if err != nil || found.Project != "proj-1" {
+		t.Fatalf("FindRemoteProjectByNameOrID(name) = %+v, err=%v", found, err)
+	}
+	// Duplicate name causes ambiguity error.
+	if err := s.SaveRemoteProject(RemoteProject{Project: "proj-2", Name: "ALPHA", CenterPin: "pin-2"}); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := s.FindRemoteProjectByNameOrID("alpha"); err == nil || !strings.Contains(err.Error(), "ambiguous") {
+		t.Fatalf("expected ambiguous error, got: %v", err)
+	}
+	if err := s.UpdateRemoteProjectStatus("proj-1", []string{"10.0.0.5:8443"}, 3, 12345, "temp"); err != nil {
+		t.Fatalf("UpdateRemoteProjectStatus: %v", err)
+	}
+	got, _ = s.GetRemoteProject("proj-1")
+	if got.LanEpoch != 3 || got.LastConnectedAt != 12345 || got.LastError != "temp" || got.CenterAddrs[0] != "10.0.0.5:8443" {
+		t.Fatalf("unexpected updated remote project: %+v", got)
+	}
+	list, err := s.ListRemoteProjects()
+	if err != nil || len(list) != 2 {
+		t.Fatalf("ListRemoteProjects = %+v, err=%v", list, err)
+	}
+	if err := s.DeleteRemoteProject("proj-2"); err != nil {
+		t.Fatalf("DeleteRemoteProject: %v", err)
+	}
+
+	item := OutboxItem{
+		RequestID: "req-1", Project: "proj-1", SenderPlatform: "codex",
+		SenderNative: uid(), SenderSecret: "sec", Target: "@bob", Text: "hello offline",
+	}
+	staged1, err := s.StageOutbox(item)
+	if err != nil || staged1.State != "STAGED" || staged1.MsgType != "task" {
+		t.Fatalf("StageOutbox: %+v, err=%v", staged1, err)
+	}
+	// Idempotent replay.
+	staged2, err := s.StageOutbox(item)
+	if err != nil || staged2.RequestID != staged1.RequestID {
+		t.Fatalf("StageOutbox idempotent replay: %+v, err=%v", staged2, err)
+	}
+	// Conflicting content rejected.
+	bad := item
+	bad.Text = "different"
+	if _, err := s.StageOutbox(bad); err == nil {
+		t.Fatal("expected conflicting StageOutbox request_id to fail")
+	}
+	stagedList, err := s.ListStagedOutbox("proj-1")
+	if err != nil || len(stagedList) != 1 {
+		t.Fatalf("ListStagedOutbox = %+v, err=%v", stagedList, err)
+	}
+	if err := s.MarkOutboxSubmitted("req-1", "msg-99"); err != nil {
+		t.Fatalf("MarkOutboxSubmitted: %v", err)
+	}
+	if rem, err := s.ListStagedOutbox(""); err != nil || len(rem) != 0 {
+		t.Fatalf("expected 0 staged items after submit, got %+v err=%v", rem, err)
+	}
+	item2 := item
+	item2.RequestID = "req-2"
+	if _, err := s.StageOutbox(item2); err != nil {
+		t.Fatal(err)
+	}
+	if err := s.MarkOutboxFailed("req-2", "network unreachable"); err != nil {
+		t.Fatalf("MarkOutboxFailed: %v", err)
+	}
+}
+
+func TestLanProjectSnapshotExportImportAndRetirement(t *testing.T) {
+	src, err := Open(filepath.Join(t.TempDir(), "src.db"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer src.Close()
+
+	// Project 1 (target for migration) + Project 2 (must be excluded).
+	c1N, w1N := uid(), uid()
+	p1, c1 := lanCreateAndVerify(t, src, "MigrateMe", "codex", c1N, "s-c1", "creator", "", "")
+	w1 := lanJoinAndVerify(t, src, p1, "claude", w1N, "s-w1", "worker", "machine-b", "Host B")
+	if _, err := src.EnableLanSharing(p1, "loc-p1", lanHashToken("tok-p1")); err != nil {
+		t.Fatal(err)
+	}
+	if _, _, err := src.AttachLanPeer(p1, "machine-b", "Host B", []byte{9, 8, 7}, lanHashToken("tok-p1")); err != nil {
+		t.Fatal(err)
+	}
+
+	p2, _ := lanCreateAndVerify(t, src, "StayHere", "codex", uid(), "s-c2", "other", "", "")
+	if _, err := src.EnableLanSharing(p2, "loc-p2", lanHashToken("tok-p2")); err != nil {
+		t.Fatal(err)
+	}
+
+	// Create task + message + lifecycle rows across all 15 tables for P1.
+	tRes, err := src.Do(Request{
+		Op: "task-create", Project: p1, Platform: "codex", Native: c1N, Secret: "s-c1",
+		Task: &TaskRequest{Title: "Migration Task"},
+	})
+	if err != nil {
+		t.Fatalf("task-create: %v", err)
+	}
+	msgID := ""
+	now := time.Now().Unix()
+	sRes, err := src.Do(Request{
+		Op: "send", Project: p1, Platform: "codex", Native: c1N, Secret: "s-c1",
+		ID: fmt.Sprintf("%d-mig-1", now), Target: "@" + w1.Alias, Route: "center",
+		MsgType: "task", Text: "migrate payload", TaskID: tRes.Task.TaskID,
+	})
+	if err != nil {
+		t.Fatalf("send: %v", err)
+	}
+	msgID = sRes.ID
+
+	// Seed remaining tables for P1 to verify all 15 tables export & import.
+	for _, stmt := range []string{
+		fmt.Sprintf(`INSERT INTO member_exits(member_id,project,state,started_at,ended_at,exit_kind,actor_id,version) VALUES('%s','%s','HANDOFF',100,0,'transfer','%s',2)`, "fake-exit-1", p1, c1.ID),
+		fmt.Sprintf(`INSERT INTO mail_late_acks(message_id,project,receiver_id,acked_at) VALUES('%s','%s','%s',200)`, msgID, p1, w1.ID),
+		fmt.Sprintf(`INSERT INTO mail_work_state(message_id,project,task_id,owner_member_id,owner_alias,owner_platform,owner_native,owner_epoch,work_stage,updated_at) VALUES('%s','%s','%s','%s','%s','claude','%s',1,'IN_PROGRESS',300)`, msgID, p1, tRes.Task.TaskID, w1.ID, w1.Alias, w1N),
+		fmt.Sprintf(`INSERT INTO mail_ownership_history(message_id,project,from_member_id,from_alias,from_platform,to_member_id,to_alias,to_platform,owner_epoch,authorized_by,reason,created_at) VALUES('%s','%s','%s','%s','codex','%s','%s','claude',1,'admin','test',400)`, msgID, p1, c1.ID, c1.Alias, w1.ID, w1.Alias),
+		fmt.Sprintf(`INSERT INTO session_takeover_grants(project,from_member_id,to_member_id,authorized_by,authorized_until,reason,created_at) VALUES('%s','%s','%s','admin',9999999,'test',500)`, p1, c1.ID, w1.ID),
+	} {
+		if _, err := src.db.Exec(stmt); err != nil {
+			t.Fatalf("seed stmt failed (%s): %v", stmt, err)
+		}
+	}
+
+	// Claim the message -> retire=true must refuse.
+	if _, err := src.Do(Request{Op: "next", Project: p1, Platform: "claude", Native: w1N, Secret: "s-w1", MachineID: "machine-b"}); err != nil {
+		t.Fatalf("next: %v", err)
+	}
+	if _, err := src.ExportProjectSnapshot(p1, true); err == nil || !strings.Contains(err.Error(), "CLAIMED") {
+		t.Fatalf("expected retire=true to fail on CLAIMED message, got: %v", err)
+	}
+	// Reset message to ACKED so retire can proceed cleanly.
+	if _, err := src.Do(Request{Op: "ack", Project: p1, Platform: "claude", Native: w1N, Secret: "s-w1", MachineID: "machine-b", ID: msgID}); err != nil {
+		t.Fatalf("ack: %v", err)
+	}
+
+	snap, err := src.ExportProjectSnapshot(p1, true)
+	if err != nil {
+		t.Fatalf("ExportProjectSnapshot(retire=true): %v", err)
+	}
+	if !snap.Retired || snap.ProjectID != p1 || snap.Version != 1 || snap.LanEpoch != 1 {
+		t.Fatalf("unexpected snapshot header: %+v", snap)
+	}
+	// Verify JSON round-trip.
+	raw, err := json.Marshal(snap)
+	if err != nil {
+		t.Fatalf("json.Marshal snapshot: %v", err)
+	}
+	if strings.Contains(string(raw), p2) || strings.Contains(string(raw), "StayHere") {
+		t.Fatal("snapshot leaked data from unrelated project P2")
+	}
+	var decoded ProjectSnapshot
+	if err := json.Unmarshal(raw, &decoded); err != nil {
+		t.Fatalf("json.Unmarshal snapshot: %v", err)
+	}
+
+	// Verify writes on retired P1 are blocked, while read-only ops still work.
+	if _, err := src.Do(Request{Op: "profile", Project: p1, Platform: "codex", Native: c1N, Secret: "s-c1", Role: "new role"}); err == nil || !strings.Contains(err.Error(), "retired") {
+		t.Fatalf("expected profile write blocked on retired project, got: %v", err)
+	}
+	if _, err := src.Do(Request{Op: "task-create", Project: p1, Platform: "codex", Native: c1N, Secret: "s-c1", Task: &TaskRequest{Title: "Nope"}}); err == nil || !strings.Contains(err.Error(), "retired") {
+		t.Fatalf("expected task-create blocked on retired project, got: %v", err)
+	}
+	if _, err := src.Do(Request{Op: "join", Project: p1, Platform: "codex", Native: uid(), Secret: "s-new"}); err == nil || !strings.Contains(err.Error(), "retired") {
+		t.Fatalf("expected join blocked on retired project, got: %v", err)
+	}
+	if _, err := src.SetMain(p1, "@"+w1.Alias, 999); err == nil || !strings.Contains(err.Error(), "retired") {
+		t.Fatalf("expected SetMain blocked on retired project, got: %v", err)
+	}
+	// Read-only ops continue to work.
+	for _, op := range []string{"whoami", "members", "find", "status", "status-unknown", "events", "recover"} {
+		if _, err := src.Do(Request{Op: op, Project: p1, Platform: "codex", Native: c1N, Secret: "s-c1"}); err != nil {
+			t.Fatalf("read-only op %q failed on retired project: %v", op, err)
+		}
+	}
+	if _, err := src.Do(Request{Op: "task-list", Project: p1, Platform: "codex", Native: c1N, Secret: "s-c1", Task: &TaskRequest{}}); err != nil {
+		t.Fatalf("task-list failed on retired project: %v", err)
+	}
+	if _, err := src.Do(Request{Op: "status-id", Project: p1, Platform: "codex", Native: c1N, Secret: "s-c1", ID: msgID}); err != nil {
+		t.Fatalf("status-id failed on retired project: %v", err)
+	}
+	if _, err := src.Do(Request{Op: "task-show", Project: p1, Platform: "codex", Native: c1N, Secret: "s-c1", Task: &TaskRequest{ID: tRes.Task.TaskID}}); err != nil {
+		t.Fatalf("task-show failed on retired project: %v", err)
+	}
+
+	// Import into a fresh DB (pre-populated with another project to test multi-project safety).
+	dst, err := Open(filepath.Join(t.TempDir(), "dst.db"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer dst.Close()
+	_, _ = lanCreateAndVerify(t, dst, "ExistingDstProj", "codex", uid(), "s-dst", "dst-c", "", "")
+
+	badSnap := decoded
+	badSnap.Version = 99
+	if err := dst.ImportProjectSnapshot(badSnap, true); err == nil {
+		t.Fatal("expected unsupported version error")
+	}
+	if err := dst.ImportProjectSnapshot(decoded, true); err != nil {
+		t.Fatalf("ImportProjectSnapshot: %v", err)
+	}
+	// Duplicate import rejected.
+	if err := dst.ImportProjectSnapshot(decoded, true); err == nil {
+		t.Fatal("expected duplicate project import to be rejected")
+	}
+
+	cfg, err := dst.GetLanProject(p1)
+	if err != nil {
+		t.Fatalf("dst GetLanProject: %v", err)
+	}
+	if !cfg.Enabled || cfg.Retired || cfg.Epoch != 2 {
+		t.Fatalf("expected enabled=true retired=false epoch=2, got %+v", cfg)
+	}
+
+	// Verify all 15 tables restored cleanly for p1.
+	checks := map[string]int{
+		"projects":                1,
+		"members":                 len(decoded.Members),
+		"member_exits":            len(decoded.MemberExits),
+		"member_events":           len(decoded.MemberEvents),
+		"mail_messages":           len(decoded.MailMessages),
+		"mail_events":             len(decoded.MailEvents),
+		"mail_stats":              1,
+		"member_mail_stats":       len(decoded.MemberMailStats),
+		"mail_late_acks":          len(decoded.MailLateAcks),
+		"mail_work_state":         len(decoded.MailWorkState),
+		"mail_ownership_history":  len(decoded.MailOwnershipHistory),
+		"session_takeover_grants": len(decoded.SessionTakeoverGrants),
+		"tasks":                   len(decoded.Tasks),
+		"task_events":             len(decoded.TaskEvents),
+		"lan_peers":               len(decoded.LanPeers),
+	}
+	for table, want := range checks {
+		var got int
+		col := "project"
+		if table == "projects" {
+			col = "id"
+		}
+		if err := dst.db.QueryRow(fmt.Sprintf(`SELECT COUNT(*) FROM %s WHERE %s=?`, table, col), p1).Scan(&got); err != nil {
+			t.Fatalf("count %s: %v", table, err)
+		}
+		if got != want || got == 0 {
+			t.Fatalf("table %s count = %d, want %d (>0)", table, got, want)
+		}
+	}
+}
+
+func TestLanDashboardCompatibility(t *testing.T) {
+	dbPath := filepath.Join(t.TempDir(), "dash-lan.db")
+	s, err := Open(dbPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer s.Close()
+
+	pLocal, _ := lanCreateAndVerify(t, s, "LocalOnly", "codex", uid(), "s-1", "loc-c", "", "")
+	pCenter, _ := lanCreateAndVerify(t, s, "SharedCenter", "codex", uid(), "s-2", "cen-c", "", "")
+	lanJoinAndVerify(t, s, pCenter, "claude", uid(), "s-3", "rem-w", "machine-x", "Laptop X")
+	if _, err := s.EnableLanSharing(pCenter, "loc-c", lanHashToken("tok-c")); err != nil {
+		t.Fatal(err)
+	}
+	if _, _, err := s.AttachLanPeer(pCenter, "machine-x", "Laptop X", []byte{1}, lanHashToken("tok-c")); err != nil {
+		t.Fatal(err)
+	}
+
+	projects, err := ReadDashboard(context.Background(), dbPath)
+	if err != nil {
+		t.Fatalf("ReadDashboard: %v", err)
+	}
+	byID := make(map[string]DashboardProject)
+	for _, p := range projects {
+		byID[p.Project] = p
+	}
+	if byID[pLocal].LanRole != "local" || byID[pLocal].LanEnabled || byID[pLocal].LanPeerCount != 0 {
+		t.Fatalf("unexpected local dashboard project: %+v", byID[pLocal])
+	}
+	c := byID[pCenter]
+	if c.LanRole != "center" || !c.LanEnabled || c.LanRetired || c.LanEpoch != 1 || c.LanPeerCount != 1 {
+		t.Fatalf("unexpected center dashboard project: %+v", c)
+	}
+	var foundRemote bool
+	for _, m := range c.Members {
+		if m.Alias == "rem-w" {
+			foundRemote = true
+			if m.MachineID != "machine-x" || m.MachineName != "Laptop X" {
+				t.Fatalf("unexpected remote member metadata: %+v", m)
+			}
+		}
+	}
+	if !foundRemote {
+		t.Fatal("remote member rem-w not found in dashboard")
+	}
+
+	// Legacy DB without lan_* columns, machine_id/machine_name, or lan_peers table must still load.
+	for _, stmt := range []string{
+		`DROP TABLE lan_peers`,
+		`ALTER TABLE projects DROP COLUMN lan_enabled`,
+		`ALTER TABLE projects DROP COLUMN lan_epoch`,
+		`ALTER TABLE projects DROP COLUMN lan_retired`,
+		`ALTER TABLE members DROP COLUMN machine_id`,
+		`ALTER TABLE members DROP COLUMN machine_name`,
+	} {
+		if _, err := s.db.Exec(stmt); err != nil {
+			t.Fatalf("legacy schema drop (%s): %v", stmt, err)
+		}
+	}
+	legacy, err := ReadDashboard(context.Background(), dbPath)
+	if err != nil {
+		t.Fatalf("legacy ReadDashboard failed: %v", err)
+	}
+	for _, p := range legacy {
+		if p.LanRole != "local" || p.LanEnabled || p.LanRetired || p.LanPeerCount != 0 {
+			t.Fatalf("unexpected legacy dashboard LAN state: %+v", p)
+		}
+	}
+}
+
+func TestLanTeamConfigLifecycle(t *testing.T) {
+	s, err := Open(filepath.Join(t.TempDir(), "lan-team-cfg.db"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer s.Close()
+
+	// Empty initially.
+	if _, ok, err := s.GetLanTeamConfig(); err != nil || ok {
+		t.Fatalf("expected empty team config, ok=%v err=%v", ok, err)
+	}
+	if err := s.UpdateLanTeamRegistration("192.168.1.10", 100); err == nil {
+		t.Fatal("expected UpdateLanTeamRegistration to fail when config does not exist")
+	}
+	// Validation: team_key and team_secret required.
+	if err := s.SaveLanTeamConfig(LanTeamConfig{TeamName: "Bad", TeamKey: "", TeamSecret: "sec"}); err == nil {
+		t.Fatal("expected error for empty team_key")
+	}
+	if err := s.SaveLanTeamConfig(LanTeamConfig{TeamName: "Bad", TeamKey: "tk", TeamSecret: ""}); err == nil {
+		t.Fatal("expected error for empty team_secret")
+	}
+
+	// Default port when <= 0.
+	if err := s.SaveLanTeamConfig(LanTeamConfig{
+		TeamName:     "Core Team",
+		TeamKey:      "team-key-1",
+		TeamSecret:   "team-secret-1",
+		DirectoryURL: "http://192.168.1.2:46170",
+		MachineName:  "Workstation A",
+		LanPort:      0,
+		RegisteredAt: 1000,
+		LastIP:       "192.168.1.10",
+	}); err != nil {
+		t.Fatalf("SaveLanTeamConfig: %v", err)
+	}
+	got, ok, err := s.GetLanTeamConfig()
+	if err != nil || !ok {
+		t.Fatalf("GetLanTeamConfig: ok=%v err=%v", ok, err)
+	}
+	if got.TeamName != "Core Team" || got.TeamKey != "team-key-1" || got.TeamSecret != "team-secret-1" ||
+		got.DirectoryURL != "http://192.168.1.2:46170" || got.MachineName != "Workstation A" ||
+		got.LanPort != 46172 || got.RegisteredAt != 1000 || got.LastIP != "192.168.1.10" {
+		t.Fatalf("unexpected LanTeamConfig: %+v", got)
+	}
+
+	// Update registration IP change.
+	if err := s.UpdateLanTeamRegistration("192.168.1.42", 2000); err != nil {
+		t.Fatalf("UpdateLanTeamRegistration: %v", err)
+	}
+	got, ok, err = s.GetLanTeamConfig()
+	if err != nil || !ok || got.LastIP != "192.168.1.42" || got.RegisteredAt != 2000 || got.TeamKey != "team-key-1" {
+		t.Fatalf("after IP update: got=%+v ok=%v err=%v", got, ok, err)
+	}
+
+	// Clear config.
+	if err := s.ClearLanTeamConfig(); err != nil {
+		t.Fatalf("ClearLanTeamConfig: %v", err)
+	}
+	if _, ok, err := s.GetLanTeamConfig(); err != nil || ok {
+		t.Fatalf("expected cleared team config, ok=%v err=%v", ok, err)
+	}
+	// Idempotent second clear.
+	if err := s.ClearLanTeamConfig(); err != nil {
+		t.Fatalf("idempotent ClearLanTeamConfig: %v", err)
+	}
+}
+
+func TestLanMachineRegistryAndRevocationPersistence(t *testing.T) {
+	s, err := Open(filepath.Join(t.TempDir(), "lan-machines.db"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer s.Close()
+
+	if err := s.UpsertLanMachine(LanMachine{}); err == nil {
+		t.Fatal("expected error for empty machine_id")
+	}
+
+	if err := s.UpsertLanMachine(LanMachine{
+		MachineID:   "MACHINE-B",
+		MachineName: "Box B",
+		PublicKey:   []byte{1, 2, 3},
+		IP:          "192.168.1.20",
+		Port:        46172,
+		State:       "ACTIVE",
+		LastSeenAt:  100,
+		UpdatedAt:   100,
+	}); err != nil {
+		t.Fatalf("UpsertLanMachine B: %v", err)
+	}
+	if err := s.UpsertLanMachine(LanMachine{
+		MachineID:   "machine-a",
+		MachineName: "Box A",
+		IP:          "192.168.1.10",
+		Port:        46172,
+		LastSeenAt:  150,
+		UpdatedAt:   150,
+	}); err != nil {
+		t.Fatalf("UpsertLanMachine A: %v", err)
+	}
+
+	// Reboot IP change preserves machine_id and key.
+	if err := s.UpsertLanMachine(LanMachine{
+		MachineID:  "machine-b",
+		IP:         "192.168.1.99",
+		Port:       46175,
+		State:      "ACTIVE",
+		LastSeenAt: 200,
+		UpdatedAt:  200,
+	}); err != nil {
+		t.Fatalf("reboot IP update B: %v", err)
+	}
+	b, err := s.GetLanMachine("MACHINE-B")
+	if err != nil {
+		t.Fatalf("GetLanMachine B: %v", err)
+	}
+	if b.MachineID != "machine-b" || b.MachineName != "Box B" || b.IP != "192.168.1.99" || b.Port != 46175 ||
+		len(b.PublicKey) != 3 || b.State != "ACTIVE" || b.LastSeenAt != 200 || b.UpdatedAt != 200 {
+		t.Fatalf("unexpected machine B after IP change: %+v", b)
+	}
+
+	// List ordered by machine_id.
+	list, err := s.ListLanMachines()
+	if err != nil || len(list) != 2 || list[0].MachineID != "machine-a" || list[1].MachineID != "machine-b" {
+		t.Fatalf("ListLanMachines = %+v, err=%v", list, err)
+	}
+
+	// Revoke machine-b.
+	if err := s.RevokeLanMachine("MACHINE-B"); err != nil {
+		t.Fatalf("RevokeLanMachine: %v", err)
+	}
+	// Directory sync claiming ACTIVE must NOT un-revoke machine-b, while still updating IP/name/last_seen_at/updated_at.
+	if err := s.UpsertLanMachine(LanMachine{
+		MachineID:   "MACHINE-B",
+		MachineName: "Box B Renamed",
+		IP:          "192.168.1.123",
+		Port:        46179,
+		State:       "ACTIVE",
+		LastSeenAt:  300,
+		UpdatedAt:   300,
+	}); err != nil {
+		t.Fatalf("sync after revoke: %v", err)
+	}
+	b, err = s.GetLanMachine("machine-b")
+	if err != nil {
+		t.Fatalf("GetLanMachine B after sync: %v", err)
+	}
+	if b.State != "REVOKED" {
+		t.Fatalf("expected REVOKED to be preserved on sync, got %q", b.State)
+	}
+	if b.MachineName != "Box B Renamed" || b.IP != "192.168.1.123" || b.Port != 46179 || b.LastSeenAt != 300 || b.UpdatedAt != 300 {
+		t.Fatalf("expected metadata updates to apply on revoked machine, got %+v", b)
+	}
+	if err := s.RevokeLanMachine("no-such-machine"); err == nil {
+		t.Fatal("expected error revoking unknown machine")
+	}
+}
+
+func TestLanAllowlistAndAutoDiscoveryAccessControl(t *testing.T) {
+	s, err := Open(filepath.Join(t.TempDir(), "lan-discover.db"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer s.Close()
+
+	// Create 4 projects:
+	// 1. pLocal: lan_enabled=0 (always hidden)
+	// 2. pOpen: lan_enabled=1, empty allowlist (visible to all active team machines)
+	// 3. pAllow: lan_enabled=1, allowlist=[m-allowed]
+	// 4. pRetired: lan_enabled=1 then retired (always hidden)
+	pLocal, _ := lanCreateAndVerify(t, s, "PureLocal", "codex", uid(), "s-1", "loc-c", "", "")
+	pOpen, _ := lanCreateAndVerify(t, s, "TeamOpen", "codex", uid(), "s-2", "open-c", "", "")
+	lanJoinAndVerify(t, s, pOpen, "claude", uid(), "s-2b", "open-w", "", "")
+	pAllow, _ := lanCreateAndVerify(t, s, "Restricted", "codex", uid(), "s-3", "allow-c", "", "")
+	pRetired, _ := lanCreateAndVerify(t, s, "OldCenter", "codex", uid(), "s-4", "ret-c", "", "")
+
+	tok := lanHashToken("join-tok")
+	for _, p := range []struct {
+		id  string
+		loc string
+	}{
+		{pOpen, "loc-open"},
+		{pAllow, "loc-allow"},
+		{pRetired, "loc-ret"},
+	} {
+		if _, err := s.EnableLanSharing(p.id, p.loc, tok); err != nil {
+			t.Fatalf("EnableLanSharing %s: %v", p.id, err)
+		}
+	}
+	if _, err := s.ExportProjectSnapshot(pRetired, true); err != nil {
+		t.Fatalf("retire %s: %v", pRetired, err)
+	}
+
+	// Register machines:
+	// - m-allowed: ACTIVE team machine, allowlisted on pAllow
+	// - m-other: ACTIVE team machine, NOT on pAllow
+	// - m-revoked-team: ACTIVE peer on pOpen, then REVOKED in lan_machines
+	// - m-revoked-peer: ACTIVE team machine, REVOKED peer on pOpen
+	for _, m := range []LanMachine{
+		{MachineID: "m-allowed", MachineName: "Allowed", State: "ACTIVE", IP: "10.0.0.1", Port: 46172},
+		{MachineID: "m-other", MachineName: "Other", State: "ACTIVE", IP: "10.0.0.2", Port: 46172},
+		{MachineID: "m-revoked-team", MachineName: "BadTeam", State: "ACTIVE", IP: "10.0.0.3", Port: 46172},
+		{MachineID: "m-revoked-peer", MachineName: "BadPeer", State: "ACTIVE", IP: "10.0.0.4", Port: 46172},
+	} {
+		if err := s.UpsertLanMachine(m); err != nil {
+			t.Fatalf("UpsertLanMachine %s: %v", m.MachineID, err)
+		}
+	}
+	if _, _, err := s.AttachLanPeer(pOpen, "m-revoked-team", "BadTeam", []byte{1}, tok); err != nil {
+		t.Fatal(err)
+	}
+	if err := s.RevokeLanMachine("m-revoked-team"); err != nil {
+		t.Fatal(err)
+	}
+	if _, _, err := s.AttachLanPeer(pOpen, "m-revoked-peer", "BadPeer", []byte{2}, tok); err != nil {
+		t.Fatal(err)
+	}
+	if err := s.RevokeLanPeer(pOpen, "m-revoked-peer"); err != nil {
+		t.Fatal(err)
+	}
+
+	// Allowlist dedup/lowercase/sort.
+	if err := s.SetProjectAllowlist(pAllow, []string{"M-ALLOWED", "  ", "m-allowed"}); err != nil {
+		t.Fatalf("SetProjectAllowlist: %v", err)
+	}
+	al, err := s.GetProjectAllowlist(pAllow)
+	if err != nil || len(al) != 1 || al[0] != "m-allowed" {
+		t.Fatalf("GetProjectAllowlist = %+v, err=%v", al, err)
+	}
+
+	cases := []struct {
+		name      string
+		project   string
+		machineID string
+		want      bool
+	}{
+		{"empty machineID", pOpen, "", false},
+		{"unknown machine", pOpen, "m-unknown", false},
+		{"pure local hidden", pLocal, "m-allowed", false},
+		{"retired blocked", pRetired, "m-allowed", false},
+		{"open visible to allowed", pOpen, "m-allowed", true},
+		{"open visible to other", pOpen, "m-other", true},
+		{"allowlist allows listed", pAllow, "M-ALLOWED", true},
+		{"allowlist blocks unlisted", pAllow, "m-other", false},
+		{"revoked team machine blocked even with active peer", pOpen, "m-revoked-team", false},
+		{"revoked project peer blocked even if team active", pOpen, "m-revoked-peer", false},
+		{"revoked team machine blocked on allow", pAllow, "m-revoked-team", false},
+	}
+	for _, tc := range cases {
+		got, err := s.CanMachineAccessProject(tc.project, tc.machineID)
+		if err != nil {
+			t.Fatalf("%s error: %v", tc.name, err)
+		}
+		if got != tc.want {
+			t.Fatalf("%s: got %v, want %v", tc.name, got, tc.want)
+		}
+	}
+
+	// Verify ListDiscoverableLanProjects for each role.
+	sumAllowed, err := s.ListDiscoverableLanProjects("M-ALLOWED")
+	if err != nil {
+		t.Fatalf("ListDiscoverableLanProjects(m-allowed): %v", err)
+	}
+	if len(sumAllowed) != 2 {
+		t.Fatalf("expected 2 projects for m-allowed, got %+v", sumAllowed)
+	}
+	byID := make(map[string]LanProjectSummary)
+	for _, sum := range sumAllowed {
+		byID[sum.Project] = sum
+	}
+	if byID[pOpen].MemberCount != 2 || byID[pOpen].HasAllowlist || byID[pOpen].Locator != "loc-open" || byID[pOpen].Name != "TeamOpen" {
+		t.Fatalf("unexpected pOpen summary: %+v", byID[pOpen])
+	}
+	if byID[pAllow].MemberCount != 1 || !byID[pAllow].HasAllowlist || byID[pAllow].Locator != "loc-allow" {
+		t.Fatalf("unexpected pAllow summary: %+v", byID[pAllow])
+	}
+
+	sumOther, err := s.ListDiscoverableLanProjects("m-other")
+	if err != nil || len(sumOther) != 1 || sumOther[0].Project != pOpen {
+		t.Fatalf("expected only pOpen for m-other, got %+v err=%v", sumOther, err)
+	}
+	for _, blocked := range []string{"m-revoked-team", "m-revoked-peer", ""} {
+		sums, err := s.ListDiscoverableLanProjects(blocked)
+		if err != nil || len(sums) != 0 {
+			t.Fatalf("expected 0 discoverable projects for %q, got %+v err=%v", blocked, sums, err)
+		}
+	}
+
+	// Clearing allowlist opens pAllow to all active team machines.
+	if err := s.SetProjectAllowlist(pAllow, nil); err != nil {
+		t.Fatalf("clear allowlist: %v", err)
+	}
+	if ok, err := s.CanMachineAccessProject(pAllow, "m-other"); err != nil || !ok {
+		t.Fatalf("expected pAllow open after clearing allowlist, ok=%v err=%v", ok, err)
+	}
+}
+
+func TestLanBackupStateAndSnapshotAllowlistRoundTrip(t *testing.T) {
+	src, err := Open(filepath.Join(t.TempDir(), "backup-src.db"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer src.Close()
+
+	// Backup metadata lifecycle.
+	if _, ok, err := src.GetBackupState("proj-a"); err != nil || ok {
+		t.Fatalf("expected missing backup state, ok=%v err=%v", ok, err)
+	}
+	if err := src.SetBackupEnabled("proj-a", true); err != nil {
+		t.Fatalf("SetBackupEnabled(true): %v", err)
+	}
+	if err := src.SetBackupEnabled("proj-b", false); err != nil {
+		t.Fatalf("SetBackupEnabled(false): %v", err)
+	}
+	enabled, err := src.ListEnabledBackups()
+	if err != nil || len(enabled) != 1 || enabled[0].Project != "proj-a" || !enabled[0].Enabled {
+		t.Fatalf("ListEnabledBackups = %+v, err=%v", enabled, err)
+	}
+	if err := src.RecordBackupResult("proj-a", 7, 2, 123456, "/backups/proj-a.json", ""); err != nil {
+		t.Fatalf("RecordBackupResult(ok): %v", err)
+	}
+	// Error recording preserves previous good snapshot metadata.
+	if err := src.RecordBackupResult("proj-a", 0, 0, 0, "", "connection refused"); err != nil {
+		t.Fatalf("RecordBackupResult(err): %v", err)
+	}
+	st, ok, err := src.GetBackupState("proj-a")
+	if err != nil || !ok {
+		t.Fatalf("GetBackupState: ok=%v err=%v", ok, err)
+	}
+	if !st.Enabled || st.LastVersion != 7 || st.LastLanEpoch != 2 || st.LastSnapshotAt != 123456 ||
+		st.SnapshotPath != "/backups/proj-a.json" || st.LastError != "connection refused" {
+		t.Fatalf("unexpected backup state: %+v", st)
+	}
+	if err := src.SetBackupEnabled("proj-a", false); err != nil {
+		t.Fatalf("SetBackupEnabled(disable): %v", err)
+	}
+	if enabled, err := src.ListEnabledBackups(); err != nil || len(enabled) != 0 {
+		t.Fatalf("expected 0 enabled backups, got %+v err=%v", enabled, err)
+	}
+
+	// Snapshot round-trip preserving allowlist.
+	pid, _ := lanCreateAndVerify(t, src, "SnapAllow", "codex", uid(), "s-1", "creator", "", "")
+	if _, err := src.EnableLanSharing(pid, "loc-snap", lanHashToken("tok-snap")); err != nil {
+		t.Fatal(err)
+	}
+	if err := src.SetProjectAllowlist(pid, []string{"MACHINE-Z", "machine-a"}); err != nil {
+		t.Fatal(err)
+	}
+	snap, err := src.ExportProjectSnapshot(pid, false)
+	if err != nil {
+		t.Fatalf("ExportProjectSnapshot: %v", err)
+	}
+	if len(snap.Allowlist) != 2 || snap.Allowlist[0] != "machine-a" || snap.Allowlist[1] != "machine-z" {
+		t.Fatalf("unexpected exported allowlist: %+v", snap.Allowlist)
+	}
+	raw, err := json.Marshal(snap)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var decoded ProjectSnapshot
+	if err := json.Unmarshal(raw, &decoded); err != nil {
+		t.Fatal(err)
+	}
+
+	dst, err := Open(filepath.Join(t.TempDir(), "backup-dst.db"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer dst.Close()
+	if err := dst.ImportProjectSnapshot(decoded, true); err != nil {
+		t.Fatalf("ImportProjectSnapshot: %v", err)
+	}
+	gotAL, err := dst.GetProjectAllowlist(pid)
+	if err != nil || len(gotAL) != 2 || gotAL[0] != "machine-a" || gotAL[1] != "machine-z" {
+		t.Fatalf("dst GetProjectAllowlist = %+v, err=%v", gotAL, err)
+	}
+}

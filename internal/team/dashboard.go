@@ -32,6 +32,11 @@ type DashboardProject struct {
 	PendingEvents        int64                   `json:"pending_events"`
 	Events               []MemberEvent           `json:"events,omitempty"`
 	HasDepartures        bool                    `json:"has_departures"`
+	LanEnabled           bool                    `json:"lan_enabled,omitempty"`
+	LanEpoch             int64                   `json:"lan_epoch,omitempty"`
+	LanRole              string                  `json:"lan_role,omitempty"`
+	LanRetired           bool                    `json:"lan_retired,omitempty"`
+	LanPeerCount         int64                   `json:"lan_peer_count,omitempty"`
 	Communications       DashboardCommunications `json:"communications"`
 	Tasks                []DashboardTask         `json:"tasks,omitempty"`
 }
@@ -163,6 +168,8 @@ type DashboardMember struct {
 	ID                               string           `json:"-"`
 	Alias                            string           `json:"alias"`
 	Platform                         string           `json:"platform"`
+	MachineID                        string           `json:"machine_id,omitempty"`
+	MachineName                      string           `json:"machine_name,omitempty"`
 	SessionName                      string           `json:"session_name,omitempty"`
 	NameSource                       string           `json:"name_source,omitempty"`
 	Role                             string           `json:"role"`
@@ -375,26 +382,48 @@ func ReadDashboardWithNames(ctx context.Context, path string, resolve func([]Das
 	if err := ctx.Err(); err != nil {
 		return nil, err
 	}
-	var hasTaskTracker bool
-	if err := db.QueryRowContext(bg, `SELECT EXISTS(SELECT 1 FROM pragma_table_info('members') WHERE name='task_tracker')`).Scan(&hasTaskTracker); err != nil {
+	var hasLanPeersTable bool
+	if err := db.QueryRowContext(bg, `SELECT EXISTS(SELECT 1 FROM sqlite_master WHERE type='table' AND name='lan_peers')`).Scan(&hasLanPeersTable); err != nil {
 		return nil, err
 	}
 	if err := ctx.Err(); err != nil {
 		return nil, err
 	}
-	var hasMainEpoch bool
-	if err := db.QueryRowContext(bg, "SELECT EXISTS(SELECT 1 FROM pragma_table_info('projects') WHERE name='main_epoch')").Scan(&hasMainEpoch); err != nil {
+	memberCols, err := dashboardTableColumnsTx(ctx, db, "members")
+	if err != nil {
+		return nil, err
+	}
+	hasTaskTracker := memberCols["task_tracker"]
+	hasMemberMachineID := memberCols["machine_id"]
+	hasMemberMachineName := memberCols["machine_name"]
+	if err := ctx.Err(); err != nil {
+		return nil, err
+	}
+	projectCols, err := dashboardTableColumnsTx(ctx, db, "projects")
+	if err != nil {
 		return nil, err
 	}
 	mainEpochCol := "0"
-	if hasMainEpoch {
+	if projectCols["main_epoch"] {
 		mainEpochCol = "p.main_epoch"
+	}
+	lanEnabledCol := "0"
+	if projectCols["lan_enabled"] {
+		lanEnabledCol = "p.lan_enabled"
+	}
+	lanEpochCol := "0"
+	if projectCols["lan_epoch"] {
+		lanEpochCol = "p.lan_epoch"
+	}
+	lanRetiredCol := "0"
+	if projectCols["lan_retired"] {
+		lanRetiredCol = "p.lan_retired"
 	}
 	if err := ctx.Err(); err != nil {
 		return nil, err
 	}
 	rows, err := db.QueryContext(bg, `
-SELECT p.id,p.name,p.version,`+mainEpochCol+`,
+SELECT p.id,p.name,p.version,`+mainEpochCol+`,`+lanEnabledCol+`,`+lanEpochCol+`,`+lanRetiredCol+`,
        COALESCE(s.sent,0),COALESCE(s.consumed,0),COALESCE(s.center,0),COALESCE(s.native,0),`+sidecar+`,p.main_id
 FROM projects p LEFT JOIN mail_stats s ON s.project=p.id
 ORDER BY p.id`)
@@ -409,9 +438,17 @@ ORDER BY p.id`)
 		}
 		var p DashboardProject
 		var mainID string
-		if err := rows.Scan(&p.Project, &p.Name, &p.Version, &p.MainEpoch, &p.Sent, &p.Consumed, &p.Center, &p.Native, &p.AGYSidecar, &mainID); err != nil {
+		var lanEnabled, lanRetired int
+		if err := rows.Scan(&p.Project, &p.Name, &p.Version, &p.MainEpoch, &lanEnabled, &p.LanEpoch, &lanRetired, &p.Sent, &p.Consumed, &p.Center, &p.Native, &p.AGYSidecar, &mainID); err != nil {
 			rows.Close()
 			return nil, err
+		}
+		p.LanEnabled = lanEnabled != 0
+		p.LanRetired = lanRetired != 0
+		if p.LanEnabled || p.LanRetired {
+			p.LanRole = "center"
+		} else {
+			p.LanRole = "local"
 		}
 		p.Members = make([]DashboardMember, 0)
 		projects = append(projects, p)
@@ -475,7 +512,12 @@ ORDER BY p.id`)
 			}
 		}
 		p.AnomalyDetailLimited = anomalyCount > 256
-		members, err := dashboardMembers(ctx, db, p.Project, exitSource, roleUpdatedAt, now-120, now, activity, targetList, ackedAtAvailable, ackTimeoutColsAvailable, hasTaskTracker, anomaliesByMember)
+		if hasLanPeersTable {
+			if err := db.QueryRowContext(bg, `SELECT COUNT(*) FROM lan_peers WHERE project=? AND state='ACTIVE'`, p.Project).Scan(&p.LanPeerCount); err != nil {
+				return nil, err
+			}
+		}
+		members, err := dashboardMembersWithMachine(ctx, db, p.Project, exitSource, roleUpdatedAt, now-120, now, activity, targetList, ackedAtAvailable, ackTimeoutColsAvailable, hasTaskTracker, hasMemberMachineID, hasMemberMachineName, anomaliesByMember)
 		if err != nil {
 			return nil, err
 		}
@@ -518,6 +560,34 @@ ORDER BY p.id`)
 		}
 	}
 	return projects, nil
+}
+
+func dashboardTableColumnsTx(ctx context.Context, db *sql.Tx, table string) (map[string]bool, error) {
+	if err := ctx.Err(); err != nil {
+		return nil, err
+	}
+	columns := map[string]bool{}
+	rows, err := db.QueryContext(context.Background(), `PRAGMA table_info(`+table+`)`)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	for rows.Next() {
+		if err := ctx.Err(); err != nil {
+			return nil, err
+		}
+		var cid, notnull, pk int
+		var name, columnType string
+		var defaultValue any
+		if err := rows.Scan(&cid, &name, &columnType, &notnull, &defaultValue, &pk); err != nil {
+			return nil, err
+		}
+		columns[name] = true
+	}
+	if err := rows.Err(); err != nil {
+		return nil, err
+	}
+	return columns, nil
 }
 
 func dashboardMailColumns(ctx context.Context, db *sql.DB) (map[string]bool, error) {
@@ -856,6 +926,10 @@ func dashboardTasks(ctx context.Context, db *sql.Tx, project, exitSource string)
 }
 
 func dashboardMembers(ctx context.Context, db *sql.Tx, project, exitSource, roleUpdatedAt string, stalledCutoff, now int64, activity map[dashboardMemberKey]int64, targets *[]DashboardNameTarget, ackedAtAvailable, ackTimeoutColsAvailable, taskTrackerAvailable bool, anomaliesByMember map[string][]AnomalySummary) ([]DashboardMember, error) {
+	return dashboardMembersWithMachine(ctx, db, project, exitSource, roleUpdatedAt, stalledCutoff, now, activity, targets, ackedAtAvailable, ackTimeoutColsAvailable, taskTrackerAvailable, false, false, anomaliesByMember)
+}
+
+func dashboardMembersWithMachine(ctx context.Context, db *sql.Tx, project, exitSource, roleUpdatedAt string, stalledCutoff, now int64, activity map[dashboardMemberKey]int64, targets *[]DashboardNameTarget, ackedAtAvailable, ackTimeoutColsAvailable, taskTrackerAvailable, machineIDAvailable, machineNameAvailable bool, anomaliesByMember map[string][]AnomalySummary) ([]DashboardMember, error) {
 	if err := ctx.Err(); err != nil {
 		return nil, err
 	}
@@ -903,8 +977,16 @@ func dashboardMembers(ctx context.Context, db *sql.Tx, project, exitSource, role
 	if taskTrackerAvailable {
 		taskTrackerExpr = "m.task_tracker"
 	}
+	machineIDExpr := "''"
+	if machineIDAvailable {
+		machineIDExpr = "m.machine_id"
+	}
+	machineNameExpr := "''"
+	if machineNameAvailable {
+		machineNameExpr = "m.machine_name"
+	}
 	rows, err := db.QueryContext(context.Background(), `
-SELECT m.id,m.alias,m.platform,m.role,`+roleUpdatedAt+`,m.state,(m.id=p.main_id),`+taskTrackerExpr+`,(x.state IS NOT NULL),m.native,m.peer,
+SELECT m.id,m.alias,m.platform,`+machineIDExpr+`,`+machineNameExpr+`,m.role,`+roleUpdatedAt+`,m.state,(m.id=p.main_id),`+taskTrackerExpr+`,(x.state IS NOT NULL),m.native,m.peer,
        COALESCE(st.sent,0),COALESCE(st.consumed,0),COALESCE(st.center,0),COALESCE(st.native,0),
        COALESCE(a.pending,0),COALESCE(a.unknown,0),COALESCE(a.queued,0),COALESCE(a.stalled,0),COALESCE(a.unconfirmed,0),
        COALESCE(a.awaiting_consumption,0),a.oldest_awaiting_ack,COALESCE(a.awaiting_age_unknown,0),a.oldest_unacked_created_at,COALESCE(a.recent_ack_timeouts,0)
@@ -933,7 +1015,7 @@ ORDER BY m.alias,m.id`,
 		var main bool
 		var oldestAwaiting, oldestUnacked sql.NullInt64
 		var awaitingAgeUnknown int64
-		if err := rows.Scan(&memberID, &m.Alias, &m.Platform, &rawRole, &m.RoleUpdatedAt, &m.State, &main, &m.TaskTracker, &m.Handoff, &native, &peer,
+		if err := rows.Scan(&memberID, &m.Alias, &m.Platform, &m.MachineID, &m.MachineName, &rawRole, &m.RoleUpdatedAt, &m.State, &main, &m.TaskTracker, &m.Handoff, &native, &peer,
 			&m.Sent, &m.Consumed, &m.Center, &m.Native, &m.Pending, &m.Unknown, &m.Queued, &m.Stalled, &m.Unconfirmed,
 			&m.AwaitingConsumption, &oldestAwaiting, &awaitingAgeUnknown, &oldestUnacked, &m.RecentAckTimeouts); err != nil {
 			return nil, err

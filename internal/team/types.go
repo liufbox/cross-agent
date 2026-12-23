@@ -48,6 +48,8 @@ type Request struct {
 	ResultAt       int64  `json:"result_at,omitempty"`
 	SidecarID      string `json:"sidecar_id,omitempty"`
 	SidecarStarted int64  `json:"sidecar_started,omitempty"`
+	MachineID      string `json:"machine_id,omitempty"`
+	MachineName    string `json:"machine_name,omitempty"`
 }
 
 type Member struct {
@@ -63,6 +65,8 @@ type Member struct {
 	State         string `json:"state,omitempty"`
 	Main          bool   `json:"main,omitempty"`
 	TaskTracker   bool   `json:"task_tracker,omitempty"`
+	MachineID     string `json:"machine_id,omitempty"`
+	MachineName   string `json:"machine_name,omitempty"`
 }
 
 type Response struct {
