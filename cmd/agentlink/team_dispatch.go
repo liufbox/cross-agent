@@ -425,33 +425,76 @@ func (d *teamDispatch) handle(ctx context.Context, r team.Request) (team.Respons
 		d.signal()
 		d.recordPresence(response, false)
 		return response, nil
-	case "send":
+	case "resolve":
 		response, err := d.lan.ProxyRPC(ctx, rp.Project, r)
 		if err != nil {
 			if isLanConnectionFailure(err) {
-				if _, stageErr := d.s.StageOutbox(team.OutboxItem{
-					RequestID:      r.ID,
-					Project:        rp.Project,
-					SenderPlatform: r.Platform,
-					SenderNative:   r.Native,
-					SenderSecret:   r.Secret,
-					Target:         r.Target,
-					TargetID:       r.Query,
-					Text:           r.Text,
-					Ref:            r.Ref,
-					TaskID:         r.TaskID,
-					MsgType:        r.MsgType,
-					Scope:          r.Scope,
-					Acceptance:     r.Acceptance,
-				}); stageErr != nil {
-					return team.Response{}, stageErr
-				}
 				return team.Response{
 					Project: rp.Project,
-					ID:      r.ID,
-					State:   "STAGED_OFFLINE",
-					Warning: "center unreachable; message staged locally and will be submitted idempotently on reconnect",
+					State:   "OFFLINE_STAGE",
+					Route:   "center",
+					Target:  r.Query,
 				}, nil
+			}
+			return team.Response{}, err
+		}
+		return response, nil
+	case "send":
+		stageOffline := func() (team.Response, error) {
+			if _, stageErr := d.s.StageOutbox(team.OutboxItem{
+				RequestID:      r.ID,
+				Project:        rp.Project,
+				SenderPlatform: r.Platform,
+				SenderNative:   r.Native,
+				SenderSecret:   r.Secret,
+				Target:         r.Target,
+				TargetID:       r.Query,
+				Text:           r.Text,
+				Ref:            r.Ref,
+				TaskID:         r.TaskID,
+				MsgType:        r.MsgType,
+				Scope:          r.Scope,
+				Acceptance:     r.Acceptance,
+			}); stageErr != nil {
+				return team.Response{}, stageErr
+			}
+			return team.Response{
+				Project: rp.Project,
+				ID:      r.ID,
+				State:   "STAGED_OFFLINE",
+				Warning: "center unreachable; message staged locally and will be submitted idempotently on reconnect",
+			}, nil
+		}
+		if strings.TrimSpace(r.Query) == "" {
+			resolved, rErr := d.lan.ProxyRPC(ctx, rp.Project, team.Request{
+				Op:       "resolve",
+				Project:  rp.Project,
+				Platform: r.Platform,
+				Native:   r.Native,
+				Secret:   r.Secret,
+				Target:   r.Target,
+				TaskID:   r.TaskID,
+			})
+			if rErr != nil {
+				if isLanConnectionFailure(rErr) {
+					return stageOffline()
+				}
+				return team.Response{}, rErr
+			}
+			if resolved.Route == "native" {
+				return team.Response{}, errors.New("same-machine same-agent communication must use native messaging directly instead of agentlink team send")
+			}
+			if resolved.Route != "" {
+				r.Route = resolved.Route
+			}
+			if resolved.Target != "" {
+				r.Query = resolved.Target
+			}
+		}
+		response, err := d.lan.ProxyRPC(ctx, rp.Project, r)
+		if err != nil {
+			if isLanConnectionFailure(err) {
+				return stageOffline()
 			}
 			return team.Response{}, err
 		}

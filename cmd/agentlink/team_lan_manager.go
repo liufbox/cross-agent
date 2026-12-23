@@ -1852,6 +1852,8 @@ func (m *lanManager) opRegister(ctx context.Context, req lanLocalRequest) lanLoc
 	if cfg.DirectoryURL != "" {
 		if err := m.registerAndDiscover(ctx, cfg); err != nil {
 			warning = "已保存本机团队配置，但暂无法连接注册服务器，后台将自动重试注册。"
+		} else if refreshed, ok, err := m.store.GetLanTeamConfig(); err == nil && ok {
+			cfg = refreshed
 		}
 	}
 	m.wakeSync()

@@ -945,6 +945,14 @@ func TestLanE2EOfflineOutboxReconciliation(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
+	// Match CLI teamSend preflight resolve while Center A is offline.
+	resReq := bCodex.req("resolve")
+	resReq.ID = reqID
+	resReq.Target = "@" + aRecv.alias
+	resResp := nodeB.call(t, resReq)
+	if resResp.State != "OFFLINE_STAGE" || resResp.Route != "center" {
+		t.Fatalf("expected resolve OFFLINE_STAGE with route=center, got %+v", resResp)
+	}
 	sendReq := bCodex.req("send")
 	sendReq.ID = reqID
 	sendReq.Target = "@" + aRecv.alias

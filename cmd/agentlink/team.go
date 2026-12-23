@@ -1190,17 +1190,22 @@ func (c *command) teamSend(ctx context.Context, req team.Request, target, target
 	if strings.EqualFold(route.State, "REPLAY") {
 		return printTeamResponse(c.stdout, route)
 	}
-	if route.Target == "" || (route.Route != "center" && route.Route != "native" && route.Route != "agy_sidecar") {
-		return errors.New("team resolve returned an invalid target or route")
-	}
-	if route.Route == "native" {
-		if route.Peer != "" {
-			return fmt.Errorf("same-machine same-agent communication must use native messaging directly (target=%s) instead of agentlink team send", route.Peer)
+	offlineStage := strings.EqualFold(route.State, "OFFLINE_STAGE")
+	if !offlineStage {
+		if route.Target == "" || (route.Route != "center" && route.Route != "native" && route.Route != "agy_sidecar") {
+			return errors.New("team resolve returned an invalid target or route")
 		}
-		return errors.New("same-machine same-agent communication must use native messaging directly instead of agentlink team send")
-	}
-	if route.Route == "native" && !route.NativeBody {
-		return fmt.Errorf("request_id %s: native message bodies require a newer Team service; upgrade the service and retry only after checking this request ID", requestID)
+		if route.Route == "native" {
+			if route.Peer != "" {
+				return fmt.Errorf("same-machine same-agent communication must use native messaging directly (target=%s) instead of agentlink team send", route.Peer)
+			}
+			return errors.New("same-machine same-agent communication must use native messaging directly instead of agentlink team send")
+		}
+		if route.Route == "native" && !route.NativeBody {
+			return fmt.Errorf("request_id %s: native message bodies require a newer Team service; upgrade the service and retry only after checking this request ID", requestID)
+		}
+	} else {
+		route.Route = "center"
 	}
 	queueExe := ""
 	if route.Route == "native" && req.Platform == "codex" && !nativeTool {
