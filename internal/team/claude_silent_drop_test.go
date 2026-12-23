@@ -248,13 +248,14 @@ func TestClaudeSilentDropClaimedAtAttributionAndReleaseSuperseded(t *testing.T) 
 		t.Fatal(err)
 	}
 
-	// Because old1 & old2 were claimed BEFORE connectAt, they must NOT blame or block the new channel!
+	// Because old1 & old2 were claimed BEFORE connectAt, they must NOT blame the new channel.
+	// Active unexpired InFlight still counts both old2 and new1 until ReleaseSupersededClaudeInFlight runs.
 	st, err := s.ClaudeSilentDropState("p", carol.ID, connectAt+150, connectAt)
 	if err != nil {
 		t.Fatal(err)
 	}
-	if st.ConsecutiveTimeouts != 0 || st.InFlight != 1 {
-		t.Fatalf("old-channel claimed_at rows must not blame/block new channel: %+v", st)
+	if st.ConsecutiveTimeouts != 0 || st.InFlight != 2 {
+		t.Fatalf("old-channel claimed_at rows must not blame new channel, while unexpired InFlight counts all live rows: %+v", st)
 	}
 
 	// ReleaseSupersededClaudeInFlight transitions ONLY old2 to UNKNOWN(SESSION_INTERRUPTED), leaving new1 untouched.
@@ -264,6 +265,13 @@ func TestClaudeSilentDropClaimedAtAttributionAndReleaseSuperseded(t *testing.T) 
 	}
 	if released != 1 {
 		t.Fatalf("expected 1 superseded row released, got %d", released)
+	}
+	stAfter, err := s.ClaudeSilentDropState("p", carol.ID, connectAt+150, connectAt)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if stAfter.ConsecutiveTimeouts != 0 || stAfter.InFlight != 1 {
+		t.Fatalf("after releasing superseded row, expected ConsecutiveTimeouts=0 InFlight=1, got %+v", stAfter)
 	}
 	var sOld2, rOld2, sNew1 string
 	if err := s.db.QueryRow(`SELECT state,unknown_reason FROM mail_messages WHERE id=?`, old2).Scan(&sOld2, &rOld2); err != nil || sOld2 != "UNKNOWN" || rOld2 != "SESSION_INTERRUPTED" {

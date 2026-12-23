@@ -1059,13 +1059,15 @@ func claudeSilentDropStateTx(q sqlRowQueryer, project, memberID string, now, las
 		  AND (claimed_at=0 OR claimed_at>?)`, project, memberID, minUnknownAt, lastLifeAt).Scan(&info.ConsecutiveTimeouts, &info.OldestTimeoutAt, &info.LatestTimeoutAt); err != nil {
 		return ClaudeSilentDropInfo{}, err
 	}
+	// Active unexpired InFlight must NOT be hidden by an inbound ACK on an older
+	// UNKNOWN message (superseded old-channel rows are already released by
+	// ReleaseSupersededClaudeInFlight when a new ChannelInstance connects).
 	if err := q.QueryRow(`SELECT
 		COALESCE(SUM(CASE WHEN claim_until=0 OR claim_until>? THEN 1 ELSE 0 END),0),
-		COALESCE(SUM(CASE WHEN state='ATTEMPTED' AND claim_until>0 AND claim_until<=? AND claim_until>? THEN 1 ELSE 0 END),0)
+		COALESCE(SUM(CASE WHEN state='ATTEMPTED' AND claim_until>0 AND claim_until<=? AND claim_until>? AND (claimed_at=0 OR claimed_at>?) THEN 1 ELSE 0 END),0)
 		FROM mail_messages
 		WHERE project=? AND target_id=? AND route='center'
-		  AND consumed_at=0 AND state IN ('CLAIMED','ATTEMPTED')
-		  AND (claimed_at=0 OR claimed_at>?)`, now, now, lastLifeAt, project, memberID, lastLifeAt).Scan(&info.InFlight, &info.ExpiredInFlight); err != nil {
+		  AND consumed_at=0 AND state IN ('CLAIMED','ATTEMPTED')`, now, now, lastLifeAt, lastLifeAt, project, memberID).Scan(&info.InFlight, &info.ExpiredInFlight); err != nil {
 		return ClaudeSilentDropInfo{}, err
 	}
 	info.ConsecutiveTimeouts += info.ExpiredInFlight
