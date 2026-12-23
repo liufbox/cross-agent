@@ -797,3 +797,169 @@ func serverRegistry(t *testing.T) (*team.Store, team.Member) {
 	worker.Self.State = "READY"
 	return s, worker.Self
 }
+
+func TestTeamServerSamePlatformNativeErrorRoundTrip(t *testing.T) {
+	sameErr := &team.SamePlatformNativeError{
+		Platform: "antigravity",
+		Alias:    "member-20",
+		Native:   "f3c2f83b-0000-4000-8000-000000000001",
+	}
+	if got := publicTeamErrorCode(sameErr); got != "same_platform_native" {
+		t.Fatalf("publicTeamErrorCode(SamePlatformNativeError) = %q, want same_platform_native", got)
+	}
+
+	// Defensive handling of missing fields and control characters.
+	missingErr := teamHTTPStatusError(http.StatusBadRequest, []byte(`{"error":"same_platform_native"}`))
+	if missingErr == nil || !strings.Contains(missingErr.Error(), "same-machine same-agent") {
+		t.Fatalf("missing fields error = %v", missingErr)
+	}
+	ctrlErr := teamHTTPStatusError(http.StatusBadRequest, []byte("{\"error\":\"same_platform_native\",\"platform\":\"antigravity\\n\",\"alias\":\"m1\\r\\n\",\"native\":\"conv-123\\t\\u0007\"}"))
+	if ctrlErr == nil || strings.ContainsAny(ctrlErr.Error(), "\r\n\t\x07") || !strings.Contains(ctrlErr.Error(), "conversation_id=conv-123") {
+		t.Fatalf("control-char sanitized error = %q", ctrlErr)
+	}
+
+	s, err := team.Open(filepath.Join(t.TempDir(), "same-platform.sqlite"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer s.Close()
+
+	// Seed 2 members per platform (codex, claude, antigravity).
+	master, err := s.Do(team.Request{
+		Op: "create", Project: "SamePlat", Platform: "codex",
+		Native: "codex-n1", Peer: "thread-c1", Secret: "s-c1", Alias: "codex-a",
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := s.Do(team.Request{Op: "verify", Project: master.Project, Platform: "codex", Native: "codex-n1", Secret: "s-c1", Challenge: master.Challenge}); err != nil {
+		t.Fatal(err)
+	}
+	joinAndVerify := func(platform, native, peer, secret, alias string) {
+		t.Helper()
+		j, err := s.Do(team.Request{
+			Op: "join", Project: master.Project, Platform: platform,
+			Native: native, Peer: peer, Secret: secret, Alias: alias,
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+		challenge := j.Challenge
+		if platform == "antigravity" {
+			ctrlID, err := s.BeginAGYChallenge(j.Self.ID)
+			if err != nil {
+				t.Fatal(err)
+			}
+			ctrlMsg, err := s.Do(team.Request{Op: "inbox", Platform: platform, Native: native, Secret: secret, ID: ctrlID})
+			if err != nil {
+				t.Fatal(err)
+			}
+			challenge = ctrlMsg.Challenge
+		}
+		if _, err := s.Do(team.Request{
+			Op: "verify", Project: master.Project, Platform: platform,
+			Native: native, Secret: secret, Challenge: challenge,
+		}); err != nil {
+			t.Fatal(err)
+		}
+	}
+	joinAndVerify("codex", "codex-n2", "thread-c2", "s-c2", "codex-b")
+	joinAndVerify("claude", "claude-n1", "peer-l1", "s-l1", "claude-a")
+	joinAndVerify("claude", "claude-n2", "peer-l2", "s-l2", "claude-b")
+	joinAndVerify("antigravity", "11111111-1111-4111-8111-111111111111", "", "s-a1", "agy-a")
+	joinAndVerify("antigravity", "22222222-2222-4222-8222-222222222222", "", "s-a2", "agy-b")
+
+	installSecret := "install-secret"
+	srv := httptest.NewServer(teamHTTPHandler(installSecret, func(_ context.Context, r team.Request) (team.Response, error) {
+		return s.Do(r)
+	}))
+	defer srv.Close()
+	disc := teamDiscovery{Address: srv.URL, Secret: installSecret}
+	client := srv.Client()
+
+	cases := []struct {
+		name     string
+		platform string
+		native   string
+		secret   string
+		target   string
+		route    string
+		wantSub  []string
+	}{
+		{
+			name:     "antigravity_to_antigravity",
+			platform: "antigravity",
+			native:   "11111111-1111-4111-8111-111111111111",
+			secret:   "s-a1",
+			target:   "@agy-b",
+			route:    "agy_sidecar",
+			wantSub:  []string{"same-machine same-agent", "send_message", "conversation_id=22222222-2222-4222-8222-222222222222"},
+		},
+		{
+			name:     "codex_to_codex",
+			platform: "codex",
+			native:   "codex-n1",
+			secret:   "s-c1",
+			target:   "@codex-b",
+			route:    "native",
+			wantSub:  []string{"same-machine same-agent", "send_message_to_thread", "threadId=codex-n2"},
+		},
+		{
+			name:     "claude_to_claude",
+			platform: "claude",
+			native:   "claude-n1",
+			secret:   "s-l1",
+			target:   "@claude-b",
+			route:    "center",
+			wantSub:  []string{"same-machine same-agent", "ListAgents / SendMessage", "peer=peer-l2"},
+		},
+	}
+
+	for i, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			var resp team.Response
+			err := teamHTTPCall(context.Background(), client, disc, team.Request{
+				Op: "resolve", Project: master.Project,
+				Platform: tc.platform, Native: tc.native, Secret: tc.secret,
+				Target: tc.target,
+			}, &resp)
+			if err == nil {
+				t.Fatalf("resolve unexpectedly succeeded: %+v", resp)
+			}
+			for _, sub := range tc.wantSub {
+				if !strings.Contains(err.Error(), sub) {
+					t.Errorf("resolve err = %q, want substring %q", err.Error(), sub)
+				}
+			}
+
+			sendReq := team.Request{
+				Op: "send", Project: master.Project,
+				Platform: tc.platform, Native: tc.native, Secret: tc.secret,
+				ID:      fmt.Sprintf("%d-same-%d", time.Now().Unix(), i),
+				Target:  tc.target, Route: tc.route, MsgType: "notification", Text: "must not enqueue",
+			}
+			if tc.route == "native" {
+				sum := sha256.Sum256([]byte(sendReq.Text))
+				sendReq.Digest = hex.EncodeToString(sum[:])
+			}
+			err = teamHTTPCall(context.Background(), client, disc, sendReq, &resp)
+			if err == nil {
+				t.Fatalf("send unexpectedly succeeded: %+v", resp)
+			}
+			for _, sub := range tc.wantSub {
+				if !strings.Contains(err.Error(), sub) {
+					t.Errorf("send err = %q, want substring %q", err.Error(), sub)
+				}
+			}
+		})
+	}
+
+	// Confirm nothing entered mail_messages.
+	statusResp, err := s.Do(team.Request{Op: "status", Project: master.Project, Platform: "codex", Native: "codex-n1", Secret: "s-c1"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(statusResp.Messages) != 0 {
+		t.Fatalf("expected 0 mail_messages after refused sends, got %d", len(statusResp.Messages))
+	}
+}

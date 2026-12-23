@@ -742,26 +742,60 @@ func (s *Store) mailResolve(r Request, me Member) (Response, error) {
 	return Response{Project: me.Project, Target: target.ID, Route: route, Peer: peer, NativeBody: false, Self: self}, nil
 }
 
-func samePlatformNativeError(platform, alias, peer, native string) error {
-	targetLabel := "@" + alias
-	switch strings.ToLower(platform) {
+// SamePlatformNativeError reports a refused same-machine, same-agent route
+// together with the recipient's native addressing metadata so the HTTP service
+// can forward actionable guidance without leaking arbitrary error strings.
+type SamePlatformNativeError struct {
+	Platform string
+	Alias    string
+	Peer     string
+	Native   string
+}
+
+func (e *SamePlatformNativeError) Error() string {
+	return FormatSamePlatformNativeMessage(e.Platform, e.Alias, e.Peer, e.Native)
+}
+
+func FormatSamePlatformNativeMessage(platform, alias, peer, native string) string {
+	cleanPlatform := strings.ToLower(strings.TrimSpace(platform))
+	cleanAlias := strings.TrimPrefix(strings.TrimSpace(alias), "@")
+	targetLabel := "@" + cleanAlias
+	if cleanAlias == "" {
+		targetLabel = cleanPlatform
+		if targetLabel == "" {
+			targetLabel = "target"
+		}
+	}
+	switch cleanPlatform {
 	case "codex":
 		if peer != "" {
-			return fmt.Errorf("same-machine same-agent communication (codex -> %s) must use native Codex messaging (send_message_to_thread, threadId=%s) directly instead of agentlink team send", targetLabel, peer)
+			return fmt.Sprintf("same-machine same-agent communication (codex -> %s) must use native Codex messaging (send_message_to_thread, threadId=%s) directly instead of agentlink team send", targetLabel, peer)
 		}
-		return fmt.Errorf("same-machine same-agent communication (codex -> %s) must use native Codex messaging directly instead of agentlink team send", targetLabel)
+		return fmt.Sprintf("same-machine same-agent communication (codex -> %s) must use native Codex messaging directly instead of agentlink team send", targetLabel)
 	case "claude":
 		if peer != "" {
-			return fmt.Errorf("same-machine same-agent communication (claude -> %s) must use native Claude messaging (ListAgents / SendMessage, peer=%s) directly instead of agentlink team send", targetLabel, peer)
+			return fmt.Sprintf("same-machine same-agent communication (claude -> %s) must use native Claude messaging (ListAgents / SendMessage, peer=%s) directly instead of agentlink team send", targetLabel, peer)
 		}
-		return fmt.Errorf("same-machine same-agent communication (claude -> %s) must use native Claude messaging directly instead of agentlink team send", targetLabel)
+		return fmt.Sprintf("same-machine same-agent communication (claude -> %s) must use native Claude messaging directly instead of agentlink team send", targetLabel)
 	case "antigravity":
 		if native != "" {
-			return fmt.Errorf("same-machine same-agent communication (antigravity -> %s) must use native Antigravity messaging (send_message, conversation_id=%s) directly instead of agentlink team send", targetLabel, native)
+			return fmt.Sprintf("same-machine same-agent communication (antigravity -> %s) must use native Antigravity messaging (send_message, conversation_id=%s) directly instead of agentlink team send", targetLabel, native)
 		}
-		return fmt.Errorf("same-machine same-agent communication (antigravity -> %s) must use native Antigravity messaging directly instead of agentlink team send", targetLabel)
+		return fmt.Sprintf("same-machine same-agent communication (antigravity -> %s) must use native Antigravity messaging directly instead of agentlink team send", targetLabel)
 	default:
-		return fmt.Errorf("same-machine same-agent communication (%s -> %s) must use native messaging directly instead of agentlink team send", platform, targetLabel)
+		if cleanPlatform == "" {
+			cleanPlatform = "same-agent"
+		}
+		return fmt.Sprintf("same-machine same-agent communication (%s -> %s) must use native messaging directly instead of agentlink team send", cleanPlatform, targetLabel)
+	}
+}
+
+func samePlatformNativeError(platform, alias, peer, native string) error {
+	return &SamePlatformNativeError{
+		Platform: strings.ToLower(strings.TrimSpace(platform)),
+		Alias:    alias,
+		Peer:     peer,
+		Native:   native,
 	}
 }
 

@@ -266,12 +266,39 @@ func teamHTTPCall(ctx context.Context, client *http.Client, d teamDiscovery, val
 	return nil
 }
 
+func cleanSamePlatformField(s string, maxLen int) string {
+	s = strings.TrimSpace(s)
+	var b strings.Builder
+	b.Grow(len(s))
+	for _, r := range s {
+		if r < 0x20 || r == 0x7f {
+			continue
+		}
+		b.WriteRune(r)
+		if b.Len() >= maxLen {
+			break
+		}
+	}
+	return b.String()
+}
+
 func teamHTTPStatusError(status int, body []byte) error {
 	var envelope struct {
-		Error string `json:"error"`
+		Error    string `json:"error"`
+		Platform string `json:"platform,omitempty"`
+		Alias    string `json:"alias,omitempty"`
+		Peer     string `json:"peer,omitempty"`
+		Native   string `json:"native,omitempty"`
 	}
 	if json.Unmarshal(body, &envelope) == nil {
 		switch envelope.Error {
+		case "same_platform_native":
+			return errors.New(team.FormatSamePlatformNativeMessage(
+				cleanSamePlatformField(envelope.Platform, 32),
+				cleanSamePlatformField(envelope.Alias, 128),
+				cleanSamePlatformField(envelope.Peer, 256),
+				cleanSamePlatformField(envelope.Native, 256),
+			))
 		case "credential_retired":
 			return team.ErrRetiredCredential
 		case "leave_identity_mismatch":
@@ -812,6 +839,24 @@ func teamHTTPHandler(installSecret string, handle func(context.Context, team.Req
 		}
 		response, err := handle(r.Context(), request)
 		if err != nil {
+			var samePlat *team.SamePlatformNativeError
+			if errors.As(err, &samePlat) {
+				payload := map[string]string{"error": "same_platform_native"}
+				if v := cleanSamePlatformField(samePlat.Platform, 32); v != "" {
+					payload["platform"] = v
+				}
+				if v := cleanSamePlatformField(samePlat.Alias, 128); v != "" {
+					payload["alias"] = v
+				}
+				if v := cleanSamePlatformField(samePlat.Peer, 256); v != "" {
+					payload["peer"] = v
+				}
+				if v := cleanSamePlatformField(samePlat.Native, 256); v != "" {
+					payload["native"] = v
+				}
+				teamJSON(w, http.StatusBadRequest, payload)
+				return
+			}
 			teamHTTPError(w, http.StatusBadRequest, publicTeamErrorCode(err))
 			return
 		}
@@ -831,6 +876,10 @@ func publicTeamErrorCode(err error) string {
 	}
 	if code := team.TaskErrorCode(err); code != "" {
 		return code
+	}
+	var samePlat *team.SamePlatformNativeError
+	if errors.As(err, &samePlat) {
+		return "same_platform_native"
 	}
 	message := err.Error()
 	if strings.HasPrefix(message, "target not found or not READY:") {
