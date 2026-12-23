@@ -306,6 +306,30 @@ func teamHTTPStatusError(status int, body []byte) error {
 			return errors.New("team request ID is invalid; check its status before retrying")
 		case "schedule_inactive":
 			return errors.New(agyBusyScheduleStop)
+		case "task_not_found":
+			return errors.New("task was not found in this project")
+		case "task_duplicate_id":
+			return errors.New("task ID already exists in this project (case-insensitive)")
+		case "task_version_conflict":
+			return errors.New("task version conflict; refresh with team task show and retry")
+		case "task_unauthorized":
+			return errors.New("not authorized for this task operation")
+		case "task_cycle":
+			return errors.New("task dependency would introduce a cycle")
+		case "task_self_accept":
+			return errors.New("task owner cannot accept their own task; assign an independent reviewer")
+		case "task_not_in_review":
+			return errors.New("task must be in IN_REVIEW state before acceptance")
+		case "task_invalid_dep":
+			return errors.New("invalid or missing dependency task ID in this project")
+		case "task_invalid_state":
+			return errors.New("invalid task state; use TODO, IN_PROGRESS, BLOCKED, IN_REVIEW, or CANCELLED (DONE requires accept)")
+		case "task_invalid_field":
+			return errors.New("invalid task field value")
+		case "task_target_not_ready":
+			return errors.New("target member is not READY in this project")
+		case "task_terminal_state":
+			return errors.New("task is DONE or CANCELLED; only @master can modify or reopen it")
 		case "unauthorized":
 			return errors.New("team request was rejected")
 		}
@@ -774,6 +798,9 @@ func publicTeamErrorCode(err error) string {
 	}
 	if errors.Is(err, errTeamLowStorage) {
 		return "insufficient_storage"
+	}
+	if code := team.TaskErrorCode(err); code != "" {
+		return code
 	}
 	message := err.Error()
 	if strings.HasPrefix(message, "target not found or not READY:") {

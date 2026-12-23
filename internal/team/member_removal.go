@@ -162,7 +162,7 @@ func (s *Store) AdminRemove(project, memberID string, expectedVersion int64, pre
 		if _, err := tx.Exec(`INSERT INTO member_exits(member_id,project,state,started_at,ended_at,exit_kind,actor_id,version) VALUES(?,?,'WITHDRAWN',?,?,'WITHDRAW','local-admin',?) ON CONFLICT(member_id) DO UPDATE SET state='WITHDRAWN',ended_at=excluded.ended_at,exit_kind='WITHDRAW',actor_id='local-admin',version=excluded.version`, target.ID, target.Project, now, now, version+1); err != nil {
 			return Response{}, err
 		}
-		if _, err := tx.Exec(`UPDATE members SET native=?,peer='' WHERE id=? AND project=?`, "retired:"+target.ID, target.ID, target.Project); err != nil {
+		if _, err := tx.Exec(`UPDATE members SET native=?,peer='',task_tracker=0 WHERE id=? AND project=?`, "retired:"+target.ID, target.ID, target.Project); err != nil {
 			return Response{}, err
 		}
 		result, err := tx.Exec(`UPDATE projects SET version=version+1 WHERE id=? AND version=?`, target.Project, version)

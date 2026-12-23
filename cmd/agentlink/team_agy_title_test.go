@@ -263,7 +263,7 @@ func TestAGYFormalTitlesProjectConsistentlyAndGuardSummaryCollision(t *testing.T
 	t.Cleanup(func() { teamCallCLI, teamHomeCLI = oldCall, oldHome })
 	sender := &command{stdout: &bytes.Buffer{}, stderr: &bytes.Buffer{}}
 	sendReq := team.Request{Platform: "antigravity", Native: titleTestNative, Secret: "main-secret"}
-	err = sender.teamSend(context.Background(), sendReq, "", "客户端唯一", "must not resolve", "1-123e4567-e89b-42d3-a456-426614174106", "", false, "", "", "")
+	err = sender.teamSend(context.Background(), sendReq, "", "客户端唯一", "must not resolve", "1-123e4567-e89b-42d3-a456-426614174106", "", false, "", "", "", "")
 	if err == nil || !strings.Contains(err.Error(), "lossy display-name collision") {
 		t.Fatalf("summary/title collision reached send: %v", err)
 	}

@@ -328,6 +328,7 @@ func migrateAGYMailSchema(db *sql.DB) error {
 		{"anomaly_kind", `TEXT NOT NULL DEFAULT ''`},
 		{"delivery_digest", `TEXT NOT NULL DEFAULT ''`},
 		{"delivery_format", `TEXT NOT NULL DEFAULT ''`},
+		{"task_id", `TEXT NOT NULL DEFAULT ''`},
 	} {
 		if err := ensureMailColumnTx(tx, column.name, column.definition); err != nil {
 			return err
@@ -383,12 +384,13 @@ func migrateAGYMailSchema(db *sql.DB) error {
 			anomaly_kind TEXT NOT NULL DEFAULT '',
 			delivery_digest TEXT NOT NULL DEFAULT '',
 			delivery_format TEXT NOT NULL DEFAULT '',
+			task_id TEXT NOT NULL DEFAULT '',
 			UNIQUE(project,sender_id,request_id),
 			UNIQUE(project,seq)
 		)`); err != nil {
 			return err
 		}
-		if _, err := tx.Exec(`INSERT INTO mail_messages_agy_new SELECT id,project,seq,sender_id,target_id,request_id,target_address,route,digest,text,ref,state,created_at,updated_at,claim_until,acked_at,unknown_reason,unknown_at,unknown_from,unknown_wait_seconds,consumed_at,expires_at,delivery_method,claimed_at,call_ms,result_retried,duplicate_acks,agy_attempt,agy_read_at,msg_type,scope,acceptance,work_stage,work_note,anomaly_kind,delivery_digest,delivery_format FROM mail_messages`); err != nil {
+		if _, err := tx.Exec(`INSERT INTO mail_messages_agy_new SELECT id,project,seq,sender_id,target_id,request_id,target_address,route,digest,text,ref,state,created_at,updated_at,claim_until,acked_at,unknown_reason,unknown_at,unknown_from,unknown_wait_seconds,consumed_at,expires_at,delivery_method,claimed_at,call_ms,result_retried,duplicate_acks,agy_attempt,agy_read_at,msg_type,scope,acceptance,work_stage,work_note,anomaly_kind,delivery_digest,delivery_format,task_id FROM mail_messages`); err != nil {
 			return err
 		}
 		if _, err := tx.Exec(`DROP TABLE mail_messages`); err != nil {

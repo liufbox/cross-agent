@@ -33,7 +33,7 @@ func TestDashboardOutgoingAndActiveLeaseQueries(t *testing.T) {
 		t.Fatal(err)
 	}
 	defer tx.Rollback()
-	members, err := dashboardMembers(context.Background(), tx, "p", "member_exits", "m.role_updated_at", now-120, now, nil, nil, true, true, nil)
+	members, err := dashboardMembers(context.Background(), tx, "p", "member_exits", "m.role_updated_at", now-120, now, nil, nil, true, true, true, nil)
 	if err != nil {
 		t.Fatal(err)
 	}

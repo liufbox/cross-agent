@@ -58,6 +58,7 @@ CREATE TABLE IF NOT EXISTS mail_messages (
 	anomaly_kind TEXT NOT NULL DEFAULT '',
 	delivery_digest TEXT NOT NULL DEFAULT '',
 	delivery_format TEXT NOT NULL DEFAULT '',
+	task_id TEXT NOT NULL DEFAULT '',
 	UNIQUE(project,sender_id,request_id),
 	UNIQUE(project,seq)
 );
@@ -123,6 +124,9 @@ CREATE TABLE IF NOT EXISTS mail_late_acks (
 		return err
 	}
 	if _, err = db.Exec(`CREATE INDEX IF NOT EXISTS mail_recipient_unknown ON mail_messages(project,target_id,seq) WHERE state='UNKNOWN' AND consumed_at=0`); err != nil {
+		return err
+	}
+	if _, err = db.Exec(`CREATE INDEX IF NOT EXISTS mail_project_task ON mail_messages(project,task_id,seq) WHERE task_id<>''`); err != nil {
 		return err
 	}
 	if err = initTakeoverSchema(db); err != nil {
@@ -253,7 +257,7 @@ func (s *Store) mailDiagnostic(r Request, me Member) (Response, error) {
 	if r.Text != "" || r.Ref != "" || r.Target != "" || r.Query != "" || r.Route != "" || r.Digest != "" || r.Reason != "" ||
 		r.MsgType != "" || r.Scope != "" || r.Acceptance != "" || r.WorkStage != "" || r.AnomalyKind != "" || r.WorkNote != "" ||
 		r.DeliveryDigest != "" || r.DeliveryFormat != "" ||
-		r.TaskID != "" || r.WorkingDir != "" || r.Worktree != "" || r.GitBranch != "" || r.Summary != "" || r.Remaining != "" || r.Verification != "" || r.ExpectedEpoch != 0 {
+		r.TaskID != "" || r.Task != nil || r.WorkingDir != "" || r.Worktree != "" || r.GitBranch != "" || r.Summary != "" || r.Remaining != "" || r.Verification != "" || r.ExpectedEpoch != 0 {
 		return Response{}, errors.New("diagnostic status does not accept message content or routing fields")
 	}
 	switch r.Op {
@@ -322,7 +326,7 @@ func (s *Store) mailDiagnostic(r Request, me Member) (Response, error) {
 			&m.UnknownReason, &m.UnknownAt, &m.UnknownFrom, &unknownWaitSeconds, &m.LateAckAt,
 			&m.DeliveryMethod, &m.ClaimedAt, &callMS, &resultRetried,
 			&m.MsgType, &m.BodyDigest, &m.DeliveryDigest, &m.DeliveryFormat,
-			&m.WorkStage, &m.AnomalyKind, &m.WorkNote); err != nil {
+			&m.WorkStage, &m.AnomalyKind, &m.WorkNote, &m.TaskID); err != nil {
 			return Response{}, err
 		}
 		m.ResultRetried = &resultRetried
@@ -394,7 +398,7 @@ func (s *Store) mailRecover(r Request, me Member) (Response, error) {
 	if (r.Project != "" && r.Project != me.Project) || r.Text != "" || r.Ref != "" || r.Target != "" || r.Query != "" || r.Route != "" || r.Digest != "" || (r.State != "" && r.State != "UNKNOWN") || r.Reason != "" || r.ID != "" || r.Peer != "" || r.Alias != "" || r.Role != "" || r.Challenge != "" || r.DeliveryMethod != "" || r.CallMS != nil || r.ResultAt != 0 || r.Attempt != "" || r.EventAt != 0 ||
 		r.MsgType != "" || r.Scope != "" || r.Acceptance != "" || r.WorkStage != "" || r.AnomalyKind != "" || r.WorkNote != "" ||
 		r.DeliveryDigest != "" || r.DeliveryFormat != "" ||
-		r.TaskID != "" || r.WorkingDir != "" || r.Worktree != "" || r.GitBranch != "" || r.Summary != "" || r.Remaining != "" || r.Verification != "" || r.ExpectedEpoch != 0 {
+		r.TaskID != "" || r.Task != nil || r.WorkingDir != "" || r.Worktree != "" || r.GitBranch != "" || r.Summary != "" || r.Remaining != "" || r.Verification != "" || r.ExpectedEpoch != 0 {
 		return Response{}, errors.New("recover accepts only cursor, limit and the UNKNOWN filter for this project")
 	}
 	limit := r.Limit
@@ -441,7 +445,7 @@ func (s *Store) mailRecover(r Request, me Member) (Response, error) {
 	if r.State == "UNKNOWN" {
 		stateFilter = " AND x.state='UNKNOWN'"
 	}
-	rows, err := s.db.Query(`SELECT x.id,x.seq,a.alias,b.alias,x.route,x.state,x.created_at,x.updated_at,x.claim_until,x.acked_at,x.consumed_at,x.unknown_reason,x.unknown_at,(x.text<>''),x.delivery_method,x.msg_type,x.work_stage,x.anomaly_kind,x.work_note
+	rows, err := s.db.Query(`SELECT x.id,x.seq,a.alias,b.alias,x.route,x.state,x.created_at,x.updated_at,x.claim_until,x.acked_at,x.consumed_at,x.unknown_reason,x.unknown_at,(x.text<>''),x.delivery_method,x.msg_type,x.work_stage,x.anomaly_kind,x.work_note,x.task_id
 	FROM mail_messages x JOIN members a ON a.id=x.sender_id AND a.project=x.project JOIN members b ON b.id=x.target_id AND b.project=x.project
 	WHERE x.project=? AND x.target_id=? AND x.consumed_at=0 AND x.state<>'CLOSED_UNKNOWN' AND x.state<>'CONSUMED' AND x.seq>?`+stateFilter+` ORDER BY x.seq LIMIT ?`, me.Project, me.ID, cursor, limit)
 	if err != nil {
@@ -451,7 +455,7 @@ func (s *Store) mailRecover(r Request, me Member) (Response, error) {
 	for rows.Next() {
 		var m Message
 		var bodyAvailable bool
-		if err := rows.Scan(&m.ID, &m.Seq, &m.From, &m.To, &m.Route, &m.State, &m.CreatedAt, &m.UpdatedAt, &m.ClaimUntil, &m.AckedAt, &m.ConsumedAt, &m.UnknownReason, &m.UnknownAt, &bodyAvailable, &m.DeliveryMethod, &m.MsgType, &m.WorkStage, &m.AnomalyKind, &m.WorkNote); err != nil {
+		if err := rows.Scan(&m.ID, &m.Seq, &m.From, &m.To, &m.Route, &m.State, &m.CreatedAt, &m.UpdatedAt, &m.ClaimUntil, &m.AckedAt, &m.ConsumedAt, &m.UnknownReason, &m.UnknownAt, &bodyAvailable, &m.DeliveryMethod, &m.MsgType, &m.WorkStage, &m.AnomalyKind, &m.WorkNote, &m.TaskID); err != nil {
 			return Response{}, err
 		}
 		m.BodyAvailable = &bodyAvailable
@@ -485,7 +489,7 @@ CASE WHEN x.consumed_at>0 THEN 'CONSUMED' ELSE x.state END,
 x.created_at,x.updated_at,x.claim_until,x.acked_at,x.consumed_at,
 x.unknown_reason,x.unknown_at,x.unknown_from,x.unknown_wait_seconds,
 COALESCE(l.acked_at,0),x.delivery_method,x.claimed_at,x.call_ms,x.result_retried,
-x.msg_type,x.digest,x.delivery_digest,x.delivery_format,x.work_stage,x.anomaly_kind,x.work_note
+x.msg_type,x.digest,x.delivery_digest,x.delivery_format,x.work_stage,x.anomaly_kind,x.work_note,x.task_id
 ` + from + `
 JOIN members a ON a.id=x.sender_id AND a.project=x.project
 JOIN members b ON b.id=x.target_id AND b.project=x.project
@@ -631,16 +635,29 @@ func (s *Store) mailResolve(r Request, me Member) (Response, error) {
 		if err := validRequestID(r.ID, time.Now().Unix()); err != nil {
 			return Response{}, err
 		}
-		var messageID, targetID, targetAddress, route, digest, ref string
-		err := s.db.QueryRow(`SELECT id,target_id,target_address,route,digest,ref FROM mail_messages WHERE project=? AND sender_id=? AND request_id=?`, me.Project, me.ID, r.ID).Scan(&messageID, &targetID, &targetAddress, &route, &digest, &ref)
+		var messageID, targetID, targetAddress, route, digest, ref, oldTaskID string
+		err := s.db.QueryRow(`SELECT id,target_id,target_address,route,digest,ref,task_id FROM mail_messages WHERE project=? AND sender_id=? AND request_id=?`, me.Project, me.ID, r.ID).Scan(&messageID, &targetID, &targetAddress, &route, &digest, &ref, &oldTaskID)
 		if err == nil {
-			if targetAddress != r.Target || (r.Query != "" && r.Query != targetID) || digest != r.Digest || ref != r.Ref {
+			reqTaskID := strings.TrimSpace(r.TaskID)
+			if targetAddress != r.Target || (r.Query != "" && r.Query != targetID) || digest != r.Digest || ref != r.Ref || !strings.EqualFold(oldTaskID, reqTaskID) {
 				return Response{}, errors.New("request ID was already used with different content")
 			}
 			return Response{Project: me.Project, ID: messageID, Target: targetID, Route: route, State: "REPLAY", Self: self}, nil
 		}
 		if !errors.Is(err, sql.ErrNoRows) {
 			return Response{}, err
+		}
+	}
+	if taskID := strings.TrimSpace(r.TaskID); taskID != "" {
+		if !taskIDPattern.MatchString(taskID) {
+			return Response{}, taskErr("task_not_found", fmt.Sprintf("task %q not found in this project", taskID))
+		}
+		var exists bool
+		if err := s.db.QueryRow(`SELECT EXISTS(SELECT 1 FROM tasks WHERE project=? AND lower(task_id)=lower(?))`, me.Project, taskID).Scan(&exists); err != nil {
+			return Response{}, err
+		}
+		if !exists {
+			return Response{}, taskErr("task_not_found", fmt.Sprintf("task %q not found in this project", taskID))
 		}
 	}
 	if me.State == "HANDOFF" {
@@ -766,18 +783,26 @@ func mailSend(tx *sql.Tx, r Request, me Member, now int64) (Response, error) {
 		h := sha256.Sum256([]byte(r.Text))
 		wantDigest = hex.EncodeToString(h[:])
 	}
+	reqTaskID := strings.TrimSpace(r.TaskID)
 	var oldID string
 	var oldTargetID string
-	var oldTargetAddress, oldRoute, oldDigest, oldRef, oldMsgType, oldScope, oldAcceptance string
-	err = tx.QueryRow(`SELECT id,target_id,target_address,route,digest,ref,msg_type,scope,acceptance FROM mail_messages WHERE project=? AND sender_id=? AND request_id=?`, me.Project, me.ID, r.ID).Scan(&oldID, &oldTargetID, &oldTargetAddress, &oldRoute, &oldDigest, &oldRef, &oldMsgType, &oldScope, &oldAcceptance)
+	var oldTargetAddress, oldRoute, oldDigest, oldRef, oldMsgType, oldScope, oldAcceptance, oldTaskID string
+	err = tx.QueryRow(`SELECT id,target_id,target_address,route,digest,ref,msg_type,scope,acceptance,task_id FROM mail_messages WHERE project=? AND sender_id=? AND request_id=?`, me.Project, me.ID, r.ID).Scan(&oldID, &oldTargetID, &oldTargetAddress, &oldRoute, &oldDigest, &oldRef, &oldMsgType, &oldScope, &oldAcceptance, &oldTaskID)
 	if err == nil {
-		if oldTargetAddress != r.Target || (r.Query != "" && oldTargetID != r.Query) || oldRoute != r.Route || oldDigest != wantDigest || oldRef != r.Ref || oldMsgType != msgType || oldScope != r.Scope || oldAcceptance != r.Acceptance {
+		if oldTargetAddress != r.Target || (r.Query != "" && oldTargetID != r.Query) || oldRoute != r.Route || oldDigest != wantDigest || oldRef != r.Ref || oldMsgType != msgType || oldScope != r.Scope || oldAcceptance != r.Acceptance || !strings.EqualFold(oldTaskID, reqTaskID) {
 			return Response{}, errors.New("request ID was already used with different content")
 		}
 		return Response{Project: me.Project, ID: oldID, Route: r.Route, State: "REPLAY"}, nil
 	}
 	if !errors.Is(err, sql.ErrNoRows) {
 		return Response{}, err
+	}
+	linkedTaskID := ""
+	if reqTaskID != "" {
+		linkedTaskID, err = resolveTaskByIDCaseInsensitiveTx(tx, me.Project, reqTaskID)
+		if err != nil {
+			return Response{}, err
+		}
 	}
 	if me.State == "HANDOFF" {
 		return Response{}, errors.New("member is in handoff; new mail operations are blocked")
@@ -865,7 +890,7 @@ func mailSend(tx *sql.Tx, r Request, me Member, now int64) (Response, error) {
 		claimUntil = now + 300
 		claimedAt = now
 	}
-	if _, err := tx.Exec(`INSERT INTO mail_messages(id,project,seq,sender_id,target_id,request_id,target_address,route,digest,text,ref,state,created_at,updated_at,claim_until,claimed_at,delivery_method,msg_type,scope,acceptance) VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)`, serverID, me.Project, seq, me.ID, target.ID, r.ID, r.Target, route, digest, body, r.Ref, state, now, now, claimUntil, claimedAt, deliveryMethod, msgType, r.Scope, r.Acceptance); err != nil {
+	if _, err := tx.Exec(`INSERT INTO mail_messages(id,project,seq,sender_id,target_id,request_id,target_address,route,digest,text,ref,state,created_at,updated_at,claim_until,claimed_at,delivery_method,msg_type,scope,acceptance,task_id) VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)`, serverID, me.Project, seq, me.ID, target.ID, r.ID, r.Target, route, digest, body, r.Ref, state, now, now, claimUntil, claimedAt, deliveryMethod, msgType, r.Scope, r.Acceptance, linkedTaskID); err != nil {
 		return Response{}, err
 	}
 	if err := recordMailEventTx(tx, MailEvent{
@@ -1034,7 +1059,7 @@ func mailInbox(tx *sql.Tx, r Request, me Member) (Response, error) {
 		}
 		cursor = v
 	}
-	query := `SELECT x.id,x.seq,a.alias,b.alias,x.route,COALESCE(x.text,''),x.state,x.ref,x.msg_type,x.scope,x.acceptance,x.digest,x.work_stage,x.anomaly_kind,x.work_note,x.delivery_digest,x.delivery_format FROM mail_messages x JOIN members a ON a.id=x.sender_id AND a.project=x.project JOIN members b ON b.id=x.target_id AND b.project=x.project WHERE x.project=? AND x.target_id=? AND x.consumed_at=0 AND x.state<>'CLOSED_UNKNOWN' AND x.state<>'CONSUMED'`
+	query := `SELECT x.id,x.seq,a.alias,b.alias,x.route,COALESCE(x.text,''),x.state,x.ref,x.msg_type,x.scope,x.acceptance,x.digest,x.work_stage,x.anomaly_kind,x.work_note,x.delivery_digest,x.delivery_format,x.task_id FROM mail_messages x JOIN members a ON a.id=x.sender_id AND a.project=x.project JOIN members b ON b.id=x.target_id AND b.project=x.project WHERE x.project=? AND x.target_id=? AND x.consumed_at=0 AND x.state<>'CLOSED_UNKNOWN' AND x.state<>'CONSUMED'`
 	args := []any{me.Project, me.ID}
 	if r.ID != "" {
 		query += ` AND x.id=?`
@@ -1074,7 +1099,7 @@ func mailInbox(tx *sql.Tx, r Request, me Member) (Response, error) {
 	out := Response{Project: me.Project, Name: projectName, Self: publicMember(me)}
 	for rows.Next() {
 		var m Message
-		if err := rows.Scan(&m.ID, &m.Seq, &m.From, &m.To, &m.Route, &m.Text, &m.State, &m.Ref, &m.MsgType, &m.Scope, &m.Acceptance, &m.BodyDigest, &m.WorkStage, &m.AnomalyKind, &m.WorkNote, &m.DeliveryDigest, &m.DeliveryFormat); err != nil {
+		if err := rows.Scan(&m.ID, &m.Seq, &m.From, &m.To, &m.Route, &m.Text, &m.State, &m.Ref, &m.MsgType, &m.Scope, &m.Acceptance, &m.BodyDigest, &m.WorkStage, &m.AnomalyKind, &m.WorkNote, &m.DeliveryDigest, &m.DeliveryFormat, &m.TaskID); err != nil {
 			return Response{}, err
 		}
 		if (m.Route == "native" || m.Route == "agy_sidecar") && r.ID == "" {
@@ -1112,11 +1137,11 @@ func mailInbox(tx *sql.Tx, r Request, me Member) (Response, error) {
 func mailMessage(tx *sql.Tx, id string, includeText bool) (Message, error) {
 	var m Message
 	var sender, target string
-	query := `SELECT id,seq,sender_id,target_id,route,text,state,ref,msg_type,scope,acceptance,digest,work_stage,anomaly_kind,work_note,delivery_digest,delivery_format FROM mail_messages WHERE id=?`
+	query := `SELECT id,seq,sender_id,target_id,route,text,state,ref,msg_type,scope,acceptance,digest,work_stage,anomaly_kind,work_note,delivery_digest,delivery_format,task_id FROM mail_messages WHERE id=?`
 	if !includeText {
-		query = `SELECT id,seq,sender_id,target_id,route,'' AS text,state,ref,msg_type,'' AS scope,'' AS acceptance,digest,work_stage,anomaly_kind,work_note,delivery_digest,delivery_format FROM mail_messages WHERE id=?`
+		query = `SELECT id,seq,sender_id,target_id,route,'' AS text,state,ref,msg_type,'' AS scope,'' AS acceptance,digest,work_stage,anomaly_kind,work_note,delivery_digest,delivery_format,task_id FROM mail_messages WHERE id=?`
 	}
-	err := tx.QueryRow(query, id).Scan(&m.ID, &m.Seq, &sender, &target, &m.Route, &m.Text, &m.State, &m.Ref, &m.MsgType, &m.Scope, &m.Acceptance, &m.BodyDigest, &m.WorkStage, &m.AnomalyKind, &m.WorkNote, &m.DeliveryDigest, &m.DeliveryFormat)
+	err := tx.QueryRow(query, id).Scan(&m.ID, &m.Seq, &sender, &target, &m.Route, &m.Text, &m.State, &m.Ref, &m.MsgType, &m.Scope, &m.Acceptance, &m.BodyDigest, &m.WorkStage, &m.AnomalyKind, &m.WorkNote, &m.DeliveryDigest, &m.DeliveryFormat, &m.TaskID)
 	if err != nil {
 		return Message{}, err
 	}
@@ -1155,9 +1180,9 @@ func mailResult(tx *sql.Tx, r Request, me Member, now int64) error {
 	if !ValidAnomalyKind(r.AnomalyKind) {
 		return errors.New("invalid anomaly_kind")
 	}
-	var project, sender, target, route, state, deliveryMethod, bodyDigest string
+	var project, sender, target, route, state, deliveryMethod, bodyDigest, msgTaskID string
 	var claimUntil int64
-	if err := tx.QueryRow(`SELECT project,sender_id,target_id,route,state,delivery_method,claim_until,digest FROM mail_messages WHERE id=?`, r.ID).Scan(&project, &sender, &target, &route, &state, &deliveryMethod, &claimUntil, &bodyDigest); err != nil {
+	if err := tx.QueryRow(`SELECT project,sender_id,target_id,route,state,delivery_method,claim_until,digest,task_id FROM mail_messages WHERE id=?`, r.ID).Scan(&project, &sender, &target, &route, &state, &deliveryMethod, &claimUntil, &bodyDigest, &msgTaskID); err != nil {
 		return err
 	}
 	if route == "agy_sidecar" {
@@ -1216,7 +1241,7 @@ func mailResult(tx *sql.Tx, r Request, me Member, now int64) error {
 		var targetPlatform, targetNative string
 		_ = tx.QueryRow(`SELECT platform,native FROM members WHERE project=? AND id=?`, project, target).Scan(&targetPlatform, &targetNative)
 		if _, err := upsertWorkStateTx(tx, workStateUpdate{
-			MessageID: r.ID, Project: project, OwnerMemberID: target,
+			MessageID: r.ID, Project: project, TaskID: msgTaskID, OwnerMemberID: target,
 			OwnerAlias: toAlias, OwnerPlatform: targetPlatform, OwnerNative: targetNative,
 			WorkStage: "NEEDS_VERIFICATION", TerminationReason: anomalyKind, UpdatedAt: now,
 		}); err != nil {
@@ -1282,7 +1307,7 @@ func mailUnknownReason(input, route, sender, target string, me Member) (string, 
 func mailResultRetry(tx *sql.Tx, r Request, me Member, now int64) error {
 	if r.Project != me.Project || r.Text != "" || r.Ref != "" || r.Target != "" || r.Query != "" || r.Route != "" || r.Digest != "" || r.Peer != "" || r.Alias != "" || r.Role != "" || r.Challenge != "" || r.Cursor != "" || r.Limit != 0 || r.DeliveryMethod != "" ||
 		r.MsgType != "" || r.Scope != "" || r.Acceptance != "" || r.WorkStage != "" || r.WorkNote != "" ||
-		r.TaskID != "" || r.WorkingDir != "" || r.Worktree != "" || r.GitBranch != "" || r.Summary != "" || r.Remaining != "" || r.Verification != "" || r.ExpectedEpoch != 0 {
+		r.TaskID != "" || r.Task != nil || r.WorkingDir != "" || r.Worktree != "" || r.GitBranch != "" || r.Summary != "" || r.Remaining != "" || r.Verification != "" || r.ExpectedEpoch != 0 {
 		return errors.New("result-retry requires the exact project and accepts only original result fields")
 	}
 	if r.DeliveryDigest != "" && !validDigest(r.DeliveryDigest) {
@@ -1310,9 +1335,9 @@ func mailResultRetry(tx *sql.Tx, r Request, me Member, now int64) error {
 		}
 		callMS = *r.CallMS
 	}
-	var project, sender, target, route, state, deliveryMethod, bodyDigest string
+	var project, sender, target, route, state, deliveryMethod, bodyDigest, msgTaskID string
 	var claimedAt, claimUntil, consumedAt int64
-	if err := tx.QueryRow(`SELECT project,sender_id,target_id,route,state,delivery_method,claimed_at,claim_until,consumed_at,digest FROM mail_messages WHERE id=?`, r.ID).Scan(&project, &sender, &target, &route, &state, &deliveryMethod, &claimedAt, &claimUntil, &consumedAt, &bodyDigest); err != nil {
+	if err := tx.QueryRow(`SELECT project,sender_id,target_id,route,state,delivery_method,claimed_at,claim_until,consumed_at,digest,task_id FROM mail_messages WHERE id=?`, r.ID).Scan(&project, &sender, &target, &route, &state, &deliveryMethod, &claimedAt, &claimUntil, &consumedAt, &bodyDigest, &msgTaskID); err != nil {
 		return err
 	}
 	if route == "agy_sidecar" {
@@ -1370,7 +1395,7 @@ func mailResultRetry(tx *sql.Tx, r Request, me Member, now int64) error {
 		var targetPlatform, targetNative string
 		_ = tx.QueryRow(`SELECT platform,native FROM members WHERE project=? AND id=?`, project, target).Scan(&targetPlatform, &targetNative)
 		if _, err := upsertWorkStateTx(tx, workStateUpdate{
-			MessageID: r.ID, Project: project, OwnerMemberID: target,
+			MessageID: r.ID, Project: project, TaskID: msgTaskID, OwnerMemberID: target,
 			OwnerAlias: toAlias, OwnerPlatform: targetPlatform, OwnerNative: targetNative,
 			WorkStage: "NEEDS_VERIFICATION", TerminationReason: anomalyKind, UpdatedAt: now,
 		}); err != nil {
@@ -1391,9 +1416,9 @@ func mailResultRetry(tx *sql.Tx, r Request, me Member, now int64) error {
 }
 
 func mailReceipt(tx *sql.Tx, r Request, me Member, now int64) (Response, error) {
-	var project, sender, target, state, route, workStage, anomalyKind, workNote, bodyDigest, deliveryMethod, deliveryFormat, deliveryDigest string
+	var project, sender, target, state, route, workStage, anomalyKind, workNote, bodyDigest, deliveryMethod, deliveryFormat, deliveryDigest, msgTaskID string
 	var consumedAt, agyReadAt int64
-	if err := tx.QueryRow(`SELECT project,sender_id,target_id,state,consumed_at,route,agy_read_at,work_stage,anomaly_kind,work_note,digest,delivery_method,delivery_format,delivery_digest FROM mail_messages WHERE id=?`, r.ID).Scan(&project, &sender, &target, &state, &consumedAt, &route, &agyReadAt, &workStage, &anomalyKind, &workNote, &bodyDigest, &deliveryMethod, &deliveryFormat, &deliveryDigest); err != nil {
+	if err := tx.QueryRow(`SELECT project,sender_id,target_id,state,consumed_at,route,agy_read_at,work_stage,anomaly_kind,work_note,digest,delivery_method,delivery_format,delivery_digest,task_id FROM mail_messages WHERE id=?`, r.ID).Scan(&project, &sender, &target, &state, &consumedAt, &route, &agyReadAt, &workStage, &anomalyKind, &workNote, &bodyDigest, &deliveryMethod, &deliveryFormat, &deliveryDigest, &msgTaskID); err != nil {
 		return Response{}, err
 	}
 	if project != me.Project || target != me.ID {
@@ -1495,9 +1520,13 @@ func mailReceipt(tx *sql.Tx, r Request, me Member, now int64) (Response, error) 
 			return Response{}, err
 		}
 		state = "ACKED"
+		wsTaskID := r.TaskID
+		if wsTaskID == "" {
+			wsTaskID = msgTaskID
+		}
 		var wsErr error
 		ws, wsErr = upsertWorkStateTx(tx, workStateUpdate{
-			MessageID: r.ID, Project: project, TaskID: r.TaskID,
+			MessageID: r.ID, Project: project, TaskID: wsTaskID,
 			OwnerMemberID: me.ID, OwnerAlias: toAlias, OwnerPlatform: me.Platform, OwnerNative: me.Native,
 			WorkingDir: r.WorkingDir, Worktree: r.Worktree, GitBranch: r.GitBranch,
 			WorkStage: workStage, UpdatedAt: now,
@@ -1603,7 +1632,7 @@ func mailStatus(tx *sql.Tx, r Request, me Member) (Response, error) {
 		}
 		cursor = v
 	}
-	q := `SELECT x.id,x.seq,a.alias,b.alias,x.route,'' AS text,CASE WHEN x.consumed_at>0 THEN 'CONSUMED' ELSE x.state END,x.ref FROM mail_messages x JOIN members a ON a.id=x.sender_id AND a.project=x.project JOIN members b ON b.id=x.target_id AND b.project=x.project WHERE x.project=? AND x.seq>?`
+	q := `SELECT x.id,x.seq,a.alias,b.alias,x.route,'' AS text,CASE WHEN x.consumed_at>0 THEN 'CONSUMED' ELSE x.state END,x.ref,x.task_id FROM mail_messages x JOIN members a ON a.id=x.sender_id AND a.project=x.project JOIN members b ON b.id=x.target_id AND b.project=x.project WHERE x.project=? AND x.seq>?`
 	args := []any{me.Project, cursor}
 	if me.ID != mainID {
 		q += ` AND (x.sender_id=? OR x.target_id=?)`
@@ -1618,7 +1647,7 @@ func mailStatus(tx *sql.Tx, r Request, me Member) (Response, error) {
 	defer rows.Close()
 	for rows.Next() {
 		var m Message
-		if err := rows.Scan(&m.ID, &m.Seq, &m.From, &m.To, &m.Route, &m.Text, &m.State, &m.Ref); err != nil {
+		if err := rows.Scan(&m.ID, &m.Seq, &m.From, &m.To, &m.Route, &m.Text, &m.State, &m.Ref, &m.TaskID); err != nil {
 			return Response{}, err
 		}
 		out.Messages = append(out.Messages, m)
@@ -1626,6 +1655,11 @@ func mailStatus(tx *sql.Tx, r Request, me Member) (Response, error) {
 	}
 	if err := rows.Err(); err != nil {
 		return Response{}, err
+	}
+	if me.State == "READY" {
+		if sum, sumErr := taskSummaryForMemberTx(tx, me.Project, me); sumErr == nil && sum != nil {
+			out.TaskSummary = sum
+		}
 	}
 	return out, nil
 }
@@ -1810,7 +1844,7 @@ func mailCheckpoint(tx *sql.Tx, r Request, me Member, now int64) (Response, erro
 	if r.Text != "" || r.Ref != "" || r.Target != "" || r.Query != "" || r.Route != "" || r.Digest != "" ||
 		r.Peer != "" || r.Alias != "" || r.Role != "" || r.Challenge != "" || r.Cursor != "" || r.Limit != 0 ||
 		r.DeliveryMethod != "" || r.DeliveryDigest != "" || r.DeliveryFormat != "" || r.CallMS != nil || r.ResultAt != 0 ||
-		r.MsgType != "" || r.Scope != "" || r.Acceptance != "" || r.State != "" || r.Reason != "" || r.ExpectedEpoch != 0 {
+		r.MsgType != "" || r.Scope != "" || r.Acceptance != "" || r.State != "" || r.Reason != "" || r.ExpectedEpoch != 0 || r.Task != nil {
 		return Response{}, errors.New("checkpoint accepts only id, work_stage, anomaly_kind, work_note, and workspace/progress fields")
 	}
 	if !uuidNative.MatchString(r.ID) {
@@ -1823,10 +1857,10 @@ func mailCheckpoint(tx *sql.Tx, r Request, me Member, now int64) (Response, erro
 		return Response{}, errors.New("invalid anomaly_kind")
 	}
 	note := SanitizeAuditNote(r.WorkNote)
-	var project, sender, target, state, route, prevStage, prevAnomaly, bodyDigest, deliveryMethod, deliveryFormat, deliveryDigest string
+	var project, sender, target, state, route, prevStage, prevAnomaly, bodyDigest, deliveryMethod, deliveryFormat, deliveryDigest, msgTaskID string
 	var consumedAt int64
-	if err := tx.QueryRow(`SELECT project,sender_id,target_id,state,route,consumed_at,work_stage,anomaly_kind,digest,delivery_method,delivery_format,delivery_digest FROM mail_messages WHERE id=?`, r.ID).Scan(
-		&project, &sender, &target, &state, &route, &consumedAt, &prevStage, &prevAnomaly, &bodyDigest, &deliveryMethod, &deliveryFormat, &deliveryDigest,
+	if err := tx.QueryRow(`SELECT project,sender_id,target_id,state,route,consumed_at,work_stage,anomaly_kind,digest,delivery_method,delivery_format,delivery_digest,task_id FROM mail_messages WHERE id=?`, r.ID).Scan(
+		&project, &sender, &target, &state, &route, &consumedAt, &prevStage, &prevAnomaly, &bodyDigest, &deliveryMethod, &deliveryFormat, &deliveryDigest, &msgTaskID,
 	); err != nil {
 		return Response{}, err
 	}
@@ -1896,8 +1930,12 @@ func mailCheckpoint(tx *sql.Tx, r Request, me Member, now int64) (Response, erro
 	if r.WorkStage == "ESCALATED" {
 		escalatedAt = now
 	}
+	wsTaskID := r.TaskID
+	if wsTaskID == "" {
+		wsTaskID = msgTaskID
+	}
 	ws, err := upsertWorkStateTx(tx, workStateUpdate{
-		MessageID: r.ID, Project: project, TaskID: r.TaskID,
+		MessageID: r.ID, Project: project, TaskID: wsTaskID,
 		OwnerMemberID: me.ID, OwnerAlias: toAlias, OwnerPlatform: me.Platform, OwnerNative: me.Native,
 		WorkingDir: r.WorkingDir, Worktree: r.Worktree, GitBranch: r.GitBranch,
 		WorkStage: r.WorkStage, TerminationReason: newAnomaly,

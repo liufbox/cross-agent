@@ -31,6 +31,28 @@ type DashboardProject struct {
 	Events               []MemberEvent           `json:"events,omitempty"`
 	HasDepartures        bool                    `json:"has_departures"`
 	Communications       DashboardCommunications `json:"communications"`
+	Tasks                []DashboardTask         `json:"tasks,omitempty"`
+}
+
+// DashboardTask exposes read-only task ledger metadata without internal member
+// or native session IDs.
+type DashboardTask struct {
+	TaskID           string   `json:"task_id"`
+	Title            string   `json:"title"`
+	State            string   `json:"state"`
+	Ready            bool     `json:"ready,omitempty"`
+	WaitingDeps      []string `json:"waiting_deps,omitempty"`
+	OwnerAlias       string   `json:"owner_alias,omitempty"`
+	OwnerDeparted    bool     `json:"owner_departed,omitempty"`
+	ReviewerAlias    string   `json:"reviewer_alias,omitempty"`
+	ReviewerDeparted bool     `json:"reviewer_departed,omitempty"`
+	Deps             []string `json:"deps,omitempty"`
+	SpecRef          string   `json:"spec_ref,omitempty"`
+	Summary          string   `json:"summary,omitempty"`
+	Version          int64    `json:"version"`
+	UpdatedByAlias   string   `json:"updated_by_alias,omitempty"`
+	CreatedAt        int64    `json:"created_at"`
+	UpdatedAt        int64    `json:"updated_at"`
 }
 
 // DashboardCommunications contains aggregate delivery evidence for the last 24 hours.
@@ -147,6 +169,7 @@ type DashboardMember struct {
 	RoleReminder                     bool             `json:"role_reminder"`
 	State                            string           `json:"state"`
 	Main                             bool             `json:"main"`
+	TaskTracker                      bool             `json:"task_tracker,omitempty"`
 	Handoff                          bool             `json:"handoff,omitempty"`
 	Sent                             int64            `json:"sent"`
 	Consumed                         int64            `json:"consumed"`
@@ -343,6 +366,20 @@ func ReadDashboardWithNames(ctx context.Context, path string, resolve func([]Das
 	if err := ctx.Err(); err != nil {
 		return nil, err
 	}
+	var hasTasksTable bool
+	if err := db.QueryRowContext(bg, `SELECT EXISTS(SELECT 1 FROM sqlite_master WHERE type='table' AND name='tasks')`).Scan(&hasTasksTable); err != nil {
+		return nil, err
+	}
+	if err := ctx.Err(); err != nil {
+		return nil, err
+	}
+	var hasTaskTracker bool
+	if err := db.QueryRowContext(bg, `SELECT EXISTS(SELECT 1 FROM pragma_table_info('members') WHERE name='task_tracker')`).Scan(&hasTaskTracker); err != nil {
+		return nil, err
+	}
+	if err := ctx.Err(); err != nil {
+		return nil, err
+	}
 	var hasMainEpoch bool
 	if err := db.QueryRowContext(bg, "SELECT EXISTS(SELECT 1 FROM pragma_table_info('projects') WHERE name='main_epoch')").Scan(&hasMainEpoch); err != nil {
 		return nil, err
@@ -432,11 +469,20 @@ ORDER BY p.id`)
 			anomalyCount += item.Recent + item.Historical + item.Undated
 		}
 		p.AnomalyDetailLimited = anomalyCount > 256
-		members, err := dashboardMembers(ctx, db, p.Project, exitSource, roleUpdatedAt, now-120, now, activity, targetList, ackedAtAvailable, ackTimeoutColsAvailable, anomaliesByMember)
+		members, err := dashboardMembers(ctx, db, p.Project, exitSource, roleUpdatedAt, now-120, now, activity, targetList, ackedAtAvailable, ackTimeoutColsAvailable, hasTaskTracker, anomaliesByMember)
 		if err != nil {
 			return nil, err
 		}
 		p.Members = members
+		if hasTasksTable {
+			tasks, err := dashboardTasks(ctx, db, p.Project, exitSource)
+			if err != nil {
+				return nil, err
+			}
+			if len(tasks) > 0 {
+				p.Tasks = tasks
+			}
+		}
 		if exitSource == "member_exits" {
 			if err := ctx.Err(); err != nil {
 				return nil, err
@@ -712,7 +758,98 @@ func dashboardActivity(ctx context.Context, db *sql.Tx, cutoff, now, receiptMin,
 	return activity, nil
 }
 
-func dashboardMembers(ctx context.Context, db *sql.Tx, project, exitSource, roleUpdatedAt string, stalledCutoff, now int64, activity map[dashboardMemberKey]int64, targets *[]DashboardNameTarget, ackedAtAvailable, ackTimeoutColsAvailable bool, anomaliesByMember map[string][]AnomalySummary) ([]DashboardMember, error) {
+func dashboardTasks(ctx context.Context, db *sql.Tx, project, exitSource string) ([]DashboardTask, error) {
+	if err := ctx.Err(); err != nil {
+		return nil, err
+	}
+	bg := context.Background()
+	rows, err := db.QueryContext(bg, `SELECT task_id,project,title,state,owner_id,reviewer_id,deps_json,spec_ref,summary,version,updated_by,created_at,updated_at FROM tasks WHERE project=? ORDER BY task_id ASC`, project)
+	if err != nil {
+		return nil, err
+	}
+	var list []taskRow
+	states := make(map[string]string)
+	for rows.Next() {
+		if err := ctx.Err(); err != nil {
+			rows.Close()
+			return nil, err
+		}
+		var r taskRow
+		if err := rows.Scan(&r.taskID, &r.project, &r.title, &r.state, &r.ownerID, &r.reviewerID, &r.depsJSON, &r.specRef, &r.summary, &r.version, &r.updatedBy, &r.createdAt, &r.updatedAt); err != nil {
+			rows.Close()
+			return nil, err
+		}
+		list = append(list, r)
+		states[r.taskID] = r.state
+	}
+	if err := rows.Err(); err != nil {
+		rows.Close()
+		return nil, err
+	}
+	if err := rows.Close(); err != nil {
+		return nil, err
+	}
+	if len(list) == 0 {
+		return nil, nil
+	}
+	if err := ctx.Err(); err != nil {
+		return nil, err
+	}
+	query := `SELECT id, alias, native, '' FROM members WHERE project=?`
+	if exitSource == "member_exits" {
+		query = `SELECT m.id, m.alias, m.native, COALESCE(x.state,'') FROM members m LEFT JOIN member_exits x ON x.member_id=m.id WHERE m.project=?`
+	}
+	mRows, err := db.QueryContext(bg, query, project)
+	if err != nil {
+		return nil, err
+	}
+	members := make(map[string]taskMemberInfo)
+	for mRows.Next() {
+		if err := ctx.Err(); err != nil {
+			mRows.Close()
+			return nil, err
+		}
+		var id, alias, native, exitState string
+		if err := mRows.Scan(&id, &alias, &native, &exitState); err != nil {
+			mRows.Close()
+			return nil, err
+		}
+		departed := strings.HasPrefix(native, "retired:") || exitState == "LEFT" || exitState == "WITHDRAWN"
+		members[id] = taskMemberInfo{alias: alias, departed: departed}
+	}
+	if err := mRows.Err(); err != nil {
+		mRows.Close()
+		return nil, err
+	}
+	if err := mRows.Close(); err != nil {
+		return nil, err
+	}
+	out := make([]DashboardTask, 0, len(list))
+	for _, row := range list {
+		t := hydrateTask(row, states, members)
+		out = append(out, DashboardTask{
+			TaskID:           t.TaskID,
+			Title:            t.Title,
+			State:            t.State,
+			Ready:            t.Ready,
+			WaitingDeps:      t.WaitingDeps,
+			OwnerAlias:       t.OwnerAlias,
+			OwnerDeparted:    t.OwnerDeparted,
+			ReviewerAlias:    t.ReviewerAlias,
+			ReviewerDeparted: t.ReviewerDeparted,
+			Deps:             t.Deps,
+			SpecRef:          t.SpecRef,
+			Summary:          t.Summary,
+			Version:          t.Version,
+			UpdatedByAlias:   t.UpdatedByAlias,
+			CreatedAt:        t.CreatedAt,
+			UpdatedAt:        t.UpdatedAt,
+		})
+	}
+	return out, nil
+}
+
+func dashboardMembers(ctx context.Context, db *sql.Tx, project, exitSource, roleUpdatedAt string, stalledCutoff, now int64, activity map[dashboardMemberKey]int64, targets *[]DashboardNameTarget, ackedAtAvailable, ackTimeoutColsAvailable, taskTrackerAvailable bool, anomaliesByMember map[string][]AnomalySummary) ([]DashboardMember, error) {
 	if err := ctx.Err(); err != nil {
 		return nil, err
 	}
@@ -756,8 +893,12 @@ func dashboardMembers(ctx context.Context, db *sql.Tx, project, exitSource, role
 	if err := ctx.Err(); err != nil {
 		return nil, err
 	}
+	taskTrackerExpr := "0"
+	if taskTrackerAvailable {
+		taskTrackerExpr = "m.task_tracker"
+	}
 	rows, err := db.QueryContext(context.Background(), `
-SELECT m.id,m.alias,m.platform,m.role,`+roleUpdatedAt+`,m.state,(m.id=p.main_id),(x.state IS NOT NULL),m.native,m.peer,
+SELECT m.id,m.alias,m.platform,m.role,`+roleUpdatedAt+`,m.state,(m.id=p.main_id),`+taskTrackerExpr+`,(x.state IS NOT NULL),m.native,m.peer,
        COALESCE(st.sent,0),COALESCE(st.consumed,0),COALESCE(st.center,0),COALESCE(st.native,0),
        COALESCE(a.pending,0),COALESCE(a.unknown,0),COALESCE(a.queued,0),COALESCE(a.stalled,0),COALESCE(a.unconfirmed,0),
        COALESCE(a.awaiting_consumption,0),a.oldest_awaiting_ack,COALESCE(a.awaiting_age_unknown,0),a.oldest_unacked_created_at,COALESCE(a.recent_ack_timeouts,0)
@@ -786,7 +927,7 @@ ORDER BY m.alias,m.id`,
 		var main bool
 		var oldestAwaiting, oldestUnacked sql.NullInt64
 		var awaitingAgeUnknown int64
-		if err := rows.Scan(&memberID, &m.Alias, &m.Platform, &rawRole, &m.RoleUpdatedAt, &m.State, &main, &m.Handoff, &native, &peer,
+		if err := rows.Scan(&memberID, &m.Alias, &m.Platform, &rawRole, &m.RoleUpdatedAt, &m.State, &main, &m.TaskTracker, &m.Handoff, &native, &peer,
 			&m.Sent, &m.Consumed, &m.Center, &m.Native, &m.Pending, &m.Unknown, &m.Queued, &m.Stalled, &m.Unconfirmed,
 			&m.AwaitingConsumption, &oldestAwaiting, &awaitingAgeUnknown, &oldestUnacked, &m.RecentAckTimeouts); err != nil {
 			return nil, err

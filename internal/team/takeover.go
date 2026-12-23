@@ -219,7 +219,7 @@ func upsertWorkStateTx(tx *sql.Tx, u workStateUpdate) (*WorkState, error) {
 		summary,remaining,verification,work_note,escalated_at,updated_at
 	) VALUES(?,?,?,?,?,?,?,1,?,?,?,?,?,?,?,?,?,?,?)
 	ON CONFLICT(message_id) DO UPDATE SET
-		task_id=CASE WHEN excluded.task_id<>'' AND ?<>'' THEN excluded.task_id ELSE mail_work_state.task_id END,
+		task_id=CASE WHEN excluded.task_id<>'' AND ?<>'' AND (mail_work_state.task_id='' OR mail_work_state.task_id=mail_work_state.message_id OR ?<>mail_work_state.task_id) THEN excluded.task_id ELSE mail_work_state.task_id END,
 		owner_member_id=CASE WHEN mail_work_state.owner_member_id='' THEN excluded.owner_member_id ELSE mail_work_state.owner_member_id END,
 		owner_alias=CASE WHEN mail_work_state.owner_alias='' THEN excluded.owner_alias ELSE mail_work_state.owner_alias END,
 		owner_platform=CASE WHEN mail_work_state.owner_platform='' THEN excluded.owner_platform ELSE mail_work_state.owner_platform END,
@@ -238,7 +238,7 @@ func upsertWorkStateTx(tx *sql.Tx, u workStateUpdate) (*WorkState, error) {
 		u.MessageID, u.Project, initTaskID, u.OwnerMemberID, u.OwnerAlias, u.OwnerPlatform, u.OwnerNative,
 		workingDir, worktree, gitBranch, u.WorkStage, termReason,
 		summary, remaining, verification, workNote, u.EscalatedAt, u.UpdatedAt,
-		taskID,
+		taskID, taskID,
 	)
 	if err != nil {
 		return nil, err
@@ -349,6 +349,7 @@ type takeoverSnapshot struct {
 	WorkNote       string
 	ClaimUntil     int64
 	ConsumedAt     int64
+	TaskID         string
 	OwnerEpoch     int64
 	AuthTo         string
 	AuthBy         string
@@ -362,7 +363,7 @@ func loadTakeoverSnapshotTx(tx *sql.Tx, project, messageID string) (*takeoverSna
 	err := tx.QueryRow(`SELECT x.project,p.name,x.sender_id,a.alias,x.target_id,b.alias,b.platform,b.native,
 		x.state,x.msg_type,COALESCE(x.text,''),COALESCE(x.scope,''),COALESCE(x.acceptance,''),x.digest,
 		x.delivery_method,x.delivery_format,x.delivery_digest,x.work_stage,x.anomaly_kind,x.unknown_reason,x.work_note,
-		x.claim_until,x.consumed_at
+		x.claim_until,x.consumed_at,x.task_id
 		FROM mail_messages x
 		JOIN projects p ON p.id=x.project
 		JOIN members a ON a.id=x.sender_id AND a.project=x.project
@@ -373,7 +374,7 @@ func loadTakeoverSnapshotTx(tx *sql.Tx, project, messageID string) (*takeoverSna
 		&snap.State, &snap.MsgType, &snap.Text, &snap.Scope, &snap.Acceptance, &snap.BodyDigest,
 		&snap.DeliveryMethod, &snap.DeliveryFormat, &snap.DeliveryDigest,
 		&snap.WorkStage, &snap.AnomalyKind, &snap.UnknownReason, &snap.WorkNote,
-		&snap.ClaimUntil, &snap.ConsumedAt,
+		&snap.ClaimUntil, &snap.ConsumedAt, &snap.TaskID,
 	)
 	if err != nil {
 		return nil, err
@@ -606,6 +607,9 @@ func mailTakeoverExecute(tx *sql.Tx, r Request, me Member, now int64) (Response,
 		nextStage = "IN_PROGRESS"
 	}
 	taskID := prevWS.TaskID
+	if (taskID == "" || taskID == r.ID) && snap.TaskID != "" {
+		taskID = snap.TaskID
+	}
 	if taskID == "" {
 		taskID = r.ID
 	}
@@ -618,12 +622,12 @@ func mailTakeoverExecute(tx *sql.Tx, r Request, me Member, now int64) (Response,
 	}
 	if snap.WS != nil {
 		resWS, err := tx.Exec(`UPDATE mail_work_state SET
-			owner_member_id=?,owner_alias=?,owner_platform=?,owner_native=?,owner_epoch=?,
+			task_id=?,owner_member_id=?,owner_alias=?,owner_platform=?,owner_native=?,owner_epoch=?,
 			working_dir=?,worktree=?,git_branch=?,work_stage=?,
 			authorized_to='',authorized_by='',authorized_epoch=0,authorized_until=0,
 			escalated_at=0,updated_at=?
 			WHERE message_id=? AND project=? AND owner_epoch=?`,
-			me.ID, me.Alias, me.Platform, me.Native, newEpoch,
+			taskID, me.ID, me.Alias, me.Platform, me.Native, newEpoch,
 			workingDir, worktree, gitBranch, nextStage,
 			now, r.ID, snap.Project, snap.OwnerEpoch)
 		if err != nil {

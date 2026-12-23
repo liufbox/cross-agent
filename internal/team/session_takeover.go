@@ -64,7 +64,7 @@ func loadSessionTakeoverPreviewTx(tx *sql.Tx, project, rawFromAlias, callerID st
 		CanTakeover:  true,
 	}
 
-	rows, err := tx.Query(`SELECT x.id,COALESCE(w.task_id,x.id),COALESCE(a.alias,''),x.msg_type,x.state,
+	rows, err := tx.Query(`SELECT x.id,COALESCE(NULLIF(NULLIF(w.task_id,''),x.id),NULLIF(x.task_id,''),x.id),COALESCE(a.alias,''),x.msg_type,x.state,
 		COALESCE(NULLIF(w.work_stage,''),x.work_stage),
 		COALESCE(NULLIF(w.termination_reason,''),NULLIF(x.anomaly_kind,''),x.unknown_reason),
 		x.anomaly_kind,COALESCE(w.owner_epoch,1),
@@ -370,11 +370,12 @@ func mailSessionTakeoverExecute(tx *sql.Tx, r Request, me Member, now int64) (Re
 		anomalyKind    string
 		unknownReason  string
 		workNote       string
+		taskID         string
 	}
 	rows, err := tx.Query(`SELECT x.id,COALESCE(a.alias,''),x.msg_type,x.state,COALESCE(x.text,''),
 		COALESCE(x.scope,''),COALESCE(x.acceptance,''),x.digest,
 		x.delivery_method,x.delivery_format,x.delivery_digest,
-		x.work_stage,x.anomaly_kind,x.unknown_reason,x.work_note
+		x.work_stage,x.anomaly_kind,x.unknown_reason,x.work_note,x.task_id
 		FROM mail_messages x
 		LEFT JOIN members a ON a.id=x.sender_id AND a.project=x.project
 		WHERE x.project=? AND x.target_id=? AND x.consumed_at=0 AND x.state NOT IN ('CONSUMED','CLOSED_UNKNOWN')
@@ -388,7 +389,7 @@ func mailSessionTakeoverExecute(tx *sql.Tx, r Request, me Member, now int64) (Re
 		if err := rows.Scan(&row.id, &row.senderAlias, &row.msgType, &row.state, &row.text,
 			&row.scope, &row.acceptance, &row.bodyDigest,
 			&row.deliveryMethod, &row.deliveryFormat, &row.deliveryDigest,
-			&row.workStage, &row.anomalyKind, &row.unknownReason, &row.workNote); err != nil {
+			&row.workStage, &row.anomalyKind, &row.unknownReason, &row.workNote, &row.taskID); err != nil {
 			rows.Close()
 			return Response{}, err
 		}
@@ -459,6 +460,9 @@ func mailSessionTakeoverExecute(tx *sql.Tx, r Request, me Member, now int64) (Re
 
 		workingDir, worktree, gitBranch := reqWD, reqWT, reqBR
 		taskID := row.id
+		if row.taskID != "" {
+			taskID = row.taskID
+		}
 		nextStage := row.workStage
 		termReason := row.anomalyKind
 		if termReason == "" {
@@ -466,7 +470,7 @@ func mailSessionTakeoverExecute(tx *sql.Tx, r Request, me Member, now int64) (Re
 		}
 		summary, remaining, verification, workNote := "", "", "", SanitizeAuditNote(row.workNote)
 		if prevWS != nil {
-			if prevWS.TaskID != "" {
+			if prevWS.TaskID != "" && (prevWS.TaskID != row.id || row.taskID == "") {
 				taskID = prevWS.TaskID
 			}
 			if prevWS.WorkingDir != "" {
@@ -506,12 +510,12 @@ func mailSessionTakeoverExecute(tx *sql.Tx, r Request, me Member, now int64) (Re
 
 		if prevWS != nil {
 			resWS, err := tx.Exec(`UPDATE mail_work_state SET
-				owner_member_id=?,owner_alias=?,owner_platform=?,owner_native=?,owner_epoch=?,
+				task_id=?,owner_member_id=?,owner_alias=?,owner_platform=?,owner_native=?,owner_epoch=?,
 				working_dir=?,worktree=?,git_branch=?,work_stage=?,
 				authorized_to='',authorized_by='',authorized_epoch=0,authorized_until=0,
 				escalated_at=0,updated_at=?
 				WHERE message_id=? AND project=? AND owner_epoch=?`,
-				me.ID, me.Alias, me.Platform, me.Native, newEpoch,
+				taskID, me.ID, me.Alias, me.Platform, me.Native, newEpoch,
 				workingDir, worktree, gitBranch, nextStage,
 				now, row.id, me.Project, prevEpoch)
 			if err != nil {
@@ -603,7 +607,7 @@ func mailSessionTakeoverExecute(tx *sql.Tx, r Request, me Member, now int64) (Re
 			from.ID, me.Project, now, now, me.ID, ver+1); err != nil {
 			return Response{}, err
 		}
-		if _, err := tx.Exec(`UPDATE members SET native=?,peer='' WHERE id=? AND project=?`,
+		if _, err := tx.Exec(`UPDATE members SET native=?,peer='',task_tracker=0 WHERE id=? AND project=?`,
 			"retired:"+from.ID, from.ID, me.Project); err != nil {
 			return Response{}, err
 		}
@@ -617,6 +621,12 @@ func mailSessionTakeoverExecute(tx *sql.Tx, r Request, me Member, now int64) (Re
 	}
 	if len(safetyWarnings) > 0 {
 		warnings = append(warnings, "Safety-restricted interruption recorded on: "+strings.Join(safetyWarnings, ", ")+". Do NOT auto-loop or retry unchanged prompts.")
+	}
+	if unsettledTasks, tErr := memberUnsettledTaskIDsTx(tx, me.Project, from.ID); tErr != nil {
+		return Response{}, tErr
+	} else if len(unsettledTasks) > 0 {
+		bundle.UnsettledTaskIDs = unsettledTasks
+		warnings = append(warnings, fmt.Sprintf("@%s still owns unsettled task ledger item(s): %s. Task ownership is NOT auto-transferred; notify @master to reassign via `team task update --id <TASK_ID> --owner @%s`.", from.Alias, strings.Join(unsettledTasks, ", "), me.Alias))
 	}
 	if bundle.SkippedCount > 0 {
 		warnings = append(warnings, fmt.Sprintf("%d UNKNOWN message(s) without preserved body were left untouched on @%s.", bundle.SkippedCount, from.Alias))

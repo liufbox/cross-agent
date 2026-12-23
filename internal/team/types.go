@@ -35,8 +35,9 @@ type Request struct {
 	WorkStage      string `json:"work_stage,omitempty"`
 	AnomalyKind    string `json:"anomaly_kind,omitempty"`
 	WorkNote       string `json:"work_note,omitempty"`
-	TaskID         string `json:"task_id,omitempty"`
-	WorkingDir     string `json:"working_dir,omitempty"`
+	TaskID         string       `json:"task_id,omitempty"`
+	Task           *TaskRequest `json:"task,omitempty"`
+	WorkingDir     string       `json:"working_dir,omitempty"`
 	Worktree       string `json:"worktree,omitempty"`
 	GitBranch      string `json:"git_branch,omitempty"`
 	Summary        string `json:"summary,omitempty"`
@@ -61,6 +62,7 @@ type Member struct {
 	Peer          string `json:"peer,omitempty"`
 	State         string `json:"state,omitempty"`
 	Main          bool   `json:"main,omitempty"`
+	TaskTracker   bool   `json:"task_tracker,omitempty"`
 }
 
 type Response struct {
@@ -115,6 +117,11 @@ type Response struct {
 	PendingEvents     int64            `json:"pending_events"`
 	Events            []MemberEvent    `json:"events,omitempty"`
 	Departures        []Departure      `json:"departures,omitempty"`
+	Task              *Task            `json:"task,omitempty"`
+	Tasks             []Task           `json:"tasks,omitempty"`
+	TaskEvents        []TaskEvent      `json:"task_events,omitempty"`
+	TaskMessages      []TaskMessageRef `json:"task_messages,omitempty"`
+	TaskSummary       *TaskSummary     `json:"task_summary,omitempty"`
 }
 
 type Departure struct {
@@ -170,6 +177,7 @@ type Message struct {
 	BodyAvailable      *bool  `json:"body_available,omitempty"`
 	State              string `json:"state,omitempty"`
 	Ref                string `json:"ref,omitempty"`
+	TaskID             string `json:"task_id,omitempty"`
 	CreatedAt          int64  `json:"created_at,omitempty"`
 	UpdatedAt          int64  `json:"updated_at,omitempty"`
 	DeliveryMethod     string      `json:"delivery_method,omitempty"`
@@ -393,6 +401,92 @@ type SessionTakeoverBundle struct {
 	GitBranch              string                `json:"git_branch,omitempty"`
 	Warning                string                `json:"warning,omitempty"`
 	Tasks                  []SessionTakeoverTask `json:"tasks,omitempty"`
+	UnsettledTaskIDs       []string              `json:"unsettled_task_ids,omitempty"`
 	MemoryPaths            []string              `json:"memory_paths,omitempty"`
 	PreviousSessionLog     string                `json:"previous_session_log,omitempty"`
+}
+
+// TaskRequest carries scalar-only fields for `team task` operations so
+// team.Request remains Go-comparable.
+type TaskRequest struct {
+	ID          string `json:"id,omitempty"`
+	Title       string `json:"title,omitempty"`
+	TitleSet    bool   `json:"title_set,omitempty"`
+	State       string `json:"state,omitempty"`
+	StateSet    bool   `json:"state_set,omitempty"`
+	Owner       string `json:"owner,omitempty"`
+	OwnerSet    bool   `json:"owner_set,omitempty"`
+	Reviewer    string `json:"reviewer,omitempty"`
+	ReviewerSet bool   `json:"reviewer_set,omitempty"`
+	Deps        string `json:"deps,omitempty"`
+	DepsSet     bool   `json:"deps_set,omitempty"`
+	SpecRef     string `json:"spec_ref,omitempty"`
+	SpecRefSet  bool   `json:"spec_ref_set,omitempty"`
+	Summary     string `json:"summary,omitempty"`
+	SummarySet  bool   `json:"summary_set,omitempty"`
+	Note        string `json:"note,omitempty"`
+	Version     int64  `json:"version,omitempty"`
+	Decision    string `json:"decision,omitempty"`
+	ReadyOnly   bool   `json:"ready_only,omitempty"`
+	Enabled     bool   `json:"enabled,omitempty"`
+}
+
+// Task represents one project-scoped ledger item. Member aliases are exposed
+// instead of internal member or native session IDs.
+type Task struct {
+	TaskID           string   `json:"task_id"`
+	Project          string   `json:"project"`
+	Title            string   `json:"title"`
+	State            string   `json:"state"`
+	Ready            bool     `json:"ready,omitempty"`
+	WaitingDeps      []string `json:"waiting_deps,omitempty"`
+	OwnerAlias       string   `json:"owner_alias,omitempty"`
+	OwnerDeparted    bool     `json:"owner_departed,omitempty"`
+	ReviewerAlias    string   `json:"reviewer_alias,omitempty"`
+	ReviewerDeparted bool     `json:"reviewer_departed,omitempty"`
+	Deps             []string `json:"deps,omitempty"`
+	SpecRef          string   `json:"spec_ref,omitempty"`
+	Summary          string   `json:"summary,omitempty"`
+	Version          int64    `json:"version"`
+	UpdatedByAlias   string   `json:"updated_by_alias,omitempty"`
+	CreatedAt        int64    `json:"created_at"`
+	UpdatedAt        int64    `json:"updated_at"`
+}
+
+// TaskEvent is one append-only audit entry for a task ledger mutation.
+type TaskEvent struct {
+	ID         int64  `json:"id"`
+	TaskID     string `json:"task_id"`
+	ActorAlias string `json:"actor_alias,omitempty"`
+	Kind       string `json:"kind"`
+	Detail     string `json:"detail,omitempty"`
+	Version    int64  `json:"version"`
+	At         int64  `json:"at"`
+}
+
+// TaskMessageRef exposes metadata-only references to messages linked with a task.
+// Message bodies, scopes, and acceptance criteria are never included.
+type TaskMessageRef struct {
+	MessageID      string `json:"message_id"`
+	Seq            int64  `json:"seq"`
+	From           string `json:"from,omitempty"`
+	To             string `json:"to,omitempty"`
+	State          string `json:"state"`
+	DeliveryMethod string `json:"delivery_method,omitempty"`
+	CreatedAt      int64  `json:"created_at"`
+	UpdatedAt      int64  `json:"updated_at"`
+}
+
+// TaskSummary provides compact read-only counts attached to active whoami and
+// status responses for master, tracker, and active reviewers.
+type TaskSummary struct {
+	Total         int64 `json:"total"`
+	Todo          int64 `json:"todo,omitempty"`
+	Ready         int64 `json:"ready,omitempty"`
+	InProgress    int64 `json:"in_progress,omitempty"`
+	Blocked       int64 `json:"blocked,omitempty"`
+	InReview      int64 `json:"in_review,omitempty"`
+	Done          int64 `json:"done,omitempty"`
+	Cancelled     int64 `json:"cancelled,omitempty"`
+	MyReviewCount int64 `json:"my_review_count,omitempty"`
 }

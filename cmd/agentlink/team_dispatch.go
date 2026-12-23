@@ -189,7 +189,7 @@ func (d *teamDispatch) handle(ctx context.Context, r team.Request) (team.Respons
 	// Binding changes and their challenge cache changes must be ordered together.
 	// Neither a long poll nor a native subprocess runs under this lock.
 	switch r.Op {
-	case "create", "join", "agy-create-now", "agy-join-now", "verify", "leave", "remove", "inbox", "ack", "checkpoint", "takeover-preview", "takeover-authorize", "takeover", "takeover-escalate", "session-takeover-preview", "session-takeover-authorize", "session-takeover", "admin-session-takeover-preview", "admin-session-takeover-authorize", "consume", "close-unknown", "whoami", "pull", "pull-id", "busy-notify", "busy-schedule", "busy-check":
+	case "create", "join", "agy-create-now", "agy-join-now", "verify", "leave", "remove", "inbox", "ack", "checkpoint", "takeover-preview", "takeover-authorize", "takeover", "takeover-escalate", "session-takeover-preview", "session-takeover-authorize", "session-takeover", "admin-session-takeover-preview", "admin-session-takeover-authorize", "consume", "close-unknown", "whoami", "pull", "pull-id", "busy-notify", "busy-schedule", "busy-check", "task-create", "task-update", "task-accept", "task-list", "task-show", "task-tracker":
 		d.bindingMu.Lock()
 		defer d.bindingMu.Unlock()
 	}
@@ -423,7 +423,7 @@ func (d *teamDispatch) handle(ctx context.Context, r team.Request) (team.Respons
 
 func clientPresenceOperation(op string) bool {
 	switch op {
-	case "whoami", "members", "find", "profile", "profile-bound", "inbox", "status":
+	case "whoami", "members", "find", "profile", "profile-bound", "inbox", "status", "task-create", "task-update", "task-accept", "task-list", "task-show", "task-tracker":
 		return true
 	default:
 		return false

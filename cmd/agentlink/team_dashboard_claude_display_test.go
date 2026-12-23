@@ -352,3 +352,28 @@ func TestTeamDashboardClaudeUnackedAlertDisplayContract(t *testing.T) {
 		t.Fatal("dashboard.html must not use innerHTML")
 	}
 }
+
+func TestTeamDashboardTasksFoldDisplayContract(t *testing.T) {
+	html, err := os.ReadFile("dashboard.html")
+	if err != nil {
+		t.Fatal(err)
+	}
+	source := string(html)
+	for _, want := range []string{
+		`<details class="tasks-fold" id="tasks-fold" data-section="tasks">`,
+		`id="task-state-filter"`,
+		`id="task-owner-filter"`,
+		`function renderTasks(p){`,
+		`tasksOpenByProject`,
+		`m.task_tracker`,
+		`已离组`,
+		`等待前置：`,
+	} {
+		if !strings.Contains(source, want) {
+			t.Errorf("dashboard.html missing %q", want)
+		}
+	}
+	if strings.Contains(source, "innerHTML") {
+		t.Fatal("dashboard.html must not use innerHTML")
+	}
+}

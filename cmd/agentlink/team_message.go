@@ -75,6 +75,9 @@ func formatStructuredTeamMessage(projectName, projectID string, msg team.Message
 	b.WriteString("[AgentLink Message]\n")
 	b.WriteString("ID: " + cleanHeaderField(msg.ID) + "\n")
 	b.WriteString("Project: " + project + "\n")
+	if tid := cleanHeaderField(msg.TaskID); tid != "" {
+		b.WriteString("Task: " + tid + "\n")
+	}
 	b.WriteString("From: " + formatHeaderAddress(msg.From) + "\n")
 	b.WriteString("To: " + formatHeaderAddress(msg.To) + "\n")
 	b.WriteString("Type: " + msgType + "\n")
@@ -187,8 +190,14 @@ func teamProtocolText() string {
    - 消费后正文会被逻辑清空，已消费消息不会再次执行。
 
 6. 发送规范（推荐结构化字段）
-   - agentlink team send --target '@alias' --type task|update|review|notification --text "<原文>" [--scope "<范围与授权边界>"] [--acceptance "<验收条件>"] [--ref <UUID>]
+   - agentlink team send --target '@alias' --type task|update|review|notification --text "<原文>" [--task T-001] [--scope "<范围与授权边界>"] [--acceptance "<验收条件>"] [--ref <UUID>]
    - 保留原始技术术语、提交哈希、文件路径与验收要求；不删改、不替换关键词、不改变原始授权范围。
+
+7. 项目任务账本（R6.7，可选）
+   - 6 个业务状态：TODO、IN_PROGRESS、BLOCKED、IN_REVIEW、DONE、CANCELLED；ready 由前置依赖动态计算，不落冗余状态。
+   - 主控或进度助理（tracker）创建与跟进任务：team task create / update / list / show；主控用 team task tracker --target '@alias' --on|--off 授权进度助理。
+   - 独立验收：team task accept --id T-001 --pass|--reject（严格禁止负责人自验，仅指定验收人或无验收人时的主控可验收）。
+   - 消息关联任务：team send --task T-001（仅校验存在并记录关联，不隐式改写任务状态）。
 `
 }
 

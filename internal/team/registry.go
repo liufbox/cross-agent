@@ -141,6 +141,7 @@ func Open(path string) (*Store, error) {
 			peer TEXT NOT NULL DEFAULT '',
 			secret TEXT NOT NULL,
 			state TEXT NOT NULL CHECK(state IN ('PENDING','READY')),
+			task_tracker INTEGER NOT NULL DEFAULT 0,
 			UNIQUE(project, alias)
 		);
 		CREATE UNIQUE INDEX IF NOT EXISTS members_platform_native ON members(platform,native);
@@ -158,7 +159,13 @@ func Open(path string) (*Store, error) {
 	if err = ensureMainEpoch(db); err != nil {
 		return closeOnError(err)
 	}
+	if err = ensureTaskTrackerColumn(db); err != nil {
+		return closeOnError(err)
+	}
 	if err = initMail(db); err != nil {
+		return closeOnError(err)
+	}
+	if err = initTasksSchema(db); err != nil {
 		return closeOnError(err)
 	}
 	if err = migrateLegacyMasterAliases(db); err != nil {
@@ -226,7 +233,7 @@ func (s *Store) Do(r Request) (Response, error) {
 	}
 	if err == nil && r.Op != "events" && r.Op != "leave" && r.Platform != "" && r.Native != "" {
 		switch r.Op {
-		case "whoami", "members", "find", "profile", "profile-bound", "verify", "status", "inbox", "ack", "checkpoint", "takeover", "takeover-authorize", "takeover-escalate", "session-takeover", "session-takeover-authorize", "send", "consume":
+		case "whoami", "members", "find", "profile", "profile-bound", "verify", "status", "inbox", "ack", "checkpoint", "takeover", "takeover-authorize", "takeover-escalate", "session-takeover", "session-takeover-authorize", "send", "consume", "task-create", "task-update", "task-accept", "task-list", "task-show", "task-tracker":
 			var mainProject string
 			var mainEpoch int64
 			e := s.db.QueryRow(`SELECT p.id,p.main_epoch FROM members m JOIN projects p ON p.id=m.project
@@ -294,6 +301,12 @@ func (s *Store) do(r Request) (Response, error) {
 			return Response{}, errors.New("member is not READY")
 		}
 		return s.directory(r, me)
+	case "task-create", "task-update", "task-accept", "task-list", "task-show", "task-tracker":
+		me, err := s.authenticate(r)
+		if err != nil {
+			return Response{}, err
+		}
+		return s.taskOp(r, me)
 	default:
 		me, err := s.authenticate(r)
 		if err != nil {
@@ -488,8 +501,8 @@ func (s *Store) SetMain(project, target string, expected int64) (Response, error
 		return Response{}, errors.New("stale project version")
 	}
 	var member Member
-	err = tx.QueryRow(`SELECT id,project,platform,alias,role,peer,state,role_updated_at FROM members WHERE project=? AND alias=? AND state='READY' AND native NOT LIKE 'retired:%' AND NOT EXISTS (SELECT 1 FROM member_exits x WHERE x.member_id=members.id AND x.state='HANDOFF')`, project, alias).
-		Scan(&member.ID, &member.Project, &member.Platform, &member.Alias, &member.Role, &member.Peer, &member.State, &member.RoleUpdatedAt)
+	err = tx.QueryRow(`SELECT id,project,platform,alias,role,peer,state,role_updated_at,task_tracker FROM members WHERE project=? AND alias=? AND state='READY' AND native NOT LIKE 'retired:%' AND NOT EXISTS (SELECT 1 FROM member_exits x WHERE x.member_id=members.id AND x.state='HANDOFF')`, project, alias).
+		Scan(&member.ID, &member.Project, &member.Platform, &member.Alias, &member.Role, &member.Peer, &member.State, &member.RoleUpdatedAt, &member.TaskTracker)
 	if errors.Is(err, sql.ErrNoRows) {
 		return Response{}, errors.New("target not found or not READY")
 	}
@@ -659,8 +672,8 @@ func resolveProject(tx *sql.Tx, value string) (id, name string, err error) {
 
 func memberByNativeTx(tx *sql.Tx, platform, native string) (Member, error) {
 	var m Member
-	err := tx.QueryRow(`SELECT id,project,platform,alias,role,peer,state,role_updated_at FROM members WHERE platform=? AND native=?`, platform, native).
-		Scan(&m.ID, &m.Project, &m.Platform, &m.Alias, &m.Role, &m.Peer, &m.State, &m.RoleUpdatedAt)
+	err := tx.QueryRow(`SELECT id,project,platform,alias,role,peer,state,role_updated_at,task_tracker FROM members WHERE platform=? AND native=?`, platform, native).
+		Scan(&m.ID, &m.Project, &m.Platform, &m.Alias, &m.Role, &m.Peer, &m.State, &m.RoleUpdatedAt, &m.TaskTracker)
 	if err == nil && uuidNative.MatchString(native) {
 		var matches int
 		if countErr := tx.QueryRow(`SELECT COUNT(*) FROM members WHERE platform=? AND lower(native)=? AND native NOT LIKE 'retired:%'`, platform, strings.ToLower(native)).Scan(&matches); countErr != nil {
@@ -671,7 +684,7 @@ func memberByNativeTx(tx *sql.Tx, platform, native string) (Member, error) {
 		}
 	}
 	if errors.Is(err, sql.ErrNoRows) && uuidNative.MatchString(native) {
-		rows, queryErr := tx.Query(`SELECT id,project,platform,alias,role,peer,state,role_updated_at FROM members WHERE platform=? AND lower(native)=? AND native NOT LIKE 'retired:%' ORDER BY id LIMIT 2`, platform, strings.ToLower(native))
+		rows, queryErr := tx.Query(`SELECT id,project,platform,alias,role,peer,state,role_updated_at,task_tracker FROM members WHERE platform=? AND lower(native)=? AND native NOT LIKE 'retired:%' ORDER BY id LIMIT 2`, platform, strings.ToLower(native))
 		if queryErr != nil {
 			return Member{}, queryErr
 		}
@@ -682,7 +695,7 @@ func memberByNativeTx(tx *sql.Tx, platform, native string) (Member, error) {
 			}
 			return Member{}, sql.ErrNoRows
 		}
-		if err := rows.Scan(&m.ID, &m.Project, &m.Platform, &m.Alias, &m.Role, &m.Peer, &m.State, &m.RoleUpdatedAt); err != nil {
+		if err := rows.Scan(&m.ID, &m.Project, &m.Platform, &m.Alias, &m.Role, &m.Peer, &m.State, &m.RoleUpdatedAt, &m.TaskTracker); err != nil {
 			return Member{}, err
 		}
 		if rows.Next() {
@@ -937,6 +950,11 @@ func (s *Store) directory(r Request, me Member) (Response, error) {
 			out.Self = applyRoleProjection(out.Self)
 			out.Version++
 		}
+		if r.Op == "whoami" && me.State == "READY" {
+			if sum, sumErr := taskSummaryForMemberTx(s.db, me.Project, me); sumErr == nil && sum != nil {
+				out.TaskSummary = sum
+			}
+		}
 		return out, nil
 	}
 	if me.State != "READY" {
@@ -946,14 +964,14 @@ func (s *Store) directory(r Request, me Member) (Response, error) {
 	if err != nil {
 		return Response{}, err
 	}
-	rows, err := s.db.Query(`SELECT id,project,platform,alias,role,peer,state,role_updated_at FROM members WHERE project=? AND state='READY' AND native NOT LIKE 'retired:%' AND NOT EXISTS (SELECT 1 FROM member_exits x WHERE x.member_id=members.id AND x.state='HANDOFF') ORDER BY alias`, me.Project)
+	rows, err := s.db.Query(`SELECT id,project,platform,alias,role,peer,state,role_updated_at,task_tracker FROM members WHERE project=? AND state='READY' AND native NOT LIKE 'retired:%' AND NOT EXISTS (SELECT 1 FROM member_exits x WHERE x.member_id=members.id AND x.state='HANDOFF') ORDER BY alias`, me.Project)
 	if err != nil {
 		return Response{}, err
 	}
 	defer rows.Close()
 	for rows.Next() {
 		var m Member
-		if err := rows.Scan(&m.ID, &m.Project, &m.Platform, &m.Alias, &m.Role, &m.Peer, &m.State, &m.RoleUpdatedAt); err != nil {
+		if err := rows.Scan(&m.ID, &m.Project, &m.Platform, &m.Alias, &m.Role, &m.Peer, &m.State, &m.RoleUpdatedAt, &m.TaskTracker); err != nil {
 			return Response{}, err
 		}
 		m.Main = m.ID == main
@@ -973,7 +991,7 @@ func (s *Store) authenticate(r Request) (Member, error) {
 	}
 	var m Member
 	var digest string
-	rows, err := s.db.Query(`SELECT id,project,platform,alias,role,peer,state,secret,role_updated_at FROM members WHERE platform=? AND ((native=?) OR (?=1 AND lower(native)=?)) AND native NOT LIKE 'retired:%' ORDER BY CASE WHEN native=? THEN 0 ELSE 1 END LIMIT 2`, r.Platform, r.Native, boolInt(uuidNative.MatchString(r.Native)), strings.ToLower(r.Native), r.Native)
+	rows, err := s.db.Query(`SELECT id,project,platform,alias,role,peer,state,secret,role_updated_at,task_tracker FROM members WHERE platform=? AND ((native=?) OR (?=1 AND lower(native)=?)) AND native NOT LIKE 'retired:%' ORDER BY CASE WHEN native=? THEN 0 ELSE 1 END LIMIT 2`, r.Platform, r.Native, boolInt(uuidNative.MatchString(r.Native)), strings.ToLower(r.Native), r.Native)
 	if err != nil {
 		return Member{}, err
 	}
@@ -981,7 +999,7 @@ func (s *Store) authenticate(r Request) (Member, error) {
 		rows.Close()
 		return Member{}, errors.New("authentication failed")
 	}
-	err = rows.Scan(&m.ID, &m.Project, &m.Platform, &m.Alias, &m.Role, &m.Peer, &m.State, &digest, &m.RoleUpdatedAt)
+	err = rows.Scan(&m.ID, &m.Project, &m.Platform, &m.Alias, &m.Role, &m.Peer, &m.State, &digest, &m.RoleUpdatedAt, &m.TaskTracker)
 	if err != nil {
 		rows.Close()
 		return Member{}, err

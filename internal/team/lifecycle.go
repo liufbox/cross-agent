@@ -243,7 +243,7 @@ func commitLeftExit(tx *sql.Tx, member Member, version int64, counts map[string]
 	if _, err := tx.Exec(`INSERT INTO member_exits(member_id,project,state,started_at,ended_at,exit_kind,actor_id,version) VALUES(?,?,'LEFT',?,?,?,?,?) ON CONFLICT(member_id) DO UPDATE SET state='LEFT',ended_at=excluded.ended_at,exit_kind=excluded.exit_kind,actor_id=excluded.actor_id,version=excluded.version`, member.ID, member.Project, now, now, exitKind, actorID, version+1); err != nil {
 		return Response{}, err
 	}
-	if _, err := tx.Exec(`UPDATE members SET native=?,peer='' WHERE id=? AND project=?`, "retired:"+member.ID, member.ID, member.Project); err != nil {
+	if _, err := tx.Exec(`UPDATE members SET native=?,peer='',task_tracker=0 WHERE id=? AND project=?`, "retired:"+member.ID, member.ID, member.Project); err != nil {
 		return Response{}, err
 	}
 	result, err := tx.Exec(`UPDATE projects SET version=version+1 WHERE id=? AND version=?`, member.Project, version)
