@@ -415,6 +415,9 @@ func applyTeamDashboardPresence(projects []team.DashboardProject, presence []tea
 				}
 				if strings.EqualFold(member.Platform, "claude") {
 					member.LastChannel = validDashboardEvidence(signal.LastChannel, now)
+					member.ChannelSuspect = signal.ChannelSuspect
+					member.ChannelSuspectCount = signal.ChannelSuspectCount
+					member.ChannelVersion = signal.ChannelVersion
 				}
 			}
 			if strings.EqualFold(member.Platform, "claude") && member.LastChannel > 0 {

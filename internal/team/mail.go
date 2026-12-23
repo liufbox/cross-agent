@@ -160,13 +160,21 @@ func (s *Store) mail(r Request, me Member) (Response, error) {
 		return Response{}, errors.New("project mismatch")
 	}
 	if r.Op == "resolve" {
-		return s.mailResolve(r, me)
+		out, err := s.mailResolve(r, me)
+		if err == nil {
+			out.ContactMember = publicMember(me)
+		}
+		return out, err
 	}
 	if r.Op == "status-id" || r.Op == "status-unknown" {
 		return s.mailDiagnostic(r, me)
 	}
 	if r.Op == "recover" {
-		return s.mailRecover(r, me)
+		out, err := s.mailRecover(r, me)
+		if err == nil {
+			out.ContactMember = publicMember(me)
+		}
+		return out, err
 	}
 	if strings.EqualFold(me.Platform, "antigravity") && (r.Op == "next" || r.Op == "wait" || r.Op == "result" || r.Op == "result-retry") {
 		return Response{}, errors.New("Antigravity messages use the AGY sidecar queue")
@@ -250,6 +258,9 @@ func (s *Store) mail(r Request, me Member) (Response, error) {
 			return Response{}, err
 		}
 	}
+	if r.Op != "next" && r.Op != "result" && r.Op != "result-retry" {
+		out.ContactMember = publicMember(me)
+	}
 	return out, nil
 }
 
@@ -257,7 +268,7 @@ func (s *Store) mailDiagnostic(r Request, me Member) (Response, error) {
 	if r.Text != "" || r.Ref != "" || r.Target != "" || r.Query != "" || r.Route != "" || r.Digest != "" || r.Reason != "" ||
 		r.MsgType != "" || r.Scope != "" || r.Acceptance != "" || r.WorkStage != "" || r.AnomalyKind != "" || r.WorkNote != "" ||
 		r.DeliveryDigest != "" || r.DeliveryFormat != "" ||
-		r.TaskID != "" || r.Task != nil || r.WorkingDir != "" || r.Worktree != "" || r.GitBranch != "" || r.Summary != "" || r.Remaining != "" || r.Verification != "" || r.ExpectedEpoch != 0 {
+		r.TaskID != "" || r.Task != nil || r.WorkingDir != "" || r.Worktree != "" || r.GitBranch != "" || r.Summary != "" || r.Remaining != "" || r.Verification != "" || r.ExpectedEpoch != 0 || r.ChannelVersion != "" {
 		return Response{}, errors.New("diagnostic status does not accept message content or routing fields")
 	}
 	switch r.Op {
@@ -398,7 +409,7 @@ func (s *Store) mailRecover(r Request, me Member) (Response, error) {
 	if (r.Project != "" && r.Project != me.Project) || r.Text != "" || r.Ref != "" || r.Target != "" || r.Query != "" || r.Route != "" || r.Digest != "" || (r.State != "" && r.State != "UNKNOWN") || r.Reason != "" || r.ID != "" || r.Peer != "" || r.Alias != "" || r.Role != "" || r.Challenge != "" || r.DeliveryMethod != "" || r.CallMS != nil || r.ResultAt != 0 || r.Attempt != "" || r.EventAt != 0 ||
 		r.MsgType != "" || r.Scope != "" || r.Acceptance != "" || r.WorkStage != "" || r.AnomalyKind != "" || r.WorkNote != "" ||
 		r.DeliveryDigest != "" || r.DeliveryFormat != "" ||
-		r.TaskID != "" || r.Task != nil || r.WorkingDir != "" || r.Worktree != "" || r.GitBranch != "" || r.Summary != "" || r.Remaining != "" || r.Verification != "" || r.ExpectedEpoch != 0 {
+		r.TaskID != "" || r.Task != nil || r.WorkingDir != "" || r.Worktree != "" || r.GitBranch != "" || r.Summary != "" || r.Remaining != "" || r.Verification != "" || r.ExpectedEpoch != 0 || r.ChannelVersion != "" {
 		return Response{}, errors.New("recover accepts only cursor, limit and the UNKNOWN filter for this project")
 	}
 	limit := r.Limit
@@ -917,6 +928,11 @@ func mailSend(tx *sql.Tx, r Request, me Member, now int64) (Response, error) {
 	warning := ""
 	if targetAckTimeouts >= 2 {
 		warning = fmt.Sprintf("Target @%s has %d unrecovered ACK_TIMEOUT message(s) in the last 24h and may be awaiting confirmation, unresponsive, or refusing delivery; check the dashboard or target session (do not resend existing message IDs).", target.Alias, targetAckTimeouts)
+		if strings.EqualFold(target.Platform, "claude") {
+			if sd, sdErr := claudeSilentDropStateTx(tx, me.Project, target.ID, now, 0); sdErr == nil && sd.ConsecutiveTimeouts >= 2 {
+				warning += " Claude channel delivery is paused (message remains safely QUEUED) until the session responds or is recovered."
+			}
+		}
 	}
 	return Response{Project: me.Project, ID: serverID, Route: route, Peer: peer, State: state, Warning: warning, UnknownID: unknownID, LatestUnknownID: latestUnknownID, UnknownCount: unknownCount}, nil
 }
@@ -977,6 +993,76 @@ func (s *Store) ClaudeAckTimeoutUnknown(project, memberID string, now int64) (Cl
 	_ = s.db.QueryRow(`SELECT id FROM mail_messages WHERE project=? AND target_id=? AND route='center' AND state='UNKNOWN' AND consumed_at=0 AND unknown_reason='ACK_TIMEOUT' AND unknown_at>0 AND unknown_at>=? ORDER BY seq ASC LIMIT 1`, project, memberID, cutoff).Scan(&info.OldestID)
 	_ = s.db.QueryRow(`SELECT id FROM mail_messages WHERE project=? AND target_id=? AND route='center' AND state='UNKNOWN' AND consumed_at=0 AND unknown_reason='ACK_TIMEOUT' AND unknown_at>0 AND unknown_at>=? ORDER BY seq DESC LIMIT 1`, project, memberID, cutoff).Scan(&info.LatestID)
 	return info, nil
+}
+
+// ClaudeSilentDropInfo summarizes consecutive unrecovered ACK_TIMEOUTs after
+// the last observed sign of life from a Claude session.
+type ClaudeSilentDropInfo struct {
+	ConsecutiveTimeouts int64
+	OldestTimeoutAt     int64
+	LatestTimeoutAt     int64
+	InFlight            int64
+	ExpiredInFlight     int64
+	LastLifeAt          int64
+}
+
+type sqlRowQueryer interface {
+	QueryRow(query string, args ...any) *sql.Row
+}
+
+func claudeSilentDropStateTx(q sqlRowQueryer, project, memberID string, now, lastContact int64) (ClaudeSilentDropInfo, error) {
+	if project == "" || memberID == "" {
+		return ClaudeSilentDropInfo{}, nil
+	}
+	if now <= 0 {
+		now = time.Now().Unix()
+	}
+	var lastAck, lastConsume, lastSend int64
+	if err := q.QueryRow(`SELECT
+		COALESCE(MAX(CASE WHEN target_id=? AND acked_at>0 THEN acked_at ELSE 0 END),0),
+		COALESCE(MAX(CASE WHEN target_id=? AND consumed_at>0 THEN consumed_at ELSE 0 END),0),
+		COALESCE(MAX(CASE WHEN sender_id=? THEN created_at ELSE 0 END),0)
+		FROM mail_messages WHERE project=?`, memberID, memberID, memberID, project).Scan(&lastAck, &lastConsume, &lastSend); err != nil {
+		return ClaudeSilentDropInfo{}, err
+	}
+	lastLifeAt := lastContact
+	for _, ts := range []int64{lastAck, lastConsume, lastSend} {
+		if ts > lastLifeAt {
+			lastLifeAt = ts
+		}
+	}
+	cutoff := now - 86400
+	minUnknownAt := cutoff
+	if lastLifeAt >= minUnknownAt {
+		minUnknownAt = lastLifeAt + 1
+	}
+	info := ClaudeSilentDropInfo{LastLifeAt: lastLifeAt}
+	if err := q.QueryRow(`SELECT COUNT(*), COALESCE(MIN(unknown_at),0), COALESCE(MAX(unknown_at),0)
+		FROM mail_messages
+		WHERE project=? AND target_id=? AND route='center'
+		  AND state='UNKNOWN' AND consumed_at=0
+		  AND unknown_reason='ACK_TIMEOUT'
+		  AND unknown_at>0 AND unknown_at>=?`, project, memberID, minUnknownAt).Scan(&info.ConsecutiveTimeouts, &info.OldestTimeoutAt, &info.LatestTimeoutAt); err != nil {
+		return ClaudeSilentDropInfo{}, err
+	}
+	if err := q.QueryRow(`SELECT
+		COALESCE(SUM(CASE WHEN claim_until=0 OR claim_until>? THEN 1 ELSE 0 END),0),
+		COALESCE(SUM(CASE WHEN state='ATTEMPTED' AND claim_until>0 AND claim_until<=? AND claim_until>? THEN 1 ELSE 0 END),0)
+		FROM mail_messages
+		WHERE project=? AND target_id=? AND route='center'
+		  AND consumed_at=0 AND state IN ('CLAIMED','ATTEMPTED')`, now, now, lastLifeAt, project, memberID).Scan(&info.InFlight, &info.ExpiredInFlight); err != nil {
+		return ClaudeSilentDropInfo{}, err
+	}
+	info.ConsecutiveTimeouts += info.ExpiredInFlight
+	return info, nil
+}
+
+// ClaudeSilentDropState computes whether a Claude session's MCP channel appears
+// to be silently dropping deliveries (consecutive ACK_TIMEOUTs after last life sign).
+func (s *Store) ClaudeSilentDropState(project, memberID string, now, lastContact int64) (ClaudeSilentDropInfo, error) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return claudeSilentDropStateTx(s.db, project, memberID, now, lastContact)
 }
 
 func mailTarget(tx *sql.Tx, project, address string) (Member, error) {
@@ -1356,7 +1442,7 @@ func mailUnknownReason(input, route, sender, target string, me Member) (string, 
 func mailResultRetry(tx *sql.Tx, r Request, me Member, now int64) error {
 	if r.Project != me.Project || r.Text != "" || r.Ref != "" || r.Target != "" || r.Query != "" || r.Route != "" || r.Digest != "" || r.Peer != "" || r.Alias != "" || r.Role != "" || r.Challenge != "" || r.Cursor != "" || r.Limit != 0 || r.DeliveryMethod != "" ||
 		r.MsgType != "" || r.Scope != "" || r.Acceptance != "" || r.WorkStage != "" || r.WorkNote != "" ||
-		r.TaskID != "" || r.Task != nil || r.WorkingDir != "" || r.Worktree != "" || r.GitBranch != "" || r.Summary != "" || r.Remaining != "" || r.Verification != "" || r.ExpectedEpoch != 0 {
+		r.TaskID != "" || r.Task != nil || r.WorkingDir != "" || r.Worktree != "" || r.GitBranch != "" || r.Summary != "" || r.Remaining != "" || r.Verification != "" || r.ExpectedEpoch != 0 || r.ChannelVersion != "" {
 		return errors.New("result-retry requires the exact project and accepts only original result fields")
 	}
 	if r.DeliveryDigest != "" && !validDigest(r.DeliveryDigest) {

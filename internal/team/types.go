@@ -48,6 +48,7 @@ type Request struct {
 	ResultAt       int64  `json:"result_at,omitempty"`
 	SidecarID      string `json:"sidecar_id,omitempty"`
 	SidecarStarted int64  `json:"sidecar_started,omitempty"`
+	ChannelVersion string `json:"channel_version,omitempty"`
 }
 
 type Member struct {
@@ -71,6 +72,7 @@ type Response struct {
 	ExitPlatform           string                  `json:"-"`
 	ExitNative             string                  `json:"-"`
 	FromNative             string                  `json:"-"`
+	ContactMember          Member                  `json:"-"`
 	Window            string           `json:"window,omitempty"`
 	ExpiresAt         int64            `json:"expires_at,omitempty"`
 	ChecksRemaining   int              `json:"checks_remaining,omitempty"`
@@ -164,8 +166,11 @@ type Presence struct {
 	AGYState    string `json:"agy_state,omitempty"`
 	Project     string `json:"project"`
 	Alias       string `json:"alias"`
-	LastContact int64  `json:"last_contact"`
-	LastChannel int64  `json:"last_channel"`
+	LastContact         int64  `json:"last_contact"`
+	LastChannel         int64  `json:"last_channel"`
+	ChannelSuspect      bool   `json:"channel_suspect,omitempty"`
+	ChannelSuspectCount int64  `json:"channel_suspect_count,omitempty"`
+	ChannelVersion      string `json:"channel_version,omitempty"`
 }
 
 type Message struct {

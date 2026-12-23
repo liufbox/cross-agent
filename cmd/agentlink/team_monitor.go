@@ -334,6 +334,9 @@ func collectTeamMonitorReport(ctx context.Context, home string, now time.Time) t
 			if project.HighDuplicateAcks > 0 {
 				report.Issues = append(report.Issues, teamMonitorIssue{Code: "HIGH_DUPLICATE_ACKS", Project: project.Project, Count: project.HighDuplicateAcks, MaxDuplicateAcks: project.MaxDuplicateAcks})
 			}
+			if len(project.SilentDropClaude) > 0 {
+				report.Issues = append(report.Issues, teamMonitorIssue{Code: "CLAUDE_CHANNEL_SUSPECT", Project: project.Project, Count: int64(len(project.SilentDropClaude))})
+			}
 		}
 	}
 	report.Watchdog = inspectTeamMonitorHeartbeat(home, now)
@@ -574,7 +577,7 @@ func validTeamMonitorTransition(transition teamMonitorTransition) bool {
 	switch transition.Issue.Code {
 	case "STORAGE_CHECK_FAILED", "SERVICE_UNAVAILABLE", "SERVICE_INCOMPATIBLE", "DATABASE_UNAVAILABLE", "DISK_LOW":
 		return transition.Issue.Project == ""
-	case "UNKNOWN", "UNCONFIRMED", "QUEUED_OVER_120S", "ATTEMPTED_OVER_120S", "HIGH_DUPLICATE_ACKS", "ROLE_REMINDER":
+	case "UNKNOWN", "UNCONFIRMED", "QUEUED_OVER_120S", "ATTEMPTED_OVER_120S", "HIGH_DUPLICATE_ACKS", "CLAUDE_CHANNEL_SUSPECT", "ROLE_REMINDER":
 		return uuidPattern.MatchString(transition.Issue.Project)
 	default:
 		return false
@@ -891,7 +894,7 @@ func (s *teamMonitorAlertState) Update(issues []teamMonitorIssue) []teamMonitorT
 
 func isTeamMonitorObservationBlocked(issue teamMonitorIssue, raw map[string]teamMonitorIssue) bool {
 	switch issue.Code {
-	case "UNKNOWN", "UNCONFIRMED", "QUEUED_OVER_120S", "ATTEMPTED_OVER_120S", "HIGH_DUPLICATE_ACKS", "ROLE_REMINDER":
+	case "UNKNOWN", "UNCONFIRMED", "QUEUED_OVER_120S", "ATTEMPTED_OVER_120S", "HIGH_DUPLICATE_ACKS", "CLAUDE_CHANNEL_SUSPECT", "ROLE_REMINDER":
 		_, unavailable := raw[teamMonitorIssueKey(teamMonitorIssue{Code: "DATABASE_UNAVAILABLE"})]
 		return unavailable
 	case "DISK_LOW":
@@ -1008,6 +1011,8 @@ func teamMonitorNoticeText(transitions []teamMonitorTransition) string {
 			label = "在途卡滞超120秒(" + transition.Issue.Code + ")"
 		case "HIGH_DUPLICATE_ACKS":
 			label = "高频重复确认(" + transition.Issue.Code + ")"
+		case "CLAUDE_CHANNEL_SUSPECT":
+			label = "Claude通道疑似静默失活(" + transition.Issue.Code + ")"
 		}
 		parts = append(parts, "告警 "+label)
 	}

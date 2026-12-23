@@ -39,10 +39,14 @@ type claudeUnknownHintState struct {
 	lastSentAt time.Time
 }
 
+const teamChannelVersion = "2"
+
 var (
 	claudeUnknownHintGrace      = 60 * time.Second
 	claudeUnknownHintCooldown   = 30 * time.Minute
 	claudeUnknownHintMaxPerHead = 2
+	claudeMaxInFlight           = 2
+	claudeSilentDropThreshold   = 2
 )
 
 type teamDispatch struct {
@@ -61,6 +65,7 @@ type teamDispatch struct {
 	challenges         map[teamNativeID]teamChallenge
 	challengeFailures  map[teamNativeID]teamChallengeFailure
 	claudeUnknownHints map[teamNativeID]claudeUnknownHintState
+	claudeSuspect      map[teamPresenceKey]bool
 	presence           map[teamPresenceKey]team.Presence
 	wake               chan struct{}
 	locksMu            sync.Mutex
@@ -70,7 +75,7 @@ type teamDispatch struct {
 }
 
 func newTeamDispatch(home string, s *team.Store) *teamDispatch {
-	d := &teamDispatch{home: home, s: s, now: time.Now, agy: make(map[string]*agyEndpoint), challenges: make(map[teamNativeID]teamChallenge), challengeFailures: make(map[teamNativeID]teamChallengeFailure), claudeUnknownHints: make(map[teamNativeID]claudeUnknownHintState), presence: make(map[teamPresenceKey]team.Presence), wake: make(chan struct{}), locks: make(map[teamNativeID]*sync.Mutex)}
+	d := &teamDispatch{home: home, s: s, now: time.Now, agy: make(map[string]*agyEndpoint), challenges: make(map[teamNativeID]teamChallenge), challengeFailures: make(map[teamNativeID]teamChallengeFailure), claudeUnknownHints: make(map[teamNativeID]claudeUnknownHintState), claudeSuspect: make(map[teamPresenceKey]bool), presence: make(map[teamPresenceKey]team.Presence), wake: make(chan struct{}), locks: make(map[teamNativeID]*sync.Mutex)}
 	if home != "" && s != nil {
 		d.loadAGYIdleState()
 	}
@@ -393,6 +398,7 @@ func (d *teamDispatch) handle(ctx context.Context, r team.Request) (team.Respons
 				}
 				appendTeamMailAudit(d.home, ev)
 			}
+			d.recordContact(response.ContactMember)
 			d.signal()
 		}
 		return response, err
@@ -408,6 +414,9 @@ func (d *teamDispatch) handle(ctx context.Context, r team.Request) (team.Respons
 		return d.wait(ctx, r)
 	default:
 		response, err := d.s.Do(r)
+		if err == nil {
+			d.recordContact(response.ContactMember)
+		}
 		if err == nil && clientPresenceOperation(r.Op) {
 			if r.Op == "whoami" && r.Platform == "antigravity" && response.Self.State == "READY" && d.agy[r.Native] == nil {
 				d.agyEnsureMember(r.Native, response.Self)
@@ -452,8 +461,13 @@ func (d *teamDispatch) recordPresence(response team.Response, channel bool) {
 	if self.State != "READY" || project == "" || self.Alias == "" || self.ID == "" {
 		return
 	}
+	if !channel {
+		self.Project = project
+		d.recordContact(self)
+		return
+	}
 	key := teamPresenceKey{project: project, alias: self.Alias}
-	now := time.Now().UTC().Unix()
+	now := d.now().UTC().Unix()
 	d.mu.Lock()
 	defer d.mu.Unlock()
 	if d.presence == nil {
@@ -462,12 +476,111 @@ func (d *teamDispatch) recordPresence(response team.Response, channel bool) {
 	entry := d.presence[key]
 	entry.Project = project
 	entry.Alias = self.Alias
-	if channel {
-		entry.LastChannel = now
-	} else {
-		entry.LastContact = now
+	entry.LastChannel = now
+	d.presence[key] = entry
+}
+
+func (d *teamDispatch) recordContact(member team.Member) {
+	if member.State != "READY" || member.Project == "" || member.Alias == "" {
+		return
+	}
+	key := teamPresenceKey{project: member.Project, alias: member.Alias}
+	now := d.now().UTC().Unix()
+	recovered := false
+	d.mu.Lock()
+	if d.presence == nil {
+		d.presence = make(map[teamPresenceKey]team.Presence)
+	}
+	entry := d.presence[key]
+	entry.Project = member.Project
+	entry.Alias = member.Alias
+	entry.LastContact = now
+	if entry.ChannelSuspect || d.claudeSuspect[key] {
+		entry.ChannelSuspect = false
+		entry.ChannelSuspectCount = 0
+		delete(d.claudeSuspect, key)
+		recovered = true
 	}
 	d.presence[key] = entry
+	d.mu.Unlock()
+	if recovered {
+		appendTeamMailAudit(d.home, team.MailEvent{
+			MessageID:      "channel:" + member.Alias,
+			Project:        member.Project,
+			To:             member.Alias,
+			Event:          "CHANNEL_RECOVERED",
+			DeliveryMethod: "claude_channel",
+			At:             now,
+		})
+		d.signal()
+	}
+}
+
+func (d *teamDispatch) lastContactFor(project, alias string) int64 {
+	d.mu.Lock()
+	defer d.mu.Unlock()
+	return d.presence[teamPresenceKey{project: project, alias: alias}].LastContact
+}
+
+func (d *teamDispatch) recordChannelState(identity team.Response, channelVersion string, suspect bool, suspectCount int64) {
+	self := identity.Self
+	project := self.Project
+	if project == "" {
+		project = identity.Project
+	}
+	if project == "" || self.Alias == "" || self.ID == "" {
+		return
+	}
+	key := teamPresenceKey{project: project, alias: self.Alias}
+	now := d.now().UTC().Unix()
+	var auditEvent string
+	d.mu.Lock()
+	if d.presence == nil {
+		d.presence = make(map[teamPresenceKey]team.Presence)
+	}
+	if d.claudeSuspect == nil {
+		d.claudeSuspect = make(map[teamPresenceKey]bool)
+	}
+	entry := d.presence[key]
+	entry.Project = project
+	entry.Alias = self.Alias
+	if self.State == "READY" {
+		entry.LastChannel = now
+	}
+	entry.ChannelVersion = channelVersion
+	entry.ChannelSuspect = suspect
+	entry.ChannelSuspectCount = suspectCount
+	if suspect && !d.claudeSuspect[key] {
+		d.claudeSuspect[key] = true
+		auditEvent = "CHANNEL_SUSPECT"
+	} else if !suspect && d.claudeSuspect[key] {
+		delete(d.claudeSuspect, key)
+		auditEvent = "CHANNEL_RECOVERED"
+	}
+	d.presence[key] = entry
+	d.mu.Unlock()
+	if auditEvent == "CHANNEL_SUSPECT" {
+		appendTeamMailAudit(d.home, team.MailEvent{
+			MessageID:      "channel:" + self.Alias,
+			Project:        project,
+			To:             self.Alias,
+			Event:          "CHANNEL_SUSPECT",
+			AnomalyKind:    "ACK_TIMEOUT",
+			Reason:         "CLAUDE_CHANNEL_SILENT_DROP",
+			DeliveryMethod: "claude_channel",
+			Note:           fmt.Sprintf("consecutive_timeouts=%d channel_version=%s", suspectCount, channelVersion),
+			At:             now,
+		})
+	} else if auditEvent == "CHANNEL_RECOVERED" {
+		appendTeamMailAudit(d.home, team.MailEvent{
+			MessageID:      "channel:" + self.Alias,
+			Project:        project,
+			To:             self.Alias,
+			Event:          "CHANNEL_RECOVERED",
+			DeliveryMethod: "claude_channel",
+			At:             now,
+		})
+	}
 }
 
 func (d *teamDispatch) dashboardPresence() (team.Response, error) {
@@ -541,6 +654,7 @@ func (d *teamDispatch) nextClaudeUnknownReminder(project string, self team.Membe
 func (d *teamDispatch) wait(ctx context.Context, r team.Request) (team.Response, error) {
 	who := r
 	who.Op = "whoami"
+	who.ChannelVersion = ""
 	identity, err := d.s.Do(who)
 	if err != nil {
 		return team.Response{}, err
@@ -551,20 +665,31 @@ func (d *teamDispatch) wait(ctx context.Context, r team.Request) (team.Response,
 	if identity.Self.State != "READY" && identity.Self.State != "HANDOFF" {
 		return team.Response{}, errors.New("team member is not READY")
 	}
-	d.recordPresence(identity, true)
 	deadline := time.NewTimer(20 * time.Second)
 	defer deadline.Stop()
 	first := true
 	for {
 		wake := d.wakeChannel()
-		next := r
-		next.Op = "next"
-		response, err := d.s.Do(next)
-		if err != nil {
-			return team.Response{}, err
+		nowUnix := d.now().Unix()
+		lastContact := d.lastContactFor(identity.Project, identity.Self.Alias)
+		sd, _ := d.s.ClaudeSilentDropState(identity.Project, identity.Self.ID, nowUnix, lastContact)
+		if sd.ExpiredInFlight > 0 {
+			_ = d.s.Cleanup()
+			sd, _ = d.s.ClaudeSilentDropState(identity.Project, identity.Self.ID, d.now().Unix(), lastContact)
 		}
-		if len(response.Messages) != 0 {
-			return response, nil
+		suspect := sd.ConsecutiveTimeouts >= int64(claudeSilentDropThreshold)
+		d.recordChannelState(identity, r.ChannelVersion, suspect, sd.ConsecutiveTimeouts)
+		if !suspect && sd.InFlight < int64(claudeMaxInFlight) {
+			next := r
+			next.Op = "next"
+			next.ChannelVersion = ""
+			response, err := d.s.Do(next)
+			if err != nil {
+				return team.Response{}, err
+			}
+			if len(response.Messages) != 0 {
+				return response, nil
+			}
 		}
 		if first {
 			first = false
@@ -576,7 +701,7 @@ func (d *teamDispatch) wait(ctx context.Context, r team.Request) (team.Response,
 		case <-ctx.Done():
 			return team.Response{}, ctx.Err()
 		case <-deadline.C:
-			return response, nil
+			return team.Response{Project: identity.Project}, nil
 		case <-wake:
 		}
 	}
@@ -1303,6 +1428,7 @@ func (c *command) pollTeamChannel(ctx context.Context, home, platform, native st
 		}
 		req := identity
 		req.Op = "wait"
+		req.ChannelVersion = teamChannelVersion
 		response, err := teamCallCLI(ctx, home, req)
 		if err != nil {
 			if pauseTeam(ctx, time.Second) != nil {
@@ -1312,16 +1438,22 @@ func (c *command) pollTeamChannel(ctx context.Context, home, platform, native st
 		}
 		if response.Challenge != "" {
 			writeMu.Lock()
-			_ = writeTeamRPC(c.stdout, map[string]any{"jsonrpc": "2.0", "method": "notifications/claude/channel", "params": map[string]string{"content": teamChallengePrompt("claude", response.Challenge)}})
+			writeErr := writeTeamRPC(c.stdout, map[string]any{"jsonrpc": "2.0", "method": "notifications/claude/channel", "params": map[string]string{"content": teamChallengePrompt("claude", response.Challenge)}})
 			writeMu.Unlock()
+			if writeErr != nil {
+				return
+			}
 			continue
 		}
 		if len(response.Messages) == 0 {
 			if response.UnknownCount > 0 && teamRefPattern.MatchString(response.UnknownID) {
 				if reminder, remErr := teamChannelUnknownReminderPrompt(response.UnknownID, response.LatestUnknownID, response.UnknownCount); remErr == nil {
 					writeMu.Lock()
-					_ = writeTeamRPC(c.stdout, map[string]any{"jsonrpc": "2.0", "method": "notifications/claude/channel", "params": map[string]string{"content": reminder}})
+					writeErr := writeTeamRPC(c.stdout, map[string]any{"jsonrpc": "2.0", "method": "notifications/claude/channel", "params": map[string]string{"content": reminder}})
 					writeMu.Unlock()
+					if writeErr != nil {
+						return
+					}
 					appendTeamMailAudit(home, team.MailEvent{
 						MessageID:      response.UnknownID,
 						Project:        response.Project,
