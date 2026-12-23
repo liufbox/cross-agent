@@ -702,36 +702,105 @@ func firstNonEmpty(values ...string) string {
 	return ""
 }
 
-func prepareDashboardSessionTakeover(ctx context.Context, home, project, alias string) (*team.SessionTakeoverPreview, string, string, int, string, string) {
+func formatTakeoverLeaseRemaining(sec int64) string {
+	if sec <= 0 {
+		return "1 秒"
+	}
+	if sec < 60 {
+		return fmt.Sprintf("%d 秒", sec)
+	}
+	if sec%60 == 0 {
+		return fmt.Sprintf("%d 分钟", sec/60)
+	}
+	return fmt.Sprintf("%d 分 %d 秒", sec/60, sec%60)
+}
+
+func dashboardTakeoverErrorJSON(code, errMsg string, blockPV *team.SessionTakeoverPreview) map[string]any {
+	resp := map[string]any{
+		"ok":    false,
+		"code":  code,
+		"error": errMsg,
+	}
+	if code == "ACTIVE_DELIVERY_LEASE" {
+		var activeCount, attemptedCount, claimedCount int
+		var remaining int64
+		var canRelease bool
+		if blockPV != nil {
+			activeCount = blockPV.ActiveLeaseCount
+			attemptedCount = blockPV.ActiveAttemptedLeaseCount
+			claimedCount = blockPV.ActiveClaimedLeaseCount
+			remaining = blockPV.ActiveLeaseRemainingSeconds
+			canRelease = blockPV.CanReleaseAttemptedLease
+		}
+		resp["active_lease_count"] = activeCount
+		resp["active_attempted_lease_count"] = attemptedCount
+		resp["active_claimed_lease_count"] = claimedCount
+		resp["lease_remaining_seconds"] = remaining
+		resp["can_release_attempted_lease"] = canRelease
+	}
+	return resp
+}
+
+func prepareDashboardSessionTakeover(ctx context.Context, home, project, alias string, releaseAttemptedLease bool) (*team.SessionTakeoverPreview, string, string, *team.SessionTakeoverPreview, string, string) {
 	previewResp, err := callTeamAdminOp(ctx, home, team.Request{
 		Op:      "admin-session-takeover-preview",
 		Project: project,
 		Target:  "@" + strings.TrimPrefix(strings.TrimSpace(alias), "@"),
 	})
 	if err != nil {
-		return nil, "", "", 0, "PREVIEW_FAILED", err.Error()
+		return nil, "", "", nil, "PREVIEW_FAILED", err.Error()
 	}
 	pv := previewResp.SessionTakeoverPreview
 	if pv == nil {
-		return nil, "", "", 0, "UNSUPPORTED_SERVICE", "当前本机 Team 服务版本尚不支持整会话接管，请先升级重启服务。"
+		return nil, "", "", nil, "UNSUPPORTED_SERVICE", "当前本机 Team 服务版本尚不支持整会话接管，请先升级重启服务。"
 	}
 	if !pv.CanTakeover {
-		msg := fmt.Sprintf("暂不能接管 @%s（%s）。", pv.FromAlias, pv.BlockReason)
-		if strings.HasPrefix(pv.BlockReason, "OWNER_STILL_RUNNING") {
-			msg = fmt.Sprintf("原会话 @%s 仍在运行（%s），请先关闭/退出原会话后再点接管。", pv.FromAlias, strings.TrimSpace(strings.TrimPrefix(pv.BlockReason, "OWNER_STILL_RUNNING:")))
+		if pv.BlockReason == "ACTIVE_DELIVERY_LEASE" && releaseAttemptedLease && pv.CanReleaseAttemptedLease {
+			// User explicitly confirmed the predecessor has stopped; proceed to authorize with lease release.
 		} else if pv.BlockReason == "ACTIVE_DELIVERY_LEASE" {
-			msg = fmt.Sprintf("原会话 @%s 存在未到期的在途投递租约，请稍后重试。", pv.FromAlias)
+			var msg string
+			if pv.CanReleaseAttemptedLease {
+				msg = fmt.Sprintf("原会话 @%s 有 %d 条已投递待签收的在途租约（剩余约 %s），原会话可能仍在处理刚送达的消息。请稍候，或在确认原会话已完全停止后释放租约并接管。", pv.FromAlias, pv.ActiveAttemptedLeaseCount, formatTakeoverLeaseRemaining(pv.ActiveLeaseRemainingSeconds))
+			} else {
+				count := pv.ActiveClaimedLeaseCount
+				if count <= 0 {
+					count = pv.ActiveLeaseCount
+				}
+				msg = fmt.Sprintf("原会话 @%s 正在执行投递调用（%d 条领取租约，剩余约 %s），请稍后重试。", pv.FromAlias, count, formatTakeoverLeaseRemaining(pv.ActiveLeaseRemainingSeconds))
+			}
+			return nil, "", "", pv, "ACTIVE_DELIVERY_LEASE", msg
+		} else {
+			msg := fmt.Sprintf("暂不能接管 @%s（%s）。", pv.FromAlias, pv.BlockReason)
+			if strings.HasPrefix(pv.BlockReason, "OWNER_STILL_RUNNING") {
+				msg = fmt.Sprintf("原会话 @%s 仍在运行（%s），请先关闭/退出原会话后再点接管。", pv.FromAlias, strings.TrimSpace(strings.TrimPrefix(pv.BlockReason, "OWNER_STILL_RUNNING:")))
+			}
+			return nil, "", "", nil, pv.BlockReason, msg
 		}
-		return nil, "", "", 0, pv.BlockReason, msg
 	}
 	authResp, err := callTeamAdminOp(ctx, home, team.Request{
-		Op:      "admin-session-takeover-authorize",
-		Project: project,
-		Target:  "@" + pv.FromAlias,
-		Reason:  "DASHBOARD_TAKEOVER",
+		Op:                    "admin-session-takeover-authorize",
+		Project:               project,
+		Target:                "@" + pv.FromAlias,
+		Reason:                "DASHBOARD_TAKEOVER",
+		ReleaseAttemptedLease: releaseAttemptedLease,
 	})
 	if err != nil {
-		return nil, "", "", 0, "AUTHORIZE_FAILED", err.Error()
+		errText := err.Error()
+		if strings.Contains(errText, "ACTIVE_DELIVERY_LEASE") {
+			var blockPV *team.SessionTakeoverPreview
+			if pv.BlockReason == "ACTIVE_DELIVERY_LEASE" {
+				cp := *pv
+				if releaseAttemptedLease {
+					cp.CanReleaseAttemptedLease = false
+				}
+				blockPV = &cp
+			}
+			return nil, "", "", blockPV, "ACTIVE_DELIVERY_LEASE", fmt.Sprintf("原会话 @%s 存在未到期的在途投递租约，暂时无法接管：%s", pv.FromAlias, errText)
+		}
+		if strings.Contains(strings.ToLower(errText), "still running") || strings.Contains(errText, "OWNER_STILL_RUNNING") {
+			return nil, "", "", nil, "OWNER_STILL_RUNNING", fmt.Sprintf("原会话 @%s 仍在运行，请先关闭/退出原会话后再接管（%s）。", pv.FromAlias, errText)
+		}
+		return nil, "", "", nil, "AUTHORIZE_FAILED", errText
 	}
 	if authResp.SessionTakeoverPreview != nil {
 		pv = authResp.SessionTakeoverPreview
@@ -749,13 +818,14 @@ func prepareDashboardSessionTakeover(ctx context.Context, home, project, alias s
 	}
 	exePath := teamDashboardExePath()
 	prompt := buildDashboardTakeoverPrompt(exePath, project, pv.FromAlias, pv.FromPlatform, pv.FromRole, pv.MasterAlias, dir, pv.GitBranch, pv.UnsettledCount, pv.FromIsMaster)
-	return pv, dir, prompt, 0, "", ""
+	return pv, dir, prompt, nil, "", ""
 }
 
 func handleDashboardTakeoverPrepare(w http.ResponseWriter, r *http.Request, home string) {
 	var req struct {
-		Project string `json:"project"`
-		Alias   string `json:"alias"`
+		Project               string `json:"project"`
+		Alias                 string `json:"alias"`
+		ReleaseAttemptedLease bool   `json:"release_attempted_lease"`
 	}
 	if !decodeDashboardJSON(w, r, &req) {
 		return
@@ -766,9 +836,9 @@ func handleDashboardTakeoverPrepare(w http.ResponseWriter, r *http.Request, home
 	}
 	ctx, cancel := context.WithTimeout(r.Context(), teamDashboardCheckTimeout)
 	defer cancel()
-	pv, dir, prompt, _, code, errMsg := prepareDashboardSessionTakeover(ctx, home, req.Project, req.Alias)
+	pv, dir, prompt, blockPV, code, errMsg := prepareDashboardSessionTakeover(ctx, home, req.Project, req.Alias, req.ReleaseAttemptedLease)
 	if pv == nil {
-		writeDashboardJSON(w, http.StatusOK, map[string]any{"ok": false, "code": code, "error": errMsg})
+		writeDashboardJSON(w, http.StatusOK, dashboardTakeoverErrorJSON(code, errMsg, blockPV))
 		return
 	}
 	writeDashboardJSON(w, http.StatusOK, map[string]any{
@@ -785,8 +855,9 @@ func handleDashboardTakeoverPrepare(w http.ResponseWriter, r *http.Request, home
 
 func handleDashboardTakeoverLaunchClaude(w http.ResponseWriter, r *http.Request, home string) {
 	var req struct {
-		Project string `json:"project"`
-		Alias   string `json:"alias"`
+		Project               string `json:"project"`
+		Alias                 string `json:"alias"`
+		ReleaseAttemptedLease bool   `json:"release_attempted_lease"`
 	}
 	if !decodeDashboardJSON(w, r, &req) {
 		return
@@ -797,9 +868,9 @@ func handleDashboardTakeoverLaunchClaude(w http.ResponseWriter, r *http.Request,
 	}
 	ctx, cancel := context.WithTimeout(r.Context(), teamDashboardCheckTimeout)
 	defer cancel()
-	pv, dir, prompt, _, code, errMsg := prepareDashboardSessionTakeover(ctx, home, req.Project, req.Alias)
+	pv, dir, prompt, blockPV, code, errMsg := prepareDashboardSessionTakeover(ctx, home, req.Project, req.Alias, req.ReleaseAttemptedLease)
 	if pv == nil {
-		writeDashboardJSON(w, http.StatusOK, map[string]any{"ok": false, "code": code, "error": errMsg})
+		writeDashboardJSON(w, http.StatusOK, dashboardTakeoverErrorJSON(code, errMsg, blockPV))
 		return
 	}
 	if dir == "" {

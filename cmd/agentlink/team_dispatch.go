@@ -292,11 +292,12 @@ func (d *teamDispatch) handle(ctx context.Context, r team.Request) (team.Respons
 		return response, err
 	case "admin-session-takeover-preview":
 		response, err := d.s.AdminSessionTakeoverPreview(r.Project, r.Target)
-		if err == nil && response.SessionTakeoverPreview != nil && response.SessionTakeoverPreview.CanTakeover {
+		if err == nil && response.SessionTakeoverPreview != nil && response.SessionTakeoverPreview.BlockReason != "ALREADY_OWNER" {
 			if _, ownerAlias, ownerPlatform, ownerNative, _, bErr := d.s.MemberBindingByAlias(response.Project, response.SessionTakeoverPreview.FromAlias); bErr == nil {
 				if running, detail := d.checkOwnerRunning(response.Project, ownerAlias, ownerPlatform, ownerNative); running {
 					response.SessionTakeoverPreview.CanTakeover = false
 					response.SessionTakeoverPreview.BlockReason = "OWNER_STILL_RUNNING: " + detail
+					response.SessionTakeoverPreview.CanReleaseAttemptedLease = false
 				}
 			}
 		}
@@ -307,7 +308,7 @@ func (d *teamDispatch) handle(ctx context.Context, r team.Request) (team.Respons
 				return team.Response{}, fmt.Errorf("cannot authorize session takeover: previous session @%s is still running (%s)", ownerAlias, detail)
 			}
 		}
-		response, err := d.s.AdminSessionTakeoverAuthorize(r.Project, r.Target, r.Reason)
+		response, err := d.s.AdminSessionTakeoverAuthorizeWithOptions(r.Project, r.Target, r.Reason, r.ReleaseAttemptedLease)
 		if err == nil {
 			d.signal()
 		}
@@ -368,11 +369,12 @@ func (d *teamDispatch) handle(ctx context.Context, r team.Request) (team.Respons
 					}
 				}
 			}
-			if r.Op == "session-takeover-preview" && response.SessionTakeoverPreview != nil && response.SessionTakeoverPreview.CanTakeover {
+			if r.Op == "session-takeover-preview" && response.SessionTakeoverPreview != nil && response.SessionTakeoverPreview.BlockReason != "ALREADY_OWNER" {
 				if _, ownerAlias, ownerPlatform, ownerNative, _, bErr := d.s.MemberBindingByAlias(response.Project, response.SessionTakeoverPreview.FromAlias); bErr == nil {
 					if running, detail := d.checkOwnerRunning(response.Project, ownerAlias, ownerPlatform, ownerNative); running {
 						response.SessionTakeoverPreview.CanTakeover = false
 						response.SessionTakeoverPreview.BlockReason = "OWNER_STILL_RUNNING: " + detail
+						response.SessionTakeoverPreview.CanReleaseAttemptedLease = false
 					}
 				}
 			}

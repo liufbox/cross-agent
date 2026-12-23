@@ -43,7 +43,8 @@ type Request struct {
 	Summary        string `json:"summary,omitempty"`
 	Remaining      string `json:"remaining,omitempty"`
 	Verification   string `json:"verification,omitempty"`
-	ExpectedEpoch  int64  `json:"expected_epoch,omitempty"`
+	ExpectedEpoch         int64  `json:"expected_epoch,omitempty"`
+	ReleaseAttemptedLease bool   `json:"release_attempted_lease,omitempty"`
 	CallMS         *int64 `json:"call_ms,omitempty"`
 	ResultAt       int64  `json:"result_at,omitempty"`
 	SidecarID       string `json:"sidecar_id,omitempty"`
@@ -375,7 +376,12 @@ type SessionTakeoverPreview struct {
 	AckedCount        int                   `json:"acked_count"`
 	QueuedCount       int                   `json:"queued_count"`
 	UnknownCount      int                   `json:"unknown_count"`
-	ActiveLeaseCount  int                   `json:"active_lease_count"`
+	ActiveLeaseCount            int                   `json:"active_lease_count"`
+	ActiveLeaseMaxUntil         int64                 `json:"active_lease_max_until,omitempty"`
+	ActiveLeaseRemainingSeconds int64                 `json:"active_lease_remaining_seconds,omitempty"`
+	ActiveClaimedLeaseCount     int                   `json:"active_claimed_lease_count,omitempty"`
+	ActiveAttemptedLeaseCount   int                   `json:"active_attempted_lease_count,omitempty"`
+	CanReleaseAttemptedLease    bool                  `json:"can_release_attempted_lease,omitempty"`
 	WorkingDir        string                `json:"working_dir,omitempty"`
 	Worktree          string                `json:"worktree,omitempty"`
 	GitBranch         string                `json:"git_branch,omitempty"`

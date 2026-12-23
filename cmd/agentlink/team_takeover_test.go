@@ -260,3 +260,132 @@ func TestDiscoverCrossAgentContextClaudeDoubleDashAndAGYBrain(t *testing.T) {
 		}
 	}
 }
+
+func TestDispatchSessionTakeoverLeaseReleaseAndRunningGuard(t *testing.T) {
+	home := t.TempDir()
+	s, err := team.Open(filepath.Join(home, "team.db"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer s.Close()
+	d := newTeamDispatch(home, s)
+	ctx := context.Background()
+
+	const masterNative = "123e4567-e89b-42d3-a456-426614174801"
+	const claudeNative = "123e4567-e89b-42d3-a456-426614174802"
+	const codexNative = "123e4567-e89b-42d3-a456-426614174803"
+
+	created, err := d.handle(ctx, team.Request{Op: "create", Project: "LeaseLab", Alias: "pm", Platform: "codex", Native: masterNative, Secret: "pm-sec"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := d.handle(ctx, team.Request{Op: "verify", Project: created.Project, Platform: "codex", Native: masterNative, Secret: "pm-sec", Challenge: d.challengeFor("codex", masterNative, "pm-sec")}); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := d.handle(ctx, team.Request{Op: "join", Project: created.Project, Alias: "c1", Platform: "claude", Native: claudeNative, Secret: "c1-sec"}); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := d.handle(ctx, team.Request{Op: "verify", Project: created.Project, Platform: "claude", Native: claudeNative, Secret: "c1-sec", Challenge: d.challengeFor("claude", claudeNative, "c1-sec")}); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := d.handle(ctx, team.Request{Op: "join", Project: created.Project, Alias: "x2", Platform: "codex", Native: codexNative, Secret: "x2-sec"}); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := d.handle(ctx, team.Request{Op: "verify", Project: created.Project, Platform: "codex", Native: codexNative, Secret: "x2-sec", Challenge: d.challengeFor("codex", codexNative, "x2-sec")}); err != nil {
+		t.Fatal(err)
+	}
+
+	reqID, _ := newTeamMessageID()
+	sent, err := d.handle(ctx, team.Request{
+		Op: "send", Platform: "codex", Native: masterNative, Secret: "pm-sec",
+		Target: "@c1", Route: "center", ID: reqID, Text: "lease release task",
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := s.Do(team.Request{Op: "next", Platform: "claude", Native: claudeNative, Secret: "c1-sec"}); err != nil {
+		t.Fatal(err)
+	}
+
+	oldInspect := teamTakeoverInspectClaude
+	t.Cleanup(func() { teamTakeoverInspectClaude = oldInspect })
+
+	// 1. Stopped predecessor + active CLAIMED lease -> cannot release.
+	teamTakeoverInspectClaude = func(string) claudeLocalSessionInfo { return claudeLocalSessionInfo{} }
+	d.mu.Lock()
+	delete(d.presence, teamPresenceKey{project: created.Project, alias: "c1"})
+	d.mu.Unlock()
+	cpv, err := d.handle(ctx, team.Request{Op: "admin-session-takeover-preview", Project: created.Project, Target: "@c1"})
+	if err != nil || cpv.SessionTakeoverPreview == nil {
+		t.Fatalf("claimed admin preview failed: %+v err=%v", cpv, err)
+	}
+	if cpv.SessionTakeoverPreview.CanTakeover ||
+		cpv.SessionTakeoverPreview.BlockReason != "ACTIVE_DELIVERY_LEASE" ||
+		cpv.SessionTakeoverPreview.ActiveClaimedLeaseCount != 1 ||
+		cpv.SessionTakeoverPreview.CanReleaseAttemptedLease {
+		t.Fatalf("unexpected claimed preview: %+v", cpv.SessionTakeoverPreview)
+	}
+	if _, err := d.handle(ctx, team.Request{Op: "admin-session-takeover-authorize", Project: created.Project, Target: "@c1", ReleaseAttemptedLease: true}); err == nil {
+		t.Fatal("expected claimed lease authorize with release to fail")
+	}
+
+	// Transition CLAIMED -> ATTEMPTED.
+	if _, err := s.Do(team.Request{Op: "result", Platform: "claude", Native: claudeNative, Secret: "c1-sec", ID: sent.ID, State: "ATTEMPTED"}); err != nil {
+		t.Fatal(err)
+	}
+
+	// 2. Running predecessor + active ATTEMPTED lease -> OWNER_STILL_RUNNING and CanReleaseAttemptedLease=false.
+	teamTakeoverInspectClaude = func(native string) claudeLocalSessionInfo {
+		if strings.EqualFold(native, claudeNative) {
+			return claudeLocalSessionInfo{Running: true, PID: 7777}
+		}
+		return claudeLocalSessionInfo{}
+	}
+	rpv, err := d.handle(ctx, team.Request{Op: "admin-session-takeover-preview", Project: created.Project, Target: "@c1"})
+	if err != nil || rpv.SessionTakeoverPreview == nil {
+		t.Fatalf("running attempted admin preview failed: %+v err=%v", rpv, err)
+	}
+	if rpv.SessionTakeoverPreview.CanTakeover ||
+		!strings.HasPrefix(rpv.SessionTakeoverPreview.BlockReason, "OWNER_STILL_RUNNING") ||
+		rpv.SessionTakeoverPreview.CanReleaseAttemptedLease {
+		t.Fatalf("running predecessor with ATTEMPTED lease must block release: %+v", rpv.SessionTakeoverPreview)
+	}
+	spv, err := d.handle(ctx, team.Request{Op: "session-takeover-preview", Platform: "codex", Native: codexNative, Secret: "x2-sec", Target: "@c1"})
+	if err != nil || spv.SessionTakeoverPreview == nil ||
+		!strings.HasPrefix(spv.SessionTakeoverPreview.BlockReason, "OWNER_STILL_RUNNING") ||
+		spv.SessionTakeoverPreview.CanReleaseAttemptedLease {
+		t.Fatalf("session-takeover-preview must block running predecessor with ATTEMPTED lease: %+v err=%v", spv, err)
+	}
+	if _, err := d.handle(ctx, team.Request{Op: "admin-session-takeover-authorize", Project: created.Project, Target: "@c1", ReleaseAttemptedLease: true}); err == nil || !strings.Contains(err.Error(), "still running") {
+		t.Fatalf("expected running-owner block on authorize with release, got %v", err)
+	}
+
+	// 3. Stopped predecessor + active ATTEMPTED lease -> preview allows release, authorize releases, takeover succeeds.
+	teamTakeoverInspectClaude = func(string) claudeLocalSessionInfo { return claudeLocalSessionInfo{} }
+	d.mu.Lock()
+	delete(d.presence, teamPresenceKey{project: created.Project, alias: "c1"})
+	d.mu.Unlock()
+	apv, err := d.handle(ctx, team.Request{Op: "admin-session-takeover-preview", Project: created.Project, Target: "@c1"})
+	if err != nil || apv.SessionTakeoverPreview == nil {
+		t.Fatalf("stopped attempted admin preview failed: %+v err=%v", apv, err)
+	}
+	if apv.SessionTakeoverPreview.CanTakeover ||
+		apv.SessionTakeoverPreview.BlockReason != "ACTIVE_DELIVERY_LEASE" ||
+		apv.SessionTakeoverPreview.ActiveAttemptedLeaseCount != 1 ||
+		apv.SessionTakeoverPreview.ActiveLeaseRemainingSeconds <= 0 ||
+		!apv.SessionTakeoverPreview.CanReleaseAttemptedLease {
+		t.Fatalf("unexpected stopped attempted preview: %+v", apv.SessionTakeoverPreview)
+	}
+	if _, err := d.handle(ctx, team.Request{Op: "admin-session-takeover-authorize", Project: created.Project, Target: "@c1", ReleaseAttemptedLease: true}); err != nil {
+		t.Fatalf("authorize with ReleaseAttemptedLease failed: %v", err)
+	}
+	taken, err := d.handle(ctx, team.Request{Op: "session-takeover", Platform: "codex", Native: codexNative, Secret: "x2-sec", Target: "@c1"})
+	if err != nil || taken.SessionTakeover == nil {
+		t.Fatalf("session-takeover after lease release failed: %+v err=%v", taken, err)
+	}
+	if taken.SessionTakeover.TransferredCount != 1 || !taken.SessionTakeover.PreviousOwnerRetired ||
+		len(taken.SessionTakeover.Tasks) != 1 || taken.SessionTakeover.Tasks[0].State != "ACKED" ||
+		taken.SessionTakeover.Tasks[0].OwnerEpoch != 2 {
+		t.Fatalf("unexpected takeover bundle: %+v", taken.SessionTakeover)
+	}
+}

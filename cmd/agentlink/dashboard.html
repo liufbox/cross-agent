@@ -212,7 +212,7 @@
     function loadPrefs(){try{const raw=localStorage.getItem(prefsKey);return raw?JSON.parse(raw)||{}:{}}catch{return {}}}
     function savePrefs(){try{localStorage.setItem(prefsKey,JSON.stringify({projectId:state.projectId,groupByAgent:state.groupByAgent,collapsedGroups:Array.from(state.collapsedGroups),statsOpen:!!$('#stats-fold')?.open}))}catch{}}
     const savedPrefs=loadPrefs();
-    const state={snapshot:null,projectId:'',savedProjectId:typeof savedPrefs.projectId==='string'?savedPrefs.projectId:'',memberId:'',memberByProject:new Map(),filter:'all',quickFilter:'all',memberSearch:'',sessionFilter:'all',search:'',lastSuccess:0,loading:false,error:'',d1OpenMember:'',requestId:0,snapshotMark:null,freshness:'unknown',clockAnchor:null,clockSuspect:false,clockRecoverySuccesses:0,lastServerTime:0,displaySignature:'',d1Round:null,d1Rounds:new Map(),d1StartAlias:'',groupByAgent:savedPrefs.groupByAgent!==false,collapsedGroups:new Set(Array.isArray(savedPrefs.collapsedGroups)?savedPrefs.collapsedGroups:[]),ctrlPanel:'',lastJoinPrompt:'',promptTitle:'',promptText:'',removePreview:null,detailDrawerOpen:false,detailMemberKey:'',newDraft:{name:'',role:''},batchChecked:null,argsDraft:null,dirDraft:'',tasksOpenByProject:new Map(),taskStateFilter:'all',taskOwnerFilter:'all',renderingTasks:false};
+    const state={snapshot:null,projectId:'',savedProjectId:typeof savedPrefs.projectId==='string'?savedPrefs.projectId:'',memberId:'',memberByProject:new Map(),filter:'all',quickFilter:'all',memberSearch:'',sessionFilter:'all',search:'',lastSuccess:0,loading:false,error:'',d1OpenMember:'',requestId:0,snapshotMark:null,freshness:'unknown',clockAnchor:null,clockSuspect:false,clockRecoverySuccesses:0,lastServerTime:0,displaySignature:'',d1Round:null,d1Rounds:new Map(),d1StartAlias:'',groupByAgent:savedPrefs.groupByAgent!==false,collapsedGroups:new Set(Array.isArray(savedPrefs.collapsedGroups)?savedPrefs.collapsedGroups:[]),ctrlPanel:'',lastJoinPrompt:'',promptTitle:'',promptText:'',removePreview:null,takeoverLease:null,detailDrawerOpen:false,detailMemberKey:'',newDraft:{name:'',role:''},batchChecked:null,argsDraft:null,dirDraft:'',tasksOpenByProject:new Map(),taskStateFilter:'all',taskOwnerFilter:'all',renderingTasks:false};
     if($('#stats-fold'))$('#stats-fold').open=savedPrefs.statsOpen===true;
     const fmt=new Intl.NumberFormat('zh-CN');
     const el=(tag,cls,text)=>{const n=document.createElement(tag);if(cls)n.className=cls;if(text!==undefined)n.textContent=String(text);return n};
@@ -896,26 +896,48 @@
         await refresh();
       }catch{showCtrlToast('恢复请求失败，请确认看板进程仍在运行。','err')}
     }
-    async function triggerCopyTakeoverPrompt(p,m,btn){
-      if(!p||!m||btn?.disabled)return;
+    async function triggerCopyTakeoverPrompt(p,m,btn,releaseAttemptedLease=false){
+      if(!p||!m||btn?.disabled)return false;
       if(btn)btn.disabled=true;
       try{
-        const {data}=await postControlAPI('takeover/prepare',{project:p.project,alias:m.alias});
-        if(!data.ok){showCtrlToast(data.error||'无法生成接管提示。','err');return}
+        const {data}=await postControlAPI('takeover/prepare',{project:p.project,alias:m.alias,release_attempted_lease:!!releaseAttemptedLease});
+        if(!data.ok){
+          if(data.code==='ACTIVE_DELIVERY_LEASE'&&data.can_release_attempted_lease&&!releaseAttemptedLease){
+            state.takeoverLease={project:p.project,alias:m.alias,mode:'copy',error:data.error,remaining:data.lease_remaining_seconds,attemptedCount:data.active_attempted_lease_count};
+            state.ctrlPanel='takeover-lease';
+            renderCtrlPanel(p,true);
+            return false;
+          }
+          showCtrlToast(data.error||'无法生成接管提示。','err');
+          return false;
+        }
+        if(releaseAttemptedLease)closeCtrlModal();
         await copyPromptWithFallback(p,`跨 Agent 接管提示（@${m.alias}）`,data.prompt,`已复制 @${m.alias} 的跨 Agent 接管提示（30 分钟内单次有效），请直接粘贴到任意 Codex / Claude / AGY 新会话发送即可。`);
         await refresh();
-      }catch{showCtrlToast('生成接管提示失败，请确认看板进程仍在运行。','err')}
+        return true;
+      }catch{showCtrlToast('生成接管提示失败，请确认看板进程仍在运行。','err');return false}
       finally{if(btn)btn.disabled=snapshotUnavailable()}
     }
-    async function triggerLaunchClaudeTakeover(p,m,btn){
-      if(!p||!m||btn?.disabled)return;
+    async function triggerLaunchClaudeTakeover(p,m,btn,releaseAttemptedLease=false){
+      if(!p||!m||btn?.disabled)return false;
       if(btn)btn.disabled=true;
       try{
-        const {data}=await postControlAPI('takeover/launch-claude',{project:p.project,alias:m.alias});
-        if(!data.ok){showCtrlToast(data.error||'无法新开 Claude 接管窗口。',data.code==='DIR_REQUIRED'?'warn':'err');return}
+        const {data}=await postControlAPI('takeover/launch-claude',{project:p.project,alias:m.alias,release_attempted_lease:!!releaseAttemptedLease});
+        if(!data.ok){
+          if(data.code==='ACTIVE_DELIVERY_LEASE'&&data.can_release_attempted_lease&&!releaseAttemptedLease){
+            state.takeoverLease={project:p.project,alias:m.alias,mode:'launch-claude',error:data.error,remaining:data.lease_remaining_seconds,attemptedCount:data.active_attempted_lease_count};
+            state.ctrlPanel='takeover-lease';
+            renderCtrlPanel(p,true);
+            return false;
+          }
+          showCtrlToast(data.error||'无法新开 Claude 接管窗口。',data.code==='DIR_REQUIRED'?'warn':'err');
+          return false;
+        }
+        if(releaseAttemptedLease)closeCtrlModal();
         showCtrlToast(`已打开新 Claude 窗口接管 @${m.alias}（自动通知主控并读取原会话记忆）。`,'ok');
         await refresh();
-      }catch{showCtrlToast('启动接管窗口失败，请确认看板进程仍在运行。','err')}
+        return true;
+      }catch{showCtrlToast('启动接管窗口失败，请确认看板进程仍在运行。','err');return false}
       finally{if(btn)btn.disabled=snapshotUnavailable()}
     }
     function parseArgsFromInputs(model,perm){
@@ -988,7 +1010,7 @@
       qBar.append(left,right);
     }
     function closeCtrlModal(){
-      state.ctrlPanel='';state.lastJoinPrompt='';state.promptTitle='';state.promptText='';state.removePreview=null;state.argsDraft=null;state.batchChecked=null;state.dirDraft='';
+      state.ctrlPanel='';state.lastJoinPrompt='';state.promptTitle='';state.promptText='';state.removePreview=null;state.takeoverLease=null;state.argsDraft=null;state.batchChecked=null;state.dirDraft='';
       const modal=$('#ctrl-modal'),panel=$('#ctrl-panel');
       if(modal)modal.hidden=true;
       if(panel){panel.classList.remove('show');panel.dataset.mode='';panel.dataset.project='';panel.dataset.target='';panel.replaceChildren()}
@@ -997,7 +1019,7 @@
       const modal=$('#ctrl-modal'),panel=$('#ctrl-panel');
       if(!modal||!panel)return;
       if(!p||!state.ctrlPanel){closeCtrlModal();return}
-      const targetKey=state.ctrlPanel==='remove'?(state.removePreview?.alias||''):'';
+      const targetKey=state.ctrlPanel==='remove'?(state.removePreview?.alias||''):state.ctrlPanel==='takeover-lease'?(state.takeoverLease?.alias||''):'';
       if(!force&&!modal.hidden&&panel.dataset.mode===state.ctrlPanel&&panel.dataset.project===p.project&&panel.dataset.target===targetKey){
         return;
       }
@@ -1081,6 +1103,29 @@
         actions.append(confirmBtn,cancelBtn);
         panel.append(actions);
         setTimeout(()=>{try{(confirmBtn.disabled?cancelBtn:confirmBtn).focus()}catch{}},0);
+        return;
+      }
+      if(state.ctrlPanel==='takeover-lease'){
+        const tl=state.takeoverLease;
+        if(!tl||tl.project!==p.project){closeCtrlModal();return}
+        panel.append(el('h3','',`释放 @${tl.alias} 的待签收租约并接管`));
+        panel.append(el('p','detection-note',tl.error||''));
+        panel.append(el('p','detection-note','仅在您已确认原会话确实停止/卡死时点击确认；系统会将待签收投递转为 UNKNOWN 后立即生成接管授权（不会重发给原会话）。若原会话仍在运行，请点取消并等待其自行签收。'));
+        const actions=el('div','ctrl-actions');
+        const confirmBtn=el('button','ctrl-btn danger','确认原会话已停止，释放租约并接管');confirmBtn.type='button';
+        confirmBtn.addEventListener('click',async()=>{
+          const targetMember=(p.members||[]).find(x=>x.alias===tl.alias)||{alias:tl.alias};
+          confirmBtn.disabled=true;
+          const ok=tl.mode==='launch-claude'
+            ? await triggerLaunchClaudeTakeover(p,targetMember,confirmBtn,true)
+            : await triggerCopyTakeoverPrompt(p,targetMember,confirmBtn,true);
+          if(!ok&&state.ctrlPanel==='takeover-lease')closeCtrlModal();
+        });
+        const cancelBtn=el('button','ctrl-btn','取消等待');cancelBtn.type='button';
+        cancelBtn.addEventListener('click',closeCtrlModal);
+        actions.append(confirmBtn,cancelBtn);
+        panel.append(actions);
+        setTimeout(()=>{try{cancelBtn.focus()}catch{}},0);
         return;
       }
       if(state.ctrlPanel==='new'){
