@@ -32,6 +32,8 @@ try {
     }
     $manualPath = Join-Path $repoRoot '使用手册.html'
     if (-not (Test-Path -LiteralPath $manualPath -PathType Leaf)) { throw 'Required package documentation is missing: 使用手册.html' }
+    $aiGuidePath = Join-Path $repoRoot 'AI使用说明.md'
+    if (-not (Test-Path -LiteralPath $aiGuidePath -PathType Leaf)) { throw 'Required package documentation is missing: AI使用说明.md' }
     $null = New-Item -ItemType Directory -Path (Join-Path $stage 'bin\team') -Force
     $null = New-Item -ItemType Directory -Path (Join-Path $stage 'scripts') -Force
     $null = New-Item -ItemType Directory -Path (Join-Path $stage 'docs') -Force
@@ -39,6 +41,7 @@ try {
     Copy-Item -LiteralPath (Join-Path $repoRoot 'Start-AgentLink.ps1') -Destination $stage
     Copy-Item -LiteralPath (Join-Path $repoRoot 'Start-AgentLink.cmd') -Destination $stage
     Copy-Item -LiteralPath $manualPath -Destination $stage
+    Copy-Item -LiteralPath $aiGuidePath -Destination $stage
     Copy-Item -LiteralPath (Join-Path $repoRoot '安装到开始菜单.cmd') -Destination $stage
     foreach ($script in @('Install-TeamStartMenu.ps1','New-TeamAntigravityHooks.ps1','Manage-TeamAntigravityHooks.ps1','Manage-TeamAntigravityApp.ps1','Manage-TeamMonitor.ps1','Install-TeamMonitor.ps1','Install-TeamLogon.ps1','Start-TeamClaude.ps1','Get-TeamClaudeLocal.ps1')) {
         Copy-Item -LiteralPath (Join-Path $PSScriptRoot $script) -Destination (Join-Path $stage 'scripts')

@@ -252,6 +252,7 @@ blockquote,.note{margin:12px 0;padding:13px 17px;background:#eaf5f2;border-left:
 <tr><th>协议检查与升级</th><td>替换程序前核对包内 <code>SHA256SUMS.txt</code> 并备份数据目录</td><td>跨机协议为 <code>lan_protocol_version = 1</code>（与单机协议 3 独立），不兼容时拒绝写入并提示升级。采用受控手工覆盖升级，<b>保留 <code>team.db</code> 与 <code>machine-id.{key,pem}</code></b>，无需重新入网。</td></tr>
 </tbody></table>
 <p>常用排查命令：<code>team lan status [--project 项目UUID]</code> 查看本机注册状态、共享项目、<code>lan_outbox</code> 暂存计数与热备状态；退出团队或吊销失联设备可使用 <code>team lan unregister</code> 与 <code>team lan revoke-machine --machine machine_id</code>。</p>
+<p>若在其他电脑上由 AI 助手辅助部署与接入，可直接让 AI 阅读便携包根目录的 <code>AI使用说明.md</code>（含面向 AI 的非交互命令与安全红线；仍遵守不在对话框粘贴 <code>agt1:</code> / <code>agl1:</code> 明文的约定）。</p>
 </section></article></main>
 <script>
 for(const box of document.querySelectorAll('.prompt')){
