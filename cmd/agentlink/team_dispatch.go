@@ -26,6 +26,7 @@ type teamPresenceKey struct{ project, alias string }
 type teamChallenge struct {
 	value       string
 	fingerprint [32]byte
+	createdAt   time.Time
 }
 type teamChallengeFailure struct {
 	reason      string
@@ -62,6 +63,7 @@ type teamDispatch struct {
 	agySidecarStarted  int64
 	agySidecarSeen     time.Time
 	agySidecarFails    int
+	agyEvictedSidecars map[string]time.Time
 	mu                 sync.Mutex
 	challenges         map[teamNativeID]teamChallenge
 	challengeFailures  map[teamNativeID]teamChallengeFailure
@@ -121,7 +123,7 @@ func (d *teamDispatch) putChallenge(platform, native, value string) {
 func (d *teamDispatch) putChallengeFor(platform, native, value, secret string) {
 	d.mu.Lock()
 	id := teamNativeID{platform, native}
-	d.challenges[id] = teamChallenge{value: value, fingerprint: sha256.Sum256([]byte(secret))}
+	d.challenges[id] = teamChallenge{value: value, fingerprint: sha256.Sum256([]byte(secret)), createdAt: d.now()}
 	delete(d.challengeFailures, id)
 	d.mu.Unlock()
 	d.signal()
@@ -211,7 +213,7 @@ func (d *teamDispatch) handle(ctx context.Context, r team.Request) (team.Respons
 	// Binding changes and their challenge cache changes must be ordered together.
 	// Neither a long poll nor a native subprocess runs under this lock.
 	switch r.Op {
-	case "create", "join", "agy-create-now", "agy-join-now", "verify", "leave", "remove", "inbox", "ack", "checkpoint", "takeover-preview", "takeover-authorize", "takeover", "takeover-escalate", "session-takeover-preview", "session-takeover-authorize", "session-takeover", "admin-session-takeover-preview", "admin-session-takeover-authorize", "consume", "close-unknown", "whoami", "pull", "pull-id", "busy-notify", "busy-schedule", "busy-check", "task-create", "task-update", "task-accept", "task-list", "task-show", "task-tracker":
+	case "create", "join", "agy-create-now", "agy-join-now", "verify", "leave", "remove", "admin-remove-preview", "admin-remove", "inbox", "ack", "checkpoint", "takeover-preview", "takeover-authorize", "takeover", "takeover-escalate", "session-takeover-preview", "session-takeover-authorize", "session-takeover", "admin-session-takeover-preview", "admin-session-takeover-authorize", "consume", "close-unknown", "whoami", "pull", "pull-id", "busy-notify", "busy-schedule", "busy-check", "task-create", "task-update", "task-accept", "task-list", "task-show", "task-tracker":
 		d.bindingMu.Lock()
 		defer d.bindingMu.Unlock()
 	}
@@ -272,26 +274,20 @@ func (d *teamDispatch) handle(ctx context.Context, r team.Request) (team.Respons
 		d.signal()
 		d.recordPresence(response, false)
 		return response, nil
+	case "admin-remove-preview", "admin-remove":
+		response, err := d.s.AdminRemove(r.Project, r.ID, int64(r.Limit), r.Op == "admin-remove-preview")
+		if err == nil && (response.State == "WITHDRAWN" || response.State == "LEFT") {
+			d.cleanupRetiredMemberLocked(response.Project, response.Self.Alias, response.ExitPlatform, response.ExitNative)
+		}
+		return response, err
 	case "leave", "remove":
 		response, err := d.s.Do(r)
 		if err == nil && (response.State == "WITHDRAWN" || response.State == "LEFT") {
 			platform, native := r.Platform, r.Native
 			if r.Op == "remove" {
-				d.takeChallenge(response.ExitPlatform, response.ExitNative)
-				d.clearChallengeFailure(response.ExitPlatform, response.ExitNative)
 				platform, native = response.ExitPlatform, response.ExitNative
-			} else {
-				d.takeChallengeFor(platform, native, r.Secret)
-				d.clearChallengeFailure(platform, native)
 			}
-			if platform == "antigravity" {
-				delete(d.agy, native)
-				d.saveAGYIdleStateLocked()
-			}
-			d.mu.Lock()
-			delete(d.presence, teamPresenceKey{project: response.Project, alias: response.Self.Alias})
-			d.mu.Unlock()
-			d.signal()
+			d.cleanupRetiredMemberLocked(response.Project, response.Self.Alias, platform, native)
 		}
 		return response, err
 	case "admin-session-takeover-preview":
@@ -318,9 +314,24 @@ func (d *teamDispatch) handle(ctx context.Context, r team.Request) (team.Respons
 		return response, err
 	case "verify", "send", "result", "ack", "checkpoint", "takeover-preview", "takeover-authorize", "takeover", "takeover-escalate", "session-takeover-preview", "session-takeover-authorize", "session-takeover", "consume", "close-unknown":
 		if (r.Op == "takeover-authorize" || r.Op == "takeover") && r.ID != "" {
-			if _, ownerAlias, ownerPlatform, ownerNative, _, _, bErr := d.s.MessageOwnerBinding(r.Project, r.ID); bErr == nil {
-				if running, detail := d.checkOwnerRunning(r.Project, ownerAlias, ownerPlatform, ownerNative); running {
-					return team.Response{}, fmt.Errorf("original agent @%s is still running (%s); concurrent takeover blocked", ownerAlias, detail)
+			checkProj := r.Project
+			crossProjectMismatch := false
+			if r.Platform != "" && r.Native != "" && r.AdminSecret == "" {
+				if who, wErr := d.s.Do(team.Request{Op: "whoami", Platform: r.Platform, Native: r.Native, Secret: r.Secret}); wErr == nil {
+					if checkProj != "" && checkProj != who.Project {
+						crossProjectMismatch = true
+					} else {
+						checkProj = who.Project
+					}
+				} else {
+					checkProj = ""
+				}
+			}
+			if !crossProjectMismatch && checkProj != "" {
+				if _, ownerAlias, ownerPlatform, ownerNative, _, _, bErr := d.s.MessageOwnerBinding(checkProj, r.ID); bErr == nil {
+					if running, detail := d.checkOwnerRunning(checkProj, ownerAlias, ownerPlatform, ownerNative); running {
+						return team.Response{}, fmt.Errorf("original agent @%s is still running (%s); concurrent takeover blocked", ownerAlias, detail)
+					}
 				}
 			}
 		}
@@ -332,8 +343,12 @@ func (d *teamDispatch) handle(ctx context.Context, r team.Request) (team.Respons
 				}
 			}
 			fromRef := r.Target
-			if r.Op == "session-takeover-authorize" && strings.TrimSpace(r.Ref) != "" {
-				fromRef = r.Ref
+			if r.Op == "session-takeover-authorize" {
+				if strings.TrimSpace(r.Ref) != "" {
+					fromRef = r.Ref
+				} else if strings.TrimSpace(r.Alias) != "" {
+					fromRef = r.Alias
+				}
 			}
 			if checkProj != "" && fromRef != "" {
 				if _, ownerAlias, ownerPlatform, ownerNative, _, bErr := d.s.MemberBindingByAlias(checkProj, fromRef); bErr == nil {
@@ -363,6 +378,9 @@ func (d *teamDispatch) handle(ctx context.Context, r team.Request) (team.Respons
 			}
 			if r.Op == "session-takeover" && response.SessionTakeover != nil {
 				st := response.SessionTakeover
+				if st.PreviousOwnerRetired && response.FromNative != "" {
+					d.cleanupRetiredMemberLocked(response.Project, st.PreviousOwnerAlias, st.PreviousOwnerPlatform, response.FromNative)
+				}
 				if st.WorkingDir == "" && st.Worktree == "" {
 					if dir, _ := resolveProjectDefaultDir(d.home, response.Project, nil); dir != "" {
 						st.WorkingDir = dir
@@ -460,6 +478,34 @@ func clientPresenceOperation(op string) bool {
 	default:
 		return false
 	}
+}
+
+func (d *teamDispatch) cleanupRetiredMemberLocked(project, alias, platform, native string) {
+	if uuidPattern.MatchString(native) {
+		native = strings.ToLower(native)
+	}
+	if platform != "" && native != "" {
+		d.takeChallenge(platform, native)
+		d.clearChallengeFailure(platform, native)
+		if strings.EqualFold(platform, "antigravity") {
+			delete(d.agy, native)
+			d.saveAGYIdleStateLocked()
+		}
+	}
+	d.mu.Lock()
+	if project != "" && alias != "" {
+		key := teamPresenceKey{project: project, alias: alias}
+		delete(d.presence, key)
+		delete(d.claudeSuspect, key)
+		delete(d.claudeInboundHeal, key)
+		delete(d.claudeChannelInstance, key)
+		delete(d.claudeHalfOpenProbeAt, key)
+	}
+	if platform != "" && native != "" {
+		delete(d.claudeUnknownHints, teamNativeID{platform: platform, native: native})
+	}
+	d.mu.Unlock()
+	d.signal()
 }
 
 func (d *teamDispatch) recordPresence(response team.Response, channel bool) {
@@ -1074,9 +1120,14 @@ func recordTeamCenterResult(ctx context.Context, result team.Request, resultAt i
 		action = "context-canceled"
 		return
 	}
-	status := result
-	status.Op, status.ID = "status-id", result.ID
-	status.State, status.Reason, status.CallMS, status.ResultAt = "", "", nil, 0
+	status := team.Request{
+		Op:       "status-id",
+		Project:  result.Project,
+		Platform: result.Platform,
+		Native:   result.Native,
+		Secret:   result.Secret,
+		ID:       result.ID,
+	}
 	response, err := call(status)
 	if err != nil {
 		action = "status-check-failed"
@@ -1120,9 +1171,17 @@ func (d *teamDispatch) claimCodexChallenge(req team.Request, expected string) bo
 	if expected == "" || d.challengeFor("codex", req.Native, req.Secret) != expected {
 		return false
 	}
+	d.mu.Lock()
+	createdAt := d.challenges[teamNativeID{"codex", req.Native}].createdAt
+	d.mu.Unlock()
+	if !createdAt.IsZero() && d.now().Sub(createdAt) > 5*time.Minute {
+		d.takeChallengeFor("codex", req.Native, req.Secret)
+		return false
+	}
 	req.Op = "whoami"
 	identity, err := d.s.Do(req)
 	if err != nil || identity.Self.State != "PENDING" {
+		d.takeChallengeFor("codex", req.Native, req.Secret)
 		return false
 	}
 	return d.takeChallengeFor("codex", req.Native, req.Secret) == expected
@@ -1156,6 +1215,7 @@ func appxCodexRoot(ctx context.Context) (string, error) {
 	defer cancel()
 	var out boundedOutput
 	cmd := exec.CommandContext(callCtx, "powershell.exe", "-NoProfile", "-NonInteractive", "-Command", command)
+	cmd.WaitDelay = 5 * time.Second
 	cmd.Stdout = &out
 	cmd.Stderr = io.Discard
 	if err := cmd.Run(); err != nil {
@@ -1371,6 +1431,7 @@ func preflightCodexQueue(ctx context.Context, exe string) bool {
 	defer cancel()
 	var out boundedOutput
 	cmd := exec.CommandContext(callCtx, exe, "queue", "--help")
+	cmd.WaitDelay = 5 * time.Second
 	cmd.Stdout = &out
 	cmd.Stderr = &out
 	if cmd.Run() != nil {

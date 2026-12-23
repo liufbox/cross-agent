@@ -57,6 +57,11 @@ func (d *teamDispatch) agyBusyNotifyEnabled(e *agyEndpoint) bool {
 // compatible with legacy sidecars that omit SidecarID when no newer instance
 // holds the lease. The caller holds d.bindingMu.
 func (d *teamDispatch) checkAGYSidecarLocked(r team.Request, now time.Time) error {
+	if r.SidecarID != "" && d.agyEvictedSidecars != nil {
+		if evictedAt, ok := d.agyEvictedSidecars[r.SidecarID]; ok && now.Sub(evictedAt) < 2*time.Minute {
+			return errors.New("superseded Sidecar instance")
+		}
+	}
 	active := !d.agySidecarSeen.IsZero() && now.Sub(d.agySidecarSeen) <= agySidecarLeaseTTL
 	if r.SidecarID != "" {
 		if !active || r.SidecarID == d.agySidecarID || r.SidecarStarted > d.agySidecarStarted {
@@ -627,8 +632,11 @@ func (d *teamDispatch) agyClaimForSidecar(allowHints bool, sidecarID string) (te
 	// bounded pointer HINT (60s grace after unknown_at, 30m cooldown, max 2 per
 	// head ID) without skipping ordering or changing message state.
 	for native, e := range d.agy {
-		if e == nil || e.member.State != "READY" || !e.idle(now) || !d.agyBusyNotifyEnabled(e) ||
+		if e == nil || e.member.State != "READY" || !d.agyBusyNotifyEnabled(e) ||
 			(e.flight != nil && now.Before(e.flight.deadline)) {
+			continue
+		}
+		if !e.idle(now) && (e.activeBusy(now) || e.activeBackgroundStop(now)) {
 			continue
 		}
 		if e.hint != nil {
@@ -817,6 +825,12 @@ func (d *teamDispatch) agyTransport(ctx context.Context, r team.Request) (team.R
 		if r.State == "UNKNOWN" {
 			d.agySidecarFails++
 			if d.agySidecarFails >= 2 {
+				if r.SidecarID != "" {
+					if d.agyEvictedSidecars == nil {
+						d.agyEvictedSidecars = make(map[string]time.Time)
+					}
+					d.agyEvictedSidecars[r.SidecarID] = time.Now()
+				}
 				d.agySidecarSeen = time.Time{}
 			}
 		} else {
@@ -861,7 +875,7 @@ func (d *teamDispatch) agyHintCheck(ctx context.Context, r team.Request) (team.R
 	var valid bool
 	switch {
 	case h.idleUnknown:
-		valid = current && e.idle(now) && d.agyBusyNotifyEnabled(e) && e.member.State == "READY" &&
+		valid = current && (e.idle(now) || (!e.activeBusy(now) && !e.activeBackgroundStop(now))) && d.agyBusyNotifyEnabled(e) && e.member.State == "READY" &&
 			e.eventAt == h.eventAt && (e.flight == nil || !now.Before(e.flight.deadline)) &&
 			!e.busyNoticeActive(h.id, now) && e.idleUnknownHintEligible(h.id, now)
 	case h.coldStart:
@@ -1118,8 +1132,16 @@ func agyDeliveryForSidecar(ctx context.Context, home, secret, exe, api, sidecarI
 	if !uuidPattern.MatchString(out.Peer) || !teamRefPattern.MatchString(out.ID) || out.Attempt == "" || out.State != "CLAIMED" {
 		return errors.New("invalid Sidecar claim")
 	}
+	releaseClaim := func() {
+		rel := r
+		rel.Op, rel.Native, rel.ID, rel.Attempt = "agy-release", out.Peer, out.ID, out.Attempt
+		ctxRelease, cancelRelease := context.WithTimeout(context.Background(), 5*time.Second)
+		defer cancelRelease()
+		_, _ = teamCallCLI(ctxRelease, home, rel)
+	}
 	guard, acquired, err := tryAGYGuard(home, out.Peer)
 	if err != nil {
+		releaseClaim()
 		return err
 	}
 	if !acquired {
@@ -1138,6 +1160,7 @@ func agyDeliveryForSidecar(ctx context.Context, home, secret, exe, api, sidecarI
 	defer guard.close()
 	prompt, err := agyPointer(exe, out.ID)
 	if err != nil {
+		releaseClaim()
 		return err
 	}
 	r.Op, r.Native, r.ID, r.Attempt = "agy-check", out.Peer, out.ID, out.Attempt
@@ -1155,7 +1178,14 @@ func agyDeliveryForSidecar(ctx context.Context, home, secret, exe, api, sidecarI
 	}
 	start := time.Now()
 	cmd := exec.CommandContext(invoke, api, "send-message", r.Native, prompt)
+	cmd.WaitDelay = 5 * time.Second
 	if err = guard.attach(cmd); err != nil {
+		ms := time.Since(start).Milliseconds()
+		fin := r
+		fin.Op, fin.CallMS, fin.State = "agy-finish", &ms, "UNKNOWN"
+		report, done := context.WithTimeout(context.Background(), 5*time.Second)
+		_, _ = teamCallCLI(report, home, fin)
+		done()
 		return err
 	}
 	err = cmd.Run()
@@ -1217,6 +1247,7 @@ func agyHintDeliveryForSidecar(ctx context.Context, home, secret, exe, api strin
 		return errors.New("invalid hint permission")
 	}
 	cmd := exec.CommandContext(invoke, api, "send-message", out.Peer, prompt)
+	cmd.WaitDelay = 5 * time.Second
 	if err = guard.attach(cmd); err != nil {
 		return err
 	}

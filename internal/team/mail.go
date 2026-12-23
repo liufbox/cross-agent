@@ -558,20 +558,42 @@ func mailHousekeeping(tx *sql.Tx, now int64) error {
 			return err
 		}
 	}
-	if _, err := tx.Exec(`DELETE FROM mail_events WHERE message_id IN (SELECT id FROM mail_messages WHERE expires_at>0 AND expires_at<=? AND (consumed_at>0 OR state='CLOSED_UNKNOWN') ORDER BY expires_at LIMIT 100)`, now); err != nil {
+	expRows, err := tx.Query(`SELECT id FROM mail_messages WHERE expires_at>0 AND expires_at<=? AND (consumed_at>0 OR state='CLOSED_UNKNOWN') ORDER BY expires_at,id LIMIT 100`, now)
+	if err != nil {
 		return err
 	}
-	if _, err := tx.Exec(`DELETE FROM mail_work_state WHERE message_id IN (SELECT id FROM mail_messages WHERE expires_at>0 AND expires_at<=? AND (consumed_at>0 OR state='CLOSED_UNKNOWN') ORDER BY expires_at LIMIT 100)`, now); err != nil {
+	var expiredIDs []any
+	for expRows.Next() {
+		var id string
+		if err := expRows.Scan(&id); err != nil {
+			_ = expRows.Close()
+			return err
+		}
+		expiredIDs = append(expiredIDs, id)
+	}
+	if err := expRows.Err(); err != nil {
+		_ = expRows.Close()
 		return err
 	}
-	if _, err := tx.Exec(`DELETE FROM mail_ownership_history WHERE message_id IN (SELECT id FROM mail_messages WHERE expires_at>0 AND expires_at<=? AND (consumed_at>0 OR state='CLOSED_UNKNOWN') ORDER BY expires_at LIMIT 100)`, now); err != nil {
+	if err := expRows.Close(); err != nil {
 		return err
 	}
-	if _, err := tx.Exec(`DELETE FROM mail_late_acks WHERE message_id IN (SELECT id FROM mail_messages WHERE expires_at>0 AND expires_at<=? AND (consumed_at>0 OR state='CLOSED_UNKNOWN') ORDER BY expires_at LIMIT 100)`, now); err != nil {
-		return err
+	if len(expiredIDs) == 0 {
+		return nil
 	}
-	_, err = tx.Exec(`DELETE FROM mail_messages WHERE id IN (SELECT id FROM mail_messages WHERE expires_at>0 AND expires_at<=? AND (consumed_at>0 OR state='CLOSED_UNKNOWN') ORDER BY expires_at LIMIT 100)`, now)
-	return err
+	placeholders := strings.TrimSuffix(strings.Repeat("?,", len(expiredIDs)), ",")
+	for _, stmt := range []string{
+		`DELETE FROM mail_events WHERE message_id IN (` + placeholders + `)`,
+		`DELETE FROM mail_work_state WHERE message_id IN (` + placeholders + `)`,
+		`DELETE FROM mail_ownership_history WHERE message_id IN (` + placeholders + `)`,
+		`DELETE FROM mail_late_acks WHERE message_id IN (` + placeholders + `)`,
+		`DELETE FROM mail_messages WHERE id IN (` + placeholders + `)`,
+	} {
+		if _, err := tx.Exec(stmt, expiredIDs...); err != nil {
+			return err
+		}
+	}
+	return nil
 }
 
 const walTruncateThresholdBytes int64 = 4 << 20
@@ -626,11 +648,18 @@ func (s *Store) CleanupExpired() error {
 }
 
 func (s *Store) Cleanup() error {
+	s.mu.Lock()
 	tx, err := s.db.Begin()
 	if err != nil {
+		s.mu.Unlock()
 		return err
 	}
-	defer tx.Rollback()
+	defer func() {
+		if tx != nil {
+			_ = tx.Rollback()
+			s.mu.Unlock()
+		}
+	}()
 	if err := mailHousekeeping(tx, time.Now().Unix()); err != nil {
 		return err
 	}
@@ -640,6 +669,8 @@ func (s *Store) Cleanup() error {
 	if err := tx.Commit(); err != nil {
 		return err
 	}
+	tx = nil
+	s.mu.Unlock()
 	s.checkpointWAL()
 	return nil
 }
@@ -1442,7 +1473,7 @@ func mailResult(tx *sql.Tx, r Request, me Member, now int64) error {
 	if r.State == "ATTEMPTED" {
 		result, err = tx.Exec(`UPDATE mail_messages SET state=?,claim_until=?,updated_at=?,call_ms=CASE WHEN ?>=0 THEN ? ELSE call_ms END,delivery_digest=CASE WHEN ?<>'' THEN ? ELSE delivery_digest END,delivery_format=CASE WHEN ?<>'' THEN ? ELSE delivery_format END WHERE id=? AND state='CLAIMED' AND consumed_at=0`, r.State, nextClaimUntil, now, callMS, callMS, r.DeliveryDigest, r.DeliveryDigest, r.DeliveryFormat, r.DeliveryFormat, r.ID)
 	} else {
-		result, err = tx.Exec(`UPDATE mail_messages SET state='UNKNOWN',claim_until=0,updated_at=?,unknown_reason=?,anomaly_kind=CASE WHEN ?<>'' THEN ? ELSE anomaly_kind END,unknown_at=?,unknown_from=?,unknown_wait_seconds=MAX(0,?-updated_at),call_ms=CASE WHEN ?>=0 THEN ? ELSE call_ms END,delivery_digest=CASE WHEN ?<>'' THEN ? ELSE delivery_digest END,delivery_format=CASE WHEN ?<>'' THEN ? ELSE delivery_format END WHERE id=? AND state='CLAIMED' AND consumed_at=0`, now, reason, anomalyKind, anomalyKind, now, unknownFrom, now, callMS, callMS, r.DeliveryDigest, r.DeliveryDigest, r.DeliveryFormat, r.DeliveryFormat, r.ID)
+		result, err = tx.Exec(`UPDATE mail_messages SET state='UNKNOWN',claim_until=0,updated_at=?,unknown_reason=?,anomaly_kind=CASE WHEN ?<>'' THEN ? ELSE anomaly_kind END,work_stage=CASE WHEN ? IN ('RESPONSE_BLOCKED','MODEL_REFUSAL') THEN 'NEEDS_VERIFICATION' ELSE work_stage END,unknown_at=?,unknown_from=?,unknown_wait_seconds=MAX(0,?-updated_at),call_ms=CASE WHEN ?>=0 THEN ? ELSE call_ms END,delivery_digest=CASE WHEN ?<>'' THEN ? ELSE delivery_digest END,delivery_format=CASE WHEN ?<>'' THEN ? ELSE delivery_format END WHERE id=? AND state='CLAIMED' AND consumed_at=0`, now, reason, anomalyKind, anomalyKind, anomalyKind, now, unknownFrom, now, callMS, callMS, r.DeliveryDigest, r.DeliveryDigest, r.DeliveryFormat, r.DeliveryFormat, r.ID)
 	}
 	if err != nil {
 		return err
@@ -1589,6 +1620,7 @@ func mailResultRetry(tx *sql.Tx, r Request, me Member, now int64) error {
 	result, err := tx.Exec(`UPDATE mail_messages SET state=?,claim_until=?,updated_at=?,result_retried=1,
 	unknown_reason=CASE WHEN ?='UNKNOWN' THEN ? ELSE unknown_reason END,
 	anomaly_kind=CASE WHEN ?='UNKNOWN' AND ?<>'' THEN ? ELSE anomaly_kind END,
+	work_stage=CASE WHEN ?='UNKNOWN' AND ? IN ('RESPONSE_BLOCKED','MODEL_REFUSAL') THEN 'NEEDS_VERIFICATION' ELSE work_stage END,
 	unknown_at=CASE WHEN ?='UNKNOWN' THEN ? ELSE unknown_at END,
 	unknown_from=CASE WHEN ?='UNKNOWN' THEN 'CLAIMED' ELSE unknown_from END,
 	unknown_wait_seconds=CASE WHEN ?='UNKNOWN' THEN MAX(0,?-updated_at) ELSE unknown_wait_seconds END,
@@ -1596,7 +1628,7 @@ func mailResultRetry(tx *sql.Tx, r Request, me Member, now int64) error {
 	delivery_digest=CASE WHEN ?<>'' THEN ? ELSE delivery_digest END,
 	delivery_format=CASE WHEN ?<>'' THEN ? ELSE delivery_format END
 	WHERE id=? AND project=? AND target_id=? AND route='center' AND state='CLAIMED' AND consumed_at=0 AND claimed_at>0 AND claimed_at<=? AND claim_until>?`,
-		r.State, claimUntilNext, r.ResultAt, r.State, reason, r.State, anomalyKind, anomalyKind, r.State, r.ResultAt, r.State, r.State, r.ResultAt, callMS, callMS, r.DeliveryDigest, r.DeliveryDigest, r.DeliveryFormat, r.DeliveryFormat,
+		r.State, claimUntilNext, r.ResultAt, r.State, reason, r.State, anomalyKind, anomalyKind, r.State, anomalyKind, r.State, r.ResultAt, r.State, r.State, r.ResultAt, callMS, callMS, r.DeliveryDigest, r.DeliveryDigest, r.DeliveryFormat, r.DeliveryFormat,
 		r.ID, me.Project, me.ID, r.ResultAt, now)
 	if err != nil {
 		return err

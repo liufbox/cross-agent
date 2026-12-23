@@ -403,7 +403,7 @@ func evaluateTakeoverEligibility(snap *takeoverSnapshot, callerID string, now in
 	if snap.State == "QUEUED" {
 		return false, "NOT_YET_DISPATCHED"
 	}
-	if snap.State == "CLAIMED" || (snap.State == "ATTEMPTED" && snap.ClaimUntil > now) {
+	if (snap.State == "CLAIMED" || snap.State == "ATTEMPTED") && snap.ClaimUntil > now {
 		return false, "ACTIVE_DELIVERY_LEASE"
 	}
 	if snap.State == "UNKNOWN" && snap.Text == "" {

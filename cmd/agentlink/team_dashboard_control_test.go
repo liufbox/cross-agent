@@ -210,9 +210,7 @@ func TestTeamDashboardMemberRemoveRequiresNativeConfirmation(t *testing.T) {
 	}
 	_, _ = s.Do(team.Request{Op: "verify", Platform: "claude", Native: "22222222-2222-4222-8222-222222222222", Secret: "s2", Challenge: jResp.Challenge})
 
-	handler := teamHTTPHandler("disc-secret", teamAdminHandler(s, adminKey, func(ctx context.Context, r team.Request) (team.Response, error) {
-		return s.Do(r)
-	}))
+	handler := teamHTTPHandler("disc-secret", teamAdminHandler(s, adminKey, newTeamDispatch(home, s).handle))
 	srv := httptest.NewServer(handler)
 	defer srv.Close()
 	addr := strings.TrimPrefix(srv.URL, "http://")
@@ -295,9 +293,7 @@ func TestTeamDashboardMemberRemoveUsesFreshContextAfterSlowDialog(t *testing.T) 
 	}
 	_, _ = s.Do(team.Request{Op: "verify", Platform: "codex", Native: "22222222-2222-4222-8222-222222222221", Secret: "s2", Challenge: jResp.Challenge})
 
-	handler := teamHTTPHandler("disc-secret", teamAdminHandler(s, adminKey, func(ctx context.Context, r team.Request) (team.Response, error) {
-		return s.Do(r)
-	}))
+	handler := teamHTTPHandler("disc-secret", teamAdminHandler(s, adminKey, newTeamDispatch(home, s).handle))
 	srv := httptest.NewServer(handler)
 	defer srv.Close()
 	addr := strings.TrimPrefix(srv.URL, "http://")

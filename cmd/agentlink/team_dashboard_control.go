@@ -85,6 +85,7 @@ func readTeamDashboardNativeMembers(ctx context.Context, dbPath string) (map[str
 	}
 	q := url.Values{}
 	q.Set("mode", "ro")
+	q.Add("_pragma", "busy_timeout(2500)")
 	u.RawQuery = q.Encode()
 
 	// Non-cancellable driver calls to avoid modernc.org/sqlite v1.34.5 zombie readers.
@@ -365,6 +366,9 @@ func resolveRegisteredClaudeSessionName(home, nativeUUID, alias string) string {
 }
 
 func handleDashboardClaudeResume(w http.ResponseWriter, r *http.Request, home string) {
+	rc := http.NewResponseController(w)
+	_ = rc.SetWriteDeadline(time.Time{})
+	defer func() { _ = rc.SetWriteDeadline(time.Now().Add(8 * time.Second)) }()
 	var req struct {
 		Project string   `json:"project"`
 		Aliases []string `json:"aliases"`
@@ -841,6 +845,7 @@ func lookupProjectName(ctx context.Context, dbPath, projectID string) string {
 	}
 	q := url.Values{}
 	q.Set("mode", "ro")
+	q.Add("_pragma", "busy_timeout(2500)")
 	u.RawQuery = q.Encode()
 	db, err := sql.Open("sqlite", u.String())
 	if err != nil {

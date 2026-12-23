@@ -991,7 +991,7 @@ func (s *Store) authenticate(r Request) (Member, error) {
 	}
 	var m Member
 	var digest string
-	rows, err := s.db.Query(`SELECT id,project,platform,alias,role,peer,state,secret,role_updated_at,task_tracker FROM members WHERE platform=? AND ((native=?) OR (?=1 AND lower(native)=?)) AND native NOT LIKE 'retired:%' ORDER BY CASE WHEN native=? THEN 0 ELSE 1 END LIMIT 2`, r.Platform, r.Native, boolInt(uuidNative.MatchString(r.Native)), strings.ToLower(r.Native), r.Native)
+	rows, err := s.db.Query(`SELECT id,project,platform,native,alias,role,peer,state,secret,role_updated_at,task_tracker FROM members WHERE platform=? AND ((native=?) OR (?=1 AND lower(native)=?)) AND native NOT LIKE 'retired:%' ORDER BY CASE WHEN native=? THEN 0 ELSE 1 END LIMIT 2`, r.Platform, r.Native, boolInt(uuidNative.MatchString(r.Native)), strings.ToLower(r.Native), r.Native)
 	if err != nil {
 		return Member{}, err
 	}
@@ -999,7 +999,7 @@ func (s *Store) authenticate(r Request) (Member, error) {
 		rows.Close()
 		return Member{}, errors.New("authentication failed")
 	}
-	err = rows.Scan(&m.ID, &m.Project, &m.Platform, &m.Alias, &m.Role, &m.Peer, &m.State, &digest, &m.RoleUpdatedAt, &m.TaskTracker)
+	err = rows.Scan(&m.ID, &m.Project, &m.Platform, &m.Native, &m.Alias, &m.Role, &m.Peer, &m.State, &digest, &m.RoleUpdatedAt, &m.TaskTracker)
 	if err != nil {
 		rows.Close()
 		return Member{}, err

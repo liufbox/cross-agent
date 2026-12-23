@@ -100,9 +100,7 @@ func loadSessionTakeoverPreviewTx(tx *sql.Tx, project, rawFromAlias, callerID st
 			preview.QueuedCount++
 		case "UNKNOWN":
 			preview.UnknownCount++
-		case "CLAIMED":
-			preview.ActiveLeaseCount++
-		case "ATTEMPTED":
+		case "CLAIMED", "ATTEMPTED":
 			if claimUntil > now {
 				preview.ActiveLeaseCount++
 			}
@@ -262,6 +260,7 @@ func (s *Store) AdminSessionTakeoverAuthorize(project, fromAlias, reason string)
 	}
 	defer tx.Rollback()
 	now := time.Now().Unix()
+	_ = mailHousekeeping(tx, now)
 	pv, from, _, err := loadSessionTakeoverPreviewTx(tx, project, fromAlias, "", now)
 	if err != nil {
 		return Response{}, err

@@ -1375,6 +1375,7 @@ func runTeamCodex(ctx context.Context, exe, peer, body string) error {
 	defer cancel()
 	var out boundedOutput
 	cmd := exec.CommandContext(callCtx, exe, "queue", "--thread", peer, "--message", body)
+	cmd.WaitDelay = 5 * time.Second
 	cmd.Stdout = &out
 	cmd.Stderr = &out
 	err := cmd.Run()

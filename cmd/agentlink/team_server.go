@@ -14,6 +14,7 @@ import (
 	"os"
 	"path/filepath"
 	"strings"
+	"sync"
 	"time"
 
 	"agentlink/internal/team"
@@ -306,6 +307,10 @@ func teamHTTPStatusError(status int, body []byte) error {
 			return errors.New("team request ID is invalid; check its status before retrying")
 		case "schedule_inactive":
 			return errors.New(agyBusyScheduleStop)
+		case "sidecar_superseded":
+			return errors.New("superseded Sidecar instance")
+		case "ownership_taken_over":
+			return errors.New("message ownership was transferred to another session; stop immediately and do not duplicate work")
 		case "task_not_found":
 			return errors.New("task was not found in this project")
 		case "task_duplicate_id":
@@ -526,21 +531,37 @@ func serveTeamMode(ctx context.Context, home string, existing bool) error {
 	defer os.Remove(path)
 	dispatchCtx, cancel := context.WithCancel(ctx)
 	defer cancel()
-	go d.run(dispatchCtx)
+	var wg sync.WaitGroup
+	wg.Add(1)
+	go func() {
+		defer wg.Done()
+		d.run(dispatchCtx)
+	}()
 	adminHandle := teamAdminHandler(s, mainAdminKey, d.handle)
 	handle := teamStorageHandler(home, diskAvailableBytes, adminHandle)
-	server := &http.Server{Handler: teamHTTPHandler(secret, handle), ReadHeaderTimeout: 5 * time.Second, ReadTimeout: 30 * time.Second, WriteTimeout: 30 * time.Second, IdleTimeout: 60 * time.Second}
+	server := &http.Server{
+		Handler:           teamHTTPHandler(secret, handle),
+		BaseContext:       func(net.Listener) context.Context { return dispatchCtx },
+		ReadHeaderTimeout: 5 * time.Second,
+		ReadTimeout:       30 * time.Second,
+		WriteTimeout:      30 * time.Second,
+		IdleTimeout:       60 * time.Second,
+	}
 	errCh := make(chan error, 1)
 	go func() { errCh <- server.Serve(listener) }()
 	select {
 	case <-ctx.Done():
+		cancel()
+		d.signal()
 		shutdown, stop := context.WithTimeout(context.Background(), 5*time.Second)
 		defer stop()
-		if err := server.Shutdown(shutdown); err != nil {
-			return err
-		}
-		return nil
+		err := server.Shutdown(shutdown)
+		wg.Wait()
+		return err
 	case err := <-errCh:
+		cancel()
+		d.signal()
+		wg.Wait()
 		if errors.Is(err, http.ErrServerClosed) {
 			return nil
 		}
@@ -657,7 +678,7 @@ func teamAdminHandler(s *team.Store, adminKey string, handle func(context.Contex
 			if r.Platform != "" || r.Native != "" || r.Secret != "" || !hmac.Equal([]byte(r.AdminSecret), []byte(adminKey)) {
 				return team.Response{}, errors.New("unauthorized member removal")
 			}
-			return s.AdminRemove(r.Project, r.ID, int64(r.Limit), r.Op == "admin-remove-preview")
+			return handle(ctx, r)
 		}
 		if r.Op == "admin-session-takeover-preview" || r.Op == "admin-session-takeover-authorize" {
 			if r.Platform != "" || r.Native != "" || r.Secret != "" || !hmac.Equal([]byte(r.AdminSecret), []byte(adminKey)) {
@@ -809,7 +830,12 @@ func publicTeamErrorCode(err error) string {
 	if strings.HasPrefix(message, "reference ") {
 		return "invalid_reference"
 	}
+	if strings.Contains(message, "ownership was taken over") || strings.Contains(message, "stop immediately and do not duplicate work") {
+		return "ownership_taken_over"
+	}
 	switch err.Error() {
+	case "superseded Sidecar instance", "superseded Sidecar attempt":
+		return "sidecar_superseded"
 	case agyBusyScheduleStop:
 		return "schedule_inactive"
 	case "project and member ID must match authenticated member":

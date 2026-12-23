@@ -180,8 +180,9 @@ func (s *Store) AdminRemove(project, memberID string, expectedVersion int64, pre
 			return Response{}, err
 		}
 		delete(s.ensureChallenges(), target.ID)
+		origPlatform, origNative := target.Platform, target.Native
 		target.State = "WITHDRAWN"
-		return Response{Project: project, Version: version + 1, State: "WITHDRAWN", Target: target.ID, Self: publicMember(target), Counts: counts}, nil
+		return Response{Project: project, Version: version + 1, State: "WITHDRAWN", Target: target.ID, Self: publicMember(target), Counts: counts, ExitPlatform: origPlatform, ExitNative: origNative}, nil
 	}
 	if preview {
 		hint := "预览不是移除确认。核对成员、未结收发与版本；确认后将立即使旧身份失效，原消息和交接元数据全部保留，由当前主控跟进。"
