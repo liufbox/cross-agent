@@ -767,3 +767,130 @@ func TestTeamDashboardTakeoverFixesAndContracts(t *testing.T) {
 		t.Fatal("historicalUnknownCloseoutPrompt missing corrected sender-only guidance")
 	}
 }
+
+func TestTeamDashboardControlsHumanWaitAndUIContract(t *testing.T) {
+	oldInspectClaude, oldInspectHW := teamDashboardInspectClaude, teamDashboardInspectHumanWait
+	t.Cleanup(func() {
+		teamDashboardInspectClaude = oldInspectClaude
+		teamDashboardInspectHumanWait = oldInspectHW
+	})
+
+	home := t.TempDir()
+	s, err := team.Open(filepath.Join(home, "team.db"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = s.Close() })
+	const (
+		codexNative  = "11111111-1111-4111-8111-111111111141"
+		claudeNative = "22222222-2222-4222-8222-222222222241"
+		agyNative    = "33333333-3333-4333-8333-333333333341"
+	)
+	cResp, err := s.Do(team.Request{Op: "create", Project: "HumanWaitProj", Platform: "codex", Native: codexNative, Secret: "s1", Alias: "lead", Role: "lead"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := s.Do(team.Request{Op: "verify", Platform: "codex", Native: codexNative, Secret: "s1", Challenge: cResp.Challenge}); err != nil {
+		t.Fatal(err)
+	}
+	jClaude, err := s.Do(team.Request{Op: "join", Project: cResp.Project, Platform: "claude", Native: claudeNative, Secret: "s2", Alias: "claude-dev", Role: "dev"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := s.Do(team.Request{Op: "verify", Platform: "claude", Native: claudeNative, Secret: "s2", Challenge: jClaude.Challenge}); err != nil {
+		t.Fatal(err)
+	}
+	jAgy, err := s.Do(team.Request{Op: "join", Project: cResp.Project, Platform: "antigravity", Native: agyNative, Secret: "s3", Alias: "agy-dev", Role: "qa"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	ctrlID, err := s.BeginAGYChallenge(jAgy.Self.ID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	ctrlMsg, err := s.Do(team.Request{Op: "inbox", Platform: "antigravity", Native: agyNative, Secret: "s3", ID: ctrlID})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := s.Do(team.Request{Op: "verify", Platform: "antigravity", Native: agyNative, Secret: "s3", Challenge: ctrlMsg.Challenge}); err != nil {
+		t.Fatal(err)
+	}
+	_ = s.Close()
+
+	teamDashboardInspectClaude = func(native string) claudeLocalSessionInfo {
+		if strings.EqualFold(native, claudeNative) {
+			return claudeLocalSessionInfo{Running: true, PID: 9876}
+		}
+		return claudeLocalSessionInfo{}
+	}
+	var gotClaudeAlive bool
+	teamDashboardInspectHumanWait = func(platform, native string, claudeAlive bool, now time.Time) memberHumanWaitState {
+		switch native {
+		case codexNative:
+			return memberHumanWaitState{Waiting: true, Kind: "request_user_input", Since: 1900000100}
+		case claudeNative:
+			gotClaudeAlive = claudeAlive
+			return memberHumanWaitState{Waiting: true, Kind: "ask_user_question", Since: 1900000200}
+		default:
+			return memberHumanWaitState{}
+		}
+	}
+
+	snap := teamDashboardSnapshot{
+		Projects: []team.DashboardProject{
+			{
+				Project: cResp.Project,
+				Name:    "HumanWaitProj",
+				Members: []team.DashboardMember{
+					{ID: cResp.Self.ID, Alias: "lead", Platform: "codex", State: "READY", Main: true},
+					{ID: jClaude.Self.ID, Alias: "claude-dev", Platform: "claude", State: "READY"},
+					{ID: jAgy.Self.ID, Alias: "agy-dev", Platform: "antigravity", State: "READY"},
+				},
+			},
+		},
+	}
+
+	controls := buildTeamDashboardControls(context.Background(), home, snap)
+	if !gotClaudeAlive {
+		t.Fatal("expected claudeAlive=true when local Claude process is running")
+	}
+
+	leadMC := controls.Members[dashboardControlMemberKey(cResp.Project, "lead")]
+	if !leadMC.AwaitingHuman || leadMC.AwaitingHumanKind != "request_user_input" || leadMC.AwaitingHumanSince != 1900000100 {
+		t.Fatalf("unexpected lead human-wait control: %+v", leadMC)
+	}
+	claudeMC := controls.Members[dashboardControlMemberKey(cResp.Project, "claude-dev")]
+	if !claudeMC.AwaitingHuman || claudeMC.AwaitingHumanKind != "ask_user_question" || claudeMC.AwaitingHumanSince != 1900000200 {
+		t.Fatalf("unexpected claude-dev human-wait control: %+v", claudeMC)
+	}
+	agyMC := controls.Members[dashboardControlMemberKey(cResp.Project, "agy-dev")]
+	if agyMC.AwaitingHuman || agyMC.AwaitingHumanKind != "" || agyMC.AwaitingHumanSince != 0 {
+		t.Fatalf("expected agy-dev not waiting for human, got: %+v", agyMC)
+	}
+	rawAgy, err := json.Marshal(agyMC)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, omitted := range []string{"awaiting_human", "awaiting_human_kind", "awaiting_human_since"} {
+		if strings.Contains(string(rawAgy), omitted) {
+			t.Errorf("non-waiting member JSON must omit %q, got %s", omitted, string(rawAgy))
+		}
+	}
+
+	html, err := os.ReadFile("dashboard.html")
+	if err != nil {
+		t.Fatal(err)
+	}
+	src := string(html)
+	if got := strings.Count(src, "innerHTML"); got != 0 {
+		t.Fatalf("dashboard.html innerHTML count = %d, want 0", got)
+	}
+	if got := strings.Count(src, "sessionNameDisplay(m)"); got != 3 {
+		t.Fatalf("dashboard.html sessionNameDisplay(m) count = %d, want 3", got)
+	}
+	for _, want := range []string{"awaiting_human", "等待人工确认", ".human-wait-badge"} {
+		if !strings.Contains(src, want) {
+			t.Errorf("dashboard.html missing %q", want)
+		}
+	}
+}

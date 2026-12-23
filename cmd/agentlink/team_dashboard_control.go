@@ -39,14 +39,17 @@ type teamDashboardProjectControl struct {
 }
 
 type teamDashboardMemberControl struct {
-	HasCredential  bool   `json:"has_credential,omitempty"`
-	RunningLocal   bool   `json:"running_local,omitempty"`
-	LocalPID       int    `json:"local_pid,omitempty"`
-	AmbiguousLocal bool   `json:"ambiguous_local,omitempty"`
-	SavedDir       string `json:"saved_dir,omitempty"`
-	DirSource      string `json:"dir_source,omitempty"`
-	CanResume      bool   `json:"can_resume,omitempty"`
-	CanAdminRemove bool   `json:"can_admin_remove,omitempty"`
+	HasCredential      bool   `json:"has_credential,omitempty"`
+	RunningLocal       bool   `json:"running_local,omitempty"`
+	LocalPID           int    `json:"local_pid,omitempty"`
+	AmbiguousLocal     bool   `json:"ambiguous_local,omitempty"`
+	SavedDir           string `json:"saved_dir,omitempty"`
+	DirSource          string `json:"dir_source,omitempty"`
+	CanResume          bool   `json:"can_resume,omitempty"`
+	CanAdminRemove     bool   `json:"can_admin_remove,omitempty"`
+	AwaitingHuman      bool   `json:"awaiting_human,omitempty"`
+	AwaitingHumanKind  string `json:"awaiting_human_kind,omitempty"`
+	AwaitingHumanSince int64  `json:"awaiting_human_since,omitempty"`
 }
 
 type teamDashboardControls struct {
@@ -208,6 +211,18 @@ func buildTeamDashboardControls(ctx context.Context, home string, snap teamDashb
 					mc.DirSource = dirSrc
 					channelOnline := member.SessionStatus == "CHANNEL"
 					mc.CanResume = mc.HasCredential && !mc.RunningLocal && !mc.AmbiguousLocal && !channelOnline
+				}
+			}
+			if native, ok := nativeByID[member.ID]; ok {
+				switch strings.ToLower(native.Platform) {
+				case "claude", "codex", "antigravity":
+					claudeAlive := mc.RunningLocal || member.SessionStatus == "CHANNEL"
+					hw := teamDashboardInspectHumanWait(native.Platform, native.Native, claudeAlive, time.Now())
+					if hw.Waiting {
+						mc.AwaitingHuman = true
+						mc.AwaitingHumanKind = hw.Kind
+						mc.AwaitingHumanSince = hw.Since
+					}
 				}
 			}
 			controls.Members[dashboardControlMemberKey(proj.Project, member.Alias)] = mc

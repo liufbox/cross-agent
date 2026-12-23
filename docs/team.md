@@ -265,7 +265,7 @@ $exe = (Resolve-Path ./bin/team/agentlink.exe).Path
 
 ## 看板和监控
 
-使用 `team dashboard` 查看本机各项目与成员，`team health` 用于只读检查（`CLAUDE_CHANNEL_SUSPECT` 与服务端实时通道状态对齐；当 `~/.codex` 下 SQLite ≥ 256 MB 时附带可选 `codex_storage` 存储建议，不自动清理），`team watch` 提供独立本机监控。看板默认排除 LEFT、保留 HANDOFF，活跃成员分别显示未结收/发与交接在途阻塞；存在超过 24 小时历史 `UNKNOWN` 旧件时，成员详情提供**复制历史旧件结案提示**按钮（供原发件人或主控先用 `team status --state UNKNOWN` / `--id` 并与收件方核实过时后再逐条执行 `team close-unknown --id`，不自动清理）；成员变更区给出 `team departures` 历史查询引导。已退出目标的旧待收只留在历史跟进，不再显示为当前可投递。登录时启动监控还需要单独安装监控快捷方式。见[安装和故障排查](monitor.md)。
+使用 `team dashboard` 查看本机各项目与成员，`team health` 用于只读检查（`CLAUDE_CHANNEL_SUSPECT` 与服务端实时通道状态对齐；当 `~/.codex` 下 SQLite ≥ 256 MB 时附带可选 `codex_storage` 存储建议，不自动清理），`team watch` 提供独立本机监控。看板默认排除 LEFT、保留 HANDOFF，活跃成员分别显示未结收/发与交接在途阻塞；存在超过 24 小时历史 `UNKNOWN` 旧件时，成员详情提供**复制历史旧件结案提示**按钮（供原发件人或主控先用 `team status --state UNKNOWN` / `--id` 并与收件方核实过时后再逐条执行 `team close-unknown --id`，不自动清理）；成员变更区给出 `team departures` 历史查询引导。已退出目标的旧待收只留在历史跟进，不再显示为当前可投递。登录时启动监控还需要单独安装监控快捷方式。看板还会通过只读尾部检测自动识别停在人工确认或提问提示（`AskUserQuestion` / `ExitPlanMode` / `request_user_input` / `ask_question`，不读取也不展示提示正文）的活跃会话，并在顶部「需要关注」横幅和成员行高亮提示，方便直接切换到对应窗口答复而不会误判为通道卡死。见[安装和故障排查](monitor.md)。
 
 ## 已知边界
 
