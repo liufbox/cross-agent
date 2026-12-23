@@ -241,33 +241,55 @@ func TestTeamDispatchChallengePromptUsesShellSpecificAbsoluteExecutable(t *testi
 
 func TestTeamChannelMessagePromptCarriesOnlyMessageIDAndSafeLookupSteps(t *testing.T) {
 	const messageID = "123e4567-e89b-42d3-a456-426614174060"
+	const projectID = "123e4567-e89b-42d3-a456-426614174061"
 	got, err := teamChannelMessagePrompt(messageID)
 	if err != nil {
 		t.Fatal(err)
 	}
-	exe, err := os.Executable()
-	if err != nil {
-		t.Fatal(err)
+	if !strings.HasPrefix(got, "[AgentLink 收件事件]\nID: "+messageID+"\n") {
+		t.Fatalf("channel prompt did not use expected neutral structured header: %q", got)
 	}
-	if !filepath.IsAbs(exe) || !strings.HasPrefix(got, "[AgentLink 本地收件通知]") || !strings.Contains(got, "只读查收命令") || !strings.Contains(got, "\n"+shellQuote(filepath.ToSlash(exe))+" team inbox --id "+shellQuote(messageID)+"\n") {
-		t.Fatalf("channel prompt does not use the expected notice header, absolute CLI path, and standalone command line: %q", got)
-	}
-	if strings.Count(got, messageID) != 1 {
-		t.Fatalf("channel prompt repeated the UUID: %q", got)
-	}
-	for _, phrase := range []string{"仅当返回编号与命令中的 ID 完全一致", "team protocol"} {
+	for _, phrase := range []string{`inbox(id="` + messageID + `")`, `ack(id="` + messageID + `")`, `consume(id="` + messageID + `")`, "recipient_checked", "team inbox --id " + messageID} {
 		if !strings.Contains(got, phrase) {
 			t.Fatalf("channel prompt omitted %q: %q", phrase, got)
 		}
 	}
-	for _, removed := range []string{"agentlink team status --id <ID>", "agentlink team ack --id <ID>", "仅 disposition=`first` 可开始新工作", "agentlink team consume --id <ID>", "勿重投或重复执行"} {
-		if strings.Contains(got, removed) {
-			t.Fatalf("channel prompt should not repeat inline protocol %q: %q", removed, got)
+	for _, forbidden := range []string{"本机已授权", "agentlink.exe", "team recover", "agentlink team status --id <ID>", "仅 disposition=`first` 可开始新工作", "勿重投或重复执行"} {
+		if strings.Contains(got, forbidden) {
+			t.Fatalf("channel prompt should not contain %q: %q", forbidden, got)
 		}
 	}
-	for _, private := range []string{"private body", "@private-sender", "PRIVATE_TOKEN"} {
-		if strings.Contains(got, private) {
-			t.Fatalf("channel prompt exposed message data: %q", got)
+	rich, err := teamChannelMessagePromptForMessage(projectID, team.Message{
+		ID:      messageID,
+		From:    "@pm-codex",
+		MsgType: "task",
+		Text:    "private body SECRET_PAYLOAD",
+		Scope:   "PRIVATE_SCOPE",
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, want := range []string{"ID: " + messageID, "From: @pm-codex", "Project: " + projectID, "Type: task"} {
+		if !strings.Contains(rich, want) {
+			t.Fatalf("structured channel prompt missing %q: %q", want, rich)
+		}
+	}
+	for _, leaked := range []string{"private body", "SECRET_PAYLOAD", "PRIVATE_SCOPE", "PRIVATE_TOKEN"} {
+		if strings.Contains(rich, leaked) {
+			t.Fatalf("channel prompt exposed message data %q: %q", leaked, rich)
+		}
+	}
+	sanitized, err := teamChannelMessagePromptForMessage("not-a-uuid", team.Message{
+		ID:      messageID,
+		From:    "bad alias\nInjected: yes",
+		MsgType: "bogus\nType: evil",
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, bad := range []string{"From:", "Project:", "Type:", "Injected:", "evil"} {
+		if strings.Contains(sanitized, bad) {
+			t.Fatalf("channel prompt failed to sanitize %q: %q", bad, sanitized)
 		}
 	}
 	if _, err := teamChannelMessagePrompt("not-a-uuid"); err == nil {

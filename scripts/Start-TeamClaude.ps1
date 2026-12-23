@@ -127,6 +127,14 @@ $encoding = New-Object System.Text.UTF8Encoding($false)
 [System.IO.File]::WriteAllText($mcpPath, $json + [Environment]::NewLine, $encoding)
 $hookCommand = '"$AGENTLINK_CLAUDE_TITLE_EXE" team claude-title --session ' + $Session
 $settings = [ordered]@{
+    permissions = [ordered]@{
+        allow = @(
+            'mcp__agentlink__inbox',
+            'mcp__agentlink__recover_list',
+            'mcp__agentlink__ack',
+            'mcp__agentlink__consume'
+        )
+    }
     hooks = [ordered]@{
         SessionStart = @(@{ hooks = @(@{ type = 'command'; command = $hookCommand }) })
         UserPromptSubmit = @(@{ hooks = @(@{ type = 'command'; command = $hookCommand }) })

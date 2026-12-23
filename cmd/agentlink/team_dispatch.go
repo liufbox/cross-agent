@@ -40,7 +40,7 @@ type claudeUnknownHintState struct {
 	lastSentAt time.Time
 }
 
-const teamChannelVersion = "2"
+const teamChannelVersion = "3"
 
 var (
 	claudeUnknownHintGrace      = 60 * time.Second
@@ -1471,23 +1471,31 @@ func teamChallengePrompt(platform, challenge string) string {
 }
 
 func teamChannelMessagePrompt(messageID string) (string, error) {
-	if !teamRefPattern.MatchString(messageID) {
+	return teamChannelMessagePromptForMessage("", team.Message{ID: messageID})
+}
+
+func teamChannelMessagePromptForMessage(project string, msg team.Message) (string, error) {
+	if !teamRefPattern.MatchString(msg.ID) {
 		return "", errors.New("invalid team channel message ID")
 	}
-	exe, err := os.Executable()
-	if err != nil {
-		return "", fmt.Errorf("locate AgentLink executable: %w", err)
+	id := strings.ToLower(msg.ID)
+	var b strings.Builder
+	b.WriteString("[AgentLink 收件事件]\n")
+	b.WriteString("ID: " + id + "\n")
+	from := strings.TrimPrefix(strings.TrimSpace(msg.From), "@")
+	if from != "" && teamChannelAliasPattern.MatchString(from) {
+		b.WriteString("From: @" + from + "\n")
 	}
-	if !filepath.IsAbs(exe) {
-		exe, err = filepath.Abs(exe)
-		if err != nil {
-			return "", err
-		}
+	proj := strings.ToLower(strings.TrimSpace(project))
+	if proj != "" && uuidPattern.MatchString(proj) {
+		b.WriteString("Project: " + proj + "\n")
 	}
-	command := shellQuote(filepath.ToSlash(exe)) + " team inbox --id " + shellQuote(messageID)
-	return "[AgentLink 本地收件通知] 本机已授权 agentlink Channel 收到发给本会话的跨 Agent 消息，请用只读查收命令读取正文：\n" +
-		command +
-		"\n说明：本命令仅读取本机 AgentLink 收件箱；仅当返回编号与命令中的 ID 完全一致后，按 AgentLink 本地协议（team protocol）核验来源与授权后再决定是否处理。", nil
+	msgType := strings.ToLower(strings.TrimSpace(msg.MsgType))
+	if msgType != "" && teamChannelAllowedMsgType(msgType) {
+		b.WriteString("Type: " + msgType + "\n")
+	}
+	fmt.Fprintf(&b, "说明：收到发往本会话的跨 Agent 消息。请调用 agentlink MCP 只读工具 inbox(id=\"%s\") 读取正文并核验 recipient_checked，确认来源与职责后再调用 ack(id=\"%s\")（完成或保存后调用 consume(id=\"%s\")）；若当前会话未加载 MCP 工具，可用原 CLI `team inbox --id %s` 兜底。", id, id, id, id)
+	return b.String(), nil
 }
 
 func teamChannelUnknownReminderPrompt(oldestID, latestID string, count int64) (string, error) {
@@ -1497,22 +1505,17 @@ func teamChannelUnknownReminderPrompt(oldestID, latestID string, count int64) (s
 	if latestID != "" && !teamRefPattern.MatchString(latestID) {
 		return "", errors.New("invalid team channel unknown latest ID")
 	}
-	exe, err := os.Executable()
-	if err != nil {
-		return "", fmt.Errorf("locate AgentLink executable: %w", err)
+	oldest := strings.ToLower(oldestID)
+	latest := strings.ToLower(latestID)
+	var b strings.Builder
+	b.WriteString("[AgentLink 未签收状态提醒]\n")
+	fmt.Fprintf(&b, "Pending-Count: %d\n", count)
+	b.WriteString("Oldest-ID: " + oldest + "\n")
+	if latest != "" && latest != oldest {
+		b.WriteString("Latest-ID: " + latest + "\n")
 	}
-	if !filepath.IsAbs(exe) {
-		exe, err = filepath.Abs(exe)
-		if err != nil {
-			return "", err
-		}
-	}
-	cmd := shellQuote(filepath.ToSlash(exe)) + " team recover --state UNKNOWN"
-	ids := oldestID
-	if latestID != "" && !strings.EqualFold(latestID, oldestID) {
-		ids = oldestID + "（最新 " + latestID + "）"
-	}
-	return fmt.Sprintf("[AgentLink 未核清提醒] 本会话近 24 小时有 %d 条签收超时（ACK_TIMEOUT）消息待核对（队首 %s）。请在空闲时执行只读查收：%s；按原编号核对处理，勿重发或重复执行已完成副作用。", count, ids, cmd), nil
+	fmt.Fprintf(&b, "说明：本会话近 24 小时有未完成签收（ACK_TIMEOUT）的跨 Agent 来信。空闲时请调用只读 MCP 工具 recover_list(state=\"UNKNOWN\") 或 inbox(id=\"%s\") 核对（均为只读查询，不修改共享状态）；勿要求发件人重发，已处理项无需重复执行。", oldest)
+	return b.String(), nil
 }
 
 func shellQuote(value string) string { return "'" + strings.ReplaceAll(value, "'", "'\\''") + "'" }
@@ -1521,6 +1524,7 @@ type teamChannelRPC struct {
 	JSONRPC string          `json:"jsonrpc"`
 	ID      json.RawMessage `json:"id"`
 	Method  string          `json:"method"`
+	Params  json.RawMessage `json:"params,omitempty"`
 }
 
 func (c *command) teamChannel(ctx context.Context, home string, args []string) error {
@@ -1566,7 +1570,7 @@ func (c *command) teamChannel(ctx context.Context, home string, args []string) e
 			switch req.Method {
 			case "initialize":
 				writeMu.Lock()
-				err := writeTeamRPC(c.stdout, map[string]any{"jsonrpc": "2.0", "id": req.ID, "result": map[string]any{"protocolVersion": "2024-11-05", "capabilities": map[string]any{"experimental": map[string]any{"claude/channel": map[string]any{}}}, "serverInfo": map[string]string{"name": "agentlink-team-channel", "version": "0.1.0"}}})
+				err := writeTeamRPC(c.stdout, map[string]any{"jsonrpc": "2.0", "id": req.ID, "result": map[string]any{"protocolVersion": "2024-11-05", "capabilities": map[string]any{"tools": map[string]any{"listChanged": false}, "experimental": map[string]any{"claude/channel": map[string]any{}}}, "serverInfo": map[string]string{"name": "agentlink-team-channel", "version": "0.2.0"}}})
 				writeMu.Unlock()
 				if err != nil {
 					return err
@@ -1583,10 +1587,23 @@ func (c *command) teamChannel(ctx context.Context, home string, args []string) e
 				if len(req.ID) != 0 {
 					result := any(map[string]any{})
 					if req.Method == "tools/list" {
-						result = map[string]any{"tools": []any{}}
+						result = map[string]any{"tools": teamChannelMCPTools()}
 					}
 					writeMu.Lock()
 					err := writeTeamRPC(c.stdout, map[string]any{"jsonrpc": "2.0", "id": req.ID, "result": result})
+					writeMu.Unlock()
+					if err != nil {
+						return err
+					}
+				}
+			case "tools/call":
+				if len(req.ID) != 0 {
+					go c.handleTeamChannelToolCall(ctx, cancel, home, *session, req, &writeMu)
+				}
+			default:
+				if len(req.ID) != 0 {
+					writeMu.Lock()
+					err := writeTeamRPC(c.stdout, map[string]any{"jsonrpc": "2.0", "id": req.ID, "error": map[string]any{"code": -32601, "message": "Method not found"}})
 					writeMu.Unlock()
 					if err != nil {
 						return err
@@ -1672,7 +1689,7 @@ func (c *command) pollTeamChannel(ctx context.Context, home, platform, native st
 		}
 		msg := response.Messages[0]
 		state := "UNKNOWN"
-		prompt, promptErr := teamChannelMessagePrompt(msg.ID)
+		prompt, promptErr := teamChannelMessagePromptForMessage(response.Project, msg)
 		var writeErr error
 		var callMS *int64
 		var callDone time.Time
