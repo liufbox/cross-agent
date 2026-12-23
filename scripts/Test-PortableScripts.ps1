@@ -62,6 +62,7 @@ try {
     if ($menuItems.Count -ne 19 -or $manualItems.Count -ne 19) { throw 'Launcher and user manual must each contain exactly menu items 0 through 18.' }
     if ($menuItems[18] -notlike '局域网跨机协作*') { throw "Launcher menu item 18 must be LAN collaboration; actual='$($menuItems[18])'." }
     if ($launcherSource -notlike '*function Start-AgentLinkLanMenu*') { throw 'Launcher is missing Start-AgentLinkLanMenu.' }
+    if ($launcherSource -notlike '*function Format-AgentLinkLanError*') { throw 'Launcher is missing Format-AgentLinkLanError.' }
     if ($manualHtml -notlike '*id="lan-plan"*') { throw 'User manual is missing id="lan-plan" section.' }
     $healthFixture = [pscustomobject]@{
         checked_at_utc = '2026-12-15T07:35:49Z'
@@ -196,8 +197,10 @@ try {
     if (-not $blockedCompatibility) { throw 'An explicitly incompatible service was not blocked.' }
     Assert-AgentLinkCompatible ([pscustomobject]@{}) -AllowUnavailable
     $script:PortableReadQueue = @()
+    $script:PortableReturnNull = $false
     function Read-Host {
         param([string]$Prompt)
+        if ($script:PortableReturnNull) { return $null }
         if ($script:PortableReadQueue.Count -gt 0) {
             $value = $script:PortableReadQueue[0]
             if ($script:PortableReadQueue.Count -eq 1) { $script:PortableReadQueue = @() }
@@ -208,6 +211,32 @@ try {
     }
     $selected = Select-AgentLinkProject @([pscustomobject]@{ Name = '中文项目'; Project = '11111111-2222-4333-8444-555555555555' })
     if ($selected.Project -ne '11111111-2222-4333-8444-555555555555') { throw 'Numbered project selection returned the wrong project.' }
+    $script:PortableReadQueue = @('', 'abc', '99', '1')
+    $selectedRetry = Select-AgentLinkProject @([pscustomobject]@{ Name = '中文项目'; Project = '11111111-2222-4333-8444-555555555555' })
+    if ($selectedRetry.Project -ne '11111111-2222-4333-8444-555555555555') { throw 'Select-AgentLinkProject did not re-prompt cleanly after empty/invalid inputs.' }
+    $script:PortableReadQueue = @('0')
+    if ($null -ne (Select-AgentLinkProject @([pscustomobject]@{ Name = '中文项目'; Project = '11111111-2222-4333-8444-555555555555' }))) { throw 'Select-AgentLinkProject did not cancel on 0.' }
+    $script:PortableReadQueue = @('q')
+    if ($null -ne (Select-AgentLinkProject @([pscustomobject]@{ Name = '中文项目'; Project = '11111111-2222-4333-8444-555555555555' }))) { throw 'Select-AgentLinkProject did not cancel on q.' }
+    $errDial = Format-AgentLinkLanError 'dial tcp 10.0.0.5:46172: connectex: connection refused'
+    if ($errDial -notlike '*拒绝连接*' -and $errDial -notlike '*46172*') { throw "Format-AgentLinkLanError did not translate connection refused: $errDial" }
+    $errCode = Format-AgentLinkLanError 'invalid agt1:SECRETTOKEN123456 payload'
+    if ($errCode -like '*SECRETTOKEN123456*' -or $errCode -notlike '*团队码*') { throw "Format-AgentLinkLanError leaked token or failed to translate agt1: error: $errCode" }
+    $errRetired = Format-AgentLinkLanError 'project center retired'
+    if ($errRetired -notlike '*停止写入*') { throw "Format-AgentLinkLanError did not translate retired: $errRetired" }
+    $errProto = Format-AgentLinkLanError 'HTTP 426 Upgrade Required'
+    if ($errProto -notlike '*426*') { throw "Format-AgentLinkLanError did not translate 426: $errProto" }
+    $errRfc = Format-AgentLinkLanError 'no RFC 1918 address found'
+    if ($errRfc -notlike '*私网 IPv4*') { throw "Format-AgentLinkLanError did not translate no RFC 1918: $errRfc" }
+    $lanStatusOutput = (& { Show-AgentLinkLanStatus ([pscustomobject]@{ registered = $false; staged_outbox_count = 3; shared_projects = @(); remote_projects = @(); backups = @() }) } 6>&1 | Out-String)
+    if ($lanStatusOutput -notlike '*staged_outbox_count*' -or $lanStatusOutput -notlike '*3*' -or $lanStatusOutput -notlike '*纯本机模式（未注册远程服务器）*') { throw "Show-AgentLinkLanStatus missing expected fields: $lanStatusOutput" }
+    $script:PortableReturnNull = $true
+    try {
+        if ($null -ne (Select-AgentLinkProject @([pscustomobject]@{ Name = '中文项目'; Project = '11111111-2222-4333-8444-555555555555' }))) { throw 'Select-AgentLinkProject did not return null on EOF.' }
+        Start-AgentLinkLanMenu
+    } finally {
+        $script:PortableReturnNull = $false
+    }
 
     $choiceFixture = [pscustomobject]@{ project = '11111111-2222-4333-8444-555555555555'; name = '测试项目'; alias = 'member'; title = 'Claude 标题'; state = 'READY'; member = 'member-id'; session_key = ('a' * 64) }
     $script:PortableClaudeChoices = @($choiceFixture)

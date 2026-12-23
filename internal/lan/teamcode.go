@@ -52,43 +52,86 @@ func EncodeTeamCode(tc TeamCode) (string, error) {
 	return TeamCodePrefix + base64.RawURLEncoding.EncodeToString(raw), nil
 }
 
-// DecodeTeamCode trims surrounding whitespace, verifies the "agt1:" prefix,
-// strictly decodes base64url and JSON (rejecting unknown fields and trailing
-// data), and validates every field. Errors never echo TeamSecret.
+// DecodeTeamCode trims surrounding whitespace/quotes/angle brackets, removes
+// embedded ASCII whitespace, verifies the "agt1:" prefix, strictly decodes
+// base64url and JSON (rejecting unknown fields and trailing data), and validates
+// every field. Errors never echo TeamSecret or raw payload.
 func DecodeTeamCode(raw string) (TeamCode, error) {
-	s := strings.TrimSpace(raw)
+	s := cleanPastedCode(raw)
 	if s == "" {
-		return TeamCode{}, errors.New("lan: empty team code")
+		return TeamCode{}, errors.New("团队入网码为空，请粘贴以 agt1: 开头的完整入网码。")
 	}
 	if len(s) > maxTeamCodeLen {
-		return TeamCode{}, errors.New("lan: team code exceeds maximum length")
+		return TeamCode{}, errors.New("团队入网码长度超出上限，请确认只粘贴了单个 agt1: 入网码。")
+	}
+	if strings.HasPrefix(s, JoinCodePrefix) {
+		return TeamCode{}, errors.New("你粘贴的是项目加入码（agl1:），这里需要团队入网码（agt1:）；请改用「兜底：粘贴 agl1: 加入码」入口。")
 	}
 	if !strings.HasPrefix(s, TeamCodePrefix) {
-		return TeamCode{}, errors.New("lan: team code must start with agt1:")
+		return TeamCode{}, errors.New("团队入网码格式不正确：需要以 agt1: 开头，请检查是否复制完整。")
 	}
 	encoded := strings.TrimPrefix(s, TeamCodePrefix)
 	if encoded == "" {
-		return TeamCode{}, errors.New("lan: empty team code payload")
+		return TeamCode{}, errors.New("团队入网码内容为空，请重新复制完整的 agt1: 入网码。")
 	}
 	payload, err := base64.RawURLEncoding.Strict().DecodeString(encoded)
 	if err != nil {
-		return TeamCode{}, errors.New("lan: invalid team code encoding")
+		return TeamCode{}, errors.New("团队入网码解码失败（Base64 无效），请确认粘贴完整且未被截断。")
 	}
 
 	var tc TeamCode
 	dec := json.NewDecoder(bytes.NewReader(payload))
 	dec.DisallowUnknownFields()
 	if err := dec.Decode(&tc); err != nil {
-		return TeamCode{}, errors.New("lan: invalid team code payload")
+		return TeamCode{}, errors.New("团队入网码内容无效，请确认粘贴完整且未被修改。")
 	}
 	var extra any
 	if err := dec.Decode(&extra); err != io.EOF {
-		return TeamCode{}, errors.New("lan: unexpected trailing data in team code")
+		return TeamCode{}, errors.New("团队入网码包含多余内容，请确认只粘贴了单个 agt1: 入网码。")
 	}
 	if err := validateTeamCode(tc); err != nil {
 		return TeamCode{}, err
 	}
 	return tc, nil
+}
+
+func cleanPastedCode(raw string) string {
+	s := strings.TrimSpace(raw)
+	for s != "" {
+		var trimmed string
+		switch {
+		case len(s) >= 2 && s[0] == '"' && s[len(s)-1] == '"':
+			trimmed = s[1 : len(s)-1]
+		case len(s) >= 2 && s[0] == '\'' && s[len(s)-1] == '\'':
+			trimmed = s[1 : len(s)-1]
+		case len(s) >= 2 && s[0] == '`' && s[len(s)-1] == '`':
+			trimmed = s[1 : len(s)-1]
+		case len(s) >= 2 && s[0] == '<' && s[len(s)-1] == '>':
+			trimmed = s[1 : len(s)-1]
+		case strings.HasPrefix(s, "“") && strings.HasSuffix(s, "”") && len(s) >= len("“")+len("”"):
+			trimmed = strings.TrimSuffix(strings.TrimPrefix(s, "“"), "”")
+		case strings.HasPrefix(s, "‘") && strings.HasSuffix(s, "’") && len(s) >= len("‘")+len("’"):
+			trimmed = strings.TrimSuffix(strings.TrimPrefix(s, "‘"), "’")
+		default:
+			goto stripWS
+		}
+		s = strings.TrimSpace(trimmed)
+	}
+stripWS:
+	if s == "" {
+		return ""
+	}
+	var b strings.Builder
+	b.Grow(len(s))
+	for i := 0; i < len(s); i++ {
+		switch s[i] {
+		case ' ', '\t', '\r', '\n', '\v', '\f':
+			continue
+		default:
+			b.WriteByte(s[i])
+		}
+	}
+	return b.String()
 }
 
 func validateTeamCode(tc TeamCode) error {

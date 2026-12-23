@@ -24,7 +24,7 @@ const (
 	teamProtocolVersion     = 3
 	teamPath                = "/v1/team"
 	teamMaxRequestBytes     = 64 << 10
-	lanMaxLocalRequestBytes = 4 << 20
+	lanMaxLocalRequestBytes = lanMaxSnapshotBytes
 	teamDiscoveryName       = "team-service.json"
 	teamMainAdminName       = "main-admin.key"
 )
@@ -781,6 +781,7 @@ func teamLanLocalHTTPHandler(installSecret, mainAdminKey string, lanMgr *lanMana
 			teamJSON(w, http.StatusForbidden, lanLocalResponse{OK: false, Error: "unauthorized"})
 			return
 		}
+		_ = http.NewResponseController(w).SetWriteDeadline(time.Now().Add(lanMigrateTimeout + 10*time.Second))
 		r.Body = http.MaxBytesReader(w, r.Body, lanMaxLocalRequestBytes)
 		defer r.Body.Close()
 		var req lanLocalRequest

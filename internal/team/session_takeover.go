@@ -261,6 +261,9 @@ func (s *Store) AdminSessionTakeoverAuthorize(project, fromAlias, reason string)
 		return Response{}, err
 	}
 	defer tx.Rollback()
+	if err := ensureProjectNotRetiredTx(tx, project); err != nil {
+		return Response{}, err
+	}
 	now := time.Now().Unix()
 	pv, from, _, err := loadSessionTakeoverPreviewTx(tx, project, fromAlias, "", now)
 	if err != nil {

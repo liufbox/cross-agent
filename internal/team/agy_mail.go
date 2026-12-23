@@ -78,6 +78,9 @@ func (s *Store) PullAGY(r Request) (Response, error) {
 		exitState != "" {
 		return Response{}, errors.New("AGY member is not active, bound, or authenticated")
 	}
+	if err := ensureProjectNotRetiredTx(tx, project); err != nil {
+		return Response{}, err
+	}
 	if !conditional {
 		if err := mailHousekeeping(tx, now); err != nil {
 			return Response{}, err
@@ -475,6 +478,9 @@ func (s *Store) ClaimAGY(memberID, attempt string) (string, error) {
 	if memberState != "READY" || strings.HasPrefix(native, "retired:") || (exitState != "" && exitState != "HANDOFF") {
 		return "", errors.New("AGY member is not active or is exited")
 	}
+	if err := ensureProjectNotRetiredTx(tx, project); err != nil {
+		return "", err
+	}
 	if err := mailHousekeeping(tx, now); err != nil {
 		return "", err
 	}
@@ -575,6 +581,9 @@ func (s *Store) FinishAGY(memberID, id, attempt, state string, callMS int64) err
 	}
 	if memberState != "READY" || strings.HasPrefix(native, "retired:") || (exitState != "" && exitState != "HANDOFF") {
 		return errors.New("AGY member is not active or is exited")
+	}
+	if err := ensureProjectNotRetiredTx(tx, project); err != nil {
+		return err
 	}
 	if err := mailHousekeeping(tx, now); err != nil {
 		return err

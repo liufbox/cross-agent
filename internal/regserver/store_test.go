@@ -143,7 +143,12 @@ func TestStoreMachinesRegisterRebootReplayWithdrawAndExpiry(t *testing.T) {
 		t.Fatalf("RegisterMachine m1: %v", err)
 	}
 
-	// Reboot with new IP and port at EQUAL issued timestamp replaces same machine_id.
+	// Verbatim replay at EQUAL issued timestamp is idempotent.
+	if err := s.RegisterMachine(m1, now); err != nil {
+		t.Fatalf("idempotent equal issued replay failed: %v", err)
+	}
+
+	// Conflicting announcement with new IP/port at EQUAL issued timestamp is rejected.
 	m1SameIssued, err := directory.SignMachine(priv1, teamA, "office-pc", "192.168.1.20", 18444, now, false, false)
 	if err != nil {
 		t.Fatalf("SignMachine m1SameIssued: %v", err)
@@ -151,8 +156,8 @@ func TestStoreMachinesRegisterRebootReplayWithdrawAndExpiry(t *testing.T) {
 	if m1SameIssued.MachineID != m1.MachineID {
 		t.Fatal("same key must produce same machine_id")
 	}
-	if err := s.RegisterMachine(m1SameIssued, now); err != nil {
-		t.Fatalf("equal issued update failed: %v", err)
+	if err := s.RegisterMachine(m1SameIssued, now); !errors.Is(err, ErrConflict) {
+		t.Fatalf("conflicting equal issued update got %v, want ErrConflict", err)
 	}
 
 	// Reboot with new IP at NEWER issued timestamp updates same machine_id.

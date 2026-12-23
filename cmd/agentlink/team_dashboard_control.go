@@ -891,22 +891,32 @@ func validDashboardLanProjectID(project string) bool {
 	return true
 }
 
-func callDashboardLanOp(w http.ResponseWriter, r *http.Request, home string, req lanLocalRequest) (lanLocalResponse, bool) {
-	ctx, cancel := context.WithTimeout(r.Context(), teamDashboardLanAPITimeout)
+func callDashboardLanOpWithTimeout(w http.ResponseWriter, r *http.Request, home string, req lanLocalRequest, timeout time.Duration) (lanLocalResponse, bool) {
+	if timeout <= 0 {
+		timeout = teamDashboardLanAPITimeout
+	}
+	ctx, cancel := context.WithTimeout(r.Context(), timeout)
 	defer cancel()
 	resp, err := teamDashboardLanCall(ctx, home, req)
 	if err != nil {
-		writeDashboardJSON(w, http.StatusBadRequest, map[string]any{"ok": false, "error": err.Error()})
+		writeDashboardJSON(w, http.StatusBadRequest, map[string]any{"ok": false, "error": teamLanFriendlyError(err)})
 		return lanLocalResponse{}, false
 	}
 	if !resp.OK {
-		if strings.TrimSpace(resp.Error) == "" {
-			resp.Error = "lan_operation_failed"
+		rawErr := strings.TrimSpace(resp.Error)
+		if rawErr == "" {
+			resp.Error = "局域网操作失败，请稍后重试。"
+		} else {
+			resp.Error = teamLanFriendlyError(errors.New(rawErr))
 		}
 		writeDashboardJSON(w, http.StatusOK, resp)
 		return resp, false
 	}
 	return resp, true
+}
+
+func callDashboardLanOp(w http.ResponseWriter, r *http.Request, home string, req lanLocalRequest) (lanLocalResponse, bool) {
+	return callDashboardLanOpWithTimeout(w, r, home, req, teamDashboardLanAPITimeout)
 }
 
 func handleDashboardLanRegister(w http.ResponseWriter, r *http.Request, home string) {
@@ -1059,7 +1069,7 @@ func handleDashboardLanAttach(w http.ResponseWriter, r *http.Request, home strin
 	if code == "" && filePath != "" {
 		loaded, err := readTeamLanCodeFile(filePath)
 		if err != nil {
-			writeDashboardJSON(w, http.StatusBadRequest, map[string]any{"ok": false, "error": "invalid_code_file"})
+			writeDashboardJSON(w, http.StatusBadRequest, map[string]any{"ok": false, "error": teamLanFriendlyError(err)})
 			return
 		}
 		code = loaded
@@ -1150,10 +1160,10 @@ func handleDashboardLanMigrate(w http.ResponseWriter, r *http.Request, home stri
 		return
 	}
 	clearDashboardWriteDeadline(w)
-	resp, ok := callDashboardLanOp(w, r, home, lanLocalRequest{
+	resp, ok := callDashboardLanOpWithTimeout(w, r, home, lanLocalRequest{
 		Op:      "migrate",
 		Project: strings.TrimSpace(req.Project),
-	})
+	}, lanMigrateTimeout)
 	restoreDashboardWriteDeadline(w)
 	if !ok {
 		return

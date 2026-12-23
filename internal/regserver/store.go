@@ -1,6 +1,7 @@
 package regserver
 
 import (
+	"bytes"
 	"database/sql"
 	"errors"
 	"os"
@@ -191,9 +192,10 @@ func (s *Store) Lookup(key, pin string, now time.Time) (directory.Announcement, 
 }
 
 // RegisterMachine verifies and upserts a team machine announcement.
-// Strictly older Issued timestamps are rejected (ErrConflict); equal or newer
-// Issued timestamps replace the stored row so reboots with a new IP/port
-// update the same machine_id cleanly.
+// Strictly older Issued timestamps are rejected (ErrConflict); equal Issued
+// timestamps succeed only when all signed fields match verbatim (otherwise
+// ErrConflict); newer Issued timestamps replace the stored row so reboots with
+// a new IP/port update the same machine_id cleanly.
 func (s *Store) RegisterMachine(a directory.MachineAnnouncement, now time.Time) error {
 	if directory.VerifyMachine(a, a.TeamKey, now, s.loopback) != nil {
 		return ErrInvalid
@@ -212,13 +214,22 @@ func (s *Store) RegisterMachine(a directory.MachineAnnouncement, now time.Time) 
 		return errors.New("store unavailable")
 	}
 
-	var existingIssued int64
+	var old directory.MachineAnnouncement
 	var existingWithdraw int
-	err = tx.QueryRow(`SELECT issued, withdraw FROM machines WHERE team_key=? AND machine_id=?`,
-		a.TeamKey, a.MachineID).Scan(&existingIssued, &existingWithdraw)
+	err = tx.QueryRow(`SELECT machine_name,public_key,ip,port,issued,until,withdraw,signature
+	 FROM machines WHERE team_key=? AND machine_id=?`,
+		a.TeamKey, a.MachineID).Scan(
+		&old.MachineName, &old.PublicKey, &old.IP, &old.Port, &old.Issued, &old.Until, &existingWithdraw, &old.Signature)
 	isNew := false
 	if err == nil {
-		if a.Issued < existingIssued {
+		old.Withdraw = existingWithdraw != 0
+		if a.Issued < old.Issued {
+			return ErrConflict
+		}
+		if a.Issued == old.Issued {
+			if sameMachineContent(old, a) {
+				return nil
+			}
 			return ErrConflict
 		}
 	} else if err == sql.ErrNoRows {
@@ -298,6 +309,16 @@ func sameContent(a, b directory.Announcement) bool {
 	return a.Version == b.Version && a.Key == b.Key && a.Pin() == b.Pin() &&
 		string(a.PublicKey) == string(b.PublicKey) && a.IP == b.IP && a.Port == b.Port &&
 		a.Issued == b.Issued && a.Until == b.Until && a.Withdraw == b.Withdraw
+}
+
+func sameMachineContent(a, b directory.MachineAnnouncement) bool {
+	return a.MachineName == b.MachineName &&
+		bytes.Equal(a.PublicKey, b.PublicKey) &&
+		a.IP == b.IP &&
+		a.Port == b.Port &&
+		a.Until == b.Until &&
+		a.Withdraw == b.Withdraw &&
+		bytes.Equal(a.Signature, b.Signature)
 }
 
 func boolInt(value bool) int {

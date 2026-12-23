@@ -44,16 +44,25 @@ type teamDashboardState struct {
 	Token string `json:"token"`
 }
 
+type dashboardRemoteProjectStatus struct {
+	Online            bool   `json:"online"`
+	LastConnectedAt   int64  `json:"last_connected_at,omitempty"`
+	LastError         string `json:"last_error,omitempty"`
+	StagedOutboxCount int    `json:"staged_outbox_count,omitempty"`
+	LanEpoch          int64  `json:"lan_epoch,omitempty"`
+}
+
 type teamDashboardSnapshot struct {
-	Now           int64                   `json:"now"`
-	ServiceOK     bool                    `json:"service_ok"`
-	PresenceOK    bool                    `json:"presence_ok"`
-	WatchOK       bool                    `json:"watch_ok"`
-	DiskFreeBytes int64                   `json:"disk_free_bytes"`
-	Issues        []string                `json:"issues"`
-	Projects      []team.DashboardProject `json:"projects"`
-	LAN           *lanLocalResponse       `json:"lan,omitempty"`
-	Controls      *teamDashboardControls  `json:"controls,omitempty"`
+	Now           int64                                   `json:"now"`
+	ServiceOK     bool                                    `json:"service_ok"`
+	PresenceOK    bool                                    `json:"presence_ok"`
+	WatchOK       bool                                    `json:"watch_ok"`
+	DiskFreeBytes int64                                   `json:"disk_free_bytes"`
+	Issues        []string                                `json:"issues"`
+	Projects      []team.DashboardProject                 `json:"projects"`
+	LAN           *lanLocalResponse                       `json:"lan,omitempty"`
+	RemoteStatus  map[string]dashboardRemoteProjectStatus `json:"remote_status,omitempty"`
+	Controls      *teamDashboardControls                  `json:"controls,omitempty"`
 }
 
 var (
@@ -355,6 +364,7 @@ func readTeamDashboardSnapshot(ctx context.Context, home string, now time.Time) 
 		if lanErr == nil && lanResp.OK {
 			snapshot.LAN = &lanResp
 			snapshot.Projects = appendDiscoveredRemoteProjects(snapshot.Projects, lanResp.RemoteProjects)
+			snapshot.RemoteStatus = buildDashboardRemoteStatus(lanResp.RemoteProjects, lanResp.StagedOutbox)
 		}
 	}
 	snapshot.Now = teamDashboardNow().Unix()
@@ -394,6 +404,45 @@ func appendDiscoveredRemoteProjects(projects []team.DashboardProject, remote []t
 		})
 	}
 	return projects
+}
+
+func buildDashboardRemoteStatus(remote []team.RemoteProject, staged []team.OutboxItem) map[string]dashboardRemoteProjectStatus {
+	if len(remote) == 0 {
+		return nil
+	}
+	stagedCounts := make(map[string]int, len(staged))
+	for _, item := range staged {
+		if !strings.EqualFold(strings.TrimSpace(item.State), "STAGED") {
+			continue
+		}
+		key := strings.ToLower(strings.TrimSpace(item.Project))
+		if key != "" {
+			stagedCounts[key]++
+		}
+	}
+	out := make(map[string]dashboardRemoteProjectStatus, len(remote))
+	for _, rp := range remote {
+		id := strings.TrimSpace(rp.Project)
+		if id == "" {
+			continue
+		}
+		rawErr := strings.TrimSpace(rp.LastError)
+		friendlyErr := ""
+		if rawErr != "" {
+			friendlyErr = teamLanFriendlyError(errors.New(rawErr))
+		}
+		out[id] = dashboardRemoteProjectStatus{
+			Online:            rp.LastConnectedAt > 0 && rawErr == "",
+			LastConnectedAt:   rp.LastConnectedAt,
+			LastError:         friendlyErr,
+			StagedOutboxCount: stagedCounts[strings.ToLower(id)],
+			LanEpoch:          rp.LanEpoch,
+		}
+	}
+	if len(out) == 0 {
+		return nil
+	}
+	return out
 }
 
 func readTeamDashboardPresence(ctx context.Context, home string) ([]team.Presence, bool) {

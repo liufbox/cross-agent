@@ -1,8 +1,10 @@
 package team
 
 import (
+	"crypto/sha256"
 	"crypto/subtle"
 	"database/sql"
+	"encoding/hex"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -59,7 +61,7 @@ type OutboxItem struct {
 	Project        string `json:"project"`
 	SenderPlatform string `json:"sender_platform"`
 	SenderNative   string `json:"sender_native"`
-	SenderSecret   string `json:"sender_secret"`
+	SenderSecret   string `json:"-"`
 	Target         string `json:"target"`
 	TargetID       string `json:"target_id,omitempty"`
 	Text           string `json:"text"`
@@ -137,6 +139,7 @@ type LanMachine struct {
 	State       string `json:"state"`
 	LastSeenAt  int64  `json:"last_seen_at"`
 	UpdatedAt   int64  `json:"updated_at"`
+	IssuedMS    int64  `json:"issued_ms,omitempty"`
 }
 
 // LanProjectSummary describes a LAN-shared project discoverable by a team machine.
@@ -547,7 +550,8 @@ CREATE TABLE IF NOT EXISTS lan_machines (
 	port INTEGER NOT NULL DEFAULT 0,
 	state TEXT NOT NULL CHECK(state IN ('ACTIVE','REVOKED')),
 	last_seen_at INTEGER NOT NULL DEFAULT 0,
-	updated_at INTEGER NOT NULL DEFAULT 0
+	updated_at INTEGER NOT NULL DEFAULT 0,
+	issued_ms INTEGER NOT NULL DEFAULT 0
 );
 CREATE TABLE IF NOT EXISTS lan_project_allowlist (
 	project TEXT NOT NULL REFERENCES projects(id),
@@ -563,7 +567,10 @@ CREATE TABLE IF NOT EXISTS lan_backups (
 	snapshot_path TEXT NOT NULL DEFAULT '',
 	last_error TEXT NOT NULL DEFAULT ''
 );`)
-	return err
+	if err != nil {
+		return err
+	}
+	return ensureColumn(db, "lan_machines", "issued_ms", "issued_ms INTEGER NOT NULL DEFAULT 0")
 }
 
 func scanLanProjectConfig(scanner interface{ Scan(...any) error }) (LanProjectConfig, error) {
@@ -773,6 +780,35 @@ func (s *Store) AttachLanPeer(project, machineID, machineName string, pubKey []b
 	if cfg.TokenHash == "" || tokenHash == "" || subtle.ConstantTimeCompare([]byte(cfg.TokenHash), []byte(tokenHash)) != 1 {
 		return LanPeer{}, LanProjectConfig{}, errors.New("invalid LAN join token")
 	}
+	var existingPeerState string
+	err = tx.QueryRow(`SELECT state FROM lan_peers WHERE project=? AND machine_id=?`, project, machineID).Scan(&existingPeerState)
+	if err == nil && existingPeerState == "REVOKED" {
+		return LanPeer{}, LanProjectConfig{}, errors.New("machine has been revoked and cannot re-attach")
+	}
+	if err != nil && !errors.Is(err, sql.ErrNoRows) {
+		return LanPeer{}, LanProjectConfig{}, err
+	}
+	var machineState string
+	err = tx.QueryRow(`SELECT state FROM lan_machines WHERE machine_id=?`, machineID).Scan(&machineState)
+	if err == nil && machineState == "REVOKED" {
+		return LanPeer{}, LanProjectConfig{}, errors.New("machine has been revoked and cannot re-attach")
+	}
+	if err != nil && !errors.Is(err, sql.ErrNoRows) {
+		return LanPeer{}, LanProjectConfig{}, err
+	}
+	var allowCount int64
+	if err := tx.QueryRow(`SELECT COUNT(*) FROM lan_project_allowlist WHERE project=?`, project).Scan(&allowCount); err != nil {
+		return LanPeer{}, LanProjectConfig{}, err
+	}
+	if allowCount > 0 {
+		var allowed bool
+		if err := tx.QueryRow(`SELECT EXISTS(SELECT 1 FROM lan_project_allowlist WHERE project=? AND machine_id=?)`, project, machineID).Scan(&allowed); err != nil {
+			return LanPeer{}, LanProjectConfig{}, err
+		}
+		if !allowed {
+			return LanPeer{}, LanProjectConfig{}, errors.New("machine is not in project allowlist")
+		}
+	}
 	now := time.Now().Unix()
 	keyCopy := make([]byte, len(pubKey))
 	copy(keyCopy, pubKey)
@@ -859,6 +895,27 @@ func (s *Store) RevokeLanPeer(project, machineID string) error {
 	return nil
 }
 
+// RevokeLanPeerOrTombstone revokes an existing lan_peers row if present,
+// returning (true, nil) if found and (false, nil) otherwise.
+func (s *Store) RevokeLanPeerOrTombstone(project, machineID string) (bool, error) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	project = strings.TrimSpace(project)
+	machineID = normalizeMachineID(machineID)
+	if project == "" || machineID == "" {
+		return false, errors.New("project and machine_id are required")
+	}
+	res, err := s.db.Exec(`UPDATE lan_peers SET state='REVOKED', last_seen_at=? WHERE project=? AND machine_id=?`, time.Now().Unix(), project, machineID)
+	if err != nil {
+		return false, err
+	}
+	n, err := res.RowsAffected()
+	if err != nil {
+		return false, err
+	}
+	return n > 0, nil
+}
+
 // ListLanPeers returns all registered peers for a project.
 func (s *Store) ListLanPeers(project string) ([]LanPeer, error) {
 	s.mu.Lock()
@@ -898,7 +955,10 @@ func (s *Store) ListPendingDispatchesForMachine(project, machineID string, limit
 SELECT x.id, x.project, x.seq, x.target_id, m.alias, m.platform, m.machine_id, x.route, x.created_at
 FROM mail_messages x
 JOIN members m ON m.id=x.target_id AND m.project=x.project
+JOIN projects p ON p.id=m.project
 WHERE x.project=?
+  AND p.lan_enabled=1
+  AND p.lan_retired=0
   AND lower(m.machine_id)=?
   AND m.state='READY'
   AND m.native NOT LIKE 'retired:%'
@@ -949,7 +1009,7 @@ func (s *Store) SaveRemoteProject(rp RemoteProject) error {
 	}
 	_, err = s.db.Exec(`
 INSERT INTO lan_remote_projects(project,name,locator,center_pin,center_addrs_json,directory_url,lan_epoch,join_token,state,last_connected_at,last_error)
-VALUES(?,?,?,?,?,?,?,?,?,?,?)
+VALUES(?,?,?,?,?,?,?,'',?,?,?)
 ON CONFLICT(project) DO UPDATE SET
 	name=excluded.name,
 	locator=excluded.locator,
@@ -957,11 +1017,11 @@ ON CONFLICT(project) DO UPDATE SET
 	center_addrs_json=excluded.center_addrs_json,
 	directory_url=excluded.directory_url,
 	lan_epoch=excluded.lan_epoch,
-	join_token=excluded.join_token,
+	join_token='',
 	state=excluded.state,
 	last_connected_at=excluded.last_connected_at,
 	last_error=excluded.last_error`,
-		rp.Project, rp.Name, rp.Locator, rp.CenterPin, string(addrsJSON), rp.DirectoryURL, rp.LanEpoch, rp.JoinToken, rp.State, rp.LastConnectedAt, rp.LastError,
+		rp.Project, rp.Name, rp.Locator, rp.CenterPin, string(addrsJSON), rp.DirectoryURL, rp.LanEpoch, rp.State, rp.LastConnectedAt, rp.LastError,
 	)
 	return err
 }
@@ -1134,6 +1194,7 @@ func (s *Store) StageOutbox(item OutboxItem) (OutboxItem, error) {
 	item.SenderPlatform = strings.ToLower(strings.TrimSpace(item.SenderPlatform))
 	item.SenderNative = strings.TrimSpace(item.SenderNative)
 	item.Target = strings.TrimSpace(item.Target)
+	item.TargetID = strings.TrimSpace(item.TargetID)
 	if item.RequestID == "" || item.Project == "" || item.SenderPlatform == "" || item.SenderNative == "" || item.SenderSecret == "" || item.Target == "" || item.Text == "" {
 		return OutboxItem{}, errors.New("outbox item requires request_id, project, sender credentials, target, and text")
 	}
@@ -1156,7 +1217,9 @@ func (s *Store) StageOutbox(item OutboxItem) (OutboxItem, error) {
 	existing, err := scanOutboxItem(tx.QueryRow(`SELECT `+outboxSelectCols+` FROM lan_outbox WHERE request_id=?`, item.RequestID))
 	if err == nil {
 		if existing.Project != item.Project || existing.SenderPlatform != item.SenderPlatform ||
-			existing.SenderNative != item.SenderNative || existing.Target != item.Target ||
+			existing.SenderNative != item.SenderNative ||
+			subtle.ConstantTimeCompare([]byte(existing.SenderSecret), []byte(item.SenderSecret)) != 1 ||
+			existing.Target != item.Target || existing.TargetID != item.TargetID ||
 			existing.Text != item.Text || existing.Ref != item.Ref || existing.TaskID != item.TaskID ||
 			existing.MsgType != item.MsgType || existing.Scope != item.Scope || existing.Acceptance != item.Acceptance {
 			return OutboxItem{}, errors.New("outbox request_id was already used with different content")
@@ -1246,13 +1309,88 @@ func (s *Store) MarkOutboxFailed(requestID, errMsg string) error {
 	return nil
 }
 
-// ExportProjectSnapshot exports all rows belonging to project across all 15 Team
-// tables inside a single transaction. When retire is true, it refuses if any
-// message for project is CLAIMED or ATTEMPTED, then atomically retires the project.
-func (s *Store) ExportProjectSnapshot(project string, retire bool) (ProjectSnapshot, error) {
+// ProjectDataRevision returns a deterministic hex revision token computed from
+// project version/epoch, event high-water marks, row counts, and update times so
+// any message, task, state, peer, or allowlist change yields a new revision.
+func (s *Store) ProjectDataRevision(project string) (string, error) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	project = strings.TrimSpace(project)
+	if project == "" {
+		return "", errors.New("project is required")
+	}
+	tx, err := s.db.Begin()
+	if err != nil {
+		return "", err
+	}
+	defer tx.Rollback()
+	var projVersion, lanEpoch int64
+	if err := tx.QueryRow(`SELECT version, lan_epoch FROM projects WHERE id=?`, project).Scan(&projVersion, &lanEpoch); err != nil {
+		if errors.Is(err, sql.ErrNoRows) {
+			return "", errors.New("project not found")
+		}
+		return "", err
+	}
+	var mailEventsMaxID, taskEventsMaxID, memberEventsMaxID int64
+	var mailCount, taskCount, peerCount, allowCount int64
+	var mailMaxUpdated, taskMaxUpdated int64
+	var peerStates string
+	var allowList string
+	if err := tx.QueryRow(`SELECT COALESCE(MAX(id),0) FROM mail_events WHERE project=?`, project).Scan(&mailEventsMaxID); err != nil {
+		return "", err
+	}
+	if err := tx.QueryRow(`SELECT COALESCE(MAX(id),0) FROM task_events WHERE project=?`, project).Scan(&taskEventsMaxID); err != nil {
+		return "", err
+	}
+	if err := tx.QueryRow(`SELECT COALESCE(MAX(id),0) FROM member_events WHERE project=?`, project).Scan(&memberEventsMaxID); err != nil {
+		return "", err
+	}
+	if err := tx.QueryRow(`SELECT COUNT(*), COALESCE(MAX(updated_at),0) FROM mail_messages WHERE project=?`, project).Scan(&mailCount, &mailMaxUpdated); err != nil {
+		return "", err
+	}
+	if err := tx.QueryRow(`SELECT COUNT(*), COALESCE(MAX(updated_at),0) FROM tasks WHERE project=?`, project).Scan(&taskCount, &taskMaxUpdated); err != nil {
+		return "", err
+	}
+	if err := tx.QueryRow(`SELECT COUNT(*) FROM lan_peers WHERE project=?`, project).Scan(&peerCount); err != nil {
+		return "", err
+	}
+	if err := tx.QueryRow(`SELECT COALESCE(GROUP_CONCAT(machine_id || ':' || state, ','), '') FROM (SELECT machine_id, state FROM lan_peers WHERE project=? ORDER BY machine_id ASC)`, project).Scan(&peerStates); err != nil {
+		return "", err
+	}
+	if err := tx.QueryRow(`SELECT COUNT(*) FROM lan_project_allowlist WHERE project=?`, project).Scan(&allowCount); err != nil {
+		return "", err
+	}
+	if err := tx.QueryRow(`SELECT COALESCE(GROUP_CONCAT(machine_id, ','), '') FROM (SELECT machine_id FROM lan_project_allowlist WHERE project=? ORDER BY machine_id ASC)`, project).Scan(&allowList); err != nil {
+		return "", err
+	}
+	payload := fmt.Sprintf("v1:%s:%d:%d:%d:%d:%d:%d:%d:%d:%d:%d:%d:%s:%s",
+		project, projVersion, lanEpoch,
+		mailEventsMaxID, taskEventsMaxID, memberEventsMaxID,
+		mailCount, taskCount, peerCount, allowCount,
+		mailMaxUpdated, taskMaxUpdated,
+		peerStates, allowList,
+	)
+	sum := sha256.Sum256([]byte(payload))
+	return hex.EncodeToString(sum[:]), nil
+}
+
+// ExportProjectSnapshot exports all rows belonging to project across all 16 Team
+// tables inside a single transaction. When retire is true, it refuses if any
+// message for project is CLAIMED or ATTEMPTED, then atomically retires the project.
+func (s *Store) ExportProjectSnapshot(project string, retire bool) (ProjectSnapshot, error) {
+	return s.ExportProjectSnapshotForMachine(project, retire, "", "")
+}
+
+// ExportProjectSnapshotForMachine exports all rows belonging to project across
+// all 16 Team tables inside a single transaction. When centerMachineID is
+// non-empty, exported SnapshotMember rows with empty machine_id are backfilled
+// with centerMachineID (and centerMachineName when their machine_name is empty).
+func (s *Store) ExportProjectSnapshotForMachine(project string, retire bool, centerMachineID, centerMachineName string) (ProjectSnapshot, error) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	project = strings.TrimSpace(project)
+	centerMachineID = normalizeMachineID(centerMachineID)
+	centerMachineName = normalizeMachineName(centerMachineName)
 	if project == "" {
 		return ProjectSnapshot{}, errors.New("project is required")
 	}
@@ -1312,6 +1450,12 @@ func (s *Store) ExportProjectSnapshot(project string, retire bool) (ProjectSnaps
 			if err := rows.Scan(&r.ID, &r.Project, &r.Platform, &r.Native, &r.Alias, &r.Role, &r.Peer, &r.Secret, &r.State, &r.RoleUpdatedAt, &r.TaskTracker, &r.MachineID, &r.MachineName); err != nil {
 				rows.Close()
 				return ProjectSnapshot{}, err
+			}
+			if centerMachineID != "" && r.MachineID == "" {
+				r.MachineID = centerMachineID
+				if r.MachineName == "" {
+					r.MachineName = centerMachineName
+				}
 			}
 			snap.Members = append(snap.Members, r)
 		}
@@ -1596,7 +1740,7 @@ func (s *Store) ExportProjectSnapshot(project string, retire bool) (ProjectSnaps
 	return snap, nil
 }
 
-// ImportProjectSnapshot validates and atomically inserts all 15 tables from a
+// ImportProjectSnapshot validates and atomically inserts all 16 tables from a
 // ProjectSnapshot into this Store. It rejects if the project already exists.
 // When activateCenter is true, it sets lan_enabled=1, lan_retired=0, and
 // lan_epoch=snap.LanEpoch+1.
@@ -1633,6 +1777,9 @@ func (s *Store) ImportProjectSnapshot(snap ProjectSnapshot, activateCenter bool)
 
 	p := snap.Project
 	if activateCenter {
+		if strings.TrimSpace(p.LanLocator) == "" || strings.TrimSpace(p.LanTokenHash) == "" {
+			return errors.New("activating migrated center requires non-empty lan_locator and lan_token_hash")
+		}
 		p.LanEnabled = 1
 		p.LanRetired = 0
 		p.LanEpoch = baseEpoch + 1
@@ -1649,6 +1796,23 @@ func (s *Store) ImportProjectSnapshot(snap ProjectSnapshot, activateCenter bool)
 	for _, r := range snap.Members {
 		if r.Project != snap.ProjectID {
 			return errors.New("snapshot member project mismatch")
+		}
+		var conflictProject, conflictAlias string
+		err := tx.QueryRow(`SELECT project, alias FROM members WHERE platform=? AND native=? AND project<>?`, r.Platform, r.Native, snap.ProjectID).Scan(&conflictProject, &conflictAlias)
+		if err == nil {
+			return fmt.Errorf("snapshot member @%s (%s) conflicts with existing member @%s in project %s (same platform and native session)", r.Alias, r.Platform, conflictAlias, conflictProject)
+		}
+		if !errors.Is(err, sql.ErrNoRows) {
+			return err
+		}
+		if r.Peer != "" {
+			err = tx.QueryRow(`SELECT project, alias FROM members WHERE platform=? AND peer=? AND project<>?`, r.Platform, r.Peer, snap.ProjectID).Scan(&conflictProject, &conflictAlias)
+			if err == nil {
+				return fmt.Errorf("snapshot member @%s (%s) conflicts with existing member @%s in project %s (same platform and peer)", r.Alias, r.Platform, conflictAlias, conflictProject)
+			}
+			if !errors.Is(err, sql.ErrNoRows) {
+				return err
+			}
 		}
 		if _, err := tx.Exec(`INSERT INTO members(id,project,platform,native,alias,role,peer,secret,state,role_updated_at,task_tracker,machine_id,machine_name) VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?)`,
 			r.ID, r.Project, r.Platform, r.Native, r.Alias, r.Role, r.Peer, r.Secret, r.State, r.RoleUpdatedAt, r.TaskTracker, r.MachineID, r.MachineName,
@@ -1916,6 +2080,10 @@ func (s *Store) ClearLanTeamConfig() error {
 
 // UpsertLanMachine inserts or updates a team machine record.
 // A machine already in REVOKED state is never reverted back to ACTIVE.
+// When both existing and incoming IssuedMS are positive and incoming IssuedMS is
+// strictly older, existing ip/port/machine_name/public_key are preserved (anti-replay).
+// When incoming IssuedMS is equal/newer (or zero), ip and port are updated directly
+// so a former center reporting port=0 and empty ip clears its stale endpoint.
 func (s *Store) UpsertLanMachine(m LanMachine) error {
 	s.mu.Lock()
 	defer s.mu.Unlock()
@@ -1938,27 +2106,79 @@ func (s *Store) UpsertLanMachine(m LanMachine) error {
 	}
 	keyCopy := make([]byte, len(m.PublicKey))
 	copy(keyCopy, m.PublicKey)
-	_, err := s.db.Exec(`
-INSERT INTO lan_machines(machine_id,machine_name,public_key,ip,port,state,last_seen_at,updated_at)
-VALUES(?,?,?,?,?,?,?,?)
-ON CONFLICT(machine_id) DO UPDATE SET
-	machine_name=CASE WHEN excluded.machine_name<>'' THEN excluded.machine_name ELSE lan_machines.machine_name END,
-	public_key=CASE WHEN length(excluded.public_key)>0 THEN excluded.public_key ELSE lan_machines.public_key END,
-	ip=CASE WHEN excluded.ip<>'' THEN excluded.ip ELSE lan_machines.ip END,
-	port=CASE WHEN excluded.port>0 THEN excluded.port ELSE lan_machines.port END,
-	state=CASE WHEN lan_machines.state='REVOKED' THEN 'REVOKED' ELSE excluded.state END,
-	last_seen_at=CASE WHEN excluded.last_seen_at>lan_machines.last_seen_at THEN excluded.last_seen_at ELSE lan_machines.last_seen_at END,
-	updated_at=excluded.updated_at`,
-		m.MachineID, m.MachineName, keyCopy, m.IP, m.Port, state, m.LastSeenAt, m.UpdatedAt,
-	)
-	return err
+
+	tx, err := s.db.Begin()
+	if err != nil {
+		return err
+	}
+	defer tx.Rollback()
+
+	var existingIssuedMS int64
+	var existingState string
+	err = tx.QueryRow(`SELECT issued_ms, state FROM lan_machines WHERE machine_id=?`, m.MachineID).Scan(&existingIssuedMS, &existingState)
+	if errors.Is(err, sql.ErrNoRows) {
+		if _, err := tx.Exec(`
+INSERT INTO lan_machines(machine_id,machine_name,public_key,ip,port,state,last_seen_at,updated_at,issued_ms)
+VALUES(?,?,?,?,?,?,?,?,?)`,
+			m.MachineID, m.MachineName, keyCopy, m.IP, m.Port, state, m.LastSeenAt, m.UpdatedAt, m.IssuedMS,
+		); err != nil {
+			return err
+		}
+		return tx.Commit()
+	}
+	if err != nil {
+		return err
+	}
+
+	nextState := state
+	if existingState == "REVOKED" {
+		nextState = "REVOKED"
+	}
+	if existingIssuedMS > 0 && m.IssuedMS > 0 && m.IssuedMS < existingIssuedMS {
+		// Stale announcement: preserve existing metadata and only ensure REVOKED is never cleared.
+		if nextState != existingState {
+			if _, err := tx.Exec(`UPDATE lan_machines SET state=?, updated_at=? WHERE machine_id=?`, nextState, m.UpdatedAt, m.MachineID); err != nil {
+				return err
+			}
+		}
+		return tx.Commit()
+	}
+
+	nextIssuedMS := existingIssuedMS
+	if m.IssuedMS > nextIssuedMS {
+		nextIssuedMS = m.IssuedMS
+	}
+	if _, err := tx.Exec(`
+UPDATE lan_machines SET
+	machine_name=CASE WHEN ?<>'' THEN ? ELSE machine_name END,
+	public_key=CASE WHEN length(?)>0 THEN ? ELSE public_key END,
+	ip=?,
+	port=?,
+	state=?,
+	last_seen_at=CASE WHEN ?>last_seen_at THEN ? ELSE last_seen_at END,
+	updated_at=?,
+	issued_ms=?
+WHERE machine_id=?`,
+		m.MachineName, m.MachineName,
+		keyCopy, keyCopy,
+		m.IP,
+		m.Port,
+		nextState,
+		m.LastSeenAt, m.LastSeenAt,
+		m.UpdatedAt,
+		nextIssuedMS,
+		m.MachineID,
+	); err != nil {
+		return err
+	}
+	return tx.Commit()
 }
 
 // ListLanMachines returns all machines in lan_machines ordered by machine_id.
 func (s *Store) ListLanMachines() ([]LanMachine, error) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	rows, err := s.db.Query(`SELECT machine_id,machine_name,public_key,ip,port,state,last_seen_at,updated_at FROM lan_machines ORDER BY machine_id ASC`)
+	rows, err := s.db.Query(`SELECT machine_id,machine_name,public_key,ip,port,state,last_seen_at,updated_at,issued_ms FROM lan_machines ORDER BY machine_id ASC`)
 	if err != nil {
 		return nil, err
 	}
@@ -1966,7 +2186,7 @@ func (s *Store) ListLanMachines() ([]LanMachine, error) {
 	out := make([]LanMachine, 0)
 	for rows.Next() {
 		var m LanMachine
-		if err := rows.Scan(&m.MachineID, &m.MachineName, &m.PublicKey, &m.IP, &m.Port, &m.State, &m.LastSeenAt, &m.UpdatedAt); err != nil {
+		if err := rows.Scan(&m.MachineID, &m.MachineName, &m.PublicKey, &m.IP, &m.Port, &m.State, &m.LastSeenAt, &m.UpdatedAt, &m.IssuedMS); err != nil {
 			return nil, err
 		}
 		out = append(out, m)
@@ -1983,8 +2203,8 @@ func (s *Store) GetLanMachine(machineID string) (LanMachine, error) {
 		return LanMachine{}, errors.New("machine_id is required")
 	}
 	var m LanMachine
-	err := s.db.QueryRow(`SELECT machine_id,machine_name,public_key,ip,port,state,last_seen_at,updated_at FROM lan_machines WHERE machine_id=?`, machineID).
-		Scan(&m.MachineID, &m.MachineName, &m.PublicKey, &m.IP, &m.Port, &m.State, &m.LastSeenAt, &m.UpdatedAt)
+	err := s.db.QueryRow(`SELECT machine_id,machine_name,public_key,ip,port,state,last_seen_at,updated_at,issued_ms FROM lan_machines WHERE machine_id=?`, machineID).
+		Scan(&m.MachineID, &m.MachineName, &m.PublicKey, &m.IP, &m.Port, &m.State, &m.LastSeenAt, &m.UpdatedAt, &m.IssuedMS)
 	if errors.Is(err, sql.ErrNoRows) {
 		return LanMachine{}, errors.New("LAN machine not found")
 	}
@@ -2016,6 +2236,46 @@ func (s *Store) RevokeLanMachine(machineID string) error {
 	return nil
 }
 
+// RevokeLanMachineOrTombstone marks machineID as REVOKED in lan_machines if it
+// exists, or inserts a REVOKED tombstone row so an agl1:-only revoked machine
+// stays permanently blocked.
+func (s *Store) RevokeLanMachineOrTombstone(machineID string) error {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	machineID = normalizeMachineID(machineID)
+	if machineID == "" {
+		return errors.New("machine_id is required")
+	}
+	now := time.Now().Unix()
+	_, err := s.db.Exec(`
+INSERT INTO lan_machines(machine_id,machine_name,public_key,ip,port,state,last_seen_at,updated_at,issued_ms)
+VALUES(?,'',x'','',0,'REVOKED',0,?,0)
+ON CONFLICT(machine_id) DO UPDATE SET state='REVOKED', updated_at=excluded.updated_at`,
+		machineID, now,
+	)
+	return err
+}
+
+// ListLanMachineRevocations returns sorted lowercase machine_ids in REVOKED state.
+func (s *Store) ListLanMachineRevocations() ([]string, error) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	rows, err := s.db.Query(`SELECT machine_id FROM lan_machines WHERE state='REVOKED' ORDER BY machine_id ASC`)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	out := make([]string, 0)
+	for rows.Next() {
+		var id string
+		if err := rows.Scan(&id); err != nil {
+			return nil, err
+		}
+		out = append(out, normalizeMachineID(id))
+	}
+	return out, rows.Err()
+}
+
 // SetProjectAllowlist atomically replaces a project's machine allowlist.
 // An empty slice opens the project to all active team machines.
 func (s *Store) SetProjectAllowlist(project string, machineIDs []string) error {
@@ -2036,6 +2296,9 @@ func (s *Store) SetProjectAllowlist(project string, machineIDs []string) error {
 	}
 	if !exists {
 		return errors.New("project not found")
+	}
+	if err := ensureProjectNotRetiredTx(tx, project); err != nil {
+		return err
 	}
 	if _, err := tx.Exec(`DELETE FROM lan_project_allowlist WHERE project=?`, project); err != nil {
 		return err
@@ -2119,10 +2382,7 @@ func canMachineAccessProjectQuery(q sqlQueryRower, project, machineID string) (b
 		return false, nil
 	}
 
-	if hasPeer && peerState == "ACTIVE" {
-		return true, nil
-	}
-	if hasMachine && machineState == "ACTIVE" {
+	if (hasPeer && peerState == "ACTIVE") || (hasMachine && machineState == "ACTIVE") {
 		var allowCount int64
 		if err := q.QueryRow(`SELECT COUNT(*) FROM lan_project_allowlist WHERE project=?`, project).Scan(&allowCount); err != nil {
 			return false, err
@@ -2250,6 +2510,26 @@ func (s *Store) ListEnabledBackups() ([]LanBackupState, error) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	rows, err := s.db.Query(`SELECT project,enabled,last_snapshot_at,last_version,last_lan_epoch,snapshot_path,last_error FROM lan_backups WHERE enabled=1 ORDER BY project ASC`)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	out := make([]LanBackupState, 0)
+	for rows.Next() {
+		st, err := scanLanBackupState(rows)
+		if err != nil {
+			return nil, err
+		}
+		out = append(out, st)
+	}
+	return out, rows.Err()
+}
+
+// ListAllBackups returns all rows from lan_backups (both enabled and disabled/one-shot).
+func (s *Store) ListAllBackups() ([]LanBackupState, error) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	rows, err := s.db.Query(`SELECT project,enabled,last_snapshot_at,last_version,last_lan_epoch,snapshot_path,last_error FROM lan_backups ORDER BY project ASC`)
 	if err != nil {
 		return nil, err
 	}

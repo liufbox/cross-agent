@@ -103,6 +103,7 @@ func TestTeamDashboardPureLocalSnapshotAndRemoteAppend(t *testing.T) {
 	// 2. RemoteProjects appends new remote project without modifying local project or duplicating it.
 	localBefore := snap.Projects[0]
 	remoteProjID := "99999999-9999-4999-8999-999999999999"
+	offlineProjID := "88888888-8888-4888-8888-888888888888"
 	teamDashboardLanCall = func(ctx context.Context, gotHome string, req lanLocalRequest) (lanLocalResponse, error) {
 		return lanLocalResponse{
 			OK:                 true,
@@ -112,7 +113,14 @@ func TestTeamDashboardPureLocalSnapshotAndRemoteAppend(t *testing.T) {
 			LanProtocolVersion: lanProtocolVersion,
 			RemoteProjects: []team.RemoteProject{
 				{Project: createResp.Project, Name: "ShouldNotOverride", LanEpoch: 99},
-				{Project: remoteProjID, Name: "RemoteAlpha", LanEpoch: 3, State: "ATTACHED"},
+				{Project: remoteProjID, Name: "RemoteAlpha", LanEpoch: 3, State: "ATTACHED", LastConnectedAt: now.Unix()},
+				{Project: offlineProjID, Name: "RemoteBeta", LanEpoch: 2, State: "ATTACHED", LastConnectedAt: now.Unix() - 120, LastError: "dial tcp 10.0.0.9:46172: connectex: connection refused"},
+			},
+			StagedOutbox: []team.OutboxItem{
+				{Project: offlineProjID, State: "STAGED"},
+				{Project: offlineProjID, State: "STAGED"},
+				{Project: offlineProjID, State: "DELIVERED"},
+				{Project: remoteProjID, State: "STAGED"},
 			},
 		}, nil
 	}
@@ -120,8 +128,8 @@ func TestTeamDashboardPureLocalSnapshotAndRemoteAppend(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if len(snap.Projects) != 2 {
-		t.Fatalf("expected 2 projects (1 local + 1 remote), got %d", len(snap.Projects))
+	if len(snap.Projects) != 3 {
+		t.Fatalf("expected 3 projects (1 local + 2 remote), got %d", len(snap.Projects))
 	}
 	gotLocal := snap.Projects[0]
 	if gotLocal.Project != localBefore.Project || gotLocal.Name != localBefore.Name || gotLocal.Version != localBefore.Version || gotLocal.LanRole != localBefore.LanRole || gotLocal.LanEpoch != localBefore.LanEpoch {
@@ -130,6 +138,14 @@ func TestTeamDashboardPureLocalSnapshotAndRemoteAppend(t *testing.T) {
 	gotRemote := snap.Projects[1]
 	if gotRemote.Project != remoteProjID || gotRemote.Name != "RemoteAlpha" || !gotRemote.LanEnabled || gotRemote.LanEpoch != 3 || gotRemote.LanRole != "participant" {
 		t.Fatalf("unexpected appended remote project: %+v", gotRemote)
+	}
+	rsOnline, ok := snap.RemoteStatus[remoteProjID]
+	if !ok || !rsOnline.Online || rsOnline.StagedOutboxCount != 1 || rsOnline.LanEpoch != 3 || rsOnline.LastError != "" {
+		t.Fatalf("unexpected online RemoteStatus: ok=%v got=%+v", ok, rsOnline)
+	}
+	rsOffline, ok := snap.RemoteStatus[offlineProjID]
+	if !ok || rsOffline.Online || rsOffline.StagedOutboxCount != 2 || rsOffline.LanEpoch != 2 || rsOffline.LastError == "" || strings.Contains(strings.ToLower(rsOffline.LastError), "dial tcp") {
+		t.Fatalf("unexpected offline RemoteStatus (expected translated error and count 2): ok=%v got=%+v", ok, rsOffline)
 	}
 
 	// 3. Service unavailable: do not invoke teamDashboardLanCall.
@@ -156,9 +172,15 @@ func TestTeamDashboardLanAPIEndpoints(t *testing.T) {
 	t.Cleanup(func() { teamDashboardLanCall = oldLanCall })
 
 	var lastReq lanLocalRequest
+	var lastTimeout time.Duration
 	var mockResp lanLocalResponse
 	teamDashboardLanCall = func(ctx context.Context, home string, req lanLocalRequest) (lanLocalResponse, error) {
 		lastReq = req
+		if dl, ok := ctx.Deadline(); ok {
+			lastTimeout = time.Until(dl)
+		} else {
+			lastTimeout = 0
+		}
 		if mockResp.OK || mockResp.Error != "" {
 			return mockResp, nil
 		}
@@ -184,9 +206,9 @@ func TestTeamDashboardLanAPIEndpoints(t *testing.T) {
 		t.Fatalf("expected 400 for empty register, got %d: %s", rr.Code, rr.Body.String())
 	}
 
-	// register with code (never echo code back)
+	// register with code (never echo code back) and pass through warning on partial success
 	secretTeamCode := "agt1:secret-team-code-payload"
-	mockResp = lanLocalResponse{OK: true, Registered: true, MachineID: "1234567890abcdef12345678", MachineName: "WorkPC"}
+	mockResp = lanLocalResponse{OK: true, Registered: true, MachineID: "1234567890abcdef12345678", MachineName: "WorkPC", Warning: "目录服务暂不可达，已保存本机注册配置"}
 	rr = httptest.NewRecorder()
 	h.ServeHTTP(rr, postDashboardAPI("http://127.0.0.1:43127/tok/api/lan/register", "127.0.0.1:43127", "http://127.0.0.1:43127", true, map[string]any{
 		"code": secretTeamCode,
@@ -194,6 +216,9 @@ func TestTeamDashboardLanAPIEndpoints(t *testing.T) {
 	}))
 	if rr.Code != http.StatusOK || !strings.Contains(rr.Body.String(), `"registered":true`) {
 		t.Fatalf("register failed: code=%d body=%s", rr.Code, rr.Body.String())
+	}
+	if !strings.Contains(rr.Body.String(), `"warning":"目录服务暂不可达，已保存本机注册配置"`) {
+		t.Fatalf("register did not pass through warning: %s", rr.Body.String())
 	}
 	if strings.Contains(rr.Body.String(), secretTeamCode) {
 		t.Fatal("register response leaked team code")
@@ -327,7 +352,7 @@ func TestTeamDashboardLanAPIEndpoints(t *testing.T) {
 		t.Fatalf("backup failed: code=%d req=%+v body=%s", rr.Code, lastReq, rr.Body.String())
 	}
 
-	// migrate
+	// migrate uses lanMigrateTimeout (120s), not 7s
 	mockResp = lanLocalResponse{OK: true}
 	rr = httptest.NewRecorder()
 	h.ServeHTTP(rr, postDashboardAPI("http://127.0.0.1:43127/tok/api/lan/migrate", "127.0.0.1:43127", "http://127.0.0.1:43127", true, map[string]any{
@@ -335,6 +360,9 @@ func TestTeamDashboardLanAPIEndpoints(t *testing.T) {
 	}))
 	if rr.Code != http.StatusOK || lastReq.Op != "migrate" || lastReq.Project != projID {
 		t.Fatalf("migrate failed: code=%d req=%+v body=%s", rr.Code, lastReq, rr.Body.String())
+	}
+	if lastTimeout < 60*time.Second {
+		t.Fatalf("migrate timeout too short: got %v, want ~%v", lastTimeout, lanMigrateTimeout)
 	}
 
 	// detach
@@ -369,6 +397,12 @@ func TestDashboardHTMLStaticGuards(t *testing.T) {
 	for i := 0; i < len(raw); i++ {
 		if raw[i] == '\n' && (i == 0 || raw[i-1] != '\r') {
 			t.Fatalf("dashboard.html contains non-CRLF newline at byte %d", i)
+		}
+	}
+
+	for _, want := range []string{"本地项目", "轮换并复制加入码", "中心电脑暂时离线，正在自动重连", "staged_outbox_count"} {
+		if !strings.Contains(html, want) {
+			t.Fatalf("dashboard.html missing required UX copy %q", want)
 		}
 	}
 

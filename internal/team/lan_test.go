@@ -252,6 +252,13 @@ func TestLanCrossMachineRoutingAndSameMachineBlocked(t *testing.T) {
 		}
 	}
 
+	// ListPendingDispatchesForMachine excludes projects without LAN sharing enabled.
+	if pre, err := s.ListPendingDispatchesForMachine(pid, "MACHINE-B", 10); err != nil || len(pre) != 0 {
+		t.Fatalf("expected 0 dispatches before EnableLanSharing, got %d: %+v err=%v", len(pre), pre, err)
+	}
+	if _, err := s.EnableLanSharing(pid, "loc-cross", lanHashToken("tok-cross")); err != nil {
+		t.Fatalf("EnableLanSharing: %v", err)
+	}
 	// ListPendingDispatchesForMachine returns both center and agy_sidecar pointers with NO body leakage.
 	dispatches, err := s.ListPendingDispatchesForMachine(pid, "MACHINE-B", 10)
 	if err != nil {
@@ -1080,4 +1087,409 @@ func TestLanBackupStateAndSnapshotAllowlistRoundTrip(t *testing.T) {
 	if err != nil || len(gotAL) != 2 || gotAL[0] != "machine-a" || gotAL[1] != "machine-z" {
 		t.Fatalf("dst GetProjectAllowlist = %+v, err=%v", gotAL, err)
 	}
+}
+
+func TestLanSecurityAndProtocolRegressions(t *testing.T) {
+	// 1. OutboxItem JSON marshal omits sender_secret.
+	t.Run("outbox_json_omits_sender_secret", func(t *testing.T) {
+		raw, err := json.Marshal(OutboxItem{
+			RequestID: "r1", Project: "p1", SenderPlatform: "codex",
+			SenderNative: uid(), SenderSecret: "TOP-SECRET-VALUE", Target: "@bob", Text: "hi",
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+		if strings.Contains(string(raw), "TOP-SECRET-VALUE") || strings.Contains(string(raw), "sender_secret") {
+			t.Fatalf("OutboxItem JSON leaked sender_secret: %s", string(raw))
+		}
+	})
+
+	// 2. AttachLanPeer refuses REVOKED peer, REVOKED team machine, non-allowlisted machine;
+	//    CanMachineAccessProject enforces allowlist even with active lan_peers row.
+	t.Run("attach_and_access_allowlist_and_revocation", func(t *testing.T) {
+		s, err := Open(filepath.Join(t.TempDir(), "attach-sec.db"))
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer s.Close()
+
+		pid, _ := lanCreateAndVerify(t, s, "SecProj", "codex", uid(), "s-1", "creator", "", "")
+		tok := lanHashToken("join-tok-sec")
+		if _, err := s.EnableLanSharing(pid, "loc-sec", tok); err != nil {
+			t.Fatal(err)
+		}
+		// Attach active peer first, then restrict allowlist excluding it.
+		if _, _, err := s.AttachLanPeer(pid, "m-active-peer", "Peer1", []byte{1}, tok); err != nil {
+			t.Fatal(err)
+		}
+		if err := s.SetProjectAllowlist(pid, []string{"m-only-allowed"}); err != nil {
+			t.Fatal(err)
+		}
+		if ok, err := s.CanMachineAccessProject(pid, "m-active-peer"); err != nil || ok {
+			t.Fatalf("expected active peer excluded by allowlist, got ok=%v err=%v", ok, err)
+		}
+		if _, _, err := s.AttachLanPeer(pid, "m-unlisted", "Unlisted", []byte{2}, tok); err == nil {
+			t.Fatal("expected non-allowlisted machine to be rejected on attach")
+		}
+		if _, _, err := s.AttachLanPeer(pid, "m-only-allowed", "Allowed", []byte{3}, tok); err != nil {
+			t.Fatalf("allowlisted machine attach failed: %v", err)
+		}
+		// Revoke peer and verify re-attach refused.
+		if err := s.RevokeLanPeer(pid, "m-only-allowed"); err != nil {
+			t.Fatal(err)
+		}
+		if _, _, err := s.AttachLanPeer(pid, "m-only-allowed", "Allowed", []byte{3}, tok); err == nil || !strings.Contains(err.Error(), "revoked") {
+			t.Fatalf("expected revoked peer re-attach error, got: %v", err)
+		}
+		// Revoke team machine tombstone (agl1:-only machine never in lan_machines before).
+		if err := s.RevokeLanMachineOrTombstone("M-AGL1-ONLY"); err != nil {
+			t.Fatalf("RevokeLanMachineOrTombstone: %v", err)
+		}
+		gotTomb, err := s.GetLanMachine("m-agl1-only")
+		if err != nil || gotTomb.State != "REVOKED" {
+			t.Fatalf("expected REVOKED tombstone, got %+v err=%v", gotTomb, err)
+		}
+		revs, err := s.ListLanMachineRevocations()
+		if err != nil || len(revs) != 1 || revs[0] != "m-agl1-only" {
+			t.Fatalf("ListLanMachineRevocations = %+v err=%v", revs, err)
+		}
+		if err := s.SetProjectAllowlist(pid, nil); err != nil {
+			t.Fatal(err)
+		}
+		if _, _, err := s.AttachLanPeer(pid, "m-agl1-only", "Bad", []byte{4}, tok); err == nil || !strings.Contains(err.Error(), "revoked") {
+			t.Fatalf("expected revoked team tombstone attach error, got: %v", err)
+		}
+		// RevokeLanPeerOrTombstone returns (true, nil) when found and (false, nil) when missing.
+		found, err := s.RevokeLanPeerOrTombstone(pid, "m-active-peer")
+		if err != nil || !found {
+			t.Fatalf("RevokeLanPeerOrTombstone existing = (%v, %v), want (true, nil)", found, err)
+		}
+		found, err = s.RevokeLanPeerOrTombstone(pid, "m-never-attached")
+		if err != nil || found {
+			t.Fatalf("RevokeLanPeerOrTombstone missing = (%v, %v), want (false, nil)", found, err)
+		}
+	})
+
+	// 3. UpsertLanMachine anti-replay (older IssuedMS rejected), stale port/ip clear, REVOKED preserved.
+	t.Run("upsert_machine_issued_ms_and_clear", func(t *testing.T) {
+		s, err := Open(filepath.Join(t.TempDir(), "machine-ms.db"))
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer s.Close()
+
+		if err := s.UpsertLanMachine(LanMachine{
+			MachineID: "m1", MachineName: "Node1", PublicKey: []byte{1, 2},
+			IP: "192.168.1.50", Port: 46172, State: "ACTIVE", IssuedMS: 2000, LastSeenAt: 20, UpdatedAt: 20,
+		}); err != nil {
+			t.Fatal(err)
+		}
+		// Strictly older IssuedMS must NOT overwrite ip/port/name/key.
+		if err := s.UpsertLanMachine(LanMachine{
+			MachineID: "m1", MachineName: "OldName", PublicKey: []byte{9},
+			IP: "10.0.0.1", Port: 1234, State: "ACTIVE", IssuedMS: 1000, LastSeenAt: 10, UpdatedAt: 10,
+		}); err != nil {
+			t.Fatal(err)
+		}
+		m, err := s.GetLanMachine("m1")
+		if err != nil {
+			t.Fatal(err)
+		}
+		if m.IP != "192.168.1.50" || m.Port != 46172 || m.MachineName != "Node1" || len(m.PublicKey) != 2 || m.IssuedMS != 2000 {
+			t.Fatalf("older IssuedMS overwrote newer machine state: %+v", m)
+		}
+		// Newer IssuedMS with empty IP and Port=0 clears stale endpoint.
+		if err := s.UpsertLanMachine(LanMachine{
+			MachineID: "m1", IP: "", Port: 0, State: "ACTIVE", IssuedMS: 3000, LastSeenAt: 30, UpdatedAt: 30,
+		}); err != nil {
+			t.Fatal(err)
+		}
+		m, err = s.GetLanMachine("m1")
+		if err != nil {
+			t.Fatal(err)
+		}
+		if m.IP != "" || m.Port != 0 || m.MachineName != "Node1" || m.IssuedMS != 3000 {
+			t.Fatalf("newer IssuedMS failed to clear stale ip/port: %+v", m)
+		}
+		// Revoked state always preserved even on newer IssuedMS.
+		if err := s.RevokeLanMachine("m1"); err != nil {
+			t.Fatal(err)
+		}
+		if err := s.UpsertLanMachine(LanMachine{
+			MachineID: "m1", IP: "192.168.1.88", Port: 46172, State: "ACTIVE", IssuedMS: 4000, LastSeenAt: 40, UpdatedAt: 40,
+		}); err != nil {
+			t.Fatal(err)
+		}
+		m, err = s.GetLanMachine("m1")
+		if err != nil {
+			t.Fatal(err)
+		}
+		if m.State != "REVOKED" || m.IP != "192.168.1.88" || m.IssuedMS != 4000 {
+			t.Fatalf("expected REVOKED preserved with updated metadata, got %+v", m)
+		}
+	})
+
+	// 4. ProjectDataRevision changes on new mail message, new task, and new peer.
+	t.Run("project_data_revision_tracks_changes", func(t *testing.T) {
+		s, err := Open(filepath.Join(t.TempDir(), "rev.db"))
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer s.Close()
+
+		cN := uid()
+		pid, _ := lanCreateAndVerify(t, s, "RevProj", "codex", cN, "s-c", "creator", "", "")
+		w := lanJoinAndVerify(t, s, pid, "claude", uid(), "s-w", "worker", "m-w", "WorkerBox")
+		tok := lanHashToken("tok-rev")
+		if _, err := s.EnableLanSharing(pid, "loc-rev", tok); err != nil {
+			t.Fatal(err)
+		}
+
+		r0, err := s.ProjectDataRevision(pid)
+		if err != nil || r0 == "" {
+			t.Fatalf("ProjectDataRevision r0 = %q, err=%v", r0, err)
+		}
+		r0b, err := s.ProjectDataRevision(pid)
+		if err != nil || r0b != r0 {
+			t.Fatalf("ProjectDataRevision not deterministic: %q vs %q", r0, r0b)
+		}
+
+		// New mail message changes revision.
+		if _, err := s.Do(Request{
+			Op: "send", Project: pid, Platform: "codex", Native: cN, Secret: "s-c",
+			ID: fmt.Sprintf("%d-rev-1", time.Now().Unix()), Target: "@" + w.Alias, Route: "center",
+			MsgType: "task", Text: "ping",
+		}); err != nil {
+			t.Fatal(err)
+		}
+		r1, err := s.ProjectDataRevision(pid)
+		if err != nil || r1 == r0 {
+			t.Fatalf("revision did not change on new message: r0=%q r1=%q err=%v", r0, r1, err)
+		}
+
+		// New task changes revision.
+		if _, err := s.Do(Request{
+			Op: "task-create", Project: pid, Platform: "codex", Native: cN, Secret: "s-c",
+			Task: &TaskRequest{Title: "Rev Task"},
+		}); err != nil {
+			t.Fatal(err)
+		}
+		r2, err := s.ProjectDataRevision(pid)
+		if err != nil || r2 == r1 {
+			t.Fatalf("revision did not change on new task: r1=%q r2=%q err=%v", r1, r2, err)
+		}
+
+		// New peer changes revision.
+		if _, _, err := s.AttachLanPeer(pid, "m-peer-1", "Peer1", []byte{1}, tok); err != nil {
+			t.Fatal(err)
+		}
+		r3, err := s.ProjectDataRevision(pid)
+		if err != nil || r3 == r2 {
+			t.Fatalf("revision did not change on new peer: r2=%q r3=%q err=%v", r2, r3, err)
+		}
+
+		// Allowlist change changes revision.
+		if err := s.SetProjectAllowlist(pid, []string{"m-peer-1"}); err != nil {
+			t.Fatal(err)
+		}
+		r4, err := s.ProjectDataRevision(pid)
+		if err != nil || r4 == r3 {
+			t.Fatalf("revision did not change on allowlist update: r3=%q r4=%q err=%v", r3, r4, err)
+		}
+	})
+
+	// 5. ExportProjectSnapshotForMachine backfills empty machine_id/machine_name only on exported snapshot.
+	//    ImportProjectSnapshot checks activateCenter requirements and member collision errors.
+	t.Run("export_backfill_and_import_checks", func(t *testing.T) {
+		src, err := Open(filepath.Join(t.TempDir(), "bf-src.db"))
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer src.Close()
+
+		cN := uid()
+		pid, _ := lanCreateAndVerify(t, src, "BFProj", "codex", cN, "s-c", "creator", "", "")
+		lanJoinAndVerify(t, src, pid, "claude", uid(), "s-w", "worker", "m-remote", "RemoteBox")
+		if _, err := src.EnableLanSharing(pid, "loc-bf", lanHashToken("tok-bf")); err != nil {
+			t.Fatal(err)
+		}
+
+		snap, err := src.ExportProjectSnapshotForMachine(pid, false, "M-CENTER", "CenterHost")
+		if err != nil {
+			t.Fatalf("ExportProjectSnapshotForMachine: %v", err)
+		}
+		for _, m := range snap.Members {
+			if m.Alias == "creator" && (m.MachineID != "m-center" || m.MachineName != "CenterHost") {
+				t.Fatalf("expected creator backfilled to m-center/CenterHost, got %+v", m)
+			}
+			if m.Alias == "worker" && (m.MachineID != "m-remote" || m.MachineName != "RemoteBox") {
+				t.Fatalf("expected worker machine preserved, got %+v", m)
+			}
+		}
+		// Source DB row remains empty.
+		var dbMID string
+		if err := src.db.QueryRow(`SELECT machine_id FROM members WHERE project=? AND alias='creator'`, pid).Scan(&dbMID); err != nil || dbMID != "" {
+			t.Fatalf("source DB machine_id mutated: %q err=%v", dbMID, err)
+		}
+
+		// activateCenter=true rejects empty locator/token_hash.
+		dst, err := Open(filepath.Join(t.TempDir(), "bf-dst.db"))
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer dst.Close()
+		missingLoc := snap
+		missingLoc.Project.LanLocator = ""
+		if err := dst.ImportProjectSnapshot(missingLoc, true); err == nil {
+			t.Fatal("expected error when activateCenter=true with empty lan_locator")
+		}
+		missingHash := snap
+		missingHash.Project.LanTokenHash = ""
+		if err := dst.ImportProjectSnapshot(missingHash, true); err == nil {
+			t.Fatal("expected error when activateCenter=true with empty lan_token_hash")
+		}
+		// Cross-project (platform, native) collision returns clear human-readable error.
+		_, _ = lanCreateAndVerify(t, dst, "OtherProj", "codex", cN, "s-other", "other-creator", "", "")
+		if err := dst.ImportProjectSnapshot(snap, true); err == nil || !strings.Contains(err.Error(), "same platform and native session") {
+			t.Fatalf("expected clear collision error, got: %v", err)
+		}
+	})
+
+	// 6. Retired project blocks PullAGY, ClaimAGY, FinishAGY, AdminRemove, AdminSessionTakeoverAuthorize, SetProjectAllowlist.
+	t.Run("retired_project_blocks_all_writes", func(t *testing.T) {
+		s, err := Open(filepath.Join(t.TempDir(), "ret-guards.db"))
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer s.Close()
+
+		cN, agyN := uid(), uid()
+		pid, _ := lanCreateAndVerify(t, s, "RetGuard", "codex", cN, "s-c", "creator", "", "")
+		agy := lanJoinAndVerify(t, s, pid, "antigravity", agyN, "s-agy", "agy-w", "", "")
+		if _, err := s.EnableLanSharing(pid, "loc-rg", lanHashToken("tok-rg")); err != nil {
+			t.Fatal(err)
+		}
+		// Queue a message for AGY before retiring.
+		sendRes, err := s.Do(Request{
+			Op: "send", Project: pid, Platform: "codex", Native: cN, Secret: "s-c",
+			ID: fmt.Sprintf("%d-rg-1", time.Now().Unix()), Target: "@" + agy.Alias, Route: "agy_sidecar",
+			MsgType: "task", Text: "before retire",
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+		if _, err := s.ExportProjectSnapshot(pid, true); err != nil {
+			t.Fatalf("retire: %v", err)
+		}
+
+		if _, err := s.PullAGY(Request{Op: "pull", Project: pid, Platform: "antigravity", Native: agyN, Secret: "s-agy"}); err == nil || !strings.Contains(err.Error(), "retired") {
+			t.Fatalf("PullAGY should be blocked on retired project, got: %v", err)
+		}
+		if _, err := s.ClaimAGY(agy.ID, "att-1"); err == nil || !strings.Contains(err.Error(), "retired") {
+			t.Fatalf("ClaimAGY should be blocked on retired project, got: %v", err)
+		}
+		if err := s.FinishAGY(agy.ID, sendRes.ID, "att-1", "ATTEMPTED", 10); err == nil || !strings.Contains(err.Error(), "retired") {
+			t.Fatalf("FinishAGY should be blocked on retired project, got: %v", err)
+		}
+		if _, err := s.AdminRemove(pid, agy.ID, 0, true); err == nil || !strings.Contains(err.Error(), "retired") {
+			t.Fatalf("AdminRemove should be blocked on retired project, got: %v", err)
+		}
+		if _, err := s.AdminSessionTakeoverAuthorize(pid, "@"+agy.Alias, "test"); err == nil || !strings.Contains(err.Error(), "retired") {
+			t.Fatalf("AdminSessionTakeoverAuthorize should be blocked on retired project, got: %v", err)
+		}
+		if err := s.SetProjectAllowlist(pid, []string{"m-1"}); err == nil || !strings.Contains(err.Error(), "retired") {
+			t.Fatalf("SetProjectAllowlist should be blocked on retired project, got: %v", err)
+		}
+	})
+
+	// 7. StageOutbox rejects mismatched TargetID/SenderSecret on duplicate request_id.
+	// 8. SaveRemoteProject does not persist plaintext JoinToken.
+	// 9. ListAllBackups returns both enabled and disabled rows.
+	t.Run("outbox_secret_target_and_remote_token_and_all_backups", func(t *testing.T) {
+		s, err := Open(filepath.Join(t.TempDir(), "misc-sec.db"))
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer s.Close()
+
+		item := OutboxItem{
+			RequestID: "dup-1", Project: "p-1", SenderPlatform: "codex",
+			SenderNative: uid(), SenderSecret: "sec-correct", Target: "@bob", TargetID: "tid-1", Text: "hello",
+		}
+		if _, err := s.StageOutbox(item); err != nil {
+			t.Fatal(err)
+		}
+		badSecret := item
+		badSecret.SenderSecret = "sec-wrong"
+		if _, err := s.StageOutbox(badSecret); err == nil {
+			t.Fatal("expected StageOutbox to reject mismatched SenderSecret")
+		}
+		badTargetID := item
+		badTargetID.TargetID = "tid-2"
+		if _, err := s.StageOutbox(badTargetID); err == nil {
+			t.Fatal("expected StageOutbox to reject mismatched TargetID")
+		}
+
+		// SaveRemoteProject never persists JoinToken.
+		if err := s.SaveRemoteProject(RemoteProject{
+			Project: "rp-sec", Name: "SecretFree", CenterPin: "pin-x", JoinToken: "PLAINTEXT-TOKEN",
+		}); err != nil {
+			t.Fatal(err)
+		}
+		gotRP, err := s.GetRemoteProject("rp-sec")
+		if err != nil {
+			t.Fatal(err)
+		}
+		if gotRP.JoinToken != "" {
+			t.Fatalf("expected empty JoinToken stored, got %q", gotRP.JoinToken)
+		}
+
+		// ListAllBackups returns both enabled and disabled rows.
+		if err := s.SetBackupEnabled("bk-on", true); err != nil {
+			t.Fatal(err)
+		}
+		if err := s.SetBackupEnabled("bk-off", false); err != nil {
+			t.Fatal(err)
+		}
+		all, err := s.ListAllBackups()
+		if err != nil || len(all) != 2 {
+			t.Fatalf("ListAllBackups = %+v, err=%v", all, err)
+		}
+
+		// ListPendingDispatchesForMachine returns empty when project is disabled or retired.
+		wN := uid()
+		pid, _ := lanCreateAndVerify(t, s, "DispProj", "codex", uid(), "s-1", "creator", "", "")
+		w := lanJoinAndVerify(t, s, pid, "claude", wN, "s-2", "worker", "m-d", "BoxD")
+		cN := lookupNative(t, s, func() string {
+			var id string
+			_ = s.db.QueryRow(`SELECT main_id FROM projects WHERE id=?`, pid).Scan(&id)
+			return id
+		}())
+		if _, err := s.Do(Request{
+			Op: "send", Project: pid, Platform: "codex", Native: cN, Secret: "s-1",
+			ID: fmt.Sprintf("%d-disp-1", time.Now().Unix()), Target: "@" + w.Alias, Route: "center",
+			MsgType: "task", Text: "queued",
+		}); err != nil {
+			t.Fatal(err)
+		}
+		// lan_enabled=0 -> excluded.
+		disps, err := s.ListPendingDispatchesForMachine(pid, "m-d", 10)
+		if err != nil || len(disps) != 0 {
+			t.Fatalf("expected 0 dispatches when lan_enabled=0, got %+v err=%v", disps, err)
+		}
+		if _, err := s.EnableLanSharing(pid, "loc-d", lanHashToken("tok-d")); err != nil {
+			t.Fatal(err)
+		}
+		disps, err = s.ListPendingDispatchesForMachine(pid, "m-d", 10)
+		if err != nil || len(disps) != 1 {
+			t.Fatalf("expected 1 dispatch when lan_enabled=1, got %+v err=%v", disps, err)
+		}
+		if _, err := s.ExportProjectSnapshot(pid, true); err != nil {
+			t.Fatal(err)
+		}
+		disps, err = s.ListPendingDispatchesForMachine(pid, "m-d", 10)
+		if err != nil || len(disps) != 0 {
+			t.Fatalf("expected 0 dispatches when lan_retired=1, got %+v err=%v", disps, err)
+		}
+	})
 }

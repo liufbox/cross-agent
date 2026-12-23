@@ -99,4 +99,40 @@ func TestJoinCodeValidationAndSecretRedaction(t *testing.T) {
 	if _, err := DecodeJoinCode("agl2:abc"); err == nil {
 		t.Fatal("expected bad prefix error")
 	}
+	// Swapped prefix returns actionable Chinese error without leaking payload.
+	if _, err := DecodeJoinCode("<agt1:" + secret + ">"); err == nil {
+		t.Fatal("expected swapped prefix error")
+	} else {
+		if !strings.Contains(err.Error(), "团队入网码（agt1:）") || !strings.Contains(err.Error(), "项目加入码（agl1:）") {
+			t.Fatalf("unexpected swapped prefix error: %v", err)
+		}
+		if strings.Contains(err.Error(), secret) {
+			t.Fatalf("swapped prefix error leaked secret: %v", err)
+		}
+	}
+}
+
+func TestJoinCodePasteCleaning(t *testing.T) {
+	jc := validSampleJoinCode()
+	encoded, err := EncodeJoinCode(jc)
+	if err != nil {
+		t.Fatal(err)
+	}
+	wrapped := encoded[:15] + "\r\n  " + encoded[15:40] + "\t" + encoded[40:]
+	for _, raw := range []string{
+		`"` + wrapped + `"`,
+		`'` + wrapped + `'`,
+		"`" + wrapped + "`",
+		`<` + wrapped + `>`,
+		`“` + wrapped + `”`,
+		`‘` + wrapped + `’`,
+	} {
+		decoded, err := DecodeJoinCode(raw)
+		if err != nil {
+			t.Fatalf("DecodeJoinCode(%q): %v", raw, err)
+		}
+		if decoded.ProjectID != jc.ProjectID || decoded.JoinToken != jc.JoinToken {
+			t.Fatalf("mismatch for %q: %+v", raw, decoded)
+		}
+	}
 }

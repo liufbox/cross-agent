@@ -203,16 +203,24 @@ func (d *teamDispatch) notifyLanIfMutated(op string, err error) {
 	}
 }
 
-func (d *teamDispatch) isHostOnlyOp(r team.Request) bool {
-	switch r.Op {
-	case "create", "agy-create-now", "health-probe", "dashboard-presence", "main", "set-main",
-		"remove", "agy-wait", "agy-check", "agy-finish", "agy-release", "agy-hint-check",
-		"busy-schedule", "busy-check", "admin-remove-preview", "admin-remove",
-		"admin-session-takeover-preview", "admin-session-takeover-authorize":
+func isHostOnlyOp(op string) bool {
+	switch op {
+	case "create", "agy-create-now", "main", "set-main", "remove",
+		"admin-remove-preview", "admin-remove",
+		"admin-session-takeover-preview", "admin-session-takeover-authorize",
+		"health-probe", "dashboard-presence",
+		"agy-event", "agy-wait", "agy-check", "agy-finish", "agy-release", "agy-hint-check",
+		"busy-schedule", "busy-check":
 		return true
 	default:
 		return false
 	}
+}
+
+func (d *teamDispatch) isHostOnlyOp(r team.Request) bool {
+	// agy-event runs locally on the peer machine (calling whoami over LAN),
+	// while remaining blocked over incoming /v1/lan/rpc requests.
+	return r.Op != "agy-event" && isHostOnlyOp(r.Op)
 }
 
 func (d *teamDispatch) hasActiveLocalProject(ctx context.Context, projectOrName string) bool {

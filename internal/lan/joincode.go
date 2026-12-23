@@ -46,38 +46,42 @@ func EncodeJoinCode(jc JoinCode) (string, error) {
 	return JoinCodePrefix + base64.RawURLEncoding.EncodeToString(raw), nil
 }
 
-// DecodeJoinCode trims surrounding whitespace, verifies the "agl1:" prefix,
-// strictly decodes base64url and JSON (rejecting unknown fields and trailing
-// data), and validates every field. Errors never echo JoinToken.
+// DecodeJoinCode trims surrounding whitespace/quotes/angle brackets, removes
+// embedded ASCII whitespace, verifies the "agl1:" prefix, strictly decodes
+// base64url and JSON (rejecting unknown fields and trailing data), and validates
+// every field. Errors never echo JoinToken or raw payload.
 func DecodeJoinCode(raw string) (JoinCode, error) {
-	s := strings.TrimSpace(raw)
+	s := cleanPastedCode(raw)
 	if s == "" {
-		return JoinCode{}, errors.New("lan: empty join code")
+		return JoinCode{}, errors.New("项目加入码为空，请粘贴以 agl1: 开头的完整加入码。")
 	}
 	if len(s) > maxJoinCodeLen {
-		return JoinCode{}, errors.New("lan: join code exceeds maximum length")
+		return JoinCode{}, errors.New("项目加入码长度超出上限，请确认只粘贴了单个 agl1: 加入码。")
+	}
+	if strings.HasPrefix(s, TeamCodePrefix) {
+		return JoinCode{}, errors.New("你粘贴的是团队入网码（agt1:），这里需要项目加入码（agl1:）；请改用「加入团队（agt1:）」入口。")
 	}
 	if !strings.HasPrefix(s, JoinCodePrefix) {
-		return JoinCode{}, errors.New("lan: join code must start with agl1:")
+		return JoinCode{}, errors.New("项目加入码格式不正确：需要以 agl1: 开头，请检查是否复制完整。")
 	}
 	encoded := strings.TrimPrefix(s, JoinCodePrefix)
 	if encoded == "" {
-		return JoinCode{}, errors.New("lan: empty join code payload")
+		return JoinCode{}, errors.New("项目加入码内容为空，请重新复制完整的 agl1: 加入码。")
 	}
 	payload, err := base64.RawURLEncoding.Strict().DecodeString(encoded)
 	if err != nil {
-		return JoinCode{}, errors.New("lan: invalid join code encoding")
+		return JoinCode{}, errors.New("项目加入码解码失败（Base64 无效），请确认粘贴完整且未被截断。")
 	}
 
 	var jc JoinCode
 	dec := json.NewDecoder(bytes.NewReader(payload))
 	dec.DisallowUnknownFields()
 	if err := dec.Decode(&jc); err != nil {
-		return JoinCode{}, errors.New("lan: invalid join code payload")
+		return JoinCode{}, errors.New("项目加入码内容无效，请确认粘贴完整且未被修改。")
 	}
 	var extra any
 	if err := dec.Decode(&extra); err != io.EOF {
-		return JoinCode{}, errors.New("lan: unexpected trailing data in join code")
+		return JoinCode{}, errors.New("项目加入码包含多余内容，请确认只粘贴了单个 agl1: 加入码。")
 	}
 	if err := validateJoinCode(jc); err != nil {
 		return JoinCode{}, err

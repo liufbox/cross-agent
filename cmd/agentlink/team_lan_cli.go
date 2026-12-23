@@ -12,14 +12,15 @@ import (
 	"os"
 	"path/filepath"
 	"strings"
+	"time"
 
 	"agentlink/internal/team"
 )
 
 const (
 	teamLanMaxCodeBytes     = 64 << 10
-	teamLanMaxSnapshotBytes = 64 << 20
-	teamLanMaxResponseBytes = 4 << 20
+	teamLanMaxSnapshotBytes = lanMaxSnapshotBytes
+	teamLanMaxResponseBytes = lanMaxSnapshotBytes
 )
 
 const teamLanUsage = `usage: agentlink team lan <subcommand> [flags]
@@ -159,7 +160,14 @@ func teamLanCall(ctx context.Context, home string, req lanLocalRequest) (lanLoca
 	httpReq.Header.Set("Content-Type", "application/json")
 	httpReq.Header.Set("Authorization", "Bearer "+discovery.Secret)
 
-	resp, err := client.Do(httpReq)
+	reqClient := client
+	if req.Op == "migrate" || req.Op == "export" || req.Op == "import" {
+		reqClient = &http.Client{
+			Timeout:       lanMigrateTimeout + 10*time.Second,
+			CheckRedirect: client.CheckRedirect,
+		}
+	}
+	resp, err := reqClient.Do(httpReq)
 	if err != nil {
 		return lanLocalResponse{}, err
 	}
@@ -540,6 +548,9 @@ func (c *command) teamLan(ctx context.Context, args []string) error {
 		return errors.New("team LAN operation failed")
 	}
 
+	if resp.Warning != "" {
+		_, _ = fmt.Fprintf(errOut, "警告：%s\n", resp.Warning)
+	}
 	if filterBackup {
 		resp = filterLanBackupStatus(resp, filterProj)
 	} else if filterStatus {

@@ -142,4 +142,45 @@ func TestTeamCodeValidationAndSecretRedaction(t *testing.T) {
 			t.Fatalf("DecodeTeamCode(%q) expected error", bad)
 		}
 	}
+	// Swapped prefix returns actionable Chinese error without leaking payload.
+	if _, err := DecodeTeamCode("“agl1:" + secret + "”"); err == nil {
+		t.Fatal("expected swapped prefix error")
+	} else {
+		if !strings.Contains(err.Error(), "项目加入码（agl1:）") || !strings.Contains(err.Error(), "团队入网码（agt1:）") {
+			t.Fatalf("unexpected swapped prefix error: %v", err)
+		}
+		if strings.Contains(err.Error(), secret) {
+			t.Fatalf("swapped prefix error leaked secret: %v", err)
+		}
+	}
+}
+
+func TestTeamCodePasteCleaning(t *testing.T) {
+	secret, err := GenerateTeamSecret()
+	if err != nil {
+		t.Fatal(err)
+	}
+	tc := TeamCode{Version: 1, TeamName: "clean-team", TeamSecret: secret}
+	encoded, err := EncodeTeamCode(tc)
+	if err != nil {
+		t.Fatal(err)
+	}
+	wrapped := encoded[:12] + "\n  \t" + encoded[12:30] + " \r\n" + encoded[30:]
+	for _, raw := range []string{
+		`"` + wrapped + `"`,
+		`'` + wrapped + `'`,
+		"`" + wrapped + "`",
+		`<` + wrapped + `>`,
+		`“` + wrapped + `”`,
+		`‘` + wrapped + `’`,
+		`  " ` + wrapped + ` "  `,
+	} {
+		decoded, err := DecodeTeamCode(raw)
+		if err != nil {
+			t.Fatalf("DecodeTeamCode(%q): %v", raw, err)
+		}
+		if decoded.TeamSecret != secret || decoded.TeamName != tc.TeamName {
+			t.Fatalf("mismatch for %q: %+v", raw, decoded)
+		}
+	}
 }

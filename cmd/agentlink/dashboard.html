@@ -172,6 +172,15 @@
     .lan-toggle-row{display:flex;align-items:center;justify-content:space-between;gap:10px;flex-wrap:wrap;padding:7px 9px;border:1px solid #e1e8e2;border-radius:7px;background:#fff;font-size:12px;margin-top:6px}
     .lan-scroll{overflow-x:auto}
     .lan-btn-active{border-color:#93c1af;background:#eaf4ee;color:#1b5a44}
+    .remote-status-banner{margin:0 17px 12px;padding:10px 12px;border-radius:8px;font-size:12px;line-height:1.5;border:1px solid #d5e2db;background:#f1f7f3;color:#214e41}
+    .remote-status-banner[hidden]{display:none}
+    .remote-status-banner.online{border-color:#bad9c8;background:#edf7f1;color:#1d6246}
+    .remote-status-banner.offline{border-color:#ebd2a6;background:#fff6e6;color:#7e4e18}
+    .lan-confirm-box{margin-top:9px;padding:10px 12px;border:1px solid #e7cfa0;border-radius:8px;background:#fff8eb;color:#6c4516;font-size:12px;line-height:1.5}
+    .lan-confirm-box.danger{border-color:#e5beb6;background:#fff1ed;color:#82362d}
+    .lan-confirm-box strong{display:block;margin-bottom:4px;font-size:12.5px}
+    .lan-confirm-box p{margin:0 0 8px;font-size:11.5px;line-height:1.5}
+    .lan-staged-note{color:#80531f!important;font-weight:600}
   </style>
 </head>
 <body>
@@ -189,7 +198,7 @@
       <div class="error-banner" id="error-banner" role="alert"></div><div class="ctrl-toast" id="ctrl-toast" role="status" aria-live="polite"></div><div class="freshness-banner" id="freshness-banner" role="status" aria-live="polite"></div><section class="issues" id="issues" aria-live="polite"></section>
       <div class="quick-bar" id="quick-action-bar" role="region" aria-label="常用快捷操作" hidden></div>
       <div class="content-grid">
-        <section class="table-card" aria-label="团队成员"><div class="table-top"><div><div class="section-title">会话目录</div><div class="table-caption" id="member-caption">成员状态与收发概览</div></div><div class="member-controls"><input id="member-search" class="member-search" type="search" placeholder="搜索成员 / 标题 / 职责…" aria-label="搜索成员" autocomplete="off"><div class="filters quick-filters" id="quick-filters" role="group" aria-label="快捷状态筛选"><button type="button" class="filter" data-quick-filter="all" aria-pressed="true">全部</button><button type="button" class="filter" data-quick-filter="online" aria-pressed="false">在线</button><button type="button" class="filter" data-quick-filter="resumable" aria-pressed="false">离线可恢复</button><button type="button" class="filter" data-quick-filter="anomaly" aria-pressed="false">有异常</button></div><div class="filters" role="group" aria-label="筛选登记状态"><button type="button" class="filter" data-filter="all" aria-pressed="true">全部</button><button type="button" class="filter" data-filter="ready" aria-pressed="false">已验证</button><button type="button" class="filter" data-filter="pending" aria-pressed="false">待验证</button><button type="button" class="filter" data-filter="handoff" aria-pressed="false">交接中</button><button type="button" class="filter" data-filter="observed" aria-pressed="false">仅观察</button></div><button type="button" class="ctrl-btn" id="group-toggle" aria-pressed="true">按 Agent 分组</button><label><span class="sr-only">筛选会话状态</span><select class="filter-select" id="session-filter" aria-label="筛选会话状态"><option value="all">全部会话状态</option></select></label></div></div><div class="session-summary" id="session-summary" aria-label="会话状态汇总" aria-live="polite"></div><div class="table-scroll"><table class="member-table grouped-mode"><colgroup><col style="width:210px"><col class="col-platform" style="width:96px"><col><col style="width:72px"><col style="width:52px"><col style="width:56px"><col style="width:115px"><col style="width:175px"><col style="width:155px"></colgroup><thead><tr><th>成员 / 标识</th><th>平台</th><th>职责</th><th>登记</th><th>发出</th><th>已消费</th><th>待处理</th><th>会话状态 / 收件证据</th><th>操作</th></tr></thead><tbody id="member-rows"></tbody></table></div><div class="empty" id="table-empty" hidden><div class="empty-mark"><svg width="17" height="17" viewBox="0 0 24 24" fill="none"><path d="M4 5.5h16v13H4zM8 9h8M8 13h5" stroke="currentColor" stroke-width="1.5" stroke-linecap="round"/></svg></div><strong id="empty-title">暂无成员</strong><span id="empty-copy">选择一个项目查看成员。</span></div></section>
+        <section class="table-card" aria-label="团队成员"><div class="table-top"><div><div class="section-title">会话目录</div><div class="table-caption" id="member-caption">成员状态与收发概览</div></div><div class="member-controls"><input id="member-search" class="member-search" type="search" placeholder="搜索成员 / 标题 / 职责…" aria-label="搜索成员" autocomplete="off"><div class="filters quick-filters" id="quick-filters" role="group" aria-label="快捷状态筛选"><button type="button" class="filter" data-quick-filter="all" aria-pressed="true">全部</button><button type="button" class="filter" data-quick-filter="online" aria-pressed="false">在线</button><button type="button" class="filter" data-quick-filter="resumable" aria-pressed="false">离线可恢复</button><button type="button" class="filter" data-quick-filter="anomaly" aria-pressed="false">有异常</button></div><div class="filters" role="group" aria-label="筛选登记状态"><button type="button" class="filter" data-filter="all" aria-pressed="true">全部</button><button type="button" class="filter" data-filter="ready" aria-pressed="false">已验证</button><button type="button" class="filter" data-filter="pending" aria-pressed="false">待验证</button><button type="button" class="filter" data-filter="handoff" aria-pressed="false">交接中</button><button type="button" class="filter" data-filter="observed" aria-pressed="false">仅观察</button></div><button type="button" class="ctrl-btn" id="group-toggle" aria-pressed="true">按 Agent 分组</button><label><span class="sr-only">筛选会话状态</span><select class="filter-select" id="session-filter" aria-label="筛选会话状态"><option value="all">全部会话状态</option></select></label></div></div><div class="session-summary" id="session-summary" aria-label="会话状态汇总" aria-live="polite"></div><div class="remote-status-banner" id="remote-status-banner" role="status" aria-live="polite" hidden></div><div class="table-scroll"><table class="member-table grouped-mode"><colgroup><col style="width:210px"><col class="col-platform" style="width:96px"><col><col style="width:72px"><col style="width:52px"><col style="width:56px"><col style="width:115px"><col style="width:175px"><col style="width:155px"></colgroup><thead><tr><th>成员 / 标识</th><th>平台</th><th>职责</th><th>登记</th><th>发出</th><th>已消费</th><th>待处理</th><th>会话状态 / 收件证据</th><th>操作</th></tr></thead><tbody id="member-rows"></tbody></table></div><div class="empty" id="table-empty" hidden><div class="empty-mark"><svg width="17" height="17" viewBox="0 0 24 24" fill="none"><path d="M4 5.5h16v13H4zM8 9h8M8 13h5" stroke="currentColor" stroke-width="1.5" stroke-linecap="round"/></svg></div><strong id="empty-title">暂无成员</strong><span id="empty-copy">选择一个项目查看成员。</span></div></section>
         <aside class="detail-card" aria-label="成员详情" id="detail"><div class="detail-placeholder"><svg width="20" height="20" viewBox="0 0 24 24" fill="none"><circle cx="12" cy="8" r="3.2" stroke="currentColor" stroke-width="1.4"/><path d="M5.5 20c.5-3.2 2.7-5 6.5-5s6 1.8 6.5 5" stroke="currentColor" stroke-width="1.4" stroke-linecap="round"/></svg><div>选择一位成员查看会话详情</div></div></aside>
       </div>
       <details class="tasks-fold" id="tasks-fold" data-section="tasks">
@@ -238,7 +247,7 @@
     function loadPrefs(){try{const raw=localStorage.getItem(prefsKey);return raw?JSON.parse(raw)||{}:{}}catch{return {}}}
     function savePrefs(){try{localStorage.setItem(prefsKey,JSON.stringify({projectId:state.projectId,groupByAgent:state.groupByAgent,collapsedGroups:Array.from(state.collapsedGroups),statsOpen:!!$('#stats-fold')?.open}))}catch{}}
     const savedPrefs=loadPrefs();
-    const state={snapshot:null,projectId:'',savedProjectId:typeof savedPrefs.projectId==='string'?savedPrefs.projectId:'',memberId:'',memberByProject:new Map(),filter:'all',quickFilter:'all',memberSearch:'',sessionFilter:'all',search:'',lastSuccess:0,loading:false,error:'',d1OpenMember:'',requestId:0,snapshotMark:null,freshness:'unknown',clockAnchor:null,clockSuspect:false,clockRecoverySuccesses:0,lastServerTime:0,displaySignature:'',d1Round:null,d1Rounds:new Map(),d1StartAlias:'',groupByAgent:savedPrefs.groupByAgent!==false,collapsedGroups:new Set(Array.isArray(savedPrefs.collapsedGroups)?savedPrefs.collapsedGroups:[]),ctrlPanel:'',lastJoinPrompt:'',promptTitle:'',promptText:'',removePreview:null,detailDrawerOpen:false,detailMemberKey:'',newDraft:{name:'',role:''},batchChecked:null,argsDraft:null,dirDraft:'',tasksOpenByProject:new Map(),taskStateFilter:'all',taskOwnerFilter:'all',renderingTasks:false,lanModalOpen:false,lanCodeBox:null};
+    const state={snapshot:null,projectId:'',savedProjectId:typeof savedPrefs.projectId==='string'?savedPrefs.projectId:'',memberId:'',memberByProject:new Map(),filter:'all',quickFilter:'all',memberSearch:'',sessionFilter:'all',search:'',lastSuccess:0,loading:false,error:'',d1OpenMember:'',requestId:0,snapshotMark:null,freshness:'unknown',clockAnchor:null,clockSuspect:false,clockRecoverySuccesses:0,lastServerTime:0,displaySignature:'',d1Round:null,d1Rounds:new Map(),d1StartAlias:'',groupByAgent:savedPrefs.groupByAgent!==false,collapsedGroups:new Set(Array.isArray(savedPrefs.collapsedGroups)?savedPrefs.collapsedGroups:[]),ctrlPanel:'',lastJoinPrompt:'',promptTitle:'',promptText:'',removePreview:null,detailDrawerOpen:false,detailMemberKey:'',newDraft:{name:'',role:''},batchChecked:null,argsDraft:null,dirDraft:'',tasksOpenByProject:new Map(),taskStateFilter:'all',taskOwnerFilter:'all',renderingTasks:false,lanModalOpen:false,lanCodeBox:null,lanConfirm:null};
     if($('#stats-fold'))$('#stats-fold').open=savedPrefs.statsOpen===true;
     const fmt=new Intl.NumberFormat('zh-CN');
     const el=(tag,cls,text)=>{const n=document.createElement(tag);if(cls)n.className=cls;if(text!==undefined)n.textContent=String(text);return n};
@@ -1284,7 +1293,7 @@
       if(card)card.classList.toggle('drawer-open',open);
       if(backdrop)backdrop.hidden=!open;
     }
-    function renderMembers(p){const tbody=$('#member-rows'),table=$('.member-table');if(table)table.classList.toggle('grouped-mode',state.groupByAgent);tbody.replaceChildren();const members=p?.members||[];renderSessionControls(members);renderCtrlPanel(p);const rows=sessionRows(members),hiddenCount=members.length-rows.length;$('#member-caption').textContent=`${rows.length} / ${members.length} 个会话${hiddenCount?` · 已隐藏 ${hiddenCount} 个，切换“全部”恢复显示`:''} · 待处理主数字仅计未收/未确认；已收待消费单列灰字`;const gBtn=$('#group-toggle');if(gBtn){gBtn.setAttribute('aria-pressed',String(state.groupByAgent));gBtn.textContent=state.groupByAgent?'按 Agent 分组':'平铺显示'}if(!p||!members.length||!rows.length){$('#table-empty').hidden=false;$('#empty-title').textContent=!p?'请选择项目':!members.length?'项目尚无成员':'没有符合条件的成员';$('#empty-copy').textContent=!p?'选择一个项目查看成员。':!members.length?'新成员完成登记后会显示在这里。':'调整搜索词、登记或会话筛选条件。';state.d1Round=null;state.d1StartAlias='';state.d1OpenMember='';renderDetail(null);syncDetailDrawer();return}$('#table-empty').hidden=true;
+    function renderMembers(p){const tbody=$('#member-rows'),table=$('.member-table');if(table)table.classList.toggle('grouped-mode',state.groupByAgent);tbody.replaceChildren();const members=p?.members||[];renderSessionControls(members);renderCtrlPanel(p);const remoteBanner=$('#remote-status-banner'),rs=remoteProjectStatus(p);if(remoteBanner){if(rs){remoteBanner.hidden=false;remoteBanner.className='remote-status-banner '+(rs.online?'online':'offline');if(rs.online){remoteBanner.textContent=`已连接中心电脑 · 跨机代次 ${safeCount(rs.lan_epoch||p.lan_epoch||0)} · 通过菜单 2 加入本机新会话（若刚接入，可点「局域网协作」查看状态或备份/迁移）`}else{const parts=['中心电脑暂时离线，正在自动重连'];if(rs.last_error)parts.push(`（${rs.last_error}）`);let msg=parts.join('');if(Number(rs.staged_outbox_count)>0)msg+=` · 本机暂存 ${safeCount(rs.staged_outbox_count)} 条待自动补交`;remoteBanner.textContent=msg}}else{remoteBanner.hidden=true;remoteBanner.textContent=''}}const rows=sessionRows(members),hiddenCount=members.length-rows.length;$('#member-caption').textContent=`${rows.length} / ${members.length} 个会话${hiddenCount?` · 已隐藏 ${hiddenCount} 个，切换“全部”恢复显示`:''} · 待处理主数字仅计未收/未确认；已收待消费单列灰字`;const gBtn=$('#group-toggle');if(gBtn){gBtn.setAttribute('aria-pressed',String(state.groupByAgent));gBtn.textContent=state.groupByAgent?'按 Agent 分组':'平铺显示'}if(!p||!members.length||!rows.length){$('#table-empty').hidden=false;if(!p){$('#empty-title').textContent='请选择项目';$('#empty-copy').textContent='选择一个项目查看成员。'}else if(!members.length&&rs){if(rs.online){$('#empty-title').textContent='已连接中心电脑';$('#empty-copy').textContent=`跨机代次 ${safeCount(rs.lan_epoch||p.lan_epoch||0)} · 通过菜单 2 加入本机新会话（若刚接入，可点「局域网协作」查看状态或备份/迁移）。`}else{$('#empty-title').textContent='中心电脑暂时离线，正在自动重连';const extra=[];if(rs.last_error)extra.push(rs.last_error);if(Number(rs.staged_outbox_count)>0)extra.push(`本机暂存 ${safeCount(rs.staged_outbox_count)} 条待自动补交`);extra.push('可点右上角「局域网协作」查看状态或备份/迁移。');$('#empty-copy').textContent=extra.join(' · ')}}else if(!members.length){$('#empty-title').textContent='项目尚无成员';$('#empty-copy').textContent='新成员完成登记后会显示在这里。'}else{$('#empty-title').textContent='没有符合条件的成员';$('#empty-copy').textContent='调整搜索词、登记或会话筛选条件。'}state.d1Round=null;state.d1StartAlias='';state.d1OpenMember='';renderDetail(null);syncDetailDrawer();return}$('#table-empty').hidden=true;
       const selected=rows.find(m=>memberKey(m)===state.memberId)||rows[0];
       if(state.memberId!==memberKey(selected)){state.d1Round=null;state.d1OpenMember='';state.removePreview=null}
       state.memberId=memberKey(selected);
@@ -1599,13 +1608,54 @@
       return null;
     }
     function shortMachineId(id){return String(id||'').replace(/[^0-9a-zA-Z]/g,'').slice(0,12)}
+    function remoteProjectStatus(p){
+      if(!p||p.lan_role!=='participant')return null;
+      const map=state.snapshot?.remote_status;
+      if(map&&typeof map==='object'){
+        if(map[p.project])return map[p.project];
+        const lower=String(p.project||'').toLowerCase();
+        for(const [k,v] of Object.entries(map)){if(String(k).toLowerCase()===lower)return v}
+      }
+      const rps=Array.isArray(state.snapshot?.lan?.remote_projects)?state.snapshot.lan.remote_projects:[];
+      const rp=rps.find(x=>String(x?.project||'').toLowerCase()===String(p.project||'').toLowerCase());
+      if(!rp)return null;
+      const rawErr=String(rp.last_error||'').trim();
+      const staged=Array.isArray(state.snapshot?.lan?.staged_outbox)?state.snapshot.lan.staged_outbox.filter(x=>String(x?.project||'').toLowerCase()===String(p.project||'').toLowerCase()&&String(x?.state||'').toUpperCase()==='STAGED').length:0;
+      return {online:Number(rp.last_connected_at)>0&&!rawErr,last_connected_at:Number(rp.last_connected_at)||0,last_error:rawErr,staged_outbox_count:staged,lan_epoch:Number(rp.lan_epoch)||Number(p.lan_epoch)||0};
+    }
+    function lanStagedOutboxCount(){
+      const lan=state.snapshot?.lan;
+      if(!lan)return 0;
+      if(Number.isFinite(Number(lan.staged_outbox_count))&&Number(lan.staged_outbox_count)>=0)return Number(lan.staged_outbox_count);
+      return Array.isArray(lan.staged_outbox)?lan.staged_outbox.filter(x=>String(x?.state||'').toUpperCase()==='STAGED').length:0;
+    }
+    function appendLanConfirmBox(parent,action,project,title,detail,confirmLabel,danger,onConfirm){
+      if(!state.lanConfirm||state.lanConfirm.action!==action||String(state.lanConfirm.project||'')!==String(project||''))return;
+      const box=el('div','lan-confirm-box'+(danger?' danger':''));
+      box.setAttribute('role','alertdialog');
+      box.setAttribute('aria-label',title);
+      box.append(el('strong','',title),el('p','',detail));
+      const row=el('div','ctrl-actions');
+      const okBtn=el('button','ctrl-btn '+(danger?'danger':'primary'),confirmLabel);okBtn.type='button';
+      okBtn.addEventListener('click',async()=>{
+        okBtn.disabled=true;
+        await onConfirm();
+      });
+      const cancelBtn=el('button','ctrl-btn','取消');cancelBtn.type='button';
+      cancelBtn.addEventListener('click',()=>{state.lanConfirm=null;renderLanModal(true)});
+      row.append(okBtn,cancelBtn);
+      box.append(row);
+      parent.append(box);
+    }
     function openLanModal(){
       state.lanModalOpen=true;
+      state.lanConfirm=null;
       renderLanModal(true);
     }
     function closeLanModal(){
       state.lanModalOpen=false;
       state.lanCodeBox=null;
+      state.lanConfirm=null;
       const modal=$('#lan-modal'),panel=$('#lan-panel');
       if(modal)modal.hidden=true;
       if(panel)panel.replaceChildren();
@@ -1661,6 +1711,10 @@
         statusCard.append(el('strong','','纯本机模式（未注册远程服务器）'));
         statusCard.append(el('small','','默认不连接任何远程地址，不生成跨机身份。如需跨机协作，请在下方显式启用。'));
       }
+      const stagedTotal=lanStagedOutboxCount();
+      if(stagedTotal>0){
+        statusCard.append(el('small','lan-staged-note',`本机暂存待补交消息（staged_outbox_count）：${safeCount(stagedTotal)} 条（中心恢复在线后将自动补交）`));
+      }
       panel.append(statusCard);
       appendLanCodeBox(panel);
 
@@ -1704,43 +1758,81 @@
             renderLanModal(true);
           });
           const migBtn=el('button','ctrl-btn primary','将中心迁到本机');migBtn.type='button';migBtn.disabled=unavailable;
-          migBtn.addEventListener('click',async()=>{
-            migBtn.disabled=true;
-            showCtrlToast('正在发起中心迁移，请留意原中心确认…','warn');
-            const {data}=await postControlAPI('lan/migrate',{project:p.project});
-            if(!data.ok){migBtn.disabled=false;showCtrlToast(data.error||'迁移中心失败。','err');return}
-            showCtrlToast('已将项目中心迁到本机。','ok');
-            await refresh();
+          migBtn.addEventListener('click',()=>{
+            state.lanConfirm={action:'migrate',project:p.project};
             renderLanModal(true);
           });
           pActions.append(bNowBtn,migBtn);
           pSec.append(pActions);
-        }else if(p.lan_enabled&&p.lan_role==='center'){
-          const copyJoinBtn=el('button','ctrl-btn primary','复制兜底加入码');copyJoinBtn.type='button';copyJoinBtn.disabled=unavailable;
-          copyJoinBtn.addEventListener('click',async()=>{
-            copyJoinBtn.disabled=true;
-            const {data}=await postControlAPI('lan/share',{project:p.project,rotate_token:true});
-            copyJoinBtn.disabled=false;
-            if(!data.ok){showCtrlToast(data.error||'获取兜底加入码失败。','err');return}
-            if(data.join_code){
-              state.lanCodeBox={title:'兜底加入码（agl1: · 已轮换）',text:data.join_code,note:'请在对方机器「局域网协作 → 兜底：粘贴 agl1: 加入码」使用。切勿公开提交。'};
-              try{if(navigator.clipboard?.writeText)await navigator.clipboard.writeText(data.join_code)}catch{}
-              showCtrlToast('已生成并尝试复制新的 agl1: 兜底加入码。','ok');
+          appendLanConfirmBox(
+            pSec,
+            'migrate',
+            p.project,
+            '确认将项目中心迁到本机？',
+            '旧中心电脑会弹出本机桌面确认框，放行后停止接收写入（lan_retired=1）；本机将成为新中心（lan_epoch+1）并开放 TCP 46172。迁移最长等待约 120 秒，本地项目数据和历史记录完整保留。',
+            '确认发起迁移',
+            false,
+            async()=>{
+              state.lanConfirm=null;
+              showCtrlToast('正在发起中心迁移，请留意旧中心桌面确认框（最长等待约 120 秒）…','warn');
+              const {data}=await postControlAPI('lan/migrate',{project:p.project});
+              if(!data.ok){showCtrlToast(data.error||'迁移中心失败。','err');renderLanModal(true);return}
+              showCtrlToast('已将项目中心迁到本机。','ok');
+              await refresh();
+              renderLanModal(true);
             }
-            await refresh();
+          );
+        }else if(p.lan_enabled&&p.lan_role==='center'){
+          const copyJoinBtn=el('button','ctrl-btn primary','轮换并复制加入码（旧码失效）');copyJoinBtn.type='button';copyJoinBtn.disabled=unavailable;
+          copyJoinBtn.addEventListener('click',()=>{
+            state.lanConfirm={action:'rotate',project:p.project};
             renderLanModal(true);
           });
           const unshareBtn=el('button','ctrl-btn danger','停止共享');unshareBtn.type='button';unshareBtn.disabled=unavailable;
-          unshareBtn.addEventListener('click',async()=>{
-            unshareBtn.disabled=true;
-            const {data}=await postControlAPI('lan/unshare',{project:p.project});
-            if(!data.ok){unshareBtn.disabled=false;showCtrlToast(data.error||'停止共享失败。','err');return}
-            showCtrlToast('已停止共享该项目。','ok');
-            await refresh();
+          unshareBtn.addEventListener('click',()=>{
+            state.lanConfirm={action:'unshare',project:p.project};
             renderLanModal(true);
           });
           pActions.append(copyJoinBtn,unshareBtn);
           pSec.append(pActions);
+          appendLanConfirmBox(
+            pSec,
+            'rotate',
+            p.project,
+            '确认轮换并复制加入码？',
+            '轮换将生成新的 agl1: 加入码，旧加入码会立即失效。已连接成员与本地项目数据和历史记录完整保留。',
+            '确认轮换并复制',
+            false,
+            async()=>{
+              state.lanConfirm=null;
+              const {data}=await postControlAPI('lan/share',{project:p.project,rotate_token:true});
+              if(!data.ok){showCtrlToast(data.error||'轮换加入码失败。','err');renderLanModal(true);return}
+              if(data.join_code){
+                state.lanCodeBox={title:'兜底加入码（agl1: · 已轮换）',text:data.join_code,note:'旧加入码已失效。请在对方机器「局域网协作 → 兜底：粘贴 agl1: 加入码」使用。切勿公开提交。'};
+                try{if(navigator.clipboard?.writeText)await navigator.clipboard.writeText(data.join_code)}catch{}
+                showCtrlToast('已轮换并尝试复制新的 agl1: 加入码（旧码已失效）。','ok');
+              }
+              await refresh();
+              renderLanModal(true);
+            }
+          );
+          appendLanConfirmBox(
+            pSec,
+            'unshare',
+            p.project,
+            '确认停止共享该项目？',
+            '停止共享后，其他机器将无法再连接此项目。本地项目数据和历史记录完整保留，不会删除任何记录。',
+            '确认停止共享',
+            true,
+            async()=>{
+              state.lanConfirm=null;
+              const {data}=await postControlAPI('lan/unshare',{project:p.project});
+              if(!data.ok){showCtrlToast(data.error||'停止共享失败。','err');renderLanModal(true);return}
+              showCtrlToast('已停止共享该项目，本地项目数据和历史记录已保留。','ok');
+              await refresh();
+              renderLanModal(true);
+            }
+          );
         }else{
           const shareBtn=el('button','ctrl-btn primary','共享给团队');shareBtn.type='button';shareBtn.disabled=unavailable;
           shareBtn.addEventListener('click',async()=>{
@@ -1783,17 +1875,30 @@
         }
         const unregActions=el('div','ctrl-actions');
         const unregBtn=el('button','ctrl-btn danger','退回纯本机模式（注销）');unregBtn.type='button';unregBtn.disabled=unavailable;
-        unregBtn.addEventListener('click',async()=>{
-          unregBtn.disabled=true;
-          const {data}=await postControlAPI('lan/unregister',{});
-          if(!data.ok){unregBtn.disabled=false;showCtrlToast(data.error||'注销失败。','err');return}
-          state.lanCodeBox=null;
-          showCtrlToast('已退回纯本机模式。','ok');
-          await refresh();
+        unregBtn.addEventListener('click',()=>{
+          state.lanConfirm={action:'unregister',project:''};
           renderLanModal(true);
         });
         unregActions.append(unregBtn);
         peerSec.append(unregActions);
+        appendLanConfirmBox(
+          peerSec,
+          'unregister',
+          '',
+          '确认注销并退回纯本机模式？',
+          '注销后将停止后台注册与局域网发现并退回纯本机模式；所有本地项目数据和历史记录完整保留。',
+          '确认注销并退回纯本机',
+          true,
+          async()=>{
+            state.lanConfirm=null;
+            const {data}=await postControlAPI('lan/unregister',{});
+            if(!data.ok){showCtrlToast(data.error||'注销失败。','err');renderLanModal(true);return}
+            state.lanCodeBox=null;
+            showCtrlToast('已注销并退回纯本机模式，所有本地项目数据和历史记录已保留。','ok');
+            await refresh();
+            renderLanModal(true);
+          }
+        );
         panel.append(peerSec);
       }else{
         const regSec=el('section','lan-section');
@@ -1813,7 +1918,7 @@
           const {data}=await postControlAPI('lan/register',{code,name:nameInput.value.trim()});
           codeInput.value='';
           if(!data.ok){regBtn.disabled=false;showCtrlToast(data.error||'加入团队失败。','err');return}
-          showCtrlToast('已注册加入团队。','ok');
+          if(data.warning){showCtrlToast(data.warning,'warn')}else{showCtrlToast('已注册加入团队。','ok')}
           await refresh();
           renderLanModal(true);
         });
@@ -1822,7 +1927,7 @@
           pkgBtn.disabled=true;
           const {data}=await postControlAPI('lan/register',{from_package:true,name:nameInput.value.trim()});
           if(!data.ok){pkgBtn.disabled=false;showCtrlToast(data.error||'从便携包注册失败（请确认同目录存在 lan-team.txt）。','err');return}
-          showCtrlToast('已从便携包完成注册。','ok');
+          if(data.warning){showCtrlToast(data.warning,'warn')}else{showCtrlToast('已从便携包完成注册。','ok')}
           await refresh();
           renderLanModal(true);
         });
