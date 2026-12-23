@@ -96,7 +96,7 @@ func teamCall(ctx context.Context, home string, r team.Request) (team.Response, 
 	readOnlyDiagnostic := (strings.HasPrefix(r.Op, "agy-") && !agyRegistration) || r.Op == "status-id" || r.Op == "status-unknown" || r.Op == "recover" || r.Op == "result-retry" || r.Op == "busy-schedule" || r.Op == "busy-check" || r.Op == "departures" || (r.Op == "remove" && r.ID == "")
 	// Long-poll wait must not spawn a Team service during a planned restart or
 	// upgrade window; otherwise an older Claude Channel can restart its old exe.
-	noAutoStart := readOnlyDiagnostic || r.Op == "wait"
+	noAutoStart := readOnlyDiagnostic || r.Op == "wait" || (r.Op == "whoami" && r.ChannelVersion != "")
 	discovery, err := readTeamDiscovery(file)
 	if err != nil {
 		if noAutoStart {

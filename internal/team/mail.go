@@ -268,7 +268,7 @@ func (s *Store) mailDiagnostic(r Request, me Member) (Response, error) {
 	if r.Text != "" || r.Ref != "" || r.Target != "" || r.Query != "" || r.Route != "" || r.Digest != "" || r.Reason != "" ||
 		r.MsgType != "" || r.Scope != "" || r.Acceptance != "" || r.WorkStage != "" || r.AnomalyKind != "" || r.WorkNote != "" ||
 		r.DeliveryDigest != "" || r.DeliveryFormat != "" ||
-		r.TaskID != "" || r.Task != nil || r.WorkingDir != "" || r.Worktree != "" || r.GitBranch != "" || r.Summary != "" || r.Remaining != "" || r.Verification != "" || r.ExpectedEpoch != 0 || r.ChannelVersion != "" {
+		r.TaskID != "" || r.Task != nil || r.WorkingDir != "" || r.Worktree != "" || r.GitBranch != "" || r.Summary != "" || r.Remaining != "" || r.Verification != "" || r.ExpectedEpoch != 0 || r.ChannelVersion != "" || r.ChannelInstance != "" {
 		return Response{}, errors.New("diagnostic status does not accept message content or routing fields")
 	}
 	switch r.Op {
@@ -409,7 +409,7 @@ func (s *Store) mailRecover(r Request, me Member) (Response, error) {
 	if (r.Project != "" && r.Project != me.Project) || r.Text != "" || r.Ref != "" || r.Target != "" || r.Query != "" || r.Route != "" || r.Digest != "" || (r.State != "" && r.State != "UNKNOWN") || r.Reason != "" || r.ID != "" || r.Peer != "" || r.Alias != "" || r.Role != "" || r.Challenge != "" || r.DeliveryMethod != "" || r.CallMS != nil || r.ResultAt != 0 || r.Attempt != "" || r.EventAt != 0 ||
 		r.MsgType != "" || r.Scope != "" || r.Acceptance != "" || r.WorkStage != "" || r.AnomalyKind != "" || r.WorkNote != "" ||
 		r.DeliveryDigest != "" || r.DeliveryFormat != "" ||
-		r.TaskID != "" || r.Task != nil || r.WorkingDir != "" || r.Worktree != "" || r.GitBranch != "" || r.Summary != "" || r.Remaining != "" || r.Verification != "" || r.ExpectedEpoch != 0 || r.ChannelVersion != "" {
+		r.TaskID != "" || r.Task != nil || r.WorkingDir != "" || r.Worktree != "" || r.GitBranch != "" || r.Summary != "" || r.Remaining != "" || r.Verification != "" || r.ExpectedEpoch != 0 || r.ChannelVersion != "" || r.ChannelInstance != "" {
 		return Response{}, errors.New("recover accepts only cursor, limit and the UNKNOWN filter for this project")
 	}
 	limit := r.Limit
@@ -607,6 +607,22 @@ func (s *Store) checkpointWAL() {
 	}()
 	var tBusy, tLog, tCkpt int
 	_ = conn.QueryRowContext(bg, `PRAGMA wal_checkpoint(TRUNCATE)`).Scan(&tBusy, &tLog, &tCkpt)
+}
+
+// CleanupExpired transitions expired claims and deletes retained expired rows
+// without running WAL checkpointing, safe to call from HTTP long-poll paths.
+func (s *Store) CleanupExpired() error {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	tx, err := s.db.Begin()
+	if err != nil {
+		return err
+	}
+	defer tx.Rollback()
+	if err := mailHousekeeping(tx, time.Now().Unix()); err != nil {
+		return err
+	}
+	return tx.Commit()
 }
 
 func (s *Store) Cleanup() error {
@@ -1010,26 +1026,23 @@ type sqlRowQueryer interface {
 	QueryRow(query string, args ...any) *sql.Row
 }
 
-func claudeSilentDropStateTx(q sqlRowQueryer, project, memberID string, now, lastContact int64) (ClaudeSilentDropInfo, error) {
+func claudeSilentDropStateTx(q sqlRowQueryer, project, memberID string, now, lastInboundHealAt int64) (ClaudeSilentDropInfo, error) {
 	if project == "" || memberID == "" {
 		return ClaudeSilentDropInfo{}, nil
 	}
 	if now <= 0 {
 		now = time.Now().Unix()
 	}
-	var lastAck, lastConsume, lastSend int64
-	if err := q.QueryRow(`SELECT
-		COALESCE(MAX(CASE WHEN target_id=? AND acked_at>0 THEN acked_at ELSE 0 END),0),
-		COALESCE(MAX(CASE WHEN target_id=? AND consumed_at>0 THEN consumed_at ELSE 0 END),0),
-		COALESCE(MAX(CASE WHEN sender_id=? THEN created_at ELSE 0 END),0)
-		FROM mail_messages WHERE project=?`, memberID, memberID, memberID, project).Scan(&lastAck, &lastConsume, &lastSend); err != nil {
+	// Only real inbound ACK evidence (or an explicit new channel instance /
+	// recovery timestamp passed via lastInboundHealAt) proves the inbound
+	// MCP channel works. Outbound send/consume/CLI calls do NOT heal it.
+	var lastAck int64
+	if err := q.QueryRow(`SELECT COALESCE(MAX(acked_at),0) FROM mail_messages WHERE project=? AND target_id=? AND acked_at>0`, project, memberID).Scan(&lastAck); err != nil {
 		return ClaudeSilentDropInfo{}, err
 	}
-	lastLifeAt := lastContact
-	for _, ts := range []int64{lastAck, lastConsume, lastSend} {
-		if ts > lastLifeAt {
-			lastLifeAt = ts
-		}
+	lastLifeAt := lastInboundHealAt
+	if lastAck > lastLifeAt {
+		lastLifeAt = lastAck
 	}
 	cutoff := now - 86400
 	minUnknownAt := cutoff
@@ -1442,7 +1455,7 @@ func mailUnknownReason(input, route, sender, target string, me Member) (string, 
 func mailResultRetry(tx *sql.Tx, r Request, me Member, now int64) error {
 	if r.Project != me.Project || r.Text != "" || r.Ref != "" || r.Target != "" || r.Query != "" || r.Route != "" || r.Digest != "" || r.Peer != "" || r.Alias != "" || r.Role != "" || r.Challenge != "" || r.Cursor != "" || r.Limit != 0 || r.DeliveryMethod != "" ||
 		r.MsgType != "" || r.Scope != "" || r.Acceptance != "" || r.WorkStage != "" || r.WorkNote != "" ||
-		r.TaskID != "" || r.Task != nil || r.WorkingDir != "" || r.Worktree != "" || r.GitBranch != "" || r.Summary != "" || r.Remaining != "" || r.Verification != "" || r.ExpectedEpoch != 0 || r.ChannelVersion != "" {
+		r.TaskID != "" || r.Task != nil || r.WorkingDir != "" || r.Worktree != "" || r.GitBranch != "" || r.Summary != "" || r.Remaining != "" || r.Verification != "" || r.ExpectedEpoch != 0 || r.ChannelVersion != "" || r.ChannelInstance != "" {
 		return errors.New("result-retry requires the exact project and accepts only original result fields")
 	}
 	if r.DeliveryDigest != "" && !validDigest(r.DeliveryDigest) {

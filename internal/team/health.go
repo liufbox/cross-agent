@@ -275,11 +275,7 @@ func readHealthSilentDropClaude(ctx context.Context, tx *sql.Tx, project string,
 	query := `
 WITH claude_life AS (
 	SELECT m.id AS member_id, m.alias AS alias,
-		MAX(
-			COALESCE((SELECT MAX(acked_at) FROM mail_messages WHERE project=? AND target_id=m.id AND acked_at>0), 0),
-			COALESCE((SELECT MAX(consumed_at) FROM mail_messages WHERE project=? AND target_id=m.id AND consumed_at>0), 0),
-			COALESCE((SELECT MAX(created_at) FROM mail_messages WHERE project=? AND sender_id=m.id), 0)
-		) AS last_life
+		COALESCE((SELECT MAX(acked_at) FROM mail_messages WHERE project=? AND target_id=m.id AND acked_at>0), 0) AS last_life
 	FROM members m
 	LEFT JOIN ` + exitSource + ` x ON x.member_id=m.id
 	WHERE m.project=? AND lower(m.platform)='claude' AND m.state='READY' AND x.state IS NULL
@@ -297,7 +293,7 @@ JOIN mail_messages u ON u.project=? AND u.target_id=c.member_id
 GROUP BY c.member_id, c.alias
 HAVING COUNT(u.id)>=2
 ORDER BY c.alias`
-	rows, err := tx.QueryContext(bg, query, project, project, project, project, project, project, cutoff, cutoff)
+	rows, err := tx.QueryContext(bg, query, project, project, project, project, cutoff, cutoff)
 	if err != nil {
 		return nil, err
 	}

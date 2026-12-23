@@ -124,7 +124,7 @@ func TestTeamDispatchClaudeSilentDropCircuitBreakerAndAutoHeal(t *testing.T) {
 		t.Fatal(err)
 	}
 
-	waitReq := team.Request{Op: "wait", Platform: "claude", Native: claudeNative, Secret: "sec-c", ChannelVersion: teamChannelVersion}
+	waitReq := team.Request{Op: "wait", Platform: "claude", Native: claudeNative, Secret: "sec-c", ChannelVersion: teamChannelVersion, ChannelInstance: "inst-1"}
 	// First wait trips breaker; bounded UNKNOWN_REMINDER may still fire once without claiming m3.
 	rRem, err := d.handle(context.Background(), waitReq)
 	if err != nil || len(rRem.Messages) != 0 || rRem.UnknownCount != 2 {
@@ -146,39 +146,82 @@ func TestTeamDispatchClaudeSilentDropCircuitBreakerAndAutoHeal(t *testing.T) {
 		t.Fatalf("expected pm channel_suspect=true in presence, got %+v", pres.Presence)
 	}
 
-	// Second wait must hold m3 and m4 safely in QUEUED (no claim, no repeat reminder).
+	// Outbound CLI / ordinary contact (recover, whoami, send, recordContact) MUST NOT clear ChannelSuspect!
+	now = now.Add(5 * time.Second)
+	for _, req := range []team.Request{
+		{Op: "recover", Project: project, Platform: "claude", Native: claudeNative, Secret: "sec-c", State: "UNKNOWN"},
+		{Op: "whoami", Platform: "claude", Native: claudeNative, Secret: "sec-c"},
+		{Op: "send", Platform: "claude", Native: claudeNative, Secret: "sec-c", Target: "@dev", ID: fmt.Sprintf("%d-out-cb", now.Unix()), Route: "center", MsgType: "update", Text: "outbound still works"},
+	} {
+		if _, err := d.handle(context.Background(), req); err != nil {
+			t.Fatal(err)
+		}
+	}
 	ctxShort, cancel := context.WithTimeout(context.Background(), 120*time.Millisecond)
 	defer cancel()
 	if rHold, err := d.handle(ctxShort, waitReq); !errors.Is(err, context.DeadlineExceeded) {
-		t.Fatalf("expected circuit breaker to block claiming, got %+v err=%v", rHold, err)
+		t.Fatalf("expected outbound CLI NOT to clear circuit breaker, got %+v err=%v", rHold, err)
 	}
 	var m3State string
 	if err := rawDB.QueryRow(`SELECT state FROM mail_messages WHERE id=?`, m3).Scan(&m3State); err != nil || m3State != "QUEUED" {
-		t.Fatalf("m3 must remain QUEUED while breaker open, got state=%q err=%v", m3State, err)
+		t.Fatalf("m3 must remain QUEUED after outbound CLI contact, got state=%q err=%v", m3State, err)
 	}
 
-	// Real CLI interaction (`recover`) auto-heals breaker immediately!
+	// A real inbound ACK on m1 DOES heal the breaker immediately and delivers m3!
 	now = now.Add(5 * time.Second)
-	if _, err := d.handle(context.Background(), team.Request{Op: "recover", Project: project, Platform: "claude", Native: claudeNative, Secret: "sec-c", State: "UNKNOWN"}); err != nil {
+	if _, err := d.handle(context.Background(), team.Request{Op: "ack", Project: project, Platform: "claude", Native: claudeNative, Secret: "sec-c", ID: m1}); err != nil {
 		t.Fatal(err)
 	}
 	r3, err := d.handle(context.Background(), waitReq)
 	if err != nil || r3.ID != m3 {
-		t.Fatalf("expected m3 claimed after auto-heal, got %+v err=%v", r3, err)
-	}
-	r4, err := d.handle(context.Background(), waitReq)
-	if err != nil || r4.ID != m4 {
-		t.Fatalf("expected m4 claimed after auto-heal, got %+v err=%v", r4, err)
+		t.Fatalf("expected m3 claimed after inbound ACK heal, got %+v err=%v", r3, err)
 	}
 
-	// Audit log contains CHANNEL_SUSPECT and CHANNEL_RECOVERED.
+	// Re-trip breaker via 2 new ACK_TIMEOUTs, then verify a NEW ChannelInstance heals cleanly.
+	now = now.Add(5 * time.Second)
+	if _, err := rawDB.Exec(`UPDATE mail_messages SET state='UNKNOWN',unknown_reason='ACK_TIMEOUT',unknown_at=?,claim_until=0 WHERE id IN (?,?)`, now.Unix()-1, m1, m2); err != nil {
+		t.Fatal(err)
+	}
+	ctxTrip, cancelTrip := context.WithTimeout(context.Background(), 120*time.Millisecond)
+	defer cancelTrip()
+	if rTrip, err := d.handle(ctxTrip, waitReq); !errors.Is(err, context.DeadlineExceeded) {
+		t.Fatalf("expected re-trip on inst-1, got %+v err=%v", rTrip, err)
+	}
+	// New Claude channel instance (inst-2) heals immediately and delivers m4.
+	now = now.Add(5 * time.Second)
+	waitNewInst := waitReq
+	waitNewInst.ChannelInstance = "inst-2"
+	r4, err := d.handle(context.Background(), waitNewInst)
+	if err != nil || r4.ID != m4 {
+		t.Fatalf("expected m4 claimed after NEW_CHANNEL_INSTANCE heal, got %+v err=%v", r4, err)
+	}
+
+	// Verify dashboardPresence does NOT mutate stored LastContact after 2h.
+	key := teamPresenceKey{project: project, alias: "pm"}
+	d.mu.Lock()
+	oldContact := time.Now().Unix() - 10000
+	d.presence[key] = team.Presence{Project: project, Alias: "pm", LastContact: oldContact, LastChannel: time.Now().Unix()}
+	d.mu.Unlock()
+	if _, err := d.dashboardPresence(); err != nil {
+		t.Fatal(err)
+	}
+	d.mu.Lock()
+	gotStored := d.presence[key].LastContact
+	d.mu.Unlock()
+	if gotStored != oldContact {
+		t.Fatalf("dashboardPresence mutated stored LastContact: got %d, want %d", gotStored, oldContact)
+	}
+
+	// Audit log contains CHANNEL_SUSPECT, INBOUND_ACK, and NEW_CHANNEL_INSTANCE.
 	auditBytes, err := os.ReadFile(filepath.Join(home, "mail-audit.jsonl"))
 	if err != nil {
 		t.Fatal(err)
 	}
 	audit := string(auditBytes)
-	if !strings.Contains(audit, "CHANNEL_SUSPECT") || !strings.Contains(audit, "CHANNEL_RECOVERED") {
-		t.Fatalf("expected CHANNEL_SUSPECT and CHANNEL_RECOVERED in mail-audit.jsonl, got:\n%s", audit)
+	for _, want := range []string{"CHANNEL_SUSPECT", "CHANNEL_RECOVERED", "INBOUND_ACK", "NEW_CHANNEL_INSTANCE"} {
+		if !strings.Contains(audit, want) {
+			t.Fatalf("expected %s in mail-audit.jsonl, got:\n%s", want, audit)
+		}
 	}
 }
 

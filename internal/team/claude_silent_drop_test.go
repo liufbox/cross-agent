@@ -72,7 +72,7 @@ func TestClaudeSilentDropStateAndAutoHeal(t *testing.T) {
 		t.Fatalf("expected DB ACK auto-heal, got %+v", ackedHeal)
 	}
 
-	// Outbound send from Claude after timeout also resets count to 0.
+	// Outbound send from Claude after timeout must NOT clear consecutive timeouts.
 	if _, err := s.db.Exec(`UPDATE mail_messages SET state='UNKNOWN',unknown_reason='ACK_TIMEOUT',unknown_at=?,claim_until=0 WHERE id IN (?,?)`, now-2, m1, m2); err != nil {
 		t.Fatal(err)
 	}
@@ -84,12 +84,25 @@ func TestClaudeSilentDropStateAndAutoHeal(t *testing.T) {
 	if _, err := s.mail(rOut, carol); err != nil {
 		t.Fatal(err)
 	}
-	sentHeal, err := s.ClaudeSilentDropState("p", carol.ID, now, 0)
+	sentNoHeal, err := s.ClaudeSilentDropState("p", carol.ID, now, 0)
 	if err != nil {
 		t.Fatal(err)
 	}
-	if sentHeal.ConsecutiveTimeouts != 0 {
-		t.Fatalf("expected outbound send auto-heal, got %+v", sentHeal)
+	if sentNoHeal.ConsecutiveTimeouts < 2 {
+		t.Fatalf("outbound send must NOT heal silent-drop timeouts, got %+v", sentNoHeal)
+	}
+
+	// Verify CleanupExpired transitions expired ATTEMPTED without WAL checkpoint.
+	mExp := sendCenter("exp")
+	if _, err := s.db.Exec(`UPDATE mail_messages SET state='ATTEMPTED',claim_until=? WHERE id=?`, now-25, mExp); err != nil {
+		t.Fatal(err)
+	}
+	if err := s.CleanupExpired(); err != nil {
+		t.Fatal(err)
+	}
+	var expState, expReason string
+	if err := s.db.QueryRow(`SELECT state,unknown_reason FROM mail_messages WHERE id=?`, mExp).Scan(&expState, &expReason); err != nil || expState != "UNKNOWN" || expReason != "ACK_TIMEOUT" {
+		t.Fatalf("expected UNKNOWN/ACK_TIMEOUT, got %s/%s err=%v", expState, expReason, err)
 	}
 
 	// ContactMember must NOT be set on next/result/result-retry.

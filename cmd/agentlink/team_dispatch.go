@@ -64,9 +64,11 @@ type teamDispatch struct {
 	mu                 sync.Mutex
 	challenges         map[teamNativeID]teamChallenge
 	challengeFailures  map[teamNativeID]teamChallengeFailure
-	claudeUnknownHints map[teamNativeID]claudeUnknownHintState
-	claudeSuspect      map[teamPresenceKey]bool
-	presence           map[teamPresenceKey]team.Presence
+	claudeUnknownHints    map[teamNativeID]claudeUnknownHintState
+	claudeSuspect         map[teamPresenceKey]bool
+	claudeInboundHeal     map[teamPresenceKey]int64
+	claudeChannelInstance map[teamPresenceKey]string
+	presence              map[teamPresenceKey]team.Presence
 	wake               chan struct{}
 	locksMu            sync.Mutex
 	locks              map[teamNativeID]*sync.Mutex
@@ -75,7 +77,7 @@ type teamDispatch struct {
 }
 
 func newTeamDispatch(home string, s *team.Store) *teamDispatch {
-	d := &teamDispatch{home: home, s: s, now: time.Now, agy: make(map[string]*agyEndpoint), challenges: make(map[teamNativeID]teamChallenge), challengeFailures: make(map[teamNativeID]teamChallengeFailure), claudeUnknownHints: make(map[teamNativeID]claudeUnknownHintState), claudeSuspect: make(map[teamPresenceKey]bool), presence: make(map[teamPresenceKey]team.Presence), wake: make(chan struct{}), locks: make(map[teamNativeID]*sync.Mutex)}
+	d := &teamDispatch{home: home, s: s, now: time.Now, agy: make(map[string]*agyEndpoint), challenges: make(map[teamNativeID]teamChallenge), challengeFailures: make(map[teamNativeID]teamChallengeFailure), claudeUnknownHints: make(map[teamNativeID]claudeUnknownHintState), claudeSuspect: make(map[teamPresenceKey]bool), claudeInboundHeal: make(map[teamPresenceKey]int64), claudeChannelInstance: make(map[teamPresenceKey]string), presence: make(map[teamPresenceKey]team.Presence), wake: make(chan struct{}), locks: make(map[teamNativeID]*sync.Mutex)}
 	if home != "" && s != nil {
 		d.loadAGYIdleState()
 	}
@@ -398,6 +400,9 @@ func (d *teamDispatch) handle(ctx context.Context, r team.Request) (team.Respons
 				}
 				appendTeamMailAudit(d.home, ev)
 			}
+			if r.Op == "ack" && response.State == "ACKED" {
+				d.recordInboundHeal(response.ContactMember, "INBOUND_ACK")
+			}
 			d.recordContact(response.ContactMember)
 			d.signal()
 		}
@@ -413,11 +418,14 @@ func (d *teamDispatch) handle(ctx context.Context, r team.Request) (team.Respons
 		}
 		return d.wait(ctx, r)
 	default:
+		isChannelWhoami := r.Op == "whoami" && r.ChannelVersion != ""
+		r.ChannelVersion = ""
+		r.ChannelInstance = ""
 		response, err := d.s.Do(r)
-		if err == nil {
+		if err == nil && !isChannelWhoami {
 			d.recordContact(response.ContactMember)
 		}
-		if err == nil && clientPresenceOperation(r.Op) {
+		if err == nil && !isChannelWhoami && clientPresenceOperation(r.Op) {
 			if r.Op == "whoami" && r.Platform == "antigravity" && response.Self.State == "READY" && d.agy[r.Native] == nil {
 				d.agyEnsureMember(r.Native, response.Self)
 			}
@@ -481,12 +489,11 @@ func (d *teamDispatch) recordPresence(response team.Response, channel bool) {
 }
 
 func (d *teamDispatch) recordContact(member team.Member) {
-	if member.State != "READY" || member.Project == "" || member.Alias == "" {
+	if (member.State != "READY" && member.State != "HANDOFF") || member.Project == "" || member.Alias == "" {
 		return
 	}
 	key := teamPresenceKey{project: member.Project, alias: member.Alias}
 	now := d.now().UTC().Unix()
-	recovered := false
 	d.mu.Lock()
 	if d.presence == nil {
 		d.presence = make(map[teamPresenceKey]team.Presence)
@@ -495,6 +502,32 @@ func (d *teamDispatch) recordContact(member team.Member) {
 	entry.Project = member.Project
 	entry.Alias = member.Alias
 	entry.LastContact = now
+	// Do NOT clear ChannelSuspect here: outbound CLI/Hook contact does not
+	// prove that the inbound Claude MCP channel is delivering messages.
+	d.presence[key] = entry
+	d.mu.Unlock()
+}
+
+func (d *teamDispatch) recordInboundHeal(member team.Member, reason string) {
+	if (member.State != "READY" && member.State != "HANDOFF") || member.Project == "" || member.Alias == "" {
+		return
+	}
+	key := teamPresenceKey{project: member.Project, alias: member.Alias}
+	now := d.now().UTC().Unix()
+	recovered := false
+	d.mu.Lock()
+	if d.claudeInboundHeal == nil {
+		d.claudeInboundHeal = make(map[teamPresenceKey]int64)
+	}
+	if d.presence == nil {
+		d.presence = make(map[teamPresenceKey]team.Presence)
+	}
+	if now > d.claudeInboundHeal[key] {
+		d.claudeInboundHeal[key] = now
+	}
+	entry := d.presence[key]
+	entry.Project = member.Project
+	entry.Alias = member.Alias
 	if entry.ChannelSuspect || d.claudeSuspect[key] {
 		entry.ChannelSuspect = false
 		entry.ChannelSuspectCount = 0
@@ -509,6 +542,7 @@ func (d *teamDispatch) recordContact(member team.Member) {
 			Project:        member.Project,
 			To:             member.Alias,
 			Event:          "CHANNEL_RECOVERED",
+			Reason:         reason,
 			DeliveryMethod: "claude_channel",
 			At:             now,
 		})
@@ -516,10 +550,29 @@ func (d *teamDispatch) recordContact(member team.Member) {
 	}
 }
 
-func (d *teamDispatch) lastContactFor(project, alias string) int64 {
+func (d *teamDispatch) inboundHealFor(project, alias string) int64 {
 	d.mu.Lock()
 	defer d.mu.Unlock()
-	return d.presence[teamPresenceKey{project: project, alias: alias}].LastContact
+	return d.claudeInboundHeal[teamPresenceKey{project: project, alias: alias}]
+}
+
+func (d *teamDispatch) observeChannelInstance(member team.Member, instance string) bool {
+	if instance == "" || member.Project == "" || member.Alias == "" {
+		return false
+	}
+	key := teamPresenceKey{project: member.Project, alias: member.Alias}
+	d.mu.Lock()
+	if d.claudeChannelInstance == nil {
+		d.claudeChannelInstance = make(map[teamPresenceKey]string)
+	}
+	prev := d.claudeChannelInstance[key]
+	d.claudeChannelInstance[key] = instance
+	d.mu.Unlock()
+	if prev != "" && prev != instance {
+		d.recordInboundHeal(member, "NEW_CHANNEL_INSTANCE")
+		return true
+	}
+	return false
 }
 
 func (d *teamDispatch) recordChannelState(identity team.Response, channelVersion string, suspect bool, suspectCount int64) {
@@ -589,14 +642,19 @@ func (d *teamDispatch) dashboardPresence() (team.Response, error) {
 	defer d.mu.Unlock()
 	response := team.Response{State: "READY"}
 	for key, entry := range d.presence {
-		entry.LastContact = validDashboardEvidence(entry.LastContact, now)
-		entry.LastChannel = validDashboardEvidence(entry.LastChannel, now)
-		if entry.LastContact == 0 && entry.LastChannel == 0 {
-			delete(d.presence, key)
+		out := entry
+		out.LastContact = validDashboardEvidence(out.LastContact, now)
+		out.LastChannel = validDashboardEvidence(out.LastChannel, now)
+		if out.LastContact == 0 && out.LastChannel == 0 {
+			// Only prune map entries older than 24h so breaker state stays intact.
+			if (entry.LastContact == 0 || now-entry.LastContact > 86400) &&
+				(entry.LastChannel == 0 || now-entry.LastChannel > 86400) &&
+				!d.claudeSuspect[key] {
+				delete(d.presence, key)
+			}
 			continue
 		}
-		d.presence[key] = entry
-		response.Presence = append(response.Presence, entry)
+		response.Presence = append(response.Presence, out)
 	}
 	return response, nil
 }
@@ -655,6 +713,7 @@ func (d *teamDispatch) wait(ctx context.Context, r team.Request) (team.Response,
 	who := r
 	who.Op = "whoami"
 	who.ChannelVersion = ""
+	who.ChannelInstance = ""
 	identity, err := d.s.Do(who)
 	if err != nil {
 		return team.Response{}, err
@@ -665,31 +724,46 @@ func (d *teamDispatch) wait(ctx context.Context, r team.Request) (team.Response,
 	if identity.Self.State != "READY" && identity.Self.State != "HANDOFF" {
 		return team.Response{}, errors.New("team member is not READY")
 	}
+	d.observeChannelInstance(identity.Self, r.ChannelInstance)
 	deadline := time.NewTimer(20 * time.Second)
 	defer deadline.Stop()
 	first := true
 	for {
 		wake := d.wakeChannel()
 		nowUnix := d.now().Unix()
-		lastContact := d.lastContactFor(identity.Project, identity.Self.Alias)
-		sd, _ := d.s.ClaudeSilentDropState(identity.Project, identity.Self.ID, nowUnix, lastContact)
+		lock := d.targetLock(teamNativeID{"claude", r.Native})
+		lock.Lock()
+		lastHeal := d.inboundHealFor(identity.Project, identity.Self.Alias)
+		sd, sdErr := d.s.ClaudeSilentDropState(identity.Project, identity.Self.ID, nowUnix, lastHeal)
+		if sdErr != nil {
+			lock.Unlock()
+			return team.Response{}, sdErr
+		}
 		if sd.ExpiredInFlight > 0 {
-			_ = d.s.Cleanup()
-			sd, _ = d.s.ClaudeSilentDropState(identity.Project, identity.Self.ID, d.now().Unix(), lastContact)
+			_ = d.s.CleanupExpired()
+			sd, sdErr = d.s.ClaudeSilentDropState(identity.Project, identity.Self.ID, d.now().Unix(), lastHeal)
+			if sdErr != nil {
+				lock.Unlock()
+				return team.Response{}, sdErr
+			}
 		}
 		suspect := sd.ConsecutiveTimeouts >= int64(claudeSilentDropThreshold)
 		d.recordChannelState(identity, r.ChannelVersion, suspect, sd.ConsecutiveTimeouts)
+		var response team.Response
+		var nextErr error
 		if !suspect && sd.InFlight < int64(claudeMaxInFlight) {
 			next := r
 			next.Op = "next"
 			next.ChannelVersion = ""
-			response, err := d.s.Do(next)
-			if err != nil {
-				return team.Response{}, err
-			}
-			if len(response.Messages) != 0 {
-				return response, nil
-			}
+			next.ChannelInstance = ""
+			response, nextErr = d.s.Do(next)
+		}
+		lock.Unlock()
+		if nextErr != nil {
+			return team.Response{}, nextErr
+		}
+		if len(response.Messages) != 0 {
+			return response, nil
 		}
 		if first {
 			first = false
@@ -1403,6 +1477,7 @@ func (c *command) pollTeamChannel(ctx context.Context, home, platform, native st
 	if ctx.Err() != nil {
 		return
 	}
+	channelInstance, _ := randomToken()
 	resumeAttempted := false
 	if identity, err := teamIdentity(home, "claude", native); err == nil {
 		if err := resumePendingClaude(ctx, home, identity); err != nil {
@@ -1429,6 +1504,7 @@ func (c *command) pollTeamChannel(ctx context.Context, home, platform, native st
 		req := identity
 		req.Op = "wait"
 		req.ChannelVersion = teamChannelVersion
+		req.ChannelInstance = channelInstance
 		response, err := teamCallCLI(ctx, home, req)
 		if err != nil {
 			if pauseTeam(ctx, time.Second) != nil {
@@ -1502,7 +1578,9 @@ func (c *command) pollTeamChannel(ctx context.Context, home, platform, native st
 			callDone = time.Now()
 		}
 		result.CallMS, result.ResultAt = callMS, 0
-		recordTeamCenterResult(ctx, result, callDone.Unix(), "claude_channel", func(r team.Request) (team.Response, error) { return teamCallCLI(ctx, home, r) })
+		reportCtx, reportCancel := context.WithTimeout(context.Background(), 5*time.Second)
+		recordTeamCenterResult(reportCtx, result, callDone.Unix(), "claude_channel", func(r team.Request) (team.Response, error) { return teamCallCLI(reportCtx, home, r) })
+		reportCancel()
 		appendTeamMailAudit(home, team.MailEvent{
 			MessageID:      msg.ID,
 			Project:        response.Project,
@@ -1535,6 +1613,7 @@ func (c *command) pollTeamChannel(ctx context.Context, home, platform, native st
 func resumePendingClaude(ctx context.Context, home string, identity team.Request) error {
 	whoami := identity
 	whoami.Op = "whoami"
+	whoami.ChannelVersion = teamChannelVersion
 	response, err := teamCallCLI(ctx, home, whoami)
 	if err != nil {
 		// A missing member is normal before a Claude session has joined a project.

@@ -46,9 +46,10 @@ type Request struct {
 	ExpectedEpoch  int64  `json:"expected_epoch,omitempty"`
 	CallMS         *int64 `json:"call_ms,omitempty"`
 	ResultAt       int64  `json:"result_at,omitempty"`
-	SidecarID      string `json:"sidecar_id,omitempty"`
-	SidecarStarted int64  `json:"sidecar_started,omitempty"`
-	ChannelVersion string `json:"channel_version,omitempty"`
+	SidecarID       string `json:"sidecar_id,omitempty"`
+	SidecarStarted  int64  `json:"sidecar_started,omitempty"`
+	ChannelVersion  string `json:"channel_version,omitempty"`
+	ChannelInstance string `json:"channel_instance,omitempty"`
 }
 
 type Member struct {
