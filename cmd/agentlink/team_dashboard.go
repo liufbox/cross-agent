@@ -30,7 +30,7 @@ var teamDashboardFS embed.FS
 
 const (
 	teamDashboardIdle            = 24 * time.Hour
-	teamDashboardCheckTimeout    = 4 * time.Second
+	teamDashboardCheckTimeout    = 8 * time.Second
 	teamDashboardPresenceTimeout = 2500 * time.Millisecond
 	teamDashboardStateName       = "dashboard-session.json"
 	teamDashboardProbeTimeout    = time.Second
@@ -106,8 +106,8 @@ func (c *command) teamDashboard(ctx context.Context, args []string) error {
 	server := &http.Server{
 		Handler:           teamDashboardHandler(token, host, home, &lastAccess),
 		ReadHeaderTimeout: 2 * time.Second,
-		ReadTimeout:       8 * time.Second,
-		WriteTimeout:      8 * time.Second,
+		ReadTimeout:       15 * time.Second,
+		WriteTimeout:      15 * time.Second,
 		IdleTimeout:       15 * time.Second,
 	}
 	serveErr := make(chan error, 1)
@@ -318,15 +318,23 @@ func readTeamDashboardSnapshot(ctx context.Context, home string, now time.Time) 
 	} else {
 		snapshot.Issues = append(snapshot.Issues, "STORAGE_CHECK_FAILED")
 	}
-	probeCtx, cancel := context.WithTimeout(ctx, teamMonitorProbeTimeout)
-	serviceErr := teamMonitorProbeService(probeCtx, home)
-	snapshot.ServiceOK = serviceErr == nil
-	cancel()
-	if errors.Is(serviceErr, errTeamIncompatible) {
-		snapshot.Issues = append(snapshot.Issues, "SERVICE_INCOMPATIBLE")
-	} else if !snapshot.ServiceOK {
-		snapshot.Issues = append(snapshot.Issues, "SERVICE_UNAVAILABLE")
+	type probeResult struct {
+		serviceErr error
+		presence   []team.Presence
+		presOK     bool
 	}
+	probeCh := make(chan probeResult, 1)
+	go func() {
+		var res probeResult
+		probeCtx, cancelProbe := context.WithTimeout(ctx, teamMonitorProbeTimeout)
+		res.serviceErr = teamMonitorProbeService(probeCtx, home)
+		cancelProbe()
+		if res.serviceErr == nil && ctx.Err() == nil {
+			res.presence, res.presOK = teamMonitorReadPresence(ctx, home)
+		}
+		probeCh <- res
+	}()
+
 	watchdog := inspectTeamMonitorHeartbeat(home, now)
 	snapshot.WatchOK = watchdog.State == "fresh"
 	if !snapshot.WatchOK {
@@ -343,9 +351,16 @@ func readTeamDashboardSnapshot(ctx context.Context, home string, now time.Time) 
 		return teamDashboardSnapshot{}, err
 	}
 	snapshot.Projects = projects
+	probeRes := <-probeCh
+	snapshot.ServiceOK = probeRes.serviceErr == nil
+	if errors.Is(probeRes.serviceErr, errTeamIncompatible) {
+		snapshot.Issues = append(snapshot.Issues, "SERVICE_INCOMPATIBLE")
+	} else if !snapshot.ServiceOK {
+		snapshot.Issues = append(snapshot.Issues, "SERVICE_UNAVAILABLE")
+	}
 	var presence []team.Presence
 	if snapshot.ServiceOK {
-		presence, snapshot.PresenceOK = readTeamDashboardPresence(ctx, home)
+		presence, snapshot.PresenceOK = probeRes.presence, probeRes.presOK
 	}
 	snapshot.Now = teamDashboardNow().Unix()
 	applyTeamDashboardPresence(snapshot.Projects, presence, snapshot.Now)
@@ -353,7 +368,9 @@ func readTeamDashboardSnapshot(ctx context.Context, home string, now time.Time) 
 		snapshot.Issues = append(snapshot.Issues, "AGY_PRESENCE_UNAVAILABLE")
 	}
 	snapshot.Issues = append(snapshot.Issues, teamMonitorChannelIssueCodes(home)...)
-	snapshot.Controls = buildTeamDashboardControls(ctx, home, snapshot)
+	ctrlCtx, cancelCtrl := context.WithTimeout(context.WithoutCancel(ctx), 3*time.Second)
+	snapshot.Controls = buildTeamDashboardControls(ctrlCtx, home, snapshot)
+	cancelCtrl()
 	return snapshot, nil
 }
 

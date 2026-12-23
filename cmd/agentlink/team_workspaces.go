@@ -551,6 +551,9 @@ func resolveClaudeSessionDir(home, projectID, nativeUUID string) (string, string
 		projDir, projOK = cleanOrdinaryLocalDir(cfg.Projects[projectID])
 	}
 	if nativeUUID != "" {
+		if sessDir, ok := cleanOrdinaryLocalDir(cfg.Sessions[nativeUUID]); ok && projOK && strings.EqualFold(sessDir, projDir) {
+			return sessDir, "session"
+		}
 		if histCwd := readClaudeHistorySessionCwd(nativeUUID); histCwd != "" {
 			if sessDir, ok := cleanOrdinaryLocalDir(cfg.Sessions[nativeUUID]); ok && strings.EqualFold(sessDir, histCwd) {
 				return sessDir, "session"

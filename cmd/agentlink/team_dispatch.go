@@ -1243,7 +1243,8 @@ func verifiedDesktopCodex(ctx context.Context) (string, error) {
 	}
 	reuseStale := func(err error) (string, error) {
 		if staleValid {
-			desktopCodexCache.checked = time.Now().Add(-desktopCodexMemoryTTL + desktopCodexStaleRetryBackoff)
+			cached.checked = time.Now().Add(-desktopCodexMemoryTTL + desktopCodexStaleRetryBackoff)
+			desktopCodexCache = cached
 			fmt.Fprintln(os.Stderr, "agentlink team delivery: codex path revalidation failed, reusing verified binary")
 			return cached.path, nil
 		}
@@ -1252,9 +1253,13 @@ func verifiedDesktopCodex(ctx context.Context) (string, error) {
 	// The file cache serves cold processes only (short-lived CLI runs). Once this
 	// process has held a memory entry, the in-memory revalidation contract stays.
 	if cached.path == "" {
-		if path, info := readCodexPathCache(); path != "" {
-			desktopCodexCache = codexDiscoveryCache{path, info.Size(), info.ModTime(), time.Now()}
-			return path, nil
+		if path, info, fresh := readCodexPathCacheState(); path != "" {
+			if fresh {
+				desktopCodexCache = codexDiscoveryCache{path, info.Size(), info.ModTime(), time.Now()}
+				return path, nil
+			}
+			cached = codexDiscoveryCache{path: path, size: info.Size(), modified: info.ModTime()}
+			staleValid = true
 		}
 	}
 	root, err := desktopCodexPackageRoot(ctx)
@@ -1296,8 +1301,12 @@ func verifiedDesktopCodex(ctx context.Context) (string, error) {
 
 const codexPathCacheName = "codex-path-cache.json"
 
-// codexPathCacheTTL bounds how long a cross-process verified path may be reused.
+// codexPathCacheTTL bounds how long a cross-process verified path may be reused without revalidation.
 const codexPathCacheTTL = 10 * time.Minute
+
+// codexPathCacheStaleMaxAge bounds how long an expired on-disk verified path may serve as
+// a last-resort fallback when live revalidation fails transiently on a cold start.
+const codexPathCacheStaleMaxAge = 24 * time.Hour
 
 type codexPathCacheEntry struct {
 	Path        string `json:"path"`
@@ -1310,35 +1319,44 @@ type codexPathCacheEntry struct {
 // on-disk entry parses, is recent, names codex.exe, and still matches the file.
 // Every cache problem reads as a miss so discovery never fails because of the cache.
 func readCodexPathCache() (string, os.FileInfo) {
+	path, info, fresh := readCodexPathCacheState()
+	if !fresh {
+		return "", nil
+	}
+	return path, info
+}
+
+func readCodexPathCacheState() (string, os.FileInfo, bool) {
 	home, err := teamHomePath()
 	if err != nil {
-		return "", nil
+		return "", nil, false
 	}
 	data, err := os.ReadFile(filepath.Join(home, codexPathCacheName))
 	if err != nil {
-		return "", nil
+		return "", nil, false
 	}
 	var entry codexPathCacheEntry
 	if err := json.Unmarshal(data, &entry); err != nil {
-		return "", nil
+		return "", nil, false
 	}
 	if entry.Path == "" || !filepath.IsAbs(entry.Path) || isUNCPath(entry.Path) {
-		return "", nil
+		return "", nil, false
 	}
 	if !strings.EqualFold(filepath.Base(entry.Path), "codex.exe") {
-		return "", nil
+		return "", nil, false
 	}
-	if age := time.Now().Unix() - entry.CheckedUnix; age < 0 || age > int64(codexPathCacheTTL/time.Second) {
-		return "", nil
+	age := time.Now().Unix() - entry.CheckedUnix
+	if age < 0 || age > int64(codexPathCacheStaleMaxAge/time.Second) {
+		return "", nil, false
 	}
 	info, err := os.Stat(entry.Path)
 	if err != nil || info.IsDir() {
-		return "", nil
+		return "", nil, false
 	}
 	if info.Size() != entry.Size || info.ModTime().UnixNano() != entry.ModUnixNano {
-		return "", nil
+		return "", nil, false
 	}
-	return entry.Path, info
+	return entry.Path, info, age <= int64(codexPathCacheTTL/time.Second)
 }
 
 // writeCodexPathCache stores a freshly verified executable for other processes via
@@ -1427,7 +1445,7 @@ func (w *boundedOutput) Write(p []byte) (int, error) {
 }
 func (w *boundedOutput) String() string { return w.b.String() }
 func preflightCodexQueue(ctx context.Context, exe string) bool {
-	callCtx, cancel := context.WithTimeout(ctx, 5*time.Second)
+	callCtx, cancel := context.WithTimeout(ctx, 20*time.Second)
 	defer cancel()
 	var out boundedOutput
 	cmd := exec.CommandContext(callCtx, exe, "queue", "--help")

@@ -185,8 +185,17 @@ func urlParseLoopback(address string) (string, error) {
 	return "http://" + address, nil
 }
 
+var teamLoopbackTransport = func() *http.Transport {
+	if base, ok := http.DefaultTransport.(*http.Transport); ok && base != nil {
+		tr := base.Clone()
+		tr.Proxy = nil
+		return tr
+	}
+	return &http.Transport{Proxy: nil}
+}()
+
 func teamHTTPClient() *http.Client {
-	return &http.Client{Timeout: 30 * time.Second, CheckRedirect: func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse }}
+	return &http.Client{Timeout: 30 * time.Second, Transport: teamLoopbackTransport, CheckRedirect: func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse }}
 }
 
 func teamHandshakeMAC(secret, nonce string) string {

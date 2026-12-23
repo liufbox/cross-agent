@@ -452,7 +452,7 @@ func probeTeamMonitorService(ctx context.Context, home string) error {
 	if err != nil {
 		return err
 	}
-	client := &http.Client{Timeout: teamMonitorProbeTimeout, CheckRedirect: func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse }}
+	client := &http.Client{Timeout: teamMonitorProbeTimeout, Transport: teamLoopbackTransport, CheckRedirect: func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse }}
 	if err := verifyTeamService(ctx, client, discovery); err != nil {
 		return err
 	}
