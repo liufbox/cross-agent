@@ -489,6 +489,29 @@ func applyTeamDashboardPresence(projects []team.DashboardProject, presence []tea
 				member.SessionStatus = "UNKNOWN"
 			}
 		}
+		if len(projects[i].Groups) > 0 {
+			onlineByGroup := make(map[string]int64, len(projects[i].Groups))
+			for _, member := range projects[i].Members {
+				if member.GroupID == "" {
+					continue
+				}
+				online := false
+				switch member.Platform {
+				case "claude":
+					online = member.SessionStatus == "CHANNEL"
+				case "antigravity":
+					online = member.SessionStatus == "IDLE" || member.SessionStatus == "BUSY" || member.SessionStatus == "DELIVERING"
+				default:
+					online = member.SessionStatus == "ACTIVE"
+				}
+				if online {
+					onlineByGroup[member.GroupID]++
+				}
+			}
+			for j := range projects[i].Groups {
+				projects[i].Groups[j].OnlineCount = onlineByGroup[projects[i].Groups[j].GroupID]
+			}
+		}
 	}
 }
 

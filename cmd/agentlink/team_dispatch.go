@@ -215,7 +215,7 @@ func (d *teamDispatch) handle(ctx context.Context, r team.Request) (team.Respons
 	// Binding changes and their challenge cache changes must be ordered together.
 	// Neither a long poll nor a native subprocess runs under this lock.
 	switch r.Op {
-	case "create", "join", "agy-create-now", "agy-join-now", "verify", "leave", "remove", "admin-remove-preview", "admin-remove", "inbox", "ack", "checkpoint", "takeover-preview", "takeover-authorize", "takeover", "takeover-escalate", "session-takeover-preview", "session-takeover-authorize", "session-takeover", "admin-session-takeover-preview", "admin-session-takeover-authorize", "consume", "close-unknown", "whoami", "pull", "pull-id", "busy-notify", "busy-schedule", "busy-check", "task-create", "task-update", "task-accept", "task-list", "task-show", "task-tracker":
+	case "create", "join", "agy-create-now", "agy-join-now", "verify", "leave", "remove", "admin-remove-preview", "admin-remove", "inbox", "ack", "checkpoint", "takeover-preview", "takeover-authorize", "takeover", "takeover-escalate", "session-takeover-preview", "session-takeover-authorize", "session-takeover", "admin-session-takeover-preview", "admin-session-takeover-authorize", "consume", "close-unknown", "whoami", "pull", "pull-id", "busy-notify", "busy-schedule", "busy-check", "task-create", "task-update", "task-accept", "task-list", "task-show", "task-tracker", "group-create", "group-update", "group-delete", "group-disband", "group-list", "group-lead", "group-assign", "project-tier", "admin-group-create", "admin-group-update", "admin-group-delete", "admin-group-disband", "admin-group-set-lead", "admin-group-assign-member", "admin-project-tier":
 		d.bindingMu.Lock()
 		defer d.bindingMu.Unlock()
 	}
@@ -290,6 +290,48 @@ func (d *teamDispatch) handle(ctx context.Context, r team.Request) (team.Respons
 				platform, native = response.ExitPlatform, response.ExitNative
 			}
 			d.cleanupRetiredMemberLocked(response.Project, response.Self.Alias, platform, native)
+		}
+		return response, err
+	case "admin-group-create":
+		response, err := d.s.AdminGroupCreate(r)
+		if err == nil {
+			d.signal()
+		}
+		return response, err
+	case "admin-group-update":
+		response, err := d.s.AdminGroupUpdate(r)
+		if err == nil {
+			d.signal()
+		}
+		return response, err
+	case "admin-group-delete":
+		response, err := d.s.AdminGroupDelete(r.Project, r.GroupID)
+		if err == nil {
+			d.signal()
+		}
+		return response, err
+	case "admin-group-disband":
+		response, err := d.s.AdminGroupDisband(r.Project, r.GroupID)
+		if err == nil {
+			d.signal()
+		}
+		return response, err
+	case "admin-group-set-lead":
+		response, err := d.s.AdminGroupSetLead(r)
+		if err == nil {
+			d.signal()
+		}
+		return response, err
+	case "admin-group-assign-member":
+		response, err := d.s.AdminGroupAssignMember(r)
+		if err == nil {
+			d.signal()
+		}
+		return response, err
+	case "admin-project-tier":
+		response, err := d.s.AdminProjectTier(r)
+		if err == nil {
+			d.signal()
 		}
 		return response, err
 	case "admin-session-takeover-preview":
@@ -477,7 +519,7 @@ func (d *teamDispatch) handle(ctx context.Context, r team.Request) (team.Respons
 
 func clientPresenceOperation(op string) bool {
 	switch op {
-	case "whoami", "members", "find", "profile", "profile-bound", "inbox", "status", "task-create", "task-update", "task-accept", "task-list", "task-show", "task-tracker":
+	case "whoami", "members", "find", "profile", "profile-bound", "inbox", "status", "task-create", "task-update", "task-accept", "task-list", "task-show", "task-tracker", "group-create", "group-update", "group-delete", "group-disband", "group-list", "group-lead", "group-assign", "project-tier":
 		return true
 	default:
 		return false

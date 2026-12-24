@@ -565,7 +565,7 @@ func mailTakeoverExecute(tx *sql.Tx, r Request, me Member, now int64) (Response,
 	}
 	// Transition ownership atomically while keeping state=ACKED so the message
 	// is NEVER re-queued or re-dispatched.
-	res, err := tx.Exec(`UPDATE mail_messages SET target_id=?,target_address=?,state='ACKED',claim_until=0,
+	res, err := tx.Exec(`UPDATE mail_messages SET target_id=?,target_address=CASE WHEN lower(target_address) LIKE '@group:%' THEN target_address ELSE ? END,state='ACKED',claim_until=0,
 		acked_at=CASE WHEN acked_at>0 THEN acked_at ELSE ? END,
 		agy_read_at=CASE WHEN route='agy_sidecar' AND agy_read_at=0 THEN ? ELSE agy_read_at END,
 		work_stage=CASE WHEN work_stage IN ('','RECEIVED','INTERRUPTED','ESCALATED') THEN 'IN_PROGRESS' ELSE work_stage END,

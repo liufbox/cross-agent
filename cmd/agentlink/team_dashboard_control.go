@@ -294,6 +294,20 @@ func handleTeamDashboardAPI(w http.ResponseWriter, r *http.Request, apiPath, hom
 		handleDashboardTakeoverPrepare(w, r, home)
 	case "takeover/launch-claude":
 		handleDashboardTakeoverLaunchClaude(w, r, home)
+	case "group/create":
+		handleDashboardGroupCreate(w, r, home)
+	case "group/update":
+		handleDashboardGroupUpdate(w, r, home)
+	case "group/delete":
+		handleDashboardGroupDelete(w, r, home)
+	case "group/disband":
+		handleDashboardGroupDisband(w, r, home)
+	case "group/set-lead":
+		handleDashboardGroupSetLead(w, r, home)
+	case "group/assign-member":
+		handleDashboardGroupAssignMember(w, r, home)
+	case "project/tier":
+		handleDashboardProjectTier(w, r, home)
 	default:
 		http.NotFound(w, r)
 	}
@@ -481,11 +495,59 @@ func handleDashboardClaudeResume(w http.ResponseWriter, r *http.Request, home st
 	writeDashboardJSON(w, http.StatusOK, map[string]any{"ok": launched > 0, "launched": launched, "results": results})
 }
 
+func lookupDashboardGroupName(ctx context.Context, dbPath, projectID, groupID string) (string, bool, error) {
+	if err := ctx.Err(); err != nil {
+		return "", false, err
+	}
+	absPath, err := filepath.Abs(dbPath)
+	if err != nil {
+		return "", false, err
+	}
+	p := filepath.ToSlash(filepath.Clean(absPath))
+	u := url.URL{Scheme: "file"}
+	if runtime.GOOS == "windows" && len(p) >= 3 && p[1] == ':' && p[2] == '/' {
+		u.Path = "/" + p
+	} else {
+		u.Path = p
+	}
+	q := url.Values{}
+	q.Set("mode", "ro")
+	q.Add("_pragma", "busy_timeout(2500)")
+	u.RawQuery = q.Encode()
+	bg := context.Background()
+	db, err := sql.Open("sqlite", u.String())
+	if err != nil {
+		return "", false, err
+	}
+	defer db.Close()
+	db.SetMaxOpenConns(1)
+	if _, err := db.ExecContext(bg, `PRAGMA query_only=ON`); err != nil {
+		return "", false, err
+	}
+	var hasGroups bool
+	if err := db.QueryRowContext(bg, `SELECT EXISTS(SELECT 1 FROM sqlite_master WHERE type='table' AND name='groups')`).Scan(&hasGroups); err != nil {
+		return "", false, err
+	}
+	if !hasGroups {
+		return "", false, nil
+	}
+	var name string
+	err = db.QueryRowContext(bg, `SELECT name FROM groups WHERE project=? AND group_id=?`, projectID, groupID).Scan(&name)
+	if errors.Is(err, sql.ErrNoRows) {
+		return "", false, nil
+	}
+	if err != nil {
+		return "", false, err
+	}
+	return name, true, nil
+}
+
 func handleDashboardClaudeNew(w http.ResponseWriter, r *http.Request, home string) {
 	var req struct {
 		Project     string `json:"project"`
 		SessionName string `json:"session_name"`
 		Role        string `json:"role"`
+		GroupID     string `json:"group_id"`
 	}
 	if !decodeDashboardJSON(w, r, &req) {
 		return
@@ -496,6 +558,20 @@ func handleDashboardClaudeNew(w http.ResponseWriter, r *http.Request, home strin
 	}
 	ctx, cancel := context.WithTimeout(r.Context(), teamDashboardCheckTimeout)
 	defer cancel()
+	groupID := strings.ToLower(strings.TrimSpace(req.GroupID))
+	groupName := ""
+	if groupID != "" {
+		gn, ok, err := lookupDashboardGroupName(ctx, filepath.Join(home, "team.db"), req.Project, groupID)
+		if err != nil {
+			writeDashboardJSON(w, http.StatusServiceUnavailable, map[string]any{"ok": false, "error": "database_unavailable"})
+			return
+		}
+		if !ok {
+			writeDashboardJSON(w, http.StatusBadRequest, map[string]any{"ok": false, "code": "group_not_found", "error": fmt.Sprintf("目标二级组 @group:%s 不存在或已解散。", groupID)})
+			return
+		}
+		groupName = gn
+	}
 	nativeByID, _ := readTeamDashboardNativeMembers(ctx, filepath.Join(home, "team.db"))
 	var claudeIDs []string
 	for _, item := range nativeByID {
@@ -522,9 +598,13 @@ func handleDashboardClaudeNew(w http.ResponseWriter, r *http.Request, home strin
 		display = cleanWindowTitle(req.Role)
 	}
 	if display == "" {
-		display = "新会话"
+		if groupName != "" {
+			display = cleanWindowTitle(groupName + " 新会话")
+		} else {
+			display = "新会话"
+		}
 	}
-	joinPrompt := buildDashboardJoinPrompt(exePath, req.Project, req.Role)
+	joinPrompt := buildDashboardGroupJoinPrompt(exePath, req.Project, req.Role, groupID)
 	if err := teamDashboardLaunchClaude(home, exePath, req.Project, projName, "", dir, display, reqName, joinPrompt, extraArgs, false); err != nil {
 		writeDashboardJSON(w, http.StatusBadRequest, map[string]any{"ok": false, "error": err.Error()})
 		return
@@ -535,6 +615,275 @@ func handleDashboardClaudeNew(w http.ResponseWriter, r *http.Request, home strin
 		"dir":          dir,
 		"window_title": title,
 		"join_prompt":  joinPrompt,
+		"group_id":     groupID,
+	})
+}
+
+func writeDashboardGroupAdminError(w http.ResponseWriter, err error) {
+	msg := err.Error()
+	lower := strings.ToLower(msg)
+	if strings.Contains(lower, "team request was rejected") ||
+		strings.Contains(lower, "unexpected administrator credential") ||
+		strings.Contains(lower, "unknown group operation") ||
+		strings.Contains(lower, "platform, native, and secret are required") {
+		writeDashboardJSON(w, http.StatusOK, map[string]any{
+			"ok":    false,
+			"code":  "UNSUPPORTED_SERVICE",
+			"error": "当前后台服务版本过旧，请先重启 AgentLink 服务。",
+		})
+		return
+	}
+	code := "GROUP_OP_FAILED"
+	for _, c := range []string{
+		"stale_version",
+		"group_not_found",
+		"group_already_exists",
+		"group_not_empty",
+		"group_lead_conflict",
+		"group_lead_unavailable",
+		"group_unauthorized",
+		"group_invalid_field",
+		"member_not_found",
+		"target_not_ready",
+	} {
+		if strings.Contains(lower, c) {
+			code = c
+			break
+		}
+	}
+	if code == "GROUP_OP_FAILED" && strings.Contains(lower, "directory changed") {
+		code = "stale_version"
+	}
+	writeDashboardJSON(w, http.StatusOK, map[string]any{
+		"ok":    false,
+		"code":  code,
+		"error": msg,
+	})
+}
+
+func handleDashboardGroupCreate(w http.ResponseWriter, r *http.Request, home string) {
+	var req struct {
+		Project       string   `json:"project"`
+		GroupID       string   `json:"group_id"`
+		Name          string   `json:"name"`
+		Kind          string   `json:"kind"`
+		Scope         string   `json:"scope"`
+		LeadAlias     string   `json:"lead_alias"`
+		MemberAliases []string `json:"member_aliases"`
+	}
+	if !decodeDashboardJSON(w, r, &req) {
+		return
+	}
+	if !uuidPattern.MatchString(req.Project) || strings.TrimSpace(req.Name) == "" {
+		writeDashboardJSON(w, http.StatusBadRequest, map[string]any{"ok": false, "error": "invalid_request"})
+		return
+	}
+	ctx, cancel := context.WithTimeout(r.Context(), teamDashboardCheckTimeout)
+	defer cancel()
+	resp, err := callTeamAdminOp(ctx, home, team.Request{
+		Op:            "admin-group-create",
+		Project:       strings.ToLower(req.Project),
+		GroupID:       strings.TrimSpace(req.GroupID),
+		GroupName:     req.Name,
+		GroupKind:     req.Kind,
+		GroupScope:    req.Scope,
+		Target:        strings.TrimSpace(req.LeadAlias),
+		MemberAliases: strings.Join(req.MemberAliases, ","),
+	})
+	if err != nil {
+		writeDashboardGroupAdminError(w, err)
+		return
+	}
+	writeDashboardJSON(w, http.StatusOK, map[string]any{"ok": true, "version": resp.Version, "group": resp.Group})
+}
+
+func handleDashboardGroupUpdate(w http.ResponseWriter, r *http.Request, home string) {
+	var req struct {
+		Project string `json:"project"`
+		GroupID string `json:"group_id"`
+		Name    string `json:"name"`
+		Kind    string `json:"kind"`
+		Scope   string `json:"scope"`
+		Clear   bool   `json:"clear"`
+	}
+	if !decodeDashboardJSON(w, r, &req) {
+		return
+	}
+	if !uuidPattern.MatchString(req.Project) || strings.TrimSpace(req.GroupID) == "" {
+		writeDashboardJSON(w, http.StatusBadRequest, map[string]any{"ok": false, "error": "invalid_request"})
+		return
+	}
+	ctx, cancel := context.WithTimeout(r.Context(), teamDashboardCheckTimeout)
+	defer cancel()
+	resp, err := callTeamAdminOp(ctx, home, team.Request{
+		Op:         "admin-group-update",
+		Project:    strings.ToLower(req.Project),
+		GroupID:    strings.TrimSpace(req.GroupID),
+		GroupName:  req.Name,
+		GroupKind:  req.Kind,
+		GroupScope: req.Scope,
+		Clear:      req.Clear,
+	})
+	if err != nil {
+		writeDashboardGroupAdminError(w, err)
+		return
+	}
+	writeDashboardJSON(w, http.StatusOK, map[string]any{"ok": true, "version": resp.Version, "group": resp.Group})
+}
+
+func handleDashboardGroupDelete(w http.ResponseWriter, r *http.Request, home string) {
+	var req struct {
+		Project string `json:"project"`
+		GroupID string `json:"group_id"`
+	}
+	if !decodeDashboardJSON(w, r, &req) {
+		return
+	}
+	if !uuidPattern.MatchString(req.Project) || strings.TrimSpace(req.GroupID) == "" {
+		writeDashboardJSON(w, http.StatusBadRequest, map[string]any{"ok": false, "error": "invalid_request"})
+		return
+	}
+	ctx, cancel := context.WithTimeout(r.Context(), teamDashboardCheckTimeout)
+	defer cancel()
+	resp, err := callTeamAdminOp(ctx, home, team.Request{
+		Op:      "admin-group-delete",
+		Project: strings.ToLower(req.Project),
+		GroupID: strings.TrimSpace(req.GroupID),
+	})
+	if err != nil {
+		writeDashboardGroupAdminError(w, err)
+		return
+	}
+	writeDashboardJSON(w, http.StatusOK, map[string]any{"ok": true, "version": resp.Version, "group_id": resp.GroupID})
+}
+
+func handleDashboardGroupDisband(w http.ResponseWriter, r *http.Request, home string) {
+	var req struct {
+		Project string `json:"project"`
+		GroupID string `json:"group_id"`
+	}
+	if !decodeDashboardJSON(w, r, &req) {
+		return
+	}
+	if !uuidPattern.MatchString(req.Project) || strings.TrimSpace(req.GroupID) == "" {
+		writeDashboardJSON(w, http.StatusBadRequest, map[string]any{"ok": false, "error": "invalid_request"})
+		return
+	}
+	ctx, cancel := context.WithTimeout(r.Context(), teamDashboardCheckTimeout)
+	defer cancel()
+	resp, err := callTeamAdminOp(ctx, home, team.Request{
+		Op:      "admin-group-disband",
+		Project: strings.ToLower(req.Project),
+		GroupID: strings.TrimSpace(req.GroupID),
+	})
+	if err != nil {
+		writeDashboardGroupAdminError(w, err)
+		return
+	}
+	writeDashboardJSON(w, http.StatusOK, map[string]any{"ok": true, "version": resp.Version, "group_id": resp.GroupID})
+}
+
+func handleDashboardGroupSetLead(w http.ResponseWriter, r *http.Request, home string) {
+	var req struct {
+		Project string `json:"project"`
+		GroupID string `json:"group_id"`
+		Alias   string `json:"alias"`
+		Clear   bool   `json:"clear"`
+	}
+	if !decodeDashboardJSON(w, r, &req) {
+		return
+	}
+	if !uuidPattern.MatchString(req.Project) || strings.TrimSpace(req.GroupID) == "" || (!req.Clear && strings.TrimSpace(req.Alias) == "") {
+		writeDashboardJSON(w, http.StatusBadRequest, map[string]any{"ok": false, "error": "invalid_request"})
+		return
+	}
+	ctx, cancel := context.WithTimeout(r.Context(), teamDashboardCheckTimeout)
+	defer cancel()
+	resp, err := callTeamAdminOp(ctx, home, team.Request{
+		Op:      "admin-group-set-lead",
+		Project: strings.ToLower(req.Project),
+		GroupID: strings.TrimSpace(req.GroupID),
+		Target:  strings.TrimSpace(req.Alias),
+		Clear:   req.Clear,
+	})
+	if err != nil {
+		writeDashboardGroupAdminError(w, err)
+		return
+	}
+	writeDashboardJSON(w, http.StatusOK, map[string]any{"ok": true, "version": resp.Version, "group": resp.Group})
+}
+
+func handleDashboardGroupAssignMember(w http.ResponseWriter, r *http.Request, home string) {
+	var req struct {
+		Project             string   `json:"project"`
+		Alias               string   `json:"alias"`
+		Aliases             []string `json:"aliases"`
+		GroupID             string   `json:"group_id"`
+		ForceVacateLead     bool     `json:"force_vacate_lead"`
+		ExpectedLeadGroupID string   `json:"expected_lead_group_id"`
+	}
+	if !decodeDashboardJSON(w, r, &req) {
+		return
+	}
+	single := strings.TrimSpace(req.Alias) != ""
+	batch := len(req.Aliases) > 0
+	if !uuidPattern.MatchString(req.Project) || single == batch {
+		writeDashboardJSON(w, http.StatusBadRequest, map[string]any{"ok": false, "error": "invalid_request"})
+		return
+	}
+	ctx, cancel := context.WithTimeout(r.Context(), teamDashboardCheckTimeout)
+	defer cancel()
+	adminReq := team.Request{
+		Op:                  "admin-group-assign-member",
+		Project:             strings.ToLower(req.Project),
+		GroupID:             strings.TrimSpace(req.GroupID),
+		ForceVacateLead:     req.ForceVacateLead,
+		ExpectedLeadGroupID: strings.TrimSpace(req.ExpectedLeadGroupID),
+	}
+	if single {
+		adminReq.Target = strings.TrimSpace(req.Alias)
+	} else {
+		adminReq.MemberAliases = strings.Join(req.Aliases, ",")
+	}
+	resp, err := callTeamAdminOp(ctx, home, adminReq)
+	if err != nil {
+		writeDashboardGroupAdminError(w, err)
+		return
+	}
+	writeDashboardJSON(w, http.StatusOK, map[string]any{"ok": true, "version": resp.Version, "group_id": resp.GroupID})
+}
+
+func handleDashboardProjectTier(w http.ResponseWriter, r *http.Request, home string) {
+	var req struct {
+		Project          string `json:"project"`
+		TierMode         string `json:"tier_mode"`
+		CrossGroupPolicy string `json:"cross_group_policy"`
+	}
+	if !decodeDashboardJSON(w, r, &req) {
+		return
+	}
+	mode := strings.ToLower(strings.TrimSpace(req.TierMode))
+	if !uuidPattern.MatchString(req.Project) || (mode != "flat" && mode != "two_tier") {
+		writeDashboardJSON(w, http.StatusBadRequest, map[string]any{"ok": false, "error": "invalid_request"})
+		return
+	}
+	ctx, cancel := context.WithTimeout(r.Context(), teamDashboardCheckTimeout)
+	defer cancel()
+	resp, err := callTeamAdminOp(ctx, home, team.Request{
+		Op:               "admin-project-tier",
+		Project:          strings.ToLower(req.Project),
+		TierMode:         mode,
+		CrossGroupPolicy: strings.TrimSpace(req.CrossGroupPolicy),
+	})
+	if err != nil {
+		writeDashboardGroupAdminError(w, err)
+		return
+	}
+	writeDashboardJSON(w, http.StatusOK, map[string]any{
+		"ok":                 true,
+		"version":            resp.Version,
+		"tier_mode":          resp.TierMode,
+		"cross_group_policy": resp.CrossGroupPolicy,
 	})
 }
 

@@ -541,7 +541,7 @@ func mailSessionTakeoverExecute(tx *sql.Tx, r Request, me Member, now int64) (Re
 		}
 		newEpoch := prevEpoch + 1
 
-		res, err := tx.Exec(`UPDATE mail_messages SET target_id=?,target_address=?,state='ACKED',claim_until=0,
+		res, err := tx.Exec(`UPDATE mail_messages SET target_id=?,target_address=CASE WHEN lower(target_address) LIKE '@group:%' THEN target_address ELSE ? END,state='ACKED',claim_until=0,
 			acked_at=CASE WHEN acked_at>0 THEN acked_at ELSE ? END,
 			agy_read_at=CASE WHEN route='agy_sidecar' AND agy_read_at=0 THEN ? ELSE agy_read_at END,
 			work_stage=CASE WHEN work_stage IN ('','RECEIVED','INTERRUPTED','ESCALATED') THEN 'IN_PROGRESS' ELSE work_stage END,
@@ -710,6 +710,9 @@ func mailSessionTakeoverExecute(tx *sql.Tx, r Request, me Member, now int64) (Re
 		}
 		if _, err := tx.Exec(`UPDATE projects SET version=version+1 WHERE id=? AND version=?`,
 			me.Project, ver); err != nil {
+			return Response{}, err
+		}
+		if _, err := vacateGroupLeadTx(tx, me.Project, from.ID, from.Alias, now, ver+1); err != nil {
 			return Response{}, err
 		}
 		bundle.PreviousOwnerRetired = true

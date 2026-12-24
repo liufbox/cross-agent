@@ -284,11 +284,20 @@ func cleanSamePlatformField(s string, maxLen int) string {
 
 func teamHTTPStatusError(status int, body []byte) error {
 	var envelope struct {
-		Error    string `json:"error"`
-		Platform string `json:"platform,omitempty"`
-		Alias    string `json:"alias,omitempty"`
-		Peer     string `json:"peer,omitempty"`
-		Native   string `json:"native,omitempty"`
+		Error           string `json:"error"`
+		Platform        string `json:"platform,omitempty"`
+		Alias           string `json:"alias,omitempty"`
+		Peer            string `json:"peer,omitempty"`
+		Native          string `json:"native,omitempty"`
+		GroupID         string `json:"group_id,omitempty"`
+		Name            string `json:"name,omitempty"`
+		FromGroup       string `json:"from_group,omitempty"`
+		FromGroupName   string `json:"from_group_name,omitempty"`
+		ToGroup         string `json:"to_group,omitempty"`
+		ToGroupName     string `json:"to_group_name,omitempty"`
+		SuggestedTarget string `json:"suggested_target,omitempty"`
+		SuggestedName   string `json:"suggested_name,omitempty"`
+		Reason          string `json:"reason,omitempty"`
 	}
 	if json.Unmarshal(body, &envelope) == nil {
 		switch envelope.Error {
@@ -299,6 +308,35 @@ func teamHTTPStatusError(status int, body []byte) error {
 				cleanSamePlatformField(envelope.Peer, 256),
 				cleanSamePlatformField(envelope.Native, 256),
 			))
+		case "tier_route_blocked":
+			return errors.New(team.FormatTierRouteBlockedMessage(
+				cleanSamePlatformField(envelope.FromGroup, 64),
+				cleanSamePlatformField(envelope.FromGroupName, 128),
+				cleanSamePlatformField(envelope.ToGroup, 64),
+				cleanSamePlatformField(envelope.ToGroupName, 128),
+				cleanSamePlatformField(envelope.SuggestedTarget, 128),
+				cleanSamePlatformField(envelope.SuggestedName, 128),
+				cleanSamePlatformField(envelope.Reason, 64),
+			))
+		case "group_lead_unavailable":
+			return errors.New(team.FormatGroupLeadUnavailableMessage(
+				cleanSamePlatformField(envelope.GroupID, 64),
+				cleanSamePlatformField(envelope.Name, 128),
+			))
+		case "group_not_found":
+			return errors.New("group was not found in this project (group_not_found)")
+		case "group_already_exists":
+			return errors.New("group ID already exists in this project (group_already_exists)")
+		case "group_not_empty":
+			return errors.New("group is not empty; use disband to release members and tasks without closing sessions (group_not_empty)")
+		case "group_lead_conflict":
+			return errors.New("member is currently a tier-2 group lead; vacate lead first or confirm force_vacate_lead (group_lead_conflict)")
+		case "group_reassign_rejected":
+			return errors.New("cannot change group via team join; use team group assign or the dashboard (group_reassign_rejected)")
+		case "group_unauthorized":
+			return errors.New("only @master or local administrator can manage groups (group_unauthorized)")
+		case "group_invalid_field":
+			return errors.New("invalid group field value (group_invalid_field)")
 		case "credential_retired":
 			return team.ErrRetiredCredential
 		case "leave_identity_mismatch":
@@ -790,6 +828,12 @@ func teamAdminHandler(s *team.Store, adminKey string, handle func(context.Contex
 			}
 			return handle(ctx, r)
 		}
+		if r.Op == "admin-group-create" || r.Op == "admin-group-update" || r.Op == "admin-group-delete" || r.Op == "admin-group-disband" || r.Op == "admin-group-set-lead" || r.Op == "admin-group-assign-member" || r.Op == "admin-project-tier" {
+			if r.Platform != "" || r.Native != "" || r.Secret != "" || !hmac.Equal([]byte(r.AdminSecret), []byte(adminKey)) {
+				return team.Response{}, errors.New("unauthorized group management request")
+			}
+			return handle(ctx, r)
+		}
 		if (r.Op == "takeover" || r.Op == "session-takeover") && r.AdminSecret != "" {
 			if !hmac.Equal([]byte(r.AdminSecret), []byte(adminKey)) {
 				return team.Response{}, errors.New("unauthorized takeover approval")
@@ -907,6 +951,45 @@ func teamHTTPHandler(installSecret string, handle func(context.Context, team.Req
 		}
 		response, err := handle(r.Context(), request)
 		if err != nil {
+			var tierBlocked *team.TierRouteBlockedError
+			if errors.As(err, &tierBlocked) {
+				payload := map[string]string{"error": "tier_route_blocked"}
+				if v := cleanSamePlatformField(tierBlocked.FromGroup, 64); v != "" {
+					payload["from_group"] = v
+				}
+				if v := cleanSamePlatformField(tierBlocked.FromGroupName, 128); v != "" {
+					payload["from_group_name"] = v
+				}
+				if v := cleanSamePlatformField(tierBlocked.ToGroup, 64); v != "" {
+					payload["to_group"] = v
+				}
+				if v := cleanSamePlatformField(tierBlocked.ToGroupName, 128); v != "" {
+					payload["to_group_name"] = v
+				}
+				if v := cleanSamePlatformField(tierBlocked.SuggestedTarget, 128); v != "" {
+					payload["suggested_target"] = v
+				}
+				if v := cleanSamePlatformField(tierBlocked.SuggestedName, 128); v != "" {
+					payload["suggested_name"] = v
+				}
+				if v := cleanSamePlatformField(tierBlocked.Reason, 64); v != "" {
+					payload["reason"] = v
+				}
+				teamJSON(w, http.StatusBadRequest, payload)
+				return
+			}
+			var groupErr *team.GroupError
+			if errors.As(err, &groupErr) && groupErr.Code == "group_lead_unavailable" {
+				payload := map[string]string{"error": "group_lead_unavailable"}
+				if v := cleanSamePlatformField(groupErr.GroupID, 64); v != "" {
+					payload["group_id"] = v
+				}
+				if v := cleanSamePlatformField(groupErr.Name, 128); v != "" {
+					payload["name"] = v
+				}
+				teamJSON(w, http.StatusBadRequest, payload)
+				return
+			}
 			var samePlat *team.SamePlatformNativeError
 			if errors.As(err, &samePlat) {
 				payload := map[string]string{"error": "same_platform_native"}
@@ -944,6 +1027,13 @@ func publicTeamErrorCode(err error) string {
 	}
 	if code := team.TaskErrorCode(err); code != "" {
 		return code
+	}
+	if code := team.GroupErrorCode(err); code != "" {
+		return code
+	}
+	var tierBlocked *team.TierRouteBlockedError
+	if errors.As(err, &tierBlocked) {
+		return "tier_route_blocked"
 	}
 	var samePlat *team.SamePlatformNativeError
 	if errors.As(err, &samePlat) {
@@ -1040,7 +1130,7 @@ func publicTeamErrorCode(err error) string {
 		return "native_peer_unavailable"
 	case "stale project version":
 		return "stale_version"
-	case "unauthorized main change", "unauthorized member removal", "not authorized to remove members", "unauthorized session takeover request", "unauthorized takeover approval", "unexpected administrator credential":
+	case "unauthorized main change", "unauthorized member removal", "not authorized to remove members", "unauthorized session takeover request", "unauthorized takeover approval", "unauthorized group management request", "unexpected administrator credential":
 		return "unauthorized"
 	case "stale project version or target member ID":
 		return "stale_version"

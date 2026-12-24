@@ -390,3 +390,12 @@ func buildDashboardJoinPrompt(exePath, projectID, role string) string {
 		exePath, projectID, roleClause,
 	)
 }
+
+func buildDashboardGroupJoinPrompt(exePath, projectID, role, groupID string) string {
+	gid := strings.ToLower(strings.TrimSpace(groupID))
+	if gid == "" {
+		return buildDashboardJoinPrompt(exePath, projectID, role)
+	}
+	base := buildDashboardJoinPrompt(exePath, projectID, role)
+	return strings.Replace(base, "team join --project "+projectID, "team join --project "+projectID+" --group "+gid, 1)
+}

@@ -136,13 +136,44 @@
     .member-search::placeholder{color:#909a94}
     .quick-filters{background:#eef4f0;border-color:#d6e3da}
     .member-table.grouped-mode .col-platform,.member-table.grouped-mode th:nth-child(2),.member-table.grouped-mode td:nth-child(2){display:none}
+    .view-switch-pair{display:inline-flex;align-items:center;gap:4px}
+    .view-switch-btn{border:1px solid #d4dfd7;background:#f6f8f5;color:#4a5d56;border-radius:7px;padding:5px 10px;font-size:11px;font-weight:600;white-space:nowrap}
+    .view-switch-btn[aria-pressed=true]{background:#1c5347;color:#fff;border-color:#1c5347}
+    .group-row.tier-group-row td{background:#eef4f1!important;border-top:1px solid #cfdcd4;border-bottom:1px solid #d8e4dd}
+    .group-row.tier-direct-row td{background:#f6f7f2!important}
+    .group-row.tier-master-row td{background:#e7f0eb!important;border-top:1px solid #bfd3c8;border-bottom:1px solid #c9dbd1}
+    .tier-badge{display:inline-flex;align-items:center;border-radius:5px;padding:1px 6px;font-size:10px;font-weight:700;white-space:nowrap;background:#dfeee7;color:#1d5a46}
+    .tier-badge.kind{background:#e8ecf2;color:#3d536b;font-weight:600}
+    .tier-badge.vacant{background:#fff1d9;color:#9a5a17;border:1px solid #ebd0a0}
+    .tier-badge.lead{background:#dbeee5;color:#165c42;border:1px solid #b8dac9}
+    .tier-badge.mode-two{background:#1c5347;color:#fff}
+    .tier-badge.mode-flat{background:#eef1ec;color:#52615b}
+    .tier-addr{font:10.5px var(--mono);color:#4f665f;font-weight:600}
+    .tier-scope{font-size:10.5px;color:#62736b;font-weight:400;max-width:min(340px,100%);overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
+    .tier-inline-assign{max-width:142px;height:24px;border:1px solid #cfdbd3;border-radius:5px;background:#fff;color:#2c423b;padding:0 4px;font-size:10px}
+    .tier-report-note{display:inline-block;margin-left:4px;font-size:9.5px;color:#5a7068;background:#f0f5f2;border-radius:4px;padding:1px 4px}
+    .group-more-details{margin-top:8px;border:1px solid #e1e8e2;border-radius:7px;padding:7px 10px;background:#f8faf8}
+    .group-more-details summary{cursor:pointer;font-size:11px;font-weight:600;color:#3a524b}
+    .group-manage-sec{border-top:1px solid #e6ece7;padding-top:10px;margin-top:10px}
+    .group-manage-sec h4{margin:0 0 6px;font-size:12px;color:#24443c}
+    .disband-confirm-box{margin-top:8px;padding:10px;border:1px solid #e5b8b0;background:#fff4f2;border-radius:7px;color:#822f26;font-size:11px;line-height:1.5}
     .actions-cell{white-space:normal}
-    .actions-cell .row-actions{margin-top:0;gap:5px}
+    .actions-cell .row-actions{margin-top:0;gap:4px;flex-wrap:wrap}
+    .actions-cell .ctrl-btn{padding:3px 6px;font-size:10px}
     .num.has-pending{color:#8f4d19;font-weight:700}
     .detail-backdrop{position:fixed;inset:0;z-index:990;background:#10221f4d}
     .detail-backdrop[hidden]{display:none}
     .detail-head-row{display:flex;align-items:center;justify-content:space-between;gap:8px}
     .detail-close{display:none}
+    @media(min-width:1021px){
+      .member-table tr.tier-child-row td:first-child{position:relative;padding-left:34px}
+      .member-table tr.tier-child-row td:first-child::before{content:"";position:absolute;left:18px;top:0;bottom:0;border-left:1.5px solid #c5d4cb}
+      .member-table tr.tier-child-row.tier-child-last td:first-child::before{bottom:50%}
+      .member-table tr.tier-child-row td:first-child::after{content:"";position:absolute;left:18px;top:50%;width:12px;border-top:1.5px solid #c5d4cb}
+      .member-table tr.tier-branch-row td:first-child{position:relative;padding-left:28px!important}
+      .member-table tr.tier-branch-row td:first-child::before{content:"";position:absolute;left:13px;top:0;bottom:0;border-left:1.5px solid #b5c9bd}
+      .member-table tr.tier-branch-row td:first-child::after{content:"";position:absolute;left:13px;top:50%;width:11px;border-top:1.5px solid #b5c9bd}
+    }
     @media(max-width:1400px){
       .content-grid{grid-template-columns:minmax(0,1fr)}
       .detail-card{position:fixed;top:0;right:0;bottom:0;width:min(420px,92vw);z-index:1000;overflow:auto;border-radius:0;border-left:1px solid #cfd9d2;transform:translateX(100%);transition:transform .2s ease;box-shadow:-12px 0 36px #10221f28}
@@ -168,7 +199,7 @@
       <div class="error-banner" id="error-banner" role="alert"></div><div class="ctrl-toast" id="ctrl-toast" role="status" aria-live="polite"></div><div class="freshness-banner" id="freshness-banner" role="status" aria-live="polite"></div><section class="issues" id="issues" aria-live="polite"></section>
       <div class="quick-bar" id="quick-action-bar" role="region" aria-label="常用快捷操作" hidden></div>
       <div class="content-grid">
-        <section class="table-card" aria-label="团队成员"><div class="table-top"><div><div class="section-title">会话目录</div><div class="table-caption" id="member-caption">成员状态与收发概览</div></div><div class="member-controls"><input id="member-search" class="member-search" type="search" placeholder="搜索成员 / 标题 / 职责…" aria-label="搜索成员" autocomplete="off"><div class="filters quick-filters" id="quick-filters" role="group" aria-label="快捷状态筛选"><button type="button" class="filter" data-quick-filter="all" aria-pressed="true">全部</button><button type="button" class="filter" data-quick-filter="online" aria-pressed="false">在线</button><button type="button" class="filter" data-quick-filter="resumable" aria-pressed="false">离线可恢复</button><button type="button" class="filter" data-quick-filter="anomaly" aria-pressed="false">有异常</button></div><div class="filters" role="group" aria-label="筛选登记状态"><button type="button" class="filter" data-filter="all" aria-pressed="true">全部</button><button type="button" class="filter" data-filter="ready" aria-pressed="false">已验证</button><button type="button" class="filter" data-filter="pending" aria-pressed="false">待验证</button><button type="button" class="filter" data-filter="handoff" aria-pressed="false">交接中</button><button type="button" class="filter" data-filter="observed" aria-pressed="false">仅观察</button></div><button type="button" class="ctrl-btn" id="group-toggle" aria-pressed="true">按 Agent 分组</button><label><span class="sr-only">筛选会话状态</span><select class="filter-select" id="session-filter" aria-label="筛选会话状态"><option value="all">全部会话状态</option></select></label></div></div><div class="session-summary" id="session-summary" aria-label="会话状态汇总" aria-live="polite"></div><div class="table-scroll"><table class="member-table grouped-mode"><colgroup><col style="width:210px"><col class="col-platform" style="width:96px"><col><col style="width:72px"><col style="width:52px"><col style="width:56px"><col style="width:115px"><col style="width:175px"><col style="width:155px"></colgroup><thead><tr><th>成员 / 标识</th><th>平台</th><th>职责</th><th>登记</th><th>发出</th><th>已消费</th><th>待处理</th><th>会话状态 / 收件证据</th><th>操作</th></tr></thead><tbody id="member-rows"></tbody></table></div><div class="empty" id="table-empty" hidden><div class="empty-mark"><svg width="17" height="17" viewBox="0 0 24 24" fill="none"><path d="M4 5.5h16v13H4zM8 9h8M8 13h5" stroke="currentColor" stroke-width="1.5" stroke-linecap="round"/></svg></div><strong id="empty-title">暂无成员</strong><span id="empty-copy">选择一个项目查看成员。</span></div></section>
+        <section class="table-card" aria-label="团队成员"><div class="table-top"><div><div class="section-title">会话目录</div><div class="table-caption" id="member-caption">成员状态与收发概览</div></div><div class="member-controls"><input id="member-search" class="member-search" type="search" placeholder="搜索成员 / 标题 / 职责…" aria-label="搜索成员" autocomplete="off"><div class="filters quick-filters" id="quick-filters" role="group" aria-label="快捷状态筛选"><button type="button" class="filter" data-quick-filter="all" aria-pressed="true">全部</button><button type="button" class="filter" data-quick-filter="online" aria-pressed="false">在线</button><button type="button" class="filter" data-quick-filter="resumable" aria-pressed="false">离线可恢复</button><button type="button" class="filter" data-quick-filter="anomaly" aria-pressed="false">有异常</button></div><div class="filters" role="group" aria-label="筛选登记状态"><button type="button" class="filter" data-filter="all" aria-pressed="true">全部</button><button type="button" class="filter" data-filter="ready" aria-pressed="false">已验证</button><button type="button" class="filter" data-filter="pending" aria-pressed="false">待验证</button><button type="button" class="filter" data-filter="handoff" aria-pressed="false">交接中</button><button type="button" class="filter" data-filter="observed" aria-pressed="false">仅观察</button></div><button type="button" class="ctrl-btn" id="group-toggle" hidden aria-pressed="true">按 Agent 分组</button><div class="view-switch-pair" role="group" aria-label="看板视图切换"><button type="button" class="view-switch-btn" id="view-tier-btn" data-view-mode="tier" aria-pressed="false">按二级组（树形）</button><button type="button" class="view-switch-btn" id="view-agent-btn" data-view-mode="agent" aria-pressed="true">按 Agent</button></div><label><span class="sr-only">筛选会话状态</span><select class="filter-select" id="session-filter" aria-label="筛选会话状态"><option value="all">全部会话状态</option></select></label></div></div><div class="session-summary" id="session-summary" aria-label="会话状态汇总" aria-live="polite"></div><div class="table-scroll"><table class="member-table grouped-mode"><colgroup><col style="width:210px"><col class="col-platform" style="width:96px"><col><col style="width:72px"><col style="width:52px"><col style="width:56px"><col style="width:115px"><col style="width:175px"><col style="width:155px"></colgroup><thead><tr><th>成员 / 标识</th><th>平台</th><th>职责</th><th>登记</th><th>发出</th><th>已消费</th><th>待处理</th><th>会话状态 / 收件证据</th><th>操作</th></tr></thead><tbody id="member-rows"></tbody></table></div><div class="empty" id="table-empty" hidden><div class="empty-mark"><svg width="17" height="17" viewBox="0 0 24 24" fill="none"><path d="M4 5.5h16v13H4zM8 9h8M8 13h5" stroke="currentColor" stroke-width="1.5" stroke-linecap="round"/></svg></div><strong id="empty-title">暂无成员</strong><span id="empty-copy">选择一个项目查看成员。</span></div></section>
         <aside class="detail-card" aria-label="成员详情" id="detail"><div class="detail-placeholder"><svg width="20" height="20" viewBox="0 0 24 24" fill="none"><circle cx="12" cy="8" r="3.2" stroke="currentColor" stroke-width="1.4"/><path d="M5.5 20c.5-3.2 2.7-5 6.5-5s6 1.8 6.5 5" stroke="currentColor" stroke-width="1.4" stroke-linecap="round"/></svg><div>选择一位成员查看会话详情</div></div></aside>
       </div>
       <details class="tasks-fold" id="tasks-fold" data-section="tasks">
@@ -214,9 +245,9 @@
     const $=s=>document.querySelector(s), $$=s=>Array.from(document.querySelectorAll(s));
     const prefsKey='agentlink.dashboard.prefs.v1';
     function loadPrefs(){try{const raw=localStorage.getItem(prefsKey);return raw?JSON.parse(raw)||{}:{}}catch{return {}}}
-    function savePrefs(){try{localStorage.setItem(prefsKey,JSON.stringify({projectId:state.projectId,groupByAgent:state.groupByAgent,collapsedGroups:Array.from(state.collapsedGroups),statsOpen:!!$('#stats-fold')?.open}))}catch{}}
+    function savePrefs(){try{localStorage.setItem(prefsKey,JSON.stringify({projectId:state.projectId,groupByAgent:state.groupByAgent,viewModeByProject:Object.fromEntries(state.viewModeByProject),collapsedGroups:Array.from(state.collapsedGroups),statsOpen:!!$('#stats-fold')?.open}))}catch{}}
     const savedPrefs=loadPrefs();
-    const state={snapshot:null,projectId:'',savedProjectId:typeof savedPrefs.projectId==='string'?savedPrefs.projectId:'',memberId:'',memberByProject:new Map(),filter:'all',quickFilter:'all',memberSearch:'',sessionFilter:'all',search:'',lastSuccess:0,loading:false,error:'',d1OpenMember:'',requestId:0,snapshotMark:null,freshness:'unknown',clockAnchor:null,clockSuspect:false,clockRecoverySuccesses:0,lastServerTime:0,displaySignature:'',d1Round:null,d1Rounds:new Map(),d1StartAlias:'',groupByAgent:savedPrefs.groupByAgent!==false,collapsedGroups:new Set(Array.isArray(savedPrefs.collapsedGroups)?savedPrefs.collapsedGroups:[]),ctrlPanel:'',lastJoinPrompt:'',promptTitle:'',promptText:'',removePreview:null,takeoverLease:null,detailDrawerOpen:false,detailMemberKey:'',newDraft:{name:'',role:''},batchChecked:null,argsDraft:null,dirDraft:'',tasksOpenByProject:new Map(),taskStateFilter:'all',taskOwnerFilter:'all',renderingTasks:false};
+    const state={snapshot:null,projectId:'',savedProjectId:typeof savedPrefs.projectId==='string'?savedPrefs.projectId:'',memberId:'',memberByProject:new Map(),filter:'all',quickFilter:'all',memberSearch:'',sessionFilter:'all',search:'',lastSuccess:0,loading:false,error:'',d1OpenMember:'',requestId:0,snapshotMark:null,freshness:'unknown',clockAnchor:null,clockSuspect:false,clockRecoverySuccesses:0,lastServerTime:0,displaySignature:'',d1Round:null,d1Rounds:new Map(),d1StartAlias:'',groupByAgent:savedPrefs.groupByAgent!==false,viewModeByProject:new Map(Object.entries(savedPrefs.viewModeByProject&&typeof savedPrefs.viewModeByProject==='object'?savedPrefs.viewModeByProject:{})),collapsedGroups:new Set(Array.isArray(savedPrefs.collapsedGroups)?savedPrefs.collapsedGroups:[]),ctrlPanel:'',lastJoinPrompt:'',promptTitle:'',promptText:'',removePreview:null,takeoverLease:null,detailDrawerOpen:false,detailMemberKey:'',newDraft:{name:'',role:'',groupId:''},groupCreateDraft:{name:'',groupId:'',kind:'',scope:'',leadAlias:'',members:new Set()},groupManageId:'',groupDisbandConfirm:false,tierDraft:{mode:'flat',policy:'via_lead'},batchChecked:null,argsDraft:null,dirDraft:'',tasksOpenByProject:new Map(),taskStateFilter:'all',taskOwnerFilter:'all',renderingTasks:false};
     if($('#stats-fold'))$('#stats-fold').open=savedPrefs.statsOpen===true;
     const fmt=new Intl.NumberFormat('zh-CN');
     const el=(tag,cls,text)=>{const n=document.createElement(tag);if(cls)n.className=cls;if(text!==undefined)n.textContent=String(text);return n};
@@ -459,7 +490,7 @@
       $('#change-count').textContent=pending?'待主控确认 '+safeCount(pending)+' 条 · 在主控会话查看 team events':events.length?'近期 '+events.length+' 条 · 已全部确认':'退出历史与未结元数据';
       const guide=$('#departures-guide');guide.hidden=!p?.has_departures;guide.textContent=p?.has_departures?`已退出成员不在上方目录。主控在原会话用 team departures --project ${p.project} 查看退出类型、操作者、当前跟进主控及未结收发元数据；满页按返回 cursor 翻页。历史不开放正文、挑战或原身份收件。`:'';
       list.replaceChildren();
-      const labels={JOINED:'完成验证',HANDOFF:'开始交接',HANDOFF_CANCELLED:'取消交接',LEFT:'退出项目',REMOVED:'主控移除',MAIN_CHANGED:'接任主控',MAIN_SET:'接任主控'};
+      const labels={JOINED:'完成验证',HANDOFF:'开始交接',HANDOFF_CANCELLED:'取消交接',LEFT:'退出项目',REMOVED:'主控移除',MAIN_CHANGED:'接任主控',MAIN_SET:'接任主控',GROUP_LEAD_VACATED:'组长空缺',GROUP_LEAD_CHANGED:'组长变更',GROUP_DISBANDED:'小组解散'};
       for(const event of events){
         const item=el('li');
         item.append(el('time','',localTime(event.at)),el('strong','','@'+event.alias),el('span','',labels[event.kind]||event.kind),el('small','','事件 #'+event.id+' · 名册 v'+event.version));
@@ -864,6 +895,52 @@
       showCtrlToast('剪贴板受限，已在下方展开提示词并自动选中，请按 Ctrl+C 复制。','warn');
       return false;
     }
+    function desktopGroupJoinPrompt(p,groupId){
+      const base=desktopJoinPrompt(p);
+      const gid=String(groupId||'').trim().toLowerCase();
+      if(!gid)return base;
+      const proj=String(p?.project||'');
+      return base.replace(`team join --project ${proj}`,`team join --project ${proj} --group ${gid}`);
+    }
+    function projectViewMode(p){
+      if(!p)return 'agent';
+      const saved=state.viewModeByProject.get(p.project);
+      if(saved==='tier'||saved==='agent')return saved;
+      const hasGroups=Array.isArray(p.groups)&&p.groups.length>0;
+      return (hasGroups||p.tier_mode==='two_tier')?'tier':'agent';
+    }
+    function groupDisplayById(p,groupId){
+      const g=(p?.groups||[]).find(x=>x.group_id===groupId);
+      if(!g)return groupId?`@group:${groupId}`:'直属总控';
+      return `${g.name}(@group:${g.group_id})`;
+    }
+    async function triggerAssignMemberGroup(p,m,targetGroupId,selEl){
+      if(!p||!m)return;
+      const curGid=String(m.group_id||'');
+      const nextGid=String(targetGroupId||'');
+      if(curGid===nextGid)return;
+      let forceVacate=false;
+      let expectedLeadGid='';
+      if(m.group_lead&&curGid){
+        const curLabel=groupDisplayById(p,curGid);
+        const destLabel=nextGid?groupDisplayById(p,nextGid):'直属总控';
+        const ok=window.confirm(`@${m.alias} 是 ${curLabel} 的现任组长。确定将其卸任并调至「${destLabel}」吗？（原组组长将暂时空缺并自动开放直连 @master 逃生口）`);
+        if(!ok){if(selEl)selEl.value=curGid;return}
+        forceVacate=true;
+        expectedLeadGid=curGid;
+      }
+      if(selEl)selEl.disabled=true;
+      try{
+        const {data}=await postControlAPI('group/assign-member',{project:p.project,alias:m.alias,group_id:nextGid,force_vacate_lead:forceVacate,expected_lead_group_id:expectedLeadGid});
+        if(!data.ok){
+          showCtrlToast(data.error||'调组失败。',data.code==='UNSUPPORTED_SERVICE'?'warn':'err');
+          if(selEl)selEl.value=curGid;
+          return;
+        }
+        showCtrlToast(`已将 @${m.alias} 调至「${nextGid?groupDisplayById(p,nextGid):'直属总控'}」。`,'ok');
+        await refresh();
+      }finally{if(selEl)selEl.disabled=snapshotUnavailable()}
+    }
     function leaveMemberPrompt(p,m){
       return `请先执行 team health，再执行无参数 team leave 预览本人项目 ${p.project}、地址 @${m.alias}、未结收发和版本。仅在我明确确认后，如未结为 0 用 team leave --state finish，仍有未结且我确认移交跟进元数据给当前主控时用 team leave --state transfer（均需填入最新预览的 --project、--id、--version）。保留全部历史消息，禁止删信或重发。`;
     }
@@ -999,7 +1076,7 @@
       const resumable=(p.members||[]).filter(m=>m.platform==='claude'&&memberControl(m)?.can_resume);
       const left=el('div','quick-bar-actions');
       const addBtn=el('button','ctrl-btn primary','+ 新增 Claude 会话');addBtn.type='button';addBtn.disabled=unavailable;if(unavailable)addBtn.title=disTip;
-      addBtn.addEventListener('click',()=>{if(addBtn.disabled)return;state.ctrlPanel='new';renderCtrlPanel(p,true)});
+      addBtn.addEventListener('click',()=>{if(addBtn.disabled)return;state.newDraft={name:'',role:'',groupId:''};state.lastJoinPrompt='';state.ctrlPanel='new';renderCtrlPanel(p,true)});
       left.append(addBtn);
       if(resumable.length>0){
         const batchBtn=el('button','ctrl-btn',`一键恢复离线 (${resumable.length})`);batchBtn.type='button';batchBtn.disabled=unavailable;if(unavailable)batchBtn.title=disTip;
@@ -1010,7 +1087,12 @@
       codexJoin.addEventListener('click',()=>copyPromptWithFallback(p,'Codex 新增会话加入提示',desktopJoinPrompt(p),'已复制 Codex 新增会话加入提示，请到对应桌面版新会话 Ctrl+V 粘贴。'));
       const agyJoin=el('button','ctrl-btn','复制 AGY 加入提示');agyJoin.type='button';
       agyJoin.addEventListener('click',()=>copyPromptWithFallback(p,'Antigravity 新增会话加入提示',desktopJoinPrompt(p),'已复制 Antigravity 新增会话加入提示，请到对应桌面版新会话 Ctrl+V 粘贴。'));
-      left.append(codexJoin,agyJoin);
+      const newGroupBtn=el('button','ctrl-btn','+ 新建二级组');newGroupBtn.type='button';newGroupBtn.disabled=unavailable;if(unavailable)newGroupBtn.title=disTip;
+      newGroupBtn.addEventListener('click',()=>{if(newGroupBtn.disabled)return;state.groupCreateDraft={name:'',groupId:'',kind:'',scope:'',leadAlias:'',members:new Set()};state.ctrlPanel='group-create';renderCtrlPanel(p,true)});
+      const isTwoTier=p.tier_mode==='two_tier';
+      const tierBtn=el('button','ctrl-btn'+(isTwoTier?' primary':''),isTwoTier?'二级控制':'扁平自由');tierBtn.type='button';tierBtn.disabled=unavailable;tierBtn.title=unavailable?disTip:(isTwoTier?'当前为严格二级控制，点击切换模式或跨组策略':'当前为扁平自由协作，点击切换为二级控制');
+      tierBtn.addEventListener('click',()=>{if(tierBtn.disabled)return;state.tierDraft={mode:p.tier_mode==='two_tier'?'two_tier':'flat',policy:p.cross_group_policy==='allow'?'allow':'via_lead'};state.ctrlPanel='tier-mode';renderCtrlPanel(p,true)});
+      left.append(codexJoin,agyJoin,newGroupBtn,tierBtn);
       const right=el('div','quick-bar-meta');
       const dirSpan=el('span','ctrl-dir',savedDir?`目录：${savedDir}`:'未记录项目目录');
       dirSpan.title=savedDir||'尚未记录项目默认目录';
@@ -1025,7 +1107,7 @@
       qBar.append(left,right);
     }
     function closeCtrlModal(){
-      state.ctrlPanel='';state.lastJoinPrompt='';state.promptTitle='';state.promptText='';state.removePreview=null;state.takeoverLease=null;state.argsDraft=null;state.batchChecked=null;state.dirDraft='';
+      state.ctrlPanel='';state.lastJoinPrompt='';state.promptTitle='';state.promptText='';state.removePreview=null;state.takeoverLease=null;state.argsDraft=null;state.batchChecked=null;state.dirDraft='';state.newDraft.groupId='';state.groupManageId='';state.groupDisbandConfirm=false;
       const modal=$('#ctrl-modal'),panel=$('#ctrl-panel');
       if(modal)modal.hidden=true;
       if(panel){panel.classList.remove('show');panel.dataset.mode='';panel.dataset.project='';panel.dataset.target='';panel.replaceChildren()}
@@ -1034,7 +1116,7 @@
       const modal=$('#ctrl-modal'),panel=$('#ctrl-panel');
       if(!modal||!panel)return;
       if(!p||!state.ctrlPanel){closeCtrlModal();return}
-      const targetKey=state.ctrlPanel==='remove'?(state.removePreview?.alias||''):state.ctrlPanel==='takeover-lease'?(state.takeoverLease?.alias||''):'';
+      const targetKey=state.ctrlPanel==='remove'?(state.removePreview?.alias||''):state.ctrlPanel==='takeover-lease'?(state.takeoverLease?.alias||''):state.ctrlPanel==='group-manage'?(state.groupManageId||''):'';
       if(!force&&!modal.hidden&&panel.dataset.mode===state.ctrlPanel&&panel.dataset.project===p.project&&panel.dataset.target===targetKey){
         return;
       }
@@ -1142,9 +1224,238 @@
         setTimeout(()=>{try{cancelBtn.focus()}catch{}},0);
         return;
       }
+      if(state.ctrlPanel==='tier-mode'){
+        panel.append(el('h3','','切换项目通讯控制模式'));
+        const modeWrap=el('label','ctrl-field','通讯控制模式');
+        const modeSel=el('select');
+        for(const [val,lbl] of [['flat','扁平自由（所有成员可直接互发，默认）'],['two_tier','二级控制（已入组禁直连 @master，按组长分层收口）']]){
+          const o=el('option','',lbl);o.value=val;modeSel.append(o);
+        }
+        modeSel.value=state.tierDraft.mode||'flat';
+        modeWrap.append(modeSel);
+        const polWrap=el('label','ctrl-field','跨组策略（仅二级控制下生效）');
+        const polSel=el('select');
+        for(const [val,lbl] of [['via_lead','经组长（默认严格分层，组长空缺自动放行）'],['allow','允许直连（保留 @master 二级隔离，放开跨组互发）']]){
+          const o=el('option','',lbl);o.value=val;polSel.append(o);
+        }
+        polSel.value=state.tierDraft.policy||'via_lead';
+        polWrap.append(polSel);
+        const syncPolVis=()=>{polWrap.hidden=modeSel.value!=='two_tier';state.tierDraft.mode=modeSel.value;state.tierDraft.policy=polSel.value};
+        modeSel.addEventListener('change',syncPolVis);
+        polSel.addEventListener('change',syncPolVis);
+        syncPolVis();
+        panel.append(modeWrap,polWrap);
+        const vacantGroups=(p.groups||[]).filter(g=>!g.lead_alias);
+        if(vacantGroups.length>0){
+          panel.append(el('p','detection-note',`提示：当前有 ${vacantGroups.length} 个二级组暂缺组长（${vacantGroups.map(g=>`${g.name}(@group:${g.group_id})`).join('、')}）；在二级控制下这些组会自动开放直连 @master 逃生口，不阻断切换。`));
+        }
+        const actions=el('div','ctrl-actions');
+        const saveBtn=el('button','ctrl-btn primary','应用模式设置');saveBtn.type='button';
+        saveBtn.addEventListener('click',async()=>{
+          saveBtn.disabled=true;
+          try{
+            const {data}=await postControlAPI('project/tier',{project:p.project,tier_mode:modeSel.value,cross_group_policy:polSel.value});
+            if(!data.ok){showCtrlToast(data.error||'切换模式失败。',data.code==='UNSUPPORTED_SERVICE'?'warn':'err');saveBtn.disabled=false;return}
+            showCtrlToast(data.tier_mode==='two_tier'?`已切换为二级控制（跨组：${data.cross_group_policy==='allow'?'允许直连':'经组长'}）。`:'已切换为扁平自由模式。','ok');
+            if(data.tier_mode==='two_tier'){state.viewModeByProject.set(p.project,'tier');savePrefs()}
+            closeCtrlModal();await refresh();
+          }catch{showCtrlToast('切换模式请求失败。','err');saveBtn.disabled=false}
+        });
+        actions.append(saveBtn,closeBtn);panel.append(actions);
+        return;
+      }
+      if(state.ctrlPanel==='group-create'){
+        panel.append(el('h3','','新建二级组'));
+        const draft=state.groupCreateDraft;
+        const nameWrap=el('label','ctrl-field','组名（必填，如：购买模块 / 独立验收）');
+        const nameInput=el('input');nameInput.type='text';nameInput.placeholder='请输入组名';nameInput.value=draft.name||'';
+        nameInput.addEventListener('input',()=>{draft.name=nameInput.value});
+        nameWrap.append(nameInput);
+        const candidates=(p.members||[]).filter(m=>!isObserved(m)&&!m.main);
+        const leadWrap=el('label','ctrl-field','组长（可选，暂不选也可先建组）');
+        const leadSel=el('select');
+        const noneOpt=el('option','','暂不指定组长');noneOpt.value='';leadSel.append(noneOpt);
+        for(const m of candidates){
+          if(registration(m)!=='READY'||m.handoff||m.group_lead)continue;
+          const srcNote=m.group_id?`（将从「${(p.groups||[]).find(x=>x.group_id===m.group_id)?.name||m.group_id}」调入）`:'';
+          const opt=el('option','',`@${m.alias} · ${platformName(m.platform)}${srcNote}`);opt.value=m.alias;leadSel.append(opt);
+        }
+        leadSel.value=draft.leadAlias||'';
+        leadSel.addEventListener('change',()=>{draft.leadAlias=leadSel.value});
+        leadWrap.append(leadSel);
+        panel.append(nameWrap,leadWrap);
+        const memWrap=el('div','ctrl-field');
+        memWrap.append(el('span','','选择要并入本组的现有成员（可选，单归属）'));
+        const list=el('div','ctrl-check-list');
+        for(const m of candidates){
+          const item=el('label','ctrl-check-item');
+          const cb=el('input');cb.type='checkbox';cb.value=m.alias;cb.checked=draft.members.has(m.alias);
+          if(m.group_lead){cb.disabled=true;item.title='现任他组组长，如需调动请先在原组卸任或使用行内调组确认'}
+          cb.addEventListener('change',()=>{if(cb.checked)draft.members.add(m.alias);else draft.members.delete(m.alias)});
+          const src=m.group_id?`原属 ${groupDisplayById(p,m.group_id)}${m.group_lead?' (组长)':''}`:'直属总控';
+          item.append(cb,el('span','',`@${m.alias}`),el('small','',`${platformName(m.platform)} · ${src}`));
+          list.append(item);
+        }
+        if(!candidates.length)list.append(el('p','detection-note','当前没有可编组的非主控成员，可先建空组后再新增会话。'));
+        memWrap.append(list);
+        panel.append(memWrap);
+        const more=el('details','group-more-details');
+        more.append(el('summary','','更多选项（自定义 group_id / 标签 / 范围）'));
+        const moreGrid=el('div','ctrl-grid');
+        const idWrap=el('label','ctrl-field','自定义 group_id（留空自动生成）');
+        const idInput=el('input');idInput.type='text';idInput.placeholder='例如：purchase';idInput.value=draft.groupId||'';
+        idInput.addEventListener('input',()=>{draft.groupId=idInput.value});
+        idWrap.append(idInput);
+        const kindWrap=el('label','ctrl-field','标签 kind（可选，仅展示）');
+        const kindInput=el('input');kindInput.type='text';kindInput.placeholder='例如：模块 / 阶段';kindInput.value=draft.kind||'';
+        kindInput.addEventListener('input',()=>{draft.kind=kindInput.value});
+        kindWrap.append(kindInput);
+        moreGrid.append(idWrap,kindWrap);
+        const scopeWrap=el('label','ctrl-field','职责范围 scope（可选）');
+        const scopeInput=el('input');scopeInput.type='text';scopeInput.placeholder='例如：订单与支付闭环';scopeInput.value=draft.scope||'';
+        scopeInput.addEventListener('input',()=>{draft.scope=scopeInput.value});
+        scopeWrap.append(scopeInput);
+        more.append(moreGrid,scopeWrap);
+        panel.append(more);
+        const actions=el('div','ctrl-actions');
+        const createBtn=el('button','ctrl-btn primary','创建二级组');createBtn.type='button';
+        createBtn.addEventListener('click',async()=>{
+          const nm=nameInput.value.trim();
+          if(!nm){showCtrlToast('请输入组名。','warn');return}
+          createBtn.disabled=true;
+          try{
+            const {data}=await postControlAPI('group/create',{project:p.project,group_id:idInput.value.trim(),name:nm,kind:kindInput.value.trim(),scope:scopeInput.value.trim(),lead_alias:leadSel.value,member_aliases:Array.from(draft.members)});
+            if(!data.ok){showCtrlToast(data.error||'创建二级组失败。',data.code==='UNSUPPORTED_SERVICE'?'warn':'err');createBtn.disabled=false;return}
+            showCtrlToast(`已创建二级组「${data.group?.name||nm}」(@group:${data.group?.group_id||''})。`,'ok');
+            state.viewModeByProject.set(p.project,'tier');savePrefs();
+            closeCtrlModal();await refresh();
+          }catch{showCtrlToast('创建二级组请求失败。','err');createBtn.disabled=false}
+        });
+        actions.append(createBtn,closeBtn);panel.append(actions);
+        setTimeout(()=>{try{nameInput.focus()}catch{}},0);
+        return;
+      }
+      if(state.ctrlPanel==='group-manage'){
+        const g=(p.groups||[]).find(x=>x.group_id===state.groupManageId);
+        if(!g){closeCtrlModal();return}
+        panel.append(el('h3','',`组管理 · ${g.name}(@group:${g.group_id})`));
+        const allCandidates=(p.members||[]).filter(m=>!isObserved(m)&&!m.main);
+        // 1. 更换组长
+        const leadSec=el('div','group-manage-sec');
+        leadSec.append(el('h4','','更换组长（一步原子替换，旧组长留在本组降为组员）'));
+        const leadRow=el('div','ctrl-actions');
+        const leadSel=el('select','filter-select');
+        const clearOpt=el('option','','（清空组长）');clearOpt.value='__clear__';leadSel.append(clearOpt);
+        for(const m of allCandidates){
+          if(registration(m)!=='READY'||m.handoff)continue;
+          if(m.group_lead&&m.group_id!==g.group_id)continue;
+          const srcNote=(m.group_id&&m.group_id!==g.group_id)?`（将从「${(p.groups||[]).find(x=>x.group_id===m.group_id)?.name||m.group_id}」调入）`:'';
+          const opt=el('option','',`@${m.alias}${m.alias===g.lead_alias?'（现任组长）':srcNote}`);opt.value=m.alias;leadSel.append(opt);
+        }
+        leadSel.value=g.lead_alias||'__clear__';
+        const setLeadBtn=el('button','ctrl-btn primary','应用组长变更');setLeadBtn.type='button';
+        setLeadBtn.addEventListener('click',async()=>{
+          setLeadBtn.disabled=true;
+          const val=leadSel.value;
+          const payload=val==='__clear__'?{project:p.project,group_id:g.group_id,clear:true}:{project:p.project,group_id:g.group_id,alias:val};
+          const {data}=await postControlAPI('group/set-lead',payload);
+          if(!data.ok){showCtrlToast(data.error||'更新组长失败。',data.code==='UNSUPPORTED_SERVICE'?'warn':'err');setLeadBtn.disabled=false;return}
+          showCtrlToast(val==='__clear__'?`已清空 ${g.name}(@group:${g.group_id}) 组长。`:`已将 @${val} 设为 ${g.name}(@group:${g.group_id}) 组长。`,'ok');
+          closeCtrlModal();await refresh();
+        });
+        leadRow.append(leadSel,setLeadBtn);leadSec.append(leadRow);panel.append(leadSec);
+        // 2. 批量编组
+        const batchSec=el('div','group-manage-sec');
+        batchSec.append(el('h4','','批量编组（勾入本组，取消勾选移回直属总控）'));
+        const bList=el('div','ctrl-check-list');
+        const bChecks=[];
+        for(const m of allCandidates){
+          if(m.group_lead)continue;
+          const item=el('label','ctrl-check-item');
+          const cb=el('input');cb.type='checkbox';cb.value=m.alias;cb.checked=m.group_id===g.group_id;
+          const src=m.group_id===g.group_id?'当前在本组':(m.group_id?`原属 ${groupDisplayById(p,m.group_id)}`:'直属总控');
+          item.append(cb,el('span','',`@${m.alias}`),el('small','',`${platformName(m.platform)} · ${src}`));
+          bList.append(item);
+          bChecks.push({cb,origIn:m.group_id===g.group_id,alias:m.alias});
+        }
+        batchSec.append(bList);
+        const batchBtn=el('button','ctrl-btn','保存批量编组');batchBtn.type='button';
+        batchBtn.addEventListener('click',async()=>{
+          const toAdd=bChecks.filter(x=>x.cb.checked&&!x.origIn).map(x=>x.alias);
+          const toRemove=bChecks.filter(x=>!x.cb.checked&&x.origIn).map(x=>x.alias);
+          if(!toAdd.length&&!toRemove.length){showCtrlToast('没有需要变更的成员。','warn');return}
+          batchBtn.disabled=true;
+          if(toAdd.length){
+            const {data}=await postControlAPI('group/assign-member',{project:p.project,group_id:g.group_id,aliases:toAdd});
+            if(!data.ok){showCtrlToast(data.error||'批量入组失败。','err');batchBtn.disabled=false;return}
+          }
+          if(toRemove.length){
+            const {data}=await postControlAPI('group/assign-member',{project:p.project,group_id:'',aliases:toRemove});
+            if(!data.ok){showCtrlToast(data.error||'批量移出失败。','err');batchBtn.disabled=false;return}
+          }
+          showCtrlToast(`已更新 ${g.name}(@group:${g.group_id}) 成员（入组 ${toAdd.length}，移回直属 ${toRemove.length}）。`,'ok');
+          closeCtrlModal();await refresh();
+        });
+        batchSec.append(batchBtn);panel.append(batchSec);
+        // 3. 编辑组信息
+        const editSec=el('div','group-manage-sec');
+        editSec.append(el('h4','','编辑组信息'));
+        const eGrid=el('div','ctrl-grid');
+        const eNameWrap=el('label','ctrl-field','组名');const eName=el('input');eName.value=g.name||'';eNameWrap.append(eName);
+        const eKindWrap=el('label','ctrl-field','标签 kind（可选）');const eKind=el('input');eKind.value=g.kind||'';eKindWrap.append(eKind);
+        eGrid.append(eNameWrap,eKindWrap);
+        const eScopeWrap=el('label','ctrl-field','范围 scope（可选）');const eScope=el('input');eScope.value=g.scope||'';eScopeWrap.append(eScope);
+        const saveInfoBtn=el('button','ctrl-btn','保存组信息');saveInfoBtn.type='button';
+        saveInfoBtn.addEventListener('click',async()=>{
+          saveInfoBtn.disabled=true;
+          const {data}=await postControlAPI('group/update',{project:p.project,group_id:g.group_id,name:eName.value.trim(),kind:eKind.value.trim(),scope:eScope.value.trim(),clear:true});
+          if(!data.ok){showCtrlToast(data.error||'保存组信息失败。','err');saveInfoBtn.disabled=false;return}
+          showCtrlToast('已更新二级组信息。','ok');
+          closeCtrlModal();await refresh();
+        });
+        editSec.append(eGrid,eScopeWrap,saveInfoBtn);panel.append(editSec);
+        // 4. 解散 / 删除组
+        const delSec=el('div','group-manage-sec');
+        const gMemberCount=(p.members||[]).filter(m=>m.group_id===g.group_id).length;
+        delSec.append(el('h4','',gMemberCount===0?'删除空组':'动态解散小组（无损回归直连 @master）'));
+        if(gMemberCount===0){
+          const delBtn=el('button','ctrl-btn danger','删除空组');delBtn.type='button';
+          delBtn.addEventListener('click',async()=>{
+            delBtn.disabled=true;
+            const {data}=await postControlAPI('group/delete',{project:p.project,group_id:g.group_id});
+            if(!data.ok){showCtrlToast(data.error||'删除失败。','err');delBtn.disabled=false;return}
+            showCtrlToast(`已删除空组 ${g.name}(@group:${g.group_id})。`,'ok');
+            closeCtrlModal();await refresh();
+          });
+          delSec.append(delBtn);
+        }else if(!state.groupDisbandConfirm){
+          const disBtn=el('button','ctrl-btn danger','解散 / 删除组');disBtn.type='button';
+          disBtn.addEventListener('click',()=>{state.groupDisbandConfirm=true;renderCtrlPanel(p,true)});
+          delSec.append(disBtn);
+        }else{
+          const warnBox=el('div','disband-confirm-box',`确认解散「${g.name}」(@group:${g.group_id})？受影响成员 ${gMemberCount} 人（含原组长）将立刻恢复直连 @master，组内任务收归顶层，历史与在途消息全部保留，不关闭或退役任何会话。`);
+          const cActions=el('div','ctrl-actions');
+          const confirmDis=el('button','ctrl-btn danger','确认无损解散');confirmDis.type='button';
+          confirmDis.addEventListener('click',async()=>{
+            confirmDis.disabled=true;
+            const {data}=await postControlAPI('group/disband',{project:p.project,group_id:g.group_id});
+            if(!data.ok){showCtrlToast(data.error||'解散失败。','err');confirmDis.disabled=false;return}
+            showCtrlToast(`已无损解散「${g.name}」(@group:${g.group_id})，全员已恢复直连 @master。`,'ok');
+            closeCtrlModal();await refresh();
+          });
+          const cancelDis=el('button','ctrl-btn','取消');cancelDis.type='button';
+          cancelDis.addEventListener('click',()=>{state.groupDisbandConfirm=false;renderCtrlPanel(p,true)});
+          cActions.append(confirmDis,cancelDis);delSec.append(warnBox,cActions);
+        }
+        panel.append(delSec);
+        const foot=el('div','ctrl-actions');foot.append(closeBtn);panel.append(foot);
+        return;
+      }
       if(state.ctrlPanel==='new'){
         const pc=projectControl(p);
-        panel.append(el('h3','','新增 Claude Code 会话加入本项目'));
+        const lockedGid=String(state.newDraft.groupId||'');
+        const lockedGroup=lockedGid?(p.groups||[]).find(x=>x.group_id===lockedGid):null;
+        panel.append(el('h3','',lockedGroup?`新增 Claude 会话 → 「${lockedGroup.name}」(@group:${lockedGroup.group_id})`:'新增 Claude Code 会话加入本项目'));
         const grid=el('div','ctrl-grid');
         const nameWrap=el('label','ctrl-field','会话名称（可选，用于终端标题）');
         const nameInput=el('input');nameInput.type='text';nameInput.placeholder='例如：版本发布';nameInput.value=state.newDraft.name||'';
@@ -1174,9 +1485,9 @@
           launch.disabled=true;
           launch.textContent='启动中…';
           try{
-            const {data}=await postControlAPI('claude/new',{project:p.project,session_name:nameInput.value,role:roleInput.value});
+            const {data}=await postControlAPI('claude/new',{project:p.project,session_name:nameInput.value,role:roleInput.value,group_id:lockedGid});
             if(!data.ok){showCtrlToast(data.error||'启动新会话失败。','err');launch.disabled=false;launch.textContent='启动新会话并自动加入';return}
-            state.newDraft={name:'',role:''};
+            state.newDraft={name:'',role:'',groupId:lockedGid};
             state.lastJoinPrompt=data.join_prompt||'';
             let copied=false;
             try{if(navigator.clipboard?.writeText&&state.lastJoinPrompt){await navigator.clipboard.writeText(state.lastJoinPrompt);copied=true}}catch{}
@@ -1279,10 +1590,11 @@
         setTimeout(()=>{try{mInput.focus()}catch{}},0);
       }
     }
-    function buildMemberRow(p,m){
+    function buildMemberRow(p,m,opts={}){
       const key=memberKey(m),mc=memberControl(m);
       const tr=el('tr');tr.tabIndex=0;tr.setAttribute('aria-selected',key===state.memberId?'true':'false');
-      const name=el('td');name.dataset.label='成员';const wrap=el('div','member-name');const av=el('span','avatar',(m.alias||'?').slice(0,2).toUpperCase());const titles=el('span','member-title');const alias=el('span','member-primary',memberLabel(m));alias.title=memberLabel(m);titles.append(alias);if(m.main){const main=el('span','member-main','主控');titles.append(main)}if(m.task_tracker){const trk=el('span','member-tracker','助理');trk.title='任务进度助理（可创建与更新非指派字段）';titles.append(trk)}const sessionInfo=el('span','member-session-info');const display=sessionNameDisplay(m);const nativeSession=el('span','native-session'+(!display.title?' native-missing':''),display.title||(display.missingClaudeTitle?'未取得 Claude 标题':'未取得原生会话名'));if(display.title){nativeSession.title=display.title;sessionInfo.append(nativeSession);if(display.source)sessionInfo.append(el('span','native-source',display.source))}else sessionInfo.append(nativeSession);titles.append(sessionInfo);
+      if(opts.tierChild){tr.classList.add('tier-child-row');if(opts.tierLast)tr.classList.add('tier-child-last')}
+      const name=el('td');name.dataset.label='成员';const wrap=el('div','member-name');const av=el('span','avatar',(m.alias||'?').slice(0,2).toUpperCase());const titles=el('span','member-title');const alias=el('span','member-primary',memberLabel(m));alias.title=memberLabel(m);titles.append(alias);if(m.main){const main=el('span','member-main','主控');titles.append(main)}if(m.group_lead){const gl=el('span','tier-badge lead','组长');gl.title=`二级组 @group:${m.group_id} 组长 · e${safeCount(m.lead_epoch||1)}`;titles.append(gl)}if(m.task_tracker){const trk=el('span','member-tracker','助理');trk.title='任务进度助理（可创建与更新非指派字段）';titles.append(trk)}if(opts.tierChild&&m.group_id&&!m.group_lead){titles.append(el('span','tier-report-note',`汇报 @group:${m.group_id}`))}const sessionInfo=el('span','member-session-info');const display=sessionNameDisplay(m);const nativeSession=el('span','native-session'+(!display.title?' native-missing':''),display.title||(display.missingClaudeTitle?'未取得 Claude 标题':'未取得原生会话名'));if(display.title){nativeSession.title=display.title;sessionInfo.append(nativeSession);if(display.source)sessionInfo.append(el('span','native-source',display.source))}else sessionInfo.append(nativeSession);titles.append(sessionInfo);
       wrap.append(av,titles);name.append(wrap);
       const platform=el('td');platform.dataset.label='平台';const pp=el('span','platform');pp.append(el('i',`platform-mark ${m.platform==='claude'?'claude':m.platform==='antigravity'?'antigravity':''}`),el('span','platform-name',platformName(m.platform)));pp.title=platformName(m.platform);pp.lastChild.title=platformName(m.platform);platform.append(pp);
       const role=el('td','role');role.dataset.label='职责';role.title=m.role||'未设置';const roleText=el('span','role-text',m.role||'未设置');roleText.title=m.role||'未设置';role.append(roleText);if(!isObserved(m)){const source=roleSourceLabel(m.role_source);const detail=m.role_source==='main_default'?`${source} · 随身份变化`: `${source} · 更新 ${roleUpdatedLabel(m.role_updated_at,m)}${m.role_reminder?' · 需同步':''}`;role.append(el('span','role-meta',detail))}
@@ -1311,9 +1623,19 @@
         }
       }
       if(!isObserved(m)&&registration(m)!=='PENDING'){
-        const tk=el('button','ctrl-btn','复制接管');tk.type='button';tk.disabled=unavailable;tk.title=unavailable?'看板已断开，请通过开始菜单「AgentLink 项目看板」或启动器菜单 9 重新打开看板。':'一键生成跨 Agent 接管提示（无弹窗，粘贴到任意新会话发送即可）';
+        const tk=el('button','ctrl-btn','复制接管');tk.type='button';tk.disabled=unavailable;tk.title=unavailable?'看板已断开，请通过开始菜单「AgentLink 项目看板」或启动器菜单 9 重新打开看板。':'故障/崩溃接管：预授 30 分钟单次接管并引导读取旧日志抢救现场（无弹窗）';
         tk.addEventListener('click',ev=>{ev.stopPropagation();triggerCopyTakeoverPrompt(p,m,tk)});
         rActions.append(tk);
+      }
+      if(opts.tierAssign&&!isObserved(m)&&!m.main&&Array.isArray(p?.groups)&&p.groups.length>0){
+        const gSel=el('select','tier-inline-assign');gSel.setAttribute('aria-label',`调整 @${m.alias} 所属分组`);
+        const dOpt=el('option','','直属总控');dOpt.value='';gSel.append(dOpt);
+        for(const g of p.groups){const o=el('option','',g.name);o.value=g.group_id;gSel.append(o)}
+        gSel.value=m.group_id||'';
+        gSel.disabled=unavailable;
+        gSel.addEventListener('click',ev=>ev.stopPropagation());
+        gSel.addEventListener('change',ev=>{ev.stopPropagation();triggerAssignMemberGroup(p,m,gSel.value,gSel)});
+        rActions.append(gSel);
       }
       const detBtn=el('button','ctrl-btn','详情');detBtn.type='button';
       detBtn.addEventListener('click',ev=>{ev.stopPropagation();if(state.memberId!==key){state.d1Round=null;state.d1OpenMember='';state.removePreview=null}state.memberId=key;state.memberByProject.set(state.projectId,key);state.detailDrawerOpen=true;renderMembers(p);syncDetailDrawer()});
@@ -1343,13 +1665,77 @@
       if(card)card.classList.toggle('drawer-open',open);
       if(backdrop)backdrop.hidden=!open;
     }
-    function renderMembers(p){const tbody=$('#member-rows'),table=$('.member-table');if(table)table.classList.toggle('grouped-mode',state.groupByAgent);tbody.replaceChildren();const members=p?.members||[];renderSessionControls(members);renderCtrlPanel(p);const rows=sessionRows(members),hiddenCount=members.length-rows.length;$('#member-caption').textContent=`${rows.length} / ${members.length} 个会话${hiddenCount?` · 已隐藏 ${hiddenCount} 个，切换“全部”恢复显示`:''} · 待处理主数字仅计未收/未确认；已收待消费单列灰字`;const gBtn=$('#group-toggle');if(gBtn){gBtn.setAttribute('aria-pressed',String(state.groupByAgent));gBtn.textContent=state.groupByAgent?'按 Agent 分组':'平铺显示'}if(!p||!members.length||!rows.length){$('#table-empty').hidden=false;$('#empty-title').textContent=!p?'请选择项目':!members.length?'项目尚无成员':'没有符合条件的成员';$('#empty-copy').textContent=!p?'选择一个项目查看成员。':!members.length?'新成员完成登记后会显示在这里。':'调整搜索词、登记或会话筛选条件。';state.d1Round=null;state.d1StartAlias='';state.d1OpenMember='';renderDetail(null);syncDetailDrawer();return}$('#table-empty').hidden=true;
+    function renderMembers(p){
+      const tbody=$('#member-rows'),table=$('.member-table');
+      const vMode=projectViewMode(p);
+      if(table)table.classList.toggle('grouped-mode',vMode==='agent');
+      tbody.replaceChildren();
+      const members=p?.members||[];
+      renderSessionControls(members);
+      renderCtrlPanel(p);
+      const rows=sessionRows(members),hiddenCount=members.length-rows.length;
+      $('#member-caption').textContent=`${rows.length} / ${members.length} 个会话${hiddenCount?` · 已隐藏 ${hiddenCount} 个，切换“全部”恢复显示`:''} · 待处理主数字仅计未收/未确认；已收待消费单列灰字`;
+      const tierBtn=$('#view-tier-btn'),agentBtn=$('#view-agent-btn');
+      if(tierBtn)tierBtn.setAttribute('aria-pressed',String(vMode==='tier'));
+      if(agentBtn)agentBtn.setAttribute('aria-pressed',String(vMode==='agent'));
+      if(!p||!members.length||!rows.length){$('#table-empty').hidden=false;$('#empty-title').textContent=!p?'请选择项目':!members.length?'项目尚无成员':'没有符合条件的成员';$('#empty-copy').textContent=!p?'选择一个项目查看成员。':!members.length?'新成员完成登记后会显示在这里。':'调整搜索词、登记或会话筛选条件。';state.d1Round=null;state.d1StartAlias='';state.d1OpenMember='';renderDetail(null);syncDetailDrawer();return}$('#table-empty').hidden=true;
       const selected=rows.find(m=>memberKey(m)===state.memberId)||rows[0];
       if(state.memberId!==memberKey(selected)){state.d1Round=null;state.d1OpenMember='';state.removePreview=null}
       state.memberId=memberKey(selected);
       state.memberByProject.set(state.projectId,state.memberId);
-      if(!state.groupByAgent){
-        for(const m of rows)tbody.append(buildMemberRow(p,m));
+      const unavailable=snapshotUnavailable();
+      if(vMode==='tier'){
+        const masterRow=rows.find(m=>m.main&&!isObserved(m));
+        const modeBadge=el('span','tier-badge '+(p.tier_mode==='two_tier'?'mode-two':'mode-flat'),p.tier_mode==='two_tier'?'二级控制':'扁平自由');
+        const rootTr=el('tr','group-row tier-master-row');const rootTd=el('td');rootTd.colSpan=9;
+        const rootHead=el('div','group-head');
+        const rootTitle=el('span','group-title',`总控层 · ${masterRow?'@'+masterRow.alias:'未设主控'}`);
+        rootTitle.append(modeBadge,el('span','group-count',`main_epoch=${safeCount(p.main_epoch||1)} · 二级组 ${safeCount((p.groups||[]).length)} 个`));
+        rootHead.append(rootTitle);rootTd.append(rootHead);rootTr.append(rootTd);tbody.append(rootTr);
+        if(masterRow)tbody.append(buildMemberRow(p,masterRow,{tierChild:false,tierAssign:false}));
+        const directMembers=rows.filter(m=>m!==masterRow&&!m.group_id);
+        if(directMembers.length>0||!(p.groups||[]).length){
+          const dKey='tier:__direct__';
+          const dCollapsed=state.collapsedGroups.has(dKey);
+          const dRow=el('tr','group-row tier-direct-row tier-branch-row');const dTd=el('td');dTd.colSpan=9;
+          const dHead=el('div','group-head');
+          const dTitle=el('span','group-title','直属总控（未分组）');
+          const dFold=el('button','ctrl-btn',dCollapsed?'展开':'折叠');dFold.type='button';
+          dFold.addEventListener('click',()=>{if(state.collapsedGroups.has(dKey))state.collapsedGroups.delete(dKey);else state.collapsedGroups.add(dKey);savePrefs();renderMembers(p)});
+          const dOnline=directMembers.filter(memberIsOnline).length;
+          dTitle.append(el('span','group-count',unavailable?`共 ${directMembers.length}`:`在线 ${dOnline} / 共 ${directMembers.length}`),dFold);
+          dHead.append(dTitle);dTd.append(dHead);dRow.append(dTd);tbody.append(dRow);
+          if(!dCollapsed)directMembers.forEach((m,idx)=>tbody.append(buildMemberRow(p,m,{tierChild:true,tierLast:idx===directMembers.length-1,tierAssign:true})));
+        }
+        for(const g of p.groups||[]){
+          const gMembers=rows.filter(m=>m!==masterRow&&m.group_id===g.group_id).sort((a,b)=>(b.group_lead?1:0)-(a.group_lead?1:0)||String(a.alias||'').localeCompare(String(b.alias||'')));
+          const gKey='tier:'+g.group_id;
+          const collapsed=state.collapsedGroups.has(gKey);
+          const gRow=el('tr','group-row tier-group-row tier-branch-row');const gCell=el('td');gCell.colSpan=9;
+          const gHead=el('div','group-head');
+          const gTitle=el('span','group-title',g.name);
+          if(g.kind)gTitle.append(el('span','tier-badge kind',g.kind));
+          gTitle.append(el('span','tier-addr',`@group:${g.group_id}`));
+          if(g.lead_alias)gTitle.append(el('span','tier-badge lead',`组长 @${g.lead_alias} · e${safeCount(g.lead_epoch||1)}`));
+          else gTitle.append(el('span','tier-badge vacant','组长空缺'));
+          if(g.scope){const sc=el('span','tier-scope',g.scope);sc.title=g.scope;gTitle.append(sc)}
+          const gOnline=gMembers.filter(memberIsOnline).length;
+          const gPending=gMembers.reduce((s,m)=>s+Number(m.pending||0),0);
+          const gHuman=gMembers.filter(m=>!isObserved(m)&&!!memberControl(m)?.awaiting_human).length;
+          const fold=el('button','ctrl-btn',collapsed?'展开':'折叠');fold.type='button';
+          fold.addEventListener('click',()=>{if(state.collapsedGroups.has(gKey))state.collapsedGroups.delete(gKey);else state.collapsedGroups.add(gKey);savePrefs();renderMembers(p)});
+          gTitle.append(el('span','group-count',`成员 ${gMembers.length} / 在线 ${gOnline} · 待处理 ${gPending}${gHuman?` · 等人工 ${gHuman}`:''}`),fold);
+          const gActions=el('div','group-actions');
+          const addClaudeBtn=el('button','ctrl-btn primary','+ 新增 Claude');addClaudeBtn.type='button';addClaudeBtn.disabled=unavailable;
+          addClaudeBtn.addEventListener('click',()=>{state.newDraft={name:'',role:'',groupId:g.group_id};state.lastJoinPrompt='';state.ctrlPanel='new';renderCtrlPanel(p,true)});
+          const copyJoinBtn=el('button','ctrl-btn','复制入组提示');copyJoinBtn.type='button';
+          copyJoinBtn.addEventListener('click',()=>copyPromptWithFallback(p,`入组提示（${g.name} @group:${g.group_id}）`,desktopGroupJoinPrompt(p,g.group_id),`已复制「${g.name}」(@group:${g.group_id}) 通用入组提示，请粘贴到 Codex / AGY / 手动 Claude 新会话。`));
+          const manageBtn=el('button','ctrl-btn','⋯ 组管理');manageBtn.type='button';manageBtn.disabled=unavailable;
+          manageBtn.addEventListener('click',()=>{state.groupManageId=g.group_id;state.groupDisbandConfirm=false;state.ctrlPanel='group-manage';renderCtrlPanel(p,true)});
+          gActions.append(addClaudeBtn,copyJoinBtn,manageBtn);
+          gHead.append(gTitle,gActions);gCell.append(gHead);gRow.append(gCell);tbody.append(gRow);
+          if(!collapsed)gMembers.forEach((m,idx)=>tbody.append(buildMemberRow(p,m,{tierChild:true,tierLast:idx===gMembers.length-1,tierAssign:true})));
+        }
       }else{
         const order=['claude','codex','antigravity'];
         const buckets=new Map();
@@ -1359,7 +1745,6 @@
           buckets.get(plat).push(m);
         }
         const keys=[...order,...Array.from(buckets.keys()).filter(k=>!order.includes(k))];
-        const unavailable=snapshotUnavailable();
         for(const plat of keys){
           const list=buckets.get(plat)||[];
           if(!list.length&&!state.memberSearch&&state.quickFilter==='all')continue;
@@ -1369,15 +1754,16 @@
           const gRow=el('tr','group-row');const gCell=el('td');gCell.colSpan=9;
           const gHead=el('div','group-head');
           const gTitle=el('span','group-title',plat==='claude'?'Claude Code':plat==='codex'?'Codex':plat==='antigravity'?'Antigravity':'其他平台');
-          const collapsed=state.collapsedGroups.has(plat);
+          const pKey='plat:'+plat;
+          const collapsed=state.collapsedGroups.has(pKey);
           const fold=el('button','ctrl-btn',collapsed?'展开':'折叠');fold.type='button';
-          fold.addEventListener('click',()=>{if(state.collapsedGroups.has(plat))state.collapsedGroups.delete(plat);else state.collapsedGroups.add(plat);savePrefs();renderMembers(p)});
+          fold.addEventListener('click',()=>{if(state.collapsedGroups.has(pKey))state.collapsedGroups.delete(pKey);else state.collapsedGroups.add(pKey);savePrefs();renderMembers(p)});
           const countLabel=unavailable?(state.error?`看板已断开（共 ${list.length}）`:`状态未知（共 ${list.length}）`):(plat==='codex'?`在线 ${online} / 共 ${list.length}（近15分活动）`:`在线 ${online} / 共 ${list.length}`);
           gTitle.append(el('span','group-count',countLabel),fold);
           const gActions=el('div','group-actions');
           if(plat==='claude'){
             const addBtn=el('button','ctrl-btn primary','+ 新增 Claude 会话');addBtn.type='button';addBtn.disabled=unavailable;if(unavailable)addBtn.title='看板已断开，请通过开始菜单「AgentLink 项目看板」或启动器菜单 9 重新打开看板。';
-            addBtn.addEventListener('click',()=>{if(addBtn.disabled)return;state.ctrlPanel='new';renderCtrlPanel(p,true)});
+            addBtn.addEventListener('click',()=>{if(addBtn.disabled)return;state.newDraft={name:'',role:'',groupId:''};state.lastJoinPrompt='';state.ctrlPanel='new';renderCtrlPanel(p,true)});
             gActions.append(addBtn);
             if(resumable.length>0){
               const batchBtn=el('button','ctrl-btn',`一键恢复离线 (${resumable.length})`);batchBtn.type='button';batchBtn.disabled=unavailable;if(unavailable)batchBtn.title='看板已断开，请通过开始菜单「AgentLink 项目看板」或启动器菜单 9 重新打开看板。';
@@ -1433,6 +1819,27 @@
         mp.addEventListener('click',()=>copyPromptWithFallback(p,`设为主控 / 交接提示（@${m.alias}）`,setMainMemberPrompt(p,m),`已复制将 @${m.alias} 设为主控的提示，请粘贴到本机任意已授权终端/会话执行并完成桌面弹窗确认。`));
         actions.append(mp);
       }
+      if(!m.main&&Array.isArray(p.groups)&&p.groups.length>0){
+        const moveSel=el('select','tier-inline-assign');moveSel.setAttribute('aria-label',`调组 @${m.alias}`);
+        const dOpt=el('option','','调组：直属总控');dOpt.value='';moveSel.append(dOpt);
+        for(const g of p.groups){const o=el('option','',`调组：${g.name}`);o.value=g.group_id;moveSel.append(o)}
+        moveSel.value=m.group_id||'';
+        moveSel.disabled=unavailable;
+        moveSel.addEventListener('change',()=>triggerAssignMemberGroup(p,m,moveSel.value,moveSel));
+        actions.append(moveSel);
+        if(registration(m)==='READY'&&!m.handoff&&m.group_id){
+          const leadBtn=el('button','ctrl-btn',m.group_lead?'卸任组长':'设为组长');leadBtn.type='button';leadBtn.disabled=unavailable;
+          leadBtn.addEventListener('click',async()=>{
+            leadBtn.disabled=true;
+            const payload=m.group_lead?{project:p.project,group_id:m.group_id,clear:true}:{project:p.project,group_id:m.group_id,alias:m.alias};
+            const {data}=await postControlAPI('group/set-lead',payload);
+            if(!data.ok){showCtrlToast(data.error||'更新组长失败。','err');leadBtn.disabled=snapshotUnavailable();return}
+            showCtrlToast(m.group_lead?`已卸任 @${m.alias} 组长身份。`:`已将 @${m.alias} 设为 ${groupDisplayById(p,m.group_id)} 组长。`,'ok');
+            await refresh();
+          });
+          actions.append(leadBtn);
+        }
+      }
       if(registration(m)==='READY'&&!m.main){
         const lp=el('button','ctrl-btn','复制退出提示');lp.type='button';
         lp.addEventListener('click',async()=>{
@@ -1466,7 +1873,7 @@
       if(code==='UNKNOWN')return 'Antigravity 排队诊断：服务端尚未收到该会话空闲信号（如刚重启服务）；排队满 60 秒后新版 Sidecar 将补发一次安全提醒，也可点「复制恢复提示」触发一次 team pull。';
       return 'Antigravity 排队诊断：会话空闲且 Sidecar 在线，等待下一轮派发。';
     }
-    function renderDetail(m){const box=$('#detail');const key=m?memberKey(m):'';const sel=window.getSelection?.();if(m&&state.detailMemberKey===key&&sel&&!sel.isCollapsed&&box.contains(sel.anchorNode))return;const prevScroll=state.detailMemberKey===key?box.scrollTop:0;state.detailMemberKey=key;box.replaceChildren();if(!m){const empty=el('div','detail-placeholder');empty.textContent='选择一位成员查看会话详情';box.append(empty);return}const p=activeProject();const display=sessionNameDisplay(m);const head=el('div','detail-head');const headRow=el('div','detail-head-row');headRow.append(el('div','detail-kicker',isObserved(m)?'状态观察':'会话档案'));const closeDrawer=el('button','ctrl-btn detail-close','关闭');closeDrawer.type='button';closeDrawer.addEventListener('click',()=>{state.detailDrawerOpen=false;syncDetailDrawer()});headRow.append(closeDrawer);head.append(headRow);const person=el('div','detail-person');person.append(el('span','avatar',(m.alias||'?').slice(0,2).toUpperCase()));const id=el('div');id.append(el('h2','',memberLabel(m)),el('p','',`${platformName(m.platform)} · ${m.role||'未设置职责'}`));person.append(id);head.append(person);box.append(head);const body=el('div','detail-body');const addr=el('section','detail-section');addr.append(el('div','detail-label',isObserved(m)?'观察标识':'团队地址'),el('div','address',memberLabel(m)));body.append(addr);const native=el('section','detail-section');native.append(el('div','detail-label',display.source==='Antigravity 职责摘要 · 仅供识别'?'Antigravity 职责摘要':'原生会话名'));const nativeValue=el('strong','detail-native'+(!display.title?' detail-native-missing':''),display.title||(display.missingClaudeTitle?'未取得 Claude 标题':'未取得原生会话名'));if(display.title){native.append(nativeValue);if(display.source)native.append(el('div','native-source',display.source))}else native.append(nativeValue);if(m.platform==='antigravity'&&m.name_source==='agy_role')native.append(el('p','detail-note','职责摘要仅供识别；请按个人地址联系，不要按摘要寻址。'));if(display.launchName){const launch=el('div','detail-pair');launch.append(el('span','','通信启动名'),el('strong','',display.launchName));native.append(launch)}if(display.missingClaudeTitle)native.append(el('p','detail-note','请在原 Claude Code 会话核对自定义标题，再刷新看板。仍可按个人地址联系。'));body.append(native);const sess=el('section','detail-section');sess.append(el('div','detail-label','会话状态'));const code=sessionCode(m),meta=sessionMeta(code),channelNotice=claudeChannelNotice(m),queueTimeout=claudeQueueTimeout(m,channelNotice),channelStatusUnavailable=claudeChannelStatusUnavailable(channelNotice,code),sessionBox=el('div','detail-session');const status=el('strong',`detail-status ${channelStatusUnavailable?'unknown':meta[2]}`);status.append(el('i','state-dot'),document.createTextNode(channelStatusUnavailable?channelNotice.text:state.error||state.freshness==='stale'?'快照过期':state.freshness!=='fresh'?'时间待核实':meta[1]));sessionBox.append(status,el('div','session-reason',channelStatusUnavailable?'刷新失败或通道状态查询不可用，无法判断当前通道状态。':sessionReason(m,code)));const times=el('div','session-times');for(const [label,value] of isObserved(m)?[['最近原生事件',m.last_contact]]:[['最近联系',m.last_contact],['最近通道信号',m.last_channel],['最近消息',m.last_activity]])if(Number(value)>0){const row=el('div');row.append(document.createTextNode(`${label} `),el('time','',localTime(value)));times.append(row)}if(!times.childNodes.length)times.append(el('div','',isObserved(m)?'暂无钩子时间记录':'暂无联系、通道或消息时间记录'));sessionBox.append(times);if(channelNotice?.text&&!channelStatusUnavailable)sessionBox.append(el('div','channel-notice channel-'+channelNotice.kind,channelNotice.text));if(channelNotice?.kind==='missing')sessionBox.append(el('div','session-reason','服务刚重启或最近两小时未收到通道信号时也会如此，不能据此判定离线。'));if(queueTimeout){const alert=el('div','detail-channel-alert');alert.append(el('strong','',queueTimeout),el('p','',claudeRecoveryHint()));sessionBox.append(alert)}const unackedAlert=claudeUnackedAlert(m,code);if(unackedAlert){const alert=el('div','detail-channel-alert');alert.append(el('strong','',unackedAlert.title),el('p','',unackedAlert.detail));sessionBox.append(alert)}const hwMc=memberControl(m);if(!isObserved(m)&&hwMc?.awaiting_human){const hwKind=humanWaitKindLabel(hwMc.awaiting_human_kind);const hwSince=Number(hwMc.awaiting_human_since);const hwAge=humanWaitAgeLabel(hwSince);const hwCard=el('div','detail-human-wait');hwCard.append(el('strong','',`等待人工确认（${hwKind}）`));const hwParts=[];if(Number.isFinite(hwSince)&&hwSince>0)hwParts.push(`开始于 ${localTime(hwSince)}`);if(hwAge)hwParts.push(`已等待 ${hwAge}`);hwCard.append(el('p','',`${hwParts.length?hwParts.join(' · ')+'。':''}请切到对应会话窗口直接答复或确认，期间该会话会暂停处理新消息（无需重启）。`));sessionBox.append(hwCard)}if(m.platform==='claude'&&registration(m)==='READY'&&!m.handoff&&code==='CHANNEL'&&!m.channel_version&&state.snapshot?.presence_ok===true&&!snapshotUnavailable()){sessionBox.append(el('p','detail-note','当前连接为旧版 Claude 通道进程，建议空闲时在原终端 /exit 后点击「一键恢复」升级。'))}if(m.platform==='antigravity'&&registration(m)==='READY'&&!m.handoff&&!isObserved(m)&&Number(m.queued)>0){sessionBox.append(el('p','detail-note','等待空闲推送。获授权的原收件会话可执行一次 team pull，按返回编号取件，请勿重发。'))}sess.append(sessionBox);body.append(sess);const ctrlSection=renderMemberControlsSection(p,m);if(ctrlSection)body.append(ctrlSection);const facts=el('section','detail-section');facts.append(el('div','detail-label','职责与登记'));const pairs=el('div','detail-pairs');const pair=(label,value)=>{const p=el('div','detail-pair');p.append(el('span','',label),el('strong','',value));pairs.append(p)};pair('平台',platformName(m.platform));pair('职责',m.role||'未设置');if(!isObserved(m)){pair('职责来源',roleSourceLabel(m.role_source));pair('职责更新时间',roleUpdatedLabel(m.role_updated_at,m));pair('需要职责提醒',m.role_reminder?'是':'否')}pair('主控',m.main?'是':'否');if(!isObserved(m))pair('进度助理',m.task_tracker?'是':'否');const st=registration(m);const regRow=el('div','detail-pair');regRow.append(el('span','','登记状态'));const reg=el('strong',`detail-status ${st==='PENDING'?'pending':st==='OBSERVED'?'observed':st==='HANDOFF'?'handoff':''}`);reg.append(el('i','state-dot'),document.createTextNode(registrationLabel(st)));regRow.append(reg);pairs.append(regRow);facts.append(pairs);if(m.handoff)facts.append(el('p','detail-note',Number(m.transfer_blocked)>0?`交接中，暂停新收发。未结收 ${safeCount(m.pending)}、未结发 ${safeCount(m.outgoing_unsettled)}；另有 ${safeCount(m.transfer_blocked)} 条在途租约未到期，暂不能移交退出，请稍后重预览。`:`交接中，暂停新收发。未结收 ${safeCount(m.pending)}、未结发 ${safeCount(m.outgoing_unsettled)}；旧 finish 仍要求全部结清，明确移交可用 transfer。`));if(validRoleSyncTarget(p,m)){const sync=el('section','role-sync');sync.append(el('div','detail-label','同步到原会话'));const prompt=el('textarea','role-sync-text');prompt.readOnly=true;prompt.setAttribute('aria-label','职责同步提示文本');prompt.value=roleSyncPrompt(p,m);sync.append(prompt);const button=el('button','refresh','复制职责同步提示');button.disabled=snapshotUnavailable()||state.snapshot?.service_ok!==true;button.addEventListener('click',async()=>{if(button.disabled)return;prompt.select();try{if(navigator.clipboard&&navigator.clipboard.writeText){await navigator.clipboard.writeText(prompt.value);button.textContent='已复制'}else{button.textContent='文本已选中，请复制'}}catch{button.textContent='文本已选中，请复制'}setTimeout(()=>{button.textContent='复制职责同步提示'},1800)});sync.append(button);facts.append(sync)}const detection=renderDetection(p,m),oldCheck=renderOldMessageCheck(p,m);if(oldCheck&&Number(m.unknown)>0)facts.append(oldCheck);if(detection)facts.append(detection);if(oldCheck&&!(Number(m.unknown)>0))facts.append(oldCheck);body.append(facts);const traffic=el('section','detail-section');traffic.append(el('div','detail-label','消息统计'));const trafficPairs=el('div','detail-pairs');const add=(label,value)=>{const p=el('div','detail-pair');p.append(el('span','',label),el('strong','',safeCount(value)));trafficPairs.append(p)};if(!isObserved(m)){add('累计发出',m.sent);add('累计消费',m.consumed);add('跨平台发出',m.center);add('原生发出',m.native);add('发往 Antigravity',Math.max(0,Number(m.sent)-Number(m.native)-Number(m.center)||0));add('当前未结收信',m.pending);add('当前未结发信（含已退出收件人）',m.outgoing_unsettled);if(Number(m.transfer_blocked)>0)add('未到期在途租约',m.transfer_blocked);add('已收待消费',m.awaiting_consumption);const waitRow=el('div','detail-pair');waitRow.append(el('span','','已收最久等待'),el('strong','',waitSecondsLabel(m.oldest_awaiting_consumption_seconds,m.oldest_awaiting_consumption_unknown)));trafficPairs.append(waitRow);const unackedRow=el('div','detail-pair');unackedRow.append(el('span','','领取/尝试未确认最久等待'),el('strong','',waitSecondsLabel(m.oldest_unacked_seconds)));trafficPairs.append(unackedRow);add('待投递',m.queued);for(const [label,value] of [['投递超时',m.stalled],['未确认',m.unconfirmed],['消息结果未知',m.unknown]])if(Number(value)>0)add(label,value)}if(!isObserved(m)){traffic.append(trafficPairs);const agyDiag=agyQueueDiagnostic(m);if(agyDiag)traffic.append(el('p','detail-note',agyDiag));traffic.append(el('p','detail-note','已收待消费只计 ACKED 且尚未消费的消息；最久等待从首次 ACK 起算，旧库或缺少首次 ACK 时间时显示“未知”。领取/尝试未确认只计 CLAIMED、ATTEMPTED，从消息创建起算，不含排队和 UNKNOWN；无样本显示横线。待处理合计仍包含多种未消费状态。'));if(m.unknown||m.unconfirmed||m.stalled)traffic.append(el('p','detail-note','让原收件会话先用 team recover --state UNKNOWN 和 team status --id 核对未结件，在途件等待确认，禁止重发。'));body.append(traffic)}body.append(el('div','detail-note',isObserved(m)?'仅展示状态，未接入 Team 消息，无法向这个标识派发任务。':'已验证的会话可能正在等待授权或处理其他工作。请以收件确认和任务回报为准。'));box.append(body);box.scrollTop=prevScroll}
+    function renderDetail(m){const box=$('#detail');const key=m?memberKey(m):'';const sel=window.getSelection?.();if(m&&state.detailMemberKey===key&&sel&&!sel.isCollapsed&&box.contains(sel.anchorNode))return;const prevScroll=state.detailMemberKey===key?box.scrollTop:0;state.detailMemberKey=key;box.replaceChildren();if(!m){const empty=el('div','detail-placeholder');empty.textContent='选择一位成员查看会话详情';box.append(empty);return}const p=activeProject();const display=sessionNameDisplay(m);const head=el('div','detail-head');const headRow=el('div','detail-head-row');headRow.append(el('div','detail-kicker',isObserved(m)?'状态观察':'会话档案'));const closeDrawer=el('button','ctrl-btn detail-close','关闭');closeDrawer.type='button';closeDrawer.addEventListener('click',()=>{state.detailDrawerOpen=false;syncDetailDrawer()});headRow.append(closeDrawer);head.append(headRow);const person=el('div','detail-person');person.append(el('span','avatar',(m.alias||'?').slice(0,2).toUpperCase()));const id=el('div');id.append(el('h2','',memberLabel(m)),el('p','',`${platformName(m.platform)} · ${m.role||'未设置职责'}`));person.append(id);head.append(person);box.append(head);const body=el('div','detail-body');const addr=el('section','detail-section');addr.append(el('div','detail-label',isObserved(m)?'观察标识':'团队地址'),el('div','address',memberLabel(m)));body.append(addr);const native=el('section','detail-section');native.append(el('div','detail-label',display.source==='Antigravity 职责摘要 · 仅供识别'?'Antigravity 职责摘要':'原生会话名'));const nativeValue=el('strong','detail-native'+(!display.title?' detail-native-missing':''),display.title||(display.missingClaudeTitle?'未取得 Claude 标题':'未取得原生会话名'));if(display.title){native.append(nativeValue);if(display.source)native.append(el('div','native-source',display.source))}else native.append(nativeValue);if(m.platform==='antigravity'&&m.name_source==='agy_role')native.append(el('p','detail-note','职责摘要仅供识别；请按个人地址联系，不要按摘要寻址。'));if(display.launchName){const launch=el('div','detail-pair');launch.append(el('span','','通信启动名'),el('strong','',display.launchName));native.append(launch)}if(display.missingClaudeTitle)native.append(el('p','detail-note','请在原 Claude Code 会话核对自定义标题，再刷新看板。仍可按个人地址联系。'));body.append(native);const sess=el('section','detail-section');sess.append(el('div','detail-label','会话状态'));const code=sessionCode(m),meta=sessionMeta(code),channelNotice=claudeChannelNotice(m),queueTimeout=claudeQueueTimeout(m,channelNotice),channelStatusUnavailable=claudeChannelStatusUnavailable(channelNotice,code),sessionBox=el('div','detail-session');const status=el('strong',`detail-status ${channelStatusUnavailable?'unknown':meta[2]}`);status.append(el('i','state-dot'),document.createTextNode(channelStatusUnavailable?channelNotice.text:state.error||state.freshness==='stale'?'快照过期':state.freshness!=='fresh'?'时间待核实':meta[1]));sessionBox.append(status,el('div','session-reason',channelStatusUnavailable?'刷新失败或通道状态查询不可用，无法判断当前通道状态。':sessionReason(m,code)));const times=el('div','session-times');for(const [label,value] of isObserved(m)?[['最近原生事件',m.last_contact]]:[['最近联系',m.last_contact],['最近通道信号',m.last_channel],['最近消息',m.last_activity]])if(Number(value)>0){const row=el('div');row.append(document.createTextNode(`${label} `),el('time','',localTime(value)));times.append(row)}if(!times.childNodes.length)times.append(el('div','',isObserved(m)?'暂无钩子时间记录':'暂无联系、通道或消息时间记录'));sessionBox.append(times);if(channelNotice?.text&&!channelStatusUnavailable)sessionBox.append(el('div','channel-notice channel-'+channelNotice.kind,channelNotice.text));if(channelNotice?.kind==='missing')sessionBox.append(el('div','session-reason','服务刚重启或最近两小时未收到通道信号时也会如此，不能据此判定离线。'));if(queueTimeout){const alert=el('div','detail-channel-alert');alert.append(el('strong','',queueTimeout),el('p','',claudeRecoveryHint()));sessionBox.append(alert)}const unackedAlert=claudeUnackedAlert(m,code);if(unackedAlert){const alert=el('div','detail-channel-alert');alert.append(el('strong','',unackedAlert.title),el('p','',unackedAlert.detail));sessionBox.append(alert)}const hwMc=memberControl(m);if(!isObserved(m)&&hwMc?.awaiting_human){const hwKind=humanWaitKindLabel(hwMc.awaiting_human_kind);const hwSince=Number(hwMc.awaiting_human_since);const hwAge=humanWaitAgeLabel(hwSince);const hwCard=el('div','detail-human-wait');hwCard.append(el('strong','',`等待人工确认（${hwKind}）`));const hwParts=[];if(Number.isFinite(hwSince)&&hwSince>0)hwParts.push(`开始于 ${localTime(hwSince)}`);if(hwAge)hwParts.push(`已等待 ${hwAge}`);hwCard.append(el('p','',`${hwParts.length?hwParts.join(' · ')+'。':''}请切到对应会话窗口直接答复或确认，期间该会话会暂停处理新消息（无需重启）。`));sessionBox.append(hwCard)}if(m.platform==='claude'&&registration(m)==='READY'&&!m.handoff&&code==='CHANNEL'&&!m.channel_version&&state.snapshot?.presence_ok===true&&!snapshotUnavailable()){sessionBox.append(el('p','detail-note','当前连接为旧版 Claude 通道进程，建议空闲时在原终端 /exit 后点击「一键恢复」升级。'))}if(m.platform==='antigravity'&&registration(m)==='READY'&&!m.handoff&&!isObserved(m)&&Number(m.queued)>0){sessionBox.append(el('p','detail-note','等待空闲推送。获授权的原收件会话可执行一次 team pull，按返回编号取件，请勿重发。'))}sess.append(sessionBox);body.append(sess);const ctrlSection=renderMemberControlsSection(p,m);if(ctrlSection)body.append(ctrlSection);const facts=el('section','detail-section');facts.append(el('div','detail-label','职责与登记'));const pairs=el('div','detail-pairs');const pair=(label,value)=>{const p=el('div','detail-pair');p.append(el('span','',label),el('strong','',value));pairs.append(p)};pair('平台',platformName(m.platform));pair('职责',m.role||'未设置');if(!isObserved(m)){pair('职责来源',roleSourceLabel(m.role_source));pair('职责更新时间',roleUpdatedLabel(m.role_updated_at,m));pair('需要职责提醒',m.role_reminder?'是':'否')}pair('主控',m.main?'是':'否');if(!isObserved(m))pair('进度助理',m.task_tracker?'是':'否');if(!isObserved(m)){pair('所属分组',m.main?'总控层':(m.group_id?groupDisplayById(p,m.group_id):'直属总控'));pair('组内身份',m.main?'主控':(m.group_lead?`二级组长 · e${safeCount(m.lead_epoch||1)}`:(m.group_id?'组员':'直属')))}const st=registration(m);const regRow=el('div','detail-pair');regRow.append(el('span','','登记状态'));const reg=el('strong',`detail-status ${st==='PENDING'?'pending':st==='OBSERVED'?'observed':st==='HANDOFF'?'handoff':''}`);reg.append(el('i','state-dot'),document.createTextNode(registrationLabel(st)));regRow.append(reg);pairs.append(regRow);facts.append(pairs);if(m.handoff)facts.append(el('p','detail-note',Number(m.transfer_blocked)>0?`交接中，暂停新收发。未结收 ${safeCount(m.pending)}、未结发 ${safeCount(m.outgoing_unsettled)}；另有 ${safeCount(m.transfer_blocked)} 条在途租约未到期，暂不能移交退出，请稍后重预览。`:`交接中，暂停新收发。未结收 ${safeCount(m.pending)}、未结发 ${safeCount(m.outgoing_unsettled)}；旧 finish 仍要求全部结清，明确移交可用 transfer。`));if(validRoleSyncTarget(p,m)){const sync=el('section','role-sync');sync.append(el('div','detail-label','同步到原会话'));const prompt=el('textarea','role-sync-text');prompt.readOnly=true;prompt.setAttribute('aria-label','职责同步提示文本');prompt.value=roleSyncPrompt(p,m);sync.append(prompt);const button=el('button','refresh','复制职责同步提示');button.disabled=snapshotUnavailable()||state.snapshot?.service_ok!==true;button.addEventListener('click',async()=>{if(button.disabled)return;prompt.select();try{if(navigator.clipboard&&navigator.clipboard.writeText){await navigator.clipboard.writeText(prompt.value);button.textContent='已复制'}else{button.textContent='文本已选中，请复制'}}catch{button.textContent='文本已选中，请复制'}setTimeout(()=>{button.textContent='复制职责同步提示'},1800)});sync.append(button);facts.append(sync)}const detection=renderDetection(p,m),oldCheck=renderOldMessageCheck(p,m);if(oldCheck&&Number(m.unknown)>0)facts.append(oldCheck);if(detection)facts.append(detection);if(oldCheck&&!(Number(m.unknown)>0))facts.append(oldCheck);body.append(facts);const traffic=el('section','detail-section');traffic.append(el('div','detail-label','消息统计'));const trafficPairs=el('div','detail-pairs');const add=(label,value)=>{const p=el('div','detail-pair');p.append(el('span','',label),el('strong','',safeCount(value)));trafficPairs.append(p)};if(!isObserved(m)){add('累计发出',m.sent);add('累计消费',m.consumed);add('跨平台发出',m.center);add('原生发出',m.native);add('发往 Antigravity',Math.max(0,Number(m.sent)-Number(m.native)-Number(m.center)||0));add('当前未结收信',m.pending);add('当前未结发信（含已退出收件人）',m.outgoing_unsettled);if(Number(m.transfer_blocked)>0)add('未到期在途租约',m.transfer_blocked);add('已收待消费',m.awaiting_consumption);const waitRow=el('div','detail-pair');waitRow.append(el('span','','已收最久等待'),el('strong','',waitSecondsLabel(m.oldest_awaiting_consumption_seconds,m.oldest_awaiting_consumption_unknown)));trafficPairs.append(waitRow);const unackedRow=el('div','detail-pair');unackedRow.append(el('span','','领取/尝试未确认最久等待'),el('strong','',waitSecondsLabel(m.oldest_unacked_seconds)));trafficPairs.append(unackedRow);add('待投递',m.queued);for(const [label,value] of [['投递超时',m.stalled],['未确认',m.unconfirmed],['消息结果未知',m.unknown]])if(Number(value)>0)add(label,value)}if(!isObserved(m)){traffic.append(trafficPairs);const agyDiag=agyQueueDiagnostic(m);if(agyDiag)traffic.append(el('p','detail-note',agyDiag));traffic.append(el('p','detail-note','已收待消费只计 ACKED 且尚未消费的消息；最久等待从首次 ACK 起算，旧库或缺少首次 ACK 时间时显示“未知”。领取/尝试未确认只计 CLAIMED、ATTEMPTED，从消息创建起算，不含排队和 UNKNOWN；无样本显示横线。待处理合计仍包含多种未消费状态。'));if(m.unknown||m.unconfirmed||m.stalled)traffic.append(el('p','detail-note','让原收件会话先用 team recover --state UNKNOWN 和 team status --id 核对未结件，在途件等待确认，禁止重发。'));body.append(traffic)}body.append(el('div','detail-note',isObserved(m)?'仅展示状态，未接入 Team 消息，无法向这个标识派发任务。':'已验证的会话可能正在等待授权或处理其他工作。请以收件确认和任务回报为准。'));box.append(body);box.scrollTop=prevScroll}
     function displaySignature(){
       const project=activeProject();
       const states=(project?.members||[]).map(member=>`${memberKey(member)}:${sessionCode(member)}:${receiptSummary(member)}:${activityText(latestActivityTimestamp(member))[0]}:${pollingText(member)}:${claudeChannelNotice(member)?.kind||''}:${claudeUnackedAlert(member,sessionCode(member))?1:0}:${Number(member.recent_ack_timeouts)||0}:${member.channel_suspect?1:0}:${Number(member.channel_suspect_count)||0}:${member.channel_version||''}:${memberControl(member)?.awaiting_human?1:0}:${memberControl(member)?.awaiting_human_kind||''}`);
@@ -1760,6 +2167,8 @@
     $('#member-search')?.addEventListener('input',e=>{state.memberSearch=e.target.value;renderMembers(activeProject())});
     $('#session-filter').addEventListener('change',e=>{state.sessionFilter=e.target.value;renderMembers(activeProject())});
     $('#group-toggle')?.addEventListener('click',()=>{state.groupByAgent=!state.groupByAgent;savePrefs();renderMembers(activeProject())});
+    $('#view-tier-btn')?.addEventListener('click',()=>{const p=activeProject();if(!p)return;state.viewModeByProject.set(p.project,'tier');savePrefs();renderMembers(p)});
+    $('#view-agent-btn')?.addEventListener('click',()=>{const p=activeProject();if(!p)return;state.viewModeByProject.set(p.project,'agent');savePrefs();renderMembers(p)});
     $('#stats-fold')?.addEventListener('toggle',savePrefs);
     $('#tasks-fold')?.addEventListener('toggle',()=>{if(!state.renderingTasks&&state.projectId)state.tasksOpenByProject.set(state.projectId,!!$('#tasks-fold').open)});
     $('#task-state-filter')?.addEventListener('change',e=>{state.taskStateFilter=e.target.value;renderTasks(activeProject())});

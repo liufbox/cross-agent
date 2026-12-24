@@ -168,6 +168,9 @@ func Open(path string) (*Store, error) {
 	if err = initTasksSchema(db); err != nil {
 		return closeOnError(err)
 	}
+	if err = initGroupsSchema(db); err != nil {
+		return closeOnError(err)
+	}
 	if err = migrateLegacyMasterAliases(db); err != nil {
 		return closeOnError(err)
 	}
@@ -234,7 +237,7 @@ func (s *Store) Do(r Request) (Response, error) {
 	}
 	if err == nil && r.Op != "events" && r.Op != "leave" && r.Platform != "" && r.Native != "" {
 		switch r.Op {
-		case "whoami", "members", "find", "profile", "profile-bound", "verify", "status", "inbox", "ack", "checkpoint", "takeover", "takeover-authorize", "takeover-escalate", "session-takeover", "session-takeover-authorize", "send", "consume", "task-create", "task-update", "task-accept", "task-list", "task-show", "task-tracker":
+		case "whoami", "members", "find", "profile", "profile-bound", "verify", "status", "inbox", "ack", "checkpoint", "takeover", "takeover-authorize", "takeover-escalate", "session-takeover", "session-takeover-authorize", "send", "consume", "task-create", "task-update", "task-accept", "task-list", "task-show", "task-tracker", "group-create", "group-update", "group-delete", "group-disband", "group-list", "group-lead", "group-assign", "project-tier":
 			var mainProject string
 			var mainEpoch int64
 			e := s.db.QueryRow(`SELECT p.id,p.main_epoch FROM members m JOIN projects p ON p.id=m.project
@@ -251,6 +254,9 @@ func (s *Store) Do(r Request) (Response, error) {
 				out.PendingEvents = pending
 			} else if !errors.Is(e, sql.ErrNoRows) {
 				return Response{}, e
+			}
+			if he := s.fillMasterAndLeadHints(r, &out); he != nil {
+				return Response{}, he
 			}
 		}
 	}
@@ -308,6 +314,12 @@ func (s *Store) do(r Request) (Response, error) {
 			return Response{}, err
 		}
 		return s.taskOp(r, me)
+	case "group-create", "group-update", "group-delete", "group-disband", "group-list", "group-lead", "group-assign", "project-tier":
+		me, err := s.authenticate(r)
+		if err != nil {
+			return Response{}, err
+		}
+		return s.groupOp(r, me)
 	default:
 		me, err := s.authenticate(r)
 		if err != nil {
@@ -430,6 +442,9 @@ func (s *Store) join(r Request) (Response, error) {
 		if existing.Project != projectID || !secretMatches(digest, r.Secret) {
 			return Response{}, errors.New("native identity is already registered")
 		}
+		if r.GroupID != "" && r.GroupID != existing.GroupID {
+			return Response{}, groupErr("group_reassign_rejected", r.GroupID, "", "cannot change group via team join; use team group assign or the dashboard")
+		}
 		if err := updateReconnectPeer(tx, existing, r); err != nil {
 			return Response{}, err
 		}
@@ -445,6 +460,15 @@ func (s *Store) join(r Request) (Response, error) {
 	} else if err := retiredCredential(tx, r.Secret); err != nil {
 		return Response{}, err
 	}
+	if r.GroupID != "" {
+		var exists bool
+		if err := tx.QueryRow(`SELECT EXISTS(SELECT 1 FROM groups WHERE project=? AND group_id=?)`, projectID, r.GroupID).Scan(&exists); err != nil {
+			return Response{}, err
+		}
+		if !exists {
+			return Response{}, groupErr("group_not_found", r.GroupID, "", fmt.Sprintf("group @group:%s was not found in this project", r.GroupID))
+		}
+	}
 	memberID := uid()
 	alias, err := allocateAlias(tx, projectID, r.Alias, false)
 	if err != nil {
@@ -457,7 +481,7 @@ func (s *Store) join(r Request) (Response, error) {
 	if err := ensurePeerAvailable(tx, r.Platform, peer); err != nil {
 		return Response{}, err
 	}
-	if _, err = tx.Exec(`INSERT INTO members(id,project,platform,native,alias,role,peer,secret,state) VALUES(?,?,?,?,?,?,?,?, 'PENDING')`, memberID, projectID, r.Platform, r.Native, alias, r.Role, peer, secretDigest(r.Secret)); err != nil {
+	if _, err = tx.Exec(`INSERT INTO members(id,project,platform,native,alias,role,peer,secret,state,group_id) VALUES(?,?,?,?,?,?,?,?, 'PENDING',?)`, memberID, projectID, r.Platform, r.Native, alias, r.Role, peer, secretDigest(r.Secret), r.GroupID); err != nil {
 		return Response{}, err
 	}
 	if _, err = tx.Exec(`UPDATE projects SET version=version+1 WHERE id=?`, projectID); err != nil {
@@ -466,7 +490,7 @@ func (s *Store) join(r Request) (Response, error) {
 	if err = tx.Commit(); err != nil {
 		return Response{}, err
 	}
-	member := Member{ID: memberID, Project: projectID, Platform: r.Platform, Alias: alias, Role: r.Role, Peer: peer, State: "PENDING"}
+	member := Member{ID: memberID, Project: projectID, Platform: r.Platform, Alias: alias, Role: r.Role, Peer: peer, State: "PENDING", GroupID: r.GroupID}
 	member = applyRoleProjection(member)
 	return s.pendingResponse(member, projectName)
 }
@@ -502,8 +526,8 @@ func (s *Store) SetMain(project, target string, expected int64) (Response, error
 		return Response{}, errors.New("stale project version")
 	}
 	var member Member
-	err = tx.QueryRow(`SELECT id,project,platform,alias,role,peer,state,role_updated_at,task_tracker FROM members WHERE project=? AND alias=? AND state='READY' AND native NOT LIKE 'retired:%' AND NOT EXISTS (SELECT 1 FROM member_exits x WHERE x.member_id=members.id AND x.state='HANDOFF')`, project, alias).
-		Scan(&member.ID, &member.Project, &member.Platform, &member.Alias, &member.Role, &member.Peer, &member.State, &member.RoleUpdatedAt, &member.TaskTracker)
+	err = tx.QueryRow(`SELECT id,project,platform,alias,role,peer,state,role_updated_at,task_tracker,group_id FROM members WHERE project=? AND alias=? AND state='READY' AND native NOT LIKE 'retired:%' AND NOT EXISTS (SELECT 1 FROM member_exits x WHERE x.member_id=members.id AND x.state='HANDOFF')`, project, alias).
+		Scan(&member.ID, &member.Project, &member.Platform, &member.Alias, &member.Role, &member.Peer, &member.State, &member.RoleUpdatedAt, &member.TaskTracker, &member.GroupID)
 	if errors.Is(err, sql.ErrNoRows) {
 		return Response{}, errors.New("target not found or not READY")
 	}
@@ -521,11 +545,25 @@ func (s *Store) SetMain(project, target string, expected int64) (Response, error
 	if currentMain != "" {
 		_ = tx.QueryRow(`SELECT alias FROM members WHERE id=? AND project=?`, currentMain, project).Scan(&previousMain)
 	}
+	now := time.Now().Unix()
 	nextEpoch := mainEpoch + 1
-	if _, err := tx.Exec(`UPDATE projects SET main_id=?,version=version+1,main_epoch=? WHERE id=? AND version=?`, member.ID, nextEpoch, project, expected); err != nil {
+	res, err := tx.Exec(`UPDATE projects SET main_id=?,version=version+1,main_epoch=? WHERE id=? AND version=?`, member.ID, nextEpoch, project, expected)
+	if err != nil {
 		return Response{}, err
 	}
-	if _, err := tx.Exec(`INSERT INTO member_events(project,member_id,kind,alias,at,version) VALUES(?,?,'MAIN_CHANGED',?,unixepoch(),?)`, project, member.ID, member.Alias, version+1); err != nil {
+	if n, err := res.RowsAffected(); err != nil {
+		return Response{}, err
+	} else if n != 1 {
+		return Response{}, errors.New("stale project version")
+	}
+	if _, err := vacateGroupLeadTx(tx, project, member.ID, member.Alias, now, version+1); err != nil {
+		return Response{}, err
+	}
+	if _, err := tx.Exec(`UPDATE members SET group_id='' WHERE id=? AND project=?`, member.ID, project); err != nil {
+		return Response{}, err
+	}
+	member.GroupID = ""
+	if _, err := tx.Exec(`INSERT INTO member_events(project,member_id,kind,alias,at,version) VALUES(?,?,'MAIN_CHANGED',?,?,?)`, project, member.ID, member.Alias, now, version+1); err != nil {
 		return Response{}, err
 	}
 	var pendingEvents, pendingMail, unknownMail int64
@@ -593,11 +631,21 @@ func normalizeRegistration(r Request, creating bool) (Request, error) {
 		return Request{}, errors.New("profile is too long")
 	}
 	if creating {
+		if strings.TrimSpace(r.GroupID) != "" {
+			return Request{}, groupErr("group_invalid_field", "", "", "team create does not accept --group")
+		}
 		r.Project, err = cleanField(r.Project, maxProjectNameRunes, true)
 	} else {
 		r.Project = strings.TrimSpace(r.Project)
 		if r.Project == "" || len([]rune(r.Project)) > maxProjectNameRunes {
 			err = errors.New("invalid project")
+		}
+		if err == nil && strings.TrimSpace(r.GroupID) != "" {
+			gid, gErr := normalizeGroupIDInput(r.GroupID)
+			if gErr != nil {
+				return Request{}, gErr
+			}
+			r.GroupID = gid
 		}
 	}
 	if err != nil {
@@ -673,8 +721,8 @@ func resolveProject(tx *sql.Tx, value string) (id, name string, err error) {
 
 func memberByNativeTx(tx *sql.Tx, platform, native string) (Member, error) {
 	var m Member
-	err := tx.QueryRow(`SELECT id,project,platform,alias,role,peer,state,role_updated_at,task_tracker FROM members WHERE platform=? AND native=?`, platform, native).
-		Scan(&m.ID, &m.Project, &m.Platform, &m.Alias, &m.Role, &m.Peer, &m.State, &m.RoleUpdatedAt, &m.TaskTracker)
+	err := tx.QueryRow(`SELECT id,project,platform,alias,role,peer,state,role_updated_at,task_tracker,group_id FROM members WHERE platform=? AND native=?`, platform, native).
+		Scan(&m.ID, &m.Project, &m.Platform, &m.Alias, &m.Role, &m.Peer, &m.State, &m.RoleUpdatedAt, &m.TaskTracker, &m.GroupID)
 	if err == nil && uuidNative.MatchString(native) {
 		var matches int
 		if countErr := tx.QueryRow(`SELECT COUNT(*) FROM members WHERE platform=? AND lower(native)=? AND native NOT LIKE 'retired:%'`, platform, strings.ToLower(native)).Scan(&matches); countErr != nil {
@@ -685,7 +733,7 @@ func memberByNativeTx(tx *sql.Tx, platform, native string) (Member, error) {
 		}
 	}
 	if errors.Is(err, sql.ErrNoRows) && uuidNative.MatchString(native) {
-		rows, queryErr := tx.Query(`SELECT id,project,platform,alias,role,peer,state,role_updated_at,task_tracker FROM members WHERE platform=? AND lower(native)=? AND native NOT LIKE 'retired:%' ORDER BY id LIMIT 2`, platform, strings.ToLower(native))
+		rows, queryErr := tx.Query(`SELECT id,project,platform,alias,role,peer,state,role_updated_at,task_tracker,group_id FROM members WHERE platform=? AND lower(native)=? AND native NOT LIKE 'retired:%' ORDER BY id LIMIT 2`, platform, strings.ToLower(native))
 		if queryErr != nil {
 			return Member{}, queryErr
 		}
@@ -696,7 +744,7 @@ func memberByNativeTx(tx *sql.Tx, platform, native string) (Member, error) {
 			}
 			return Member{}, sql.ErrNoRows
 		}
-		if err := rows.Scan(&m.ID, &m.Project, &m.Platform, &m.Alias, &m.Role, &m.Peer, &m.State, &m.RoleUpdatedAt, &m.TaskTracker); err != nil {
+		if err := rows.Scan(&m.ID, &m.Project, &m.Platform, &m.Alias, &m.Role, &m.Peer, &m.State, &m.RoleUpdatedAt, &m.TaskTracker, &m.GroupID); err != nil {
 			return Member{}, err
 		}
 		if rows.Next() {
@@ -955,6 +1003,18 @@ func (s *Store) directory(r Request, me Member) (Response, error) {
 			if sum, sumErr := taskSummaryForMemberTx(s.db, me.Project, me); sumErr == nil && sum != nil {
 				out.TaskSummary = sum
 			}
+			if me.GroupID != "" {
+				st, stErr := lookupGroupLeadState(s.db, me.Project, me.GroupID)
+				if stErr == nil && st.exists {
+					out.Self.GroupName = st.name
+					if st.leadReady && st.leadAlias != "" {
+						out.Self.GroupLeadAlias = st.leadAlias
+					}
+					if st.leadID == me.ID {
+						out.Self.GroupLead = true
+					}
+				}
+			}
 		}
 		return out, nil
 	}
@@ -965,17 +1025,45 @@ func (s *Store) directory(r Request, me Member) (Response, error) {
 	if err != nil {
 		return Response{}, err
 	}
-	rows, err := s.db.Query(`SELECT id,project,platform,alias,role,peer,state,role_updated_at,task_tracker FROM members WHERE project=? AND state='READY' AND native NOT LIKE 'retired:%' AND NOT EXISTS (SELECT 1 FROM member_exits x WHERE x.member_id=members.id AND x.state='HANDOFF') ORDER BY alias`, me.Project)
+	leadInfo := make(map[string]struct {
+		id    string
+		epoch int64
+		name  string
+	})
+	if gRows, gErr := s.db.Query(`SELECT group_id,name,lead_member_id,lead_epoch FROM groups WHERE project=?`, me.Project); gErr == nil {
+		for gRows.Next() {
+			var gid, gname, lid string
+			var epoch int64
+			if sErr := gRows.Scan(&gid, &gname, &lid, &epoch); sErr == nil {
+				leadInfo[gid] = struct {
+					id    string
+					epoch int64
+					name  string
+				}{id: lid, epoch: epoch, name: gname}
+			}
+		}
+		_ = gRows.Close()
+	}
+	rows, err := s.db.Query(`SELECT id,project,platform,alias,role,peer,state,role_updated_at,task_tracker,group_id FROM members WHERE project=? AND state='READY' AND native NOT LIKE 'retired:%' AND NOT EXISTS (SELECT 1 FROM member_exits x WHERE x.member_id=members.id AND x.state='HANDOFF') ORDER BY alias`, me.Project)
 	if err != nil {
 		return Response{}, err
 	}
 	defer rows.Close()
 	for rows.Next() {
 		var m Member
-		if err := rows.Scan(&m.ID, &m.Project, &m.Platform, &m.Alias, &m.Role, &m.Peer, &m.State, &m.RoleUpdatedAt, &m.TaskTracker); err != nil {
+		if err := rows.Scan(&m.ID, &m.Project, &m.Platform, &m.Alias, &m.Role, &m.Peer, &m.State, &m.RoleUpdatedAt, &m.TaskTracker, &m.GroupID); err != nil {
 			return Response{}, err
 		}
 		m.Main = m.ID == main
+		if m.GroupID != "" {
+			if gi, ok := leadInfo[m.GroupID]; ok {
+				m.GroupName = gi.name
+				if gi.id == m.ID {
+					m.GroupLead = true
+					m.LeadEpoch = gi.epoch
+				}
+			}
+		}
 		m = applyRoleProjection(m)
 		if r.Op == "find" && !matchesQuery(m, r.Query) {
 			continue
@@ -992,7 +1080,7 @@ func (s *Store) authenticate(r Request) (Member, error) {
 	}
 	var m Member
 	var digest string
-	rows, err := s.db.Query(`SELECT id,project,platform,native,alias,role,peer,state,secret,role_updated_at,task_tracker FROM members WHERE platform=? AND ((native=?) OR (?=1 AND lower(native)=?)) AND native NOT LIKE 'retired:%' ORDER BY CASE WHEN native=? THEN 0 ELSE 1 END LIMIT 2`, r.Platform, r.Native, boolInt(uuidNative.MatchString(r.Native)), strings.ToLower(r.Native), r.Native)
+	rows, err := s.db.Query(`SELECT id,project,platform,native,alias,role,peer,state,secret,role_updated_at,task_tracker,group_id FROM members WHERE platform=? AND ((native=?) OR (?=1 AND lower(native)=?)) AND native NOT LIKE 'retired:%' ORDER BY CASE WHEN native=? THEN 0 ELSE 1 END LIMIT 2`, r.Platform, r.Native, boolInt(uuidNative.MatchString(r.Native)), strings.ToLower(r.Native), r.Native)
 	if err != nil {
 		return Member{}, err
 	}
@@ -1000,7 +1088,7 @@ func (s *Store) authenticate(r Request) (Member, error) {
 		rows.Close()
 		return Member{}, errors.New("authentication failed")
 	}
-	err = rows.Scan(&m.ID, &m.Project, &m.Platform, &m.Native, &m.Alias, &m.Role, &m.Peer, &m.State, &digest, &m.RoleUpdatedAt, &m.TaskTracker)
+	err = rows.Scan(&m.ID, &m.Project, &m.Platform, &m.Native, &m.Alias, &m.Role, &m.Peer, &m.State, &digest, &m.RoleUpdatedAt, &m.TaskTracker, &m.GroupID)
 	if err != nil {
 		rows.Close()
 		return Member{}, err
@@ -1118,14 +1206,18 @@ func (s *Store) AGYMember(r Request) (Member, error) {
 func (s *Store) target(project, alias string) (Member, error) {
 	var m Member
 	var err error
+	if len(alias) >= 7 && strings.EqualFold(alias[:7], "@group:") {
+		gid := strings.ToLower(strings.TrimSpace(alias[7:]))
+		return resolveGroupLeadTargetTx(s.db, project, gid)
+	}
 	if strings.EqualFold(strings.TrimPrefix(alias, "@"), "master") {
 		var main string
 		if err = s.db.QueryRow(`SELECT main_id FROM projects WHERE id=?`, project).Scan(&main); err == nil {
-			err = s.db.QueryRow(`SELECT id,project,platform,alias,role,peer,state FROM members WHERE id=? AND project=? AND state='READY' AND native NOT LIKE 'retired:%' AND NOT EXISTS (SELECT 1 FROM member_exits x WHERE x.member_id=members.id AND x.state='HANDOFF')`, main, project).Scan(&m.ID, &m.Project, &m.Platform, &m.Alias, &m.Role, &m.Peer, &m.State)
+			err = s.db.QueryRow(`SELECT id,project,platform,alias,role,peer,state,group_id FROM members WHERE id=? AND project=? AND state='READY' AND native NOT LIKE 'retired:%' AND NOT EXISTS (SELECT 1 FROM member_exits x WHERE x.member_id=members.id AND x.state='HANDOFF')`, main, project).Scan(&m.ID, &m.Project, &m.Platform, &m.Alias, &m.Role, &m.Peer, &m.State, &m.GroupID)
 		}
 	} else {
 		alias = strings.TrimPrefix(alias, "@")
-		err = s.db.QueryRow(`SELECT id,project,platform,alias,role,peer,state FROM members WHERE project=? AND alias=? AND state='READY' AND native NOT LIKE 'retired:%' AND NOT EXISTS (SELECT 1 FROM member_exits x WHERE x.member_id=members.id AND x.state='HANDOFF')`, project, alias).Scan(&m.ID, &m.Project, &m.Platform, &m.Alias, &m.Role, &m.Peer, &m.State)
+		err = s.db.QueryRow(`SELECT id,project,platform,alias,role,peer,state,group_id FROM members WHERE project=? AND alias=? AND state='READY' AND native NOT LIKE 'retired:%' AND NOT EXISTS (SELECT 1 FROM member_exits x WHERE x.member_id=members.id AND x.state='HANDOFF')`, project, alias).Scan(&m.ID, &m.Project, &m.Platform, &m.Alias, &m.Role, &m.Peer, &m.State, &m.GroupID)
 	}
 	if err != nil {
 		return Member{}, fmt.Errorf("target not found or not READY: %w", err)

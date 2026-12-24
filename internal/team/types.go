@@ -49,23 +49,55 @@ type Request struct {
 	ResultAt       int64  `json:"result_at,omitempty"`
 	SidecarID       string `json:"sidecar_id,omitempty"`
 	SidecarStarted  int64  `json:"sidecar_started,omitempty"`
-	ChannelVersion  string `json:"channel_version,omitempty"`
-	ChannelInstance string `json:"channel_instance,omitempty"`
+	ChannelVersion      string `json:"channel_version,omitempty"`
+	ChannelInstance     string `json:"channel_instance,omitempty"`
+	GroupID             string `json:"group_id,omitempty"`
+	GroupName           string `json:"group_name,omitempty"`
+	GroupKind           string `json:"group_kind,omitempty"`
+	GroupScope          string `json:"group_scope,omitempty"`
+	MemberAliases       string `json:"member_aliases,omitempty"`
+	TierMode            string `json:"tier_mode,omitempty"`
+	CrossGroupPolicy    string `json:"cross_group_policy,omitempty"`
+	BypassTier          bool   `json:"bypass_tier,omitempty"`
+	Clear               bool   `json:"clear,omitempty"`
+	ForceVacateLead     bool   `json:"force_vacate_lead,omitempty"`
+	ExpectedLeadGroupID string `json:"expected_lead_group_id,omitempty"`
 }
 
 type Member struct {
-	Native        string `json:"-"`
-	ID            string `json:"id,omitempty"`
-	Project       string `json:"project,omitempty"`
-	Platform      string `json:"platform,omitempty"`
-	Alias         string `json:"alias,omitempty"`
-	Role          string `json:"role,omitempty"`
-	RoleSource    string `json:"role_source,omitempty"`
-	RoleUpdatedAt int64  `json:"role_updated_at"`
-	Peer          string `json:"peer,omitempty"`
-	State         string `json:"state,omitempty"`
-	Main          bool   `json:"main,omitempty"`
-	TaskTracker   bool   `json:"task_tracker,omitempty"`
+	Native         string `json:"-"`
+	ID             string `json:"id,omitempty"`
+	Project        string `json:"project,omitempty"`
+	Platform       string `json:"platform,omitempty"`
+	Alias          string `json:"alias,omitempty"`
+	Role           string `json:"role,omitempty"`
+	RoleSource     string `json:"role_source,omitempty"`
+	RoleUpdatedAt  int64  `json:"role_updated_at"`
+	Peer           string `json:"peer,omitempty"`
+	State          string `json:"state,omitempty"`
+	Main           bool   `json:"main,omitempty"`
+	TaskTracker    bool   `json:"task_tracker,omitempty"`
+	GroupID        string `json:"group_id,omitempty"`
+	GroupName      string `json:"group_name,omitempty"`
+	GroupLead      bool   `json:"group_lead,omitempty"`
+	LeadEpoch      int64  `json:"lead_epoch,omitempty"`
+	GroupLeadAlias string `json:"group_lead_alias,omitempty"`
+}
+
+// GroupSummary exposes project-scoped tier-2 group metadata without internal IDs.
+type GroupSummary struct {
+	GroupID            string `json:"group_id"`
+	Name               string `json:"name"`
+	Kind               string `json:"kind,omitempty"`
+	Scope              string `json:"scope,omitempty"`
+	LeadAlias          string `json:"lead_alias,omitempty"`
+	LeadEpoch          int64  `json:"lead_epoch"`
+	Version            int64  `json:"version"`
+	MemberCount        int64  `json:"member_count"`
+	PendingVerifyCount int64  `json:"pending_verify_count,omitempty"`
+	ReadyCount         int64  `json:"ready_count,omitempty"`
+	CreatedAt          int64  `json:"created_at"`
+	UpdatedAt          int64  `json:"updated_at"`
 }
 
 type Response struct {
@@ -99,9 +131,16 @@ type Response struct {
 	Cursor            string           `json:"cursor,omitempty"`
 	Version           int64            `json:"version,omitempty"`
 	MainEpoch         int64            `json:"main_epoch,omitempty"`
-	PreviousMain      string           `json:"previous_main,omitempty"`
-	MasterHint        string           `json:"master_hint,omitempty"`
-	Warning           string           `json:"warning,omitempty"`
+	PreviousMain       string         `json:"previous_main,omitempty"`
+	MasterHint         string         `json:"master_hint,omitempty"`
+	MasterGroupSummary string         `json:"master_group_summary,omitempty"`
+	LeadHint           string         `json:"lead_hint,omitempty"`
+	TierMode           string         `json:"tier_mode,omitempty"`
+	CrossGroupPolicy   string         `json:"cross_group_policy,omitempty"`
+	GroupID            string         `json:"group_id,omitempty"`
+	Group              *GroupSummary  `json:"group,omitempty"`
+	Groups             []GroupSummary `json:"groups,omitempty"`
+	Warning            string         `json:"warning,omitempty"`
 	NativeBody        bool             `json:"native_body,omitempty"`
 	Disposition       string           `json:"disposition,omitempty"`
 	WorkStage         string           `json:"work_stage,omitempty"`

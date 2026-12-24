@@ -678,7 +678,7 @@ func (s *Store) Cleanup() error {
 func (s *Store) mailResolve(r Request, me Member) (Response, error) {
 	self := me
 	self.Peer = ""
-	canonicalTarget, err := normalizeDynamicMasterAddress(r.Target)
+	canonicalTarget, err := normalizeTargetAddress(r.Target)
 	if err != nil {
 		return Response{}, err
 	}
@@ -730,6 +730,16 @@ func (s *Store) mailResolve(r Request, me Member) (Response, error) {
 	}
 	if !knownMailPlatform(target.Platform) {
 		return Response{}, errors.New("unrecognized target platform")
+	}
+	hasValidRef := false
+	if r.Ref != "" {
+		if err := validateMailRef(s.db, me.Project, me.ID, target.ID, r.Ref, time.Now().Unix()); err != nil {
+			return Response{}, err
+		}
+		hasValidRef = true
+	}
+	if err := checkTwoTierRoute(s.db, me.Project, me, target, hasValidRef, r.BypassTier); err != nil {
+		return Response{}, err
 	}
 	if strings.EqualFold(target.Platform, me.Platform) {
 		targetNative := ""
@@ -830,7 +840,7 @@ func knownMailPlatform(platform string) bool {
 }
 
 func mailSend(tx *sql.Tx, r Request, me Member, now int64) (Response, error) {
-	canonicalTarget, err := normalizeDynamicMasterAddress(r.Target)
+	canonicalTarget, err := normalizeTargetAddress(r.Target)
 	if err != nil {
 		return Response{}, err
 	}
@@ -912,6 +922,16 @@ func mailSend(tx *sql.Tx, r Request, me Member, now int64) (Response, error) {
 	if !knownMailPlatform(target.Platform) {
 		return Response{}, errors.New("unrecognized target platform")
 	}
+	hasValidRef := false
+	if r.Ref != "" {
+		if err := validateMailRef(tx, me.Project, me.ID, target.ID, r.Ref, now); err != nil {
+			return Response{}, err
+		}
+		hasValidRef = true
+	}
+	if err := checkTwoTierRoute(tx, me.Project, me, target, hasValidRef, r.BypassTier); err != nil {
+		return Response{}, err
+	}
 	if strings.EqualFold(target.Platform, me.Platform) {
 		targetNative := ""
 		if strings.EqualFold(me.Platform, "antigravity") {
@@ -959,11 +979,6 @@ func mailSend(tx *sql.Tx, r Request, me Member, now int64) (Response, error) {
 			if r.DeliveryMethod != "" {
 				return Response{}, errors.New("delivery method is not supported for this native platform")
 			}
-		}
-	}
-	if r.Ref != "" {
-		if err := validateMailRef(tx, me.Project, me.ID, target.ID, r.Ref, now); err != nil {
-			return Response{}, err
 		}
 	}
 	var seq int64
@@ -1223,6 +1238,10 @@ func (s *Store) ReleaseSupersededClaudeInFlight(project, memberID string, before
 func mailTarget(tx *sql.Tx, project, address string) (Member, error) {
 	var target Member
 	var mainID string
+	if len(address) >= 7 && strings.EqualFold(address[:7], "@group:") {
+		gid := strings.ToLower(strings.TrimSpace(address[7:]))
+		return resolveGroupLeadTargetTx(tx, project, gid)
+	}
 	if address == "@master" {
 		if err := tx.QueryRow(`SELECT main_id FROM projects WHERE id=?`, project).Scan(&mainID); err != nil {
 			return Member{}, fmt.Errorf("target not found or not READY: %w", err)
@@ -1230,23 +1249,26 @@ func mailTarget(tx *sql.Tx, project, address string) (Member, error) {
 		if mainID == "" {
 			return Member{}, errors.New("target not found or not READY: project has no master")
 		}
-		err := tx.QueryRow(`SELECT id,project,platform,alias,role,peer,state FROM members WHERE project=? AND id=? AND state='READY' AND native NOT LIKE 'retired:%' AND NOT EXISTS (SELECT 1 FROM member_exits x WHERE x.member_id=members.id AND x.state='HANDOFF')`, project, mainID).Scan(&target.ID, &target.Project, &target.Platform, &target.Alias, &target.Role, &target.Peer, &target.State)
+		err := tx.QueryRow(`SELECT id,project,platform,alias,role,peer,state,group_id FROM members WHERE project=? AND id=? AND state='READY' AND native NOT LIKE 'retired:%' AND NOT EXISTS (SELECT 1 FROM member_exits x WHERE x.member_id=members.id AND x.state='HANDOFF')`, project, mainID).Scan(&target.ID, &target.Project, &target.Platform, &target.Alias, &target.Role, &target.Peer, &target.State, &target.GroupID)
 		if err != nil {
 			return Member{}, fmt.Errorf("target not found or not READY: %w", err)
 		}
+		target.Main = true
 		return target, nil
 	}
 	if !strings.HasPrefix(address, "@") || len(address) == 1 {
 		return Member{}, errors.New("target must be @master or a member address")
 	}
-	err := tx.QueryRow(`SELECT id,project,platform,alias,role,peer,state FROM members WHERE project=? AND alias=? AND state='READY' AND native NOT LIKE 'retired:%' AND NOT EXISTS (SELECT 1 FROM member_exits x WHERE x.member_id=members.id AND x.state='HANDOFF')`, project, strings.TrimPrefix(address, "@")).Scan(&target.ID, &target.Project, &target.Platform, &target.Alias, &target.Role, &target.Peer, &target.State)
+	err := tx.QueryRow(`SELECT id,project,platform,alias,role,peer,state,group_id FROM members WHERE project=? AND alias=? AND state='READY' AND native NOT LIKE 'retired:%' AND NOT EXISTS (SELECT 1 FROM member_exits x WHERE x.member_id=members.id AND x.state='HANDOFF')`, project, strings.TrimPrefix(address, "@")).Scan(&target.ID, &target.Project, &target.Platform, &target.Alias, &target.Role, &target.Peer, &target.State, &target.GroupID)
 	if err != nil {
 		return Member{}, fmt.Errorf("target not found or not READY: %w", err)
 	}
+	_ = tx.QueryRow(`SELECT main_id FROM projects WHERE id=?`, project).Scan(&mainID)
+	target.Main = mainID != "" && target.ID == mainID
 	return target, nil
 }
 
-func validateMailRef(tx *sql.Tx, project, senderID, targetID, ref string, now int64) error {
+func validateMailRef(tx sqlRowQueryer, project, senderID, targetID, ref string, now int64) error {
 	var refProject, refSender, refTarget, refState string
 	var expiresAt int64
 	err := tx.QueryRow(`SELECT project,sender_id,target_id,state,expires_at FROM mail_messages WHERE id=?`, ref).Scan(&refProject, &refSender, &refTarget, &refState, &expiresAt)
