@@ -819,6 +819,9 @@ func TestTeamChannelMCPInboxAndAckBatch(t *testing.T) {
 	if ibRes.Count != 3 || !ibRes.Results[0].OK || !ibRes.Results[0].RecipientChecked || ibRes.Results[2].OK {
 		t.Fatalf("unexpected inbox_batch payload: %+v", ibRes)
 	}
+	if ibRes.MasterHint == "" {
+		t.Fatalf("expected non-empty master_hint on inbox_batch for master, got %+v", ibRes)
+	}
 
 	// ack_batch for m1, m2 (leaving m3 ATTEMPTED) + missingID -> partial ok, isError=false, heals suspect breaker, mentions m3.
 	sendRPC(t, inW, `{"jsonrpc":"2.0","id":2,"method":"tools/call","params":{"name":"ack_batch","arguments":{"ids":["`+m1+`","`+m2+`","`+missingID+`"]}}}`)

@@ -557,6 +557,9 @@ func runTeamChannelInboxBatchTool(ctx context.Context, home string, identity tea
 			failCount++
 		}
 	}
+	if !strings.EqualFold(response.State, "PENDING") && !strings.EqualFold(response.Self.State, "PENDING") && response.MasterHint == "" {
+		response.MasterHint = teamMasterHint(response)
+	}
 	res := batchInboxResult{
 		Project:    response.Project,
 		Count:      len(response.BatchInbox),
