@@ -104,7 +104,7 @@ func buildDashboardClaudeRotatePrompt(exePath, project, fromAlias, groupID strin
 		joinCmd += " --group " + strings.ToLower(strings.TrimSpace(groupID))
 	}
 	return fmt.Sprintf(
-		"我授权你作为 @%s 的主动瘦身接班会话（故意不读取旧会话日志）。请严格按两回合执行：第 1 回合运行 %s ；若返回 PENDING，立即结束本回合等待 AgentLink Channel 推送验证挑战并完成 verify 变为 READY。变为 READY 后在下一回合执行 & '%s' team session-rotate --from @%s ；成功后根据返回的精简 handoff_brief、groups、tasks 与未结消息继续推进，严禁读取旧会话大日志文件。只报 READY/ROTATED 结果或真实错误。",
+		"我授权你作为 @%s 的主动瘦身接班会话（故意不读取旧会话日志）。请严格按两回合完成接班：第 1 回合运行 %s ；若返回 PENDING，立即结束本回合等待 AgentLink Channel 推送验证挑战。第 2 回合收到验证挑战后，执行 team verify 变为 READY，并在同一回合内紧接着立刻执行 & '%s' team session-rotate --from @%s 完成过户并退役旧会话（不要停在 READY 等用户催）。成功后根据返回的精简 handoff_brief、groups、tasks 与未结消息继续推进，严禁读取旧会话大日志文件。最终只报 ROTATED 结果或真实错误。",
 		fromAlias, joinCmd, exePath, fromAlias,
 	)
 }

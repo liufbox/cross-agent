@@ -258,9 +258,9 @@ func TestDashboardSessionRotateAPIsAndRollback(t *testing.T) {
 		t.Fatalf("expected session-name instruction in authorize prompt, body=%s", rr.Body.String())
 	}
 
-	// Claude rotate prompt has ZERO double quotes and explicit multi-turn boundary.
+	// Claude rotate prompt has ZERO double quotes and explicit same-turn verify->rotate instruction.
 	prompt := buildDashboardClaudeRotatePrompt(`C:\AgentLink\agentlink.exe`, proj, "pm", "buy")
-	if strings.Contains(prompt, `"`) || !strings.Contains(prompt, "PENDING") || !strings.Contains(prompt, "session-rotate --from @pm") {
+	if strings.Contains(prompt, `"`) || !strings.Contains(prompt, "PENDING") || !strings.Contains(prompt, "同一回合") || !strings.Contains(prompt, "session-rotate --from @pm") {
 		t.Fatalf("invalid Claude rotate prompt: %q", prompt)
 	}
 }

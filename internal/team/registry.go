@@ -934,7 +934,11 @@ func (s *Store) verify(r Request, me Member) (Response, error) {
 	if err != nil {
 		return Response{}, err
 	}
-	return Response{Project: me.Project, Self: publicMember(me), Version: version}, nil
+	out := Response{Project: me.Project, Self: publicMember(me), Version: version}
+	if fromAlias := activeRotateFromAlias(s.db, me.Project, me.ID, time.Now().Unix()); fromAlias != "" {
+		out.Warning = fmt.Sprintf("Active session-rotate authorization for @%s: immediately run `team session-rotate --from @%s` in this same turn to complete handoff and retire @%s.", fromAlias, fromAlias, fromAlias)
+	}
+	return out, nil
 }
 
 func (s *Store) directory(r Request, me Member) (Response, error) {

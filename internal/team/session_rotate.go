@@ -31,6 +31,19 @@ func checkGrantModeConflictTx(tx *sql.Tx, project, fromID, wantMode string, now 
 	return nil
 }
 
+func activeRotateFromAlias(q sqlRowQueryer, project, selfID string, now int64) string {
+	var alias string
+	err := q.QueryRow(`SELECT m.alias FROM session_takeover_grants g
+		JOIN members m ON m.id=g.from_member_id AND m.project=g.project
+		WHERE g.project=? AND g.mode='rotate' AND g.authorized_until>=?
+		AND g.from_member_id<>? AND (g.to_member_id='' OR g.to_member_id=?)
+		ORDER BY g.created_at DESC LIMIT 1`, project, now, selfID, selfID).Scan(&alias)
+	if err != nil {
+		return ""
+	}
+	return alias
+}
+
 func releaseAttemptedLeasesTx(tx *sql.Tx, project, fromID string, now int64, note string) error {
 	type attemptedRow struct {
 		id             string

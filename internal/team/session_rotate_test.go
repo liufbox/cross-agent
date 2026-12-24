@@ -210,9 +210,17 @@ func TestSessionRotateMasterLeadMemberTasksAndRefChain(t *testing.T) {
 	if _, err := s.Do(Request{Op: "session-rotate", Platform: "claude", Native: "82000000-0000-4000-8000-000000000004", Secret: "s-m2", Target: "@m1"}); GroupErrorCode(err) != "stale_version" {
 		t.Fatalf("expected stale_version on main_epoch mismatch, got %v", err)
 	}
-	// Re-authorize cleanly & rotate m1 -> m2 -> m3.
+	// Re-authorize cleanly & check verify hint on newly joined member before rotating m1 -> m2 -> m3.
 	if _, err := s.AdminSessionRotateAuthorize(proj, "m1", "", "slim", false); err != nil {
 		t.Fatal(err)
+	}
+	hj, err := s.Do(Request{Op: "join", Project: proj, Platform: "claude", Native: "82000000-0000-4000-8000-000000000008", Secret: "s-hint", Alias: "hinted"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	hv, err := s.Do(Request{Op: "verify", Platform: "claude", Native: "82000000-0000-4000-8000-000000000008", Secret: "s-hint", Challenge: hj.Challenge})
+	if err != nil || !strings.Contains(hv.Warning, "team session-rotate --from @m1") {
+		t.Fatalf("expected verify warning hinting session-rotate --from @m1, got resp=%+v err=%v", hv, err)
 	}
 	if _, err := s.Do(Request{Op: "session-rotate", Platform: "claude", Native: "82000000-0000-4000-8000-000000000004", Secret: "s-m2", Target: "@m1"}); err != nil {
 		t.Fatalf("m1->m2 rotate failed: %v", err)
