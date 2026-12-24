@@ -134,7 +134,7 @@ blockquote,.note{margin:12px 0;padding:13px 17px;background:#eaf5f2;border-left:
 <section id="recover"><header><span>AgentLink Team　/　成员管理</span><span>06　换人及恢复</span></header>
 <h2>临时关闭、转交、正式退出</h2>
 <h3>临时关闭或机器重启</h3>
-<ol><li>先保存手头工作和未完成任务。临时关闭无需退组。启用服务自启后，Windows 登录时会尝试恢复已有数据；没有自启时可用 <kbd>6</kbd> 检查，已有完整数据且服务未运行时选 <kbd>10</kbd>。</li>
+<ol><li>先保存手头工作和未完成任务。临时关闭无需退组。启用服务自启（菜单 <kbd>13</kbd>）后，Windows 登录时优先通过当前用户登录计划任务（免管理员、登录后约 5 秒启动，监控约 20 秒启动，不受启动文件夹串行队列拖慢，并自动清理本工具旧快捷方式）恢复已有数据；若主机限制计划任务则自动回退到当前用户启动文件夹快捷方式。没有自启时可用 <kbd>6</kbd> 检查，已有完整数据且服务未运行时选 <kbd>10</kbd>。</li>
 <li>重新打开原 Codex 线程，或用 <kbd>7</kbd> 选项目和原会话恢复 Claude。原生登录、模型额度、Channel 与工具权限仍由各平台决定。新开窗口不会自动继承另一会话的身份。</li>
 <li>Antigravity 空闲信号有效期 15 分钟。服务重启后须有新活动及正常空闲才推送。获授权的 READY 根会话忙时可用 <code>team pull</code> 领一件。EMPTY 或 BLOCKED 即停。回包丢失查 recover 和 status，确认本人 <code>agy_pull</code> 的 ATTEMPTED 件后按原号取信，勿重发。</li>
 <li>让每个恢复的会话检查自己的项目、地址和收件箱，再看 <kbd>9</kbd> 中的状态。积压时按原消息编号处理。只有身份缺失或确需新成员时才重新加入，不要另建同名项目。</li></ol>
@@ -213,7 +213,7 @@ blockquote,.note{margin:12px 0;padding:13px 17px;background:#eaf5f2;border-left:
 </tbody></table>
 <h3>升级、迁移或停用前</h3>
 <p>先暂停新任务，结清在途工作，用旧菜单取消不再需要的自启项和工作区 Hook，关闭客户端。先核对所有项目均已暂停，再由维护人员停止对应的本机监控和服务，完整备份 <code>%APPDATA%\AgentLink\team</code> 指向的实际目录，保留原访问权限。候选版三条路由均在本机保存新正文，消费或核销后逻辑清空。数据库和备份需保密。不得仅复制运行中的 team.db、删除 WAL 或共享凭据。</p>
-<p>菜单 6 只按协议号判断版本兼容（本版为 3）。客户端升级后重启对应服务，用新测试会话先做双向检测；若身份或队列检查失败，停止新发件，按原号补查。升级时按包内 SHA256SUMS.txt 核对服务、Hook 和 Sidecar 实际使用的程序，路径或哈希不一致先停止接入。停用试验时分别撤销工作区 Hook 和共享 Sidecar，后者影响同一用户的全部试验工作区。版本不兼容时，先核对原编号，切勿改道重发。统一升级到同一可信版本，重新核对 5、6、9，按需要恢复 10、13、15 和原生接收通道。13 和 15 在当前用户登录 Windows 后生效，原生会话仍需恢复。迁移前先从开始首页取消固定，在旧目录打开 PowerShell 执行 <code>powershell.exe -NoProfile -ExecutionPolicy Bypass -File .&#92;scripts&#92;Install-TeamStartMenu.ps1 -Disable</code>。到新目录重新安装入口并更新登录项、Hook 和程序路径。停用时保留数据，直到确认所有项目归档。包内 <code>docs</code> 提供命令、故障和验收说明。</p>
+<p>菜单 6 只按协议号判断版本兼容（本版为 3）。客户端升级后重启对应服务，用新测试会话先做双向检测；若身份或队列检查失败，停止新发件，按原号补查。升级时按包内 SHA256SUMS.txt 核对服务、Hook 和 Sidecar 实际使用的程序，路径或哈希不一致先停止接入。停用试验时分别撤销工作区 Hook 和共享 Sidecar，后者影响同一用户的全部试验工作区。版本不兼容时，先核对原编号，切勿改道重发。统一升级到同一可信版本，重新核对 5、6、9，按需要恢复 10、13、15 和原生接收通道。13 和 15 优先注册当前用户登录计划任务（免管理员、服务登录后约 5 秒、监控约 20 秒，并自动清理本工具旧启动文件夹快捷方式；受限时回退到启动文件夹快捷方式），14 和 16 同步移除对应计划任务与旧快捷方式；原生会话仍需恢复。迁移前先从开始首页取消固定，在旧目录打开 PowerShell 执行 <code>powershell.exe -NoProfile -ExecutionPolicy Bypass -File .&#92;scripts&#92;Install-TeamStartMenu.ps1 -Disable</code>。到新目录重新安装入口并更新登录项、Hook 和程序路径。停用时保留数据，直到确认所有项目归档。包内 <code>docs</code> 提供命令、故障和验收说明。</p>
 </section></article></main>
 <script>
 for(const box of document.querySelectorAll('.prompt')){

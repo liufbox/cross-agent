@@ -74,13 +74,15 @@ try {
     foreach ($required in @('2026-12-15T07:35:49Z','@builder','结果待核清','近期 2 / 历史 1 / 时间未知 1','最久等待 900 秒','team recover --state UNKNOWN','team status --id','勿重发')) {
         if ($healthDisplay -notlike "*$required*") { throw "Menu 6 health summary omitted anomaly evidence: $required`n$healthDisplay" }
     }
-    foreach ($scriptFile in @((Join-Path $PSScriptRoot '..\Start-AgentLink.ps1'), (Join-Path $PSScriptRoot 'Build-Portable.ps1'), (Join-Path $PSScriptRoot 'Install-TeamLogon.ps1'), (Join-Path $PSScriptRoot 'Install-TeamMonitor.ps1'), (Join-Path $PSScriptRoot 'Manage-TeamAntigravityHooks.ps1'), (Join-Path $PSScriptRoot 'Manage-TeamAntigravityApp.ps1'), (Join-Path $PSScriptRoot 'Test-TeamAntigravityApp.ps1'), (Join-Path $PSScriptRoot 'Manage-TeamMonitor.ps1'), (Join-Path $PSScriptRoot 'New-TeamAntigravityHooks.ps1'), (Join-Path $PSScriptRoot 'Start-TeamClaude.ps1'))) {
+    foreach ($scriptFile in @((Join-Path $PSScriptRoot '..\Start-AgentLink.ps1'), (Join-Path $PSScriptRoot 'Build-Portable.ps1'), (Join-Path $PSScriptRoot 'Install-TeamLogon.ps1'), (Join-Path $PSScriptRoot 'Install-TeamMonitor.ps1'), (Join-Path $PSScriptRoot 'Test-Install-TeamLogon.ps1'), (Join-Path $PSScriptRoot 'Test-Install-TeamMonitor.ps1'), (Join-Path $PSScriptRoot 'Manage-TeamAntigravityHooks.ps1'), (Join-Path $PSScriptRoot 'Manage-TeamAntigravityApp.ps1'), (Join-Path $PSScriptRoot 'Test-TeamAntigravityApp.ps1'), (Join-Path $PSScriptRoot 'Manage-TeamMonitor.ps1'), (Join-Path $PSScriptRoot 'New-TeamAntigravityHooks.ps1'), (Join-Path $PSScriptRoot 'Start-TeamClaude.ps1'))) {
         $sourceBytes = [System.IO.File]::ReadAllBytes([System.IO.Path]::GetFullPath($scriptFile))
         if ($sourceBytes.Length -lt 3 -or $sourceBytes[0] -ne 0xEF -or $sourceBytes[1] -ne 0xBB -or $sourceBytes[2] -ne 0xBF) { throw "PowerShell source must use UTF-8 BOM for Windows PowerShell 5.1: $scriptFile" }
         $tokens = $null; $parseErrors = $null
         [System.Management.Automation.Language.Parser]::ParseFile([System.IO.Path]::GetFullPath($scriptFile), [ref]$tokens, [ref]$parseErrors) | Out-Null
         if ($parseErrors.Count -gt 0) { throw "PowerShell 5.1 parse error in $scriptFile`: $($parseErrors[0].Message)" }
     }
+    & (Join-Path $PSScriptRoot 'Test-Install-TeamLogon.ps1')
+    & (Join-Path $PSScriptRoot 'Test-Install-TeamMonitor.ps1')
     & (Join-Path $PSScriptRoot 'Test-TeamAntigravityApp.ps1')
     & (Join-Path $PSScriptRoot 'Test-ClaudeLaunchPermissions.ps1')
     $eventPrompt = Get-AgentLinkPrompt -Kind Events -Project ''
