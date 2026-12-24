@@ -41,6 +41,7 @@ function New-MockServiceTaskState {
         [bool]$AllowHardTerminate = $false,
         [bool]$StartWhenAvailable = $true,
         [string]$MultipleInstances = 'IgnoreNew',
+        [int]$Priority = 4,
         [bool]$StopOnIdleEnd = $false
     )
     return [pscustomobject]@{
@@ -66,6 +67,7 @@ function New-MockServiceTaskState {
             AllowHardTerminate = $AllowHardTerminate
             StartWhenAvailable = $StartWhenAvailable
             MultipleInstances = $MultipleInstances
+            Priority = $Priority
             IdleSettings = [pscustomobject]@{ StopOnIdleEnd = $StopOnIdleEnd }
         }
     }
@@ -127,10 +129,13 @@ try {
     Invoke-TeamLogonInstall -AgentLinkExe $fullExe -StartupDirectory $startup -Shell $shell -TaskProvider $provider -CurrentUser $mockUser
     if (Test-Path -LiteralPath $link) { throw 'Service install did not clean up current matching shortcut.' }
 
-    # 4. Outdated task settings (e.g., ExecutionTimeLimit != PT0S) trigger update.
+    # 4. Outdated task settings (e.g., ExecutionTimeLimit != PT0S or Priority = 7) trigger update.
     $taskStore.Task.Settings.ExecutionTimeLimit = 'PT72H'
     Invoke-TeamLogonInstall -AgentLinkExe $fullExe -StartupDirectory $startup -Shell $shell -TaskProvider $provider -CurrentUser $mockUser
     if ($taskStore.RegisterCount -ne 2 -or $taskStore.Task.Settings.ExecutionTimeLimit -ne 'PT0S') { throw 'Outdated service task was not updated to PT0S.' }
+    $taskStore.Task.Settings.Priority = 7
+    Invoke-TeamLogonInstall -AgentLinkExe $fullExe -StartupDirectory $startup -Shell $shell -TaskProvider $provider -CurrentUser $mockUser
+    if ($taskStore.RegisterCount -ne 3 -or [int]$taskStore.Task.Settings.Priority -ne 4) { throw 'Outdated service task Priority 7 was not updated to 4.' }
 
     # 5. Foreign scheduled task is protected against overwrite and removal.
     $taskStore.Task = New-MockServiceTaskState -Execute 'C:\Windows\System32\notepad.exe' -Arguments '' -WorkingDirectory 'C:\Windows\System32' -Delay 'PT5S' -UserName $mockUser.Name -UserSid $mockUser.Sid
@@ -138,7 +143,7 @@ try {
     try {
         Invoke-TeamLogonInstall -AgentLinkExe $fullExe -StartupDirectory $startup -Shell $shell -TaskProvider $provider -CurrentUser $mockUser
     } catch { $conflict = $true }
-    if (-not $conflict -or $taskStore.RegisterCount -ne 2) { throw 'Service install overwrote a foreign scheduled task.' }
+    if (-not $conflict -or $taskStore.RegisterCount -ne 3) { throw 'Service install overwrote a foreign scheduled task.' }
 
     $removeConflict = $false
     try {

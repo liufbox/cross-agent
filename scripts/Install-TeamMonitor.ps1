@@ -9,6 +9,7 @@ $script:teamMonitorShortcutName = 'AgentLink Team Monitor.lnk'
 $script:teamMonitorTaskName = 'AgentLink Team Monitor'
 $script:teamMonitorDescription = 'Start the current-user AgentLink team monitor'
 $script:teamMonitorLogonDelay = 'PT20S'
+$script:teamMonitorTaskPriority = 4
 
 function Get-TeamMonitorLaunch {
     param([Parameter(Mandatory)][string]$AgentLinkExe)
@@ -147,6 +148,7 @@ function Test-TeamMonitorScheduledTaskExact {
     if ([bool]$settings.AllowHardTerminate) { return $false }
     if (-not [bool]$settings.StartWhenAvailable) { return $false }
     if ([string]$settings.MultipleInstances -ne 'IgnoreNew') { return $false }
+    if ([int]$settings.Priority -ne $script:teamMonitorTaskPriority) { return $false }
     if ($null -ne $settings.IdleSettings -and [bool]$settings.IdleSettings.StopOnIdleEnd) { return $false }
 
     return $true
@@ -168,6 +170,7 @@ function New-TeamMonitorTaskProvider {
             $settings = New-ScheduledTaskSettingsSet -AllowStartIfOnBatteries -DontStopIfGoingOnBatteries -ExecutionTimeLimit ([TimeSpan]::Zero) -StartWhenAvailable -MultipleInstances IgnoreNew
             $settings.AllowHardTerminate = $false
             $settings.IdleSettings.StopOnIdleEnd = $false
+            $settings.Priority = $script:teamMonitorTaskPriority
             Register-ScheduledTask -TaskName $TaskName -TaskPath '\' -Action $action -Trigger $trigger -Principal $principal -Settings $settings -Description $Description -Force | Out-Null
         }
         Unregister = {

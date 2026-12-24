@@ -41,6 +41,7 @@ function New-MockTaskState {
         [bool]$AllowHardTerminate = $false,
         [bool]$StartWhenAvailable = $true,
         [string]$MultipleInstances = 'IgnoreNew',
+        [int]$Priority = 4,
         [bool]$StopOnIdleEnd = $false
     )
     return [pscustomobject]@{
@@ -66,6 +67,7 @@ function New-MockTaskState {
             AllowHardTerminate = $AllowHardTerminate
             StartWhenAvailable = $StartWhenAvailable
             MultipleInstances = $MultipleInstances
+            Priority = $Priority
             IdleSettings = [pscustomobject]@{ StopOnIdleEnd = $StopOnIdleEnd }
         }
     }
@@ -144,10 +146,13 @@ try {
     Invoke-TeamMonitorInstall -AgentLinkExe $exe -StartupDirectory $startup -Shell $shell -TaskProvider $provider -CurrentUser $mockUser
     if ($taskStore.RegisterCount -ne 1) { throw 'Repeated monitor install re-registered an exact matching task.' }
 
-    # Legacy matching settings update (e.g., wrong delay) triggers re-register.
+    # Legacy matching settings update (e.g., wrong delay or Priority = 7) triggers re-register.
     $taskStore.Task.Triggers[0].Delay = 'PT0S'
     Invoke-TeamMonitorInstall -AgentLinkExe $exe -StartupDirectory $startup -Shell $shell -TaskProvider $provider -CurrentUser $mockUser
     if ($taskStore.RegisterCount -ne 2 -or $taskStore.Task.Triggers[0].Delay -ne 'PT20S') { throw 'Outdated monitor task was not updated to PT20S.' }
+    $taskStore.Task.Settings.Priority = 7
+    Invoke-TeamMonitorInstall -AgentLinkExe $exe -StartupDirectory $startup -Shell $shell -TaskProvider $provider -CurrentUser $mockUser
+    if ($taskStore.RegisterCount -ne 3 -or [int]$taskStore.Task.Settings.Priority -ne 4) { throw 'Outdated monitor task Priority 7 was not updated to 4.' }
 
     # Foreign task with same name is protected against overwrite and removal.
     $foreignTask = New-MockTaskState -Execute 'C:\Windows\System32\notepad.exe' -Arguments '' -WorkingDirectory 'C:\Windows\System32' -Delay 'PT20S' -UserName $mockUser.Name -UserSid $mockUser.Sid
@@ -156,7 +161,7 @@ try {
     try {
         Invoke-TeamMonitorInstall -AgentLinkExe $exe -StartupDirectory $startup -Shell $shell -TaskProvider $provider -CurrentUser $mockUser
     } catch { $taskConflict = $true }
-    if (-not $taskConflict -or $taskStore.RegisterCount -ne 2) { throw 'Monitor install overwrote a foreign scheduled task.' }
+    if (-not $taskConflict -or $taskStore.RegisterCount -ne 3) { throw 'Monitor install overwrote a foreign scheduled task.' }
 
     $removeConflict = $false
     try {

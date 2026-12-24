@@ -9,6 +9,7 @@ $script:teamServiceShortcutName = 'AgentLink Team Service.lnk'
 $script:teamServiceTaskName = 'AgentLink Team Service'
 $script:teamServiceDescription = 'Start the current-user AgentLink team service'
 $script:teamServiceLogonDelay = 'PT5S'
+$script:teamServiceTaskPriority = 4
 
 function Get-TeamServiceLaunch {
     param([Parameter(Mandatory)][string]$AgentLinkExe)
@@ -144,6 +145,7 @@ function Test-TeamServiceScheduledTaskExact {
     if ([bool]$settings.AllowHardTerminate) { return $false }
     if (-not [bool]$settings.StartWhenAvailable) { return $false }
     if ([string]$settings.MultipleInstances -ne 'IgnoreNew') { return $false }
+    if ([int]$settings.Priority -ne $script:teamServiceTaskPriority) { return $false }
     if ($null -ne $settings.IdleSettings -and [bool]$settings.IdleSettings.StopOnIdleEnd) { return $false }
 
     return $true
@@ -165,6 +167,7 @@ function New-TeamServiceTaskProvider {
             $settings = New-ScheduledTaskSettingsSet -AllowStartIfOnBatteries -DontStopIfGoingOnBatteries -ExecutionTimeLimit ([TimeSpan]::Zero) -StartWhenAvailable -MultipleInstances IgnoreNew
             $settings.AllowHardTerminate = $false
             $settings.IdleSettings.StopOnIdleEnd = $false
+            $settings.Priority = $script:teamServiceTaskPriority
             Register-ScheduledTask -TaskName $TaskName -TaskPath '\' -Action $action -Trigger $trigger -Principal $principal -Settings $settings -Description $Description -Force | Out-Null
         }
         Unregister = {
