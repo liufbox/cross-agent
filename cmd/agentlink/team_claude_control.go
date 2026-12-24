@@ -25,16 +25,19 @@ const (
 var claudeSessionPIDFile = regexp.MustCompile(`^([1-9][0-9]*)\.json$`)
 
 type claudeLocalSessionInfo struct {
-	Running   bool   `json:"running"`
-	PID       int    `json:"pid,omitempty"`
-	Cwd       string `json:"-"`
-	Ambiguous bool   `json:"ambiguous,omitempty"`
+	Running     bool   `json:"running"`
+	PID         int    `json:"pid,omitempty"`
+	Cwd         string `json:"-"`
+	Ambiguous   bool   `json:"ambiguous,omitempty"`
+	RecordFound bool   `json:"record_found,omitempty"`
 }
 
 var (
 	teamDashboardInspectClaude      = inspectLocalClaudeSession
 	teamDashboardLaunchClaude       = launchClaudeViaStartScript
+	teamDashboardResolveStartScript = resolveStartTeamClaudeScript
 	teamDashboardConfirmAdminRemove = confirmTeamAdminRemove
+	teamDashboardConfirmMainRotate  = confirmTeamMainRotate
 	teamDashboardStartService       = startExistingTeamService
 	teamDashboardPickDirectory      = pickWindowsFolderDialog
 
@@ -182,14 +185,14 @@ func inspectLocalClaudeSession(nativeUUID string) claudeLocalSessionInfo {
 		return claudeLocalSessionInfo{}
 	}
 	if len(matches) > 1 || matches[0].ambiguous {
-		return claudeLocalSessionInfo{Ambiguous: true}
+		return claudeLocalSessionInfo{Ambiguous: true, RecordFound: true}
 	}
 	rec := matches[0]
 	cwd, _ := cleanOrdinaryLocalDir(rec.cwd)
 	if isLiveClaudeProcess(rec.pid, rec.startedAt) {
-		return claudeLocalSessionInfo{Running: true, PID: rec.pid, Cwd: cwd}
+		return claudeLocalSessionInfo{Running: true, PID: rec.pid, Cwd: cwd, RecordFound: true}
 	}
-	return claudeLocalSessionInfo{Cwd: cwd}
+	return claudeLocalSessionInfo{Cwd: cwd, RecordFound: true}
 }
 
 func resolveStartTeamClaudeScript(exePath string) (string, error) {

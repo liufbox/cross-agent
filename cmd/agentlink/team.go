@@ -21,7 +21,7 @@ import (
 	"agentlink/internal/team"
 )
 
-const teamUsage = "usage: agentlink team <create|join|verify|whoami|members|find|profile|inbox|pull|busy-notify|status|recover|ack|checkpoint|takeover|consume|close-unknown|send|result|task|group|tier|protocol|main|leave|remove|departures|events|health|watch|dashboard|claude-choices|serve|channel|agy-presence|agy-event|agy-sidecar|session-name>"
+const teamUsage = "usage: agentlink team <create|join|verify|whoami|members|find|profile|inbox|pull|busy-notify|status|recover|ack|checkpoint|takeover|handoff-brief|session-rotate|consume|close-unknown|send|result|task|group|tier|protocol|main|leave|remove|departures|events|health|watch|dashboard|claude-choices|serve|channel|agy-presence|agy-event|agy-sidecar|session-name>"
 
 const teamHelpExamples = `Examples:
   agentlink team create --project "Orders"
@@ -146,6 +146,12 @@ func (c *command) team(ctx context.Context, args []string) error {
 	}
 	if op == "claude-title" {
 		return c.teamClaudeTitle(args[1:])
+	}
+	if op == "handoff-brief" {
+		return c.teamHandoffBrief(ctx, args[1:])
+	}
+	if op == "session-rotate" {
+		return c.teamSessionRotate(ctx, args[1:])
 	}
 	if op == "serve" || op == "channel" {
 		return c.teamService(ctx, op, args[1:])

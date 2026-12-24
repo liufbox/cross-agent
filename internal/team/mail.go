@@ -245,6 +245,12 @@ func (s *Store) mail(r Request, me Member) (Response, error) {
 	case "session-takeover":
 		out, err = mailSessionTakeoverExecute(tx, r, me, now)
 		commit = true
+	case "handoff-brief":
+		out, err = mailHandoffBrief(tx, r, me, now)
+		commit = true
+	case "session-rotate":
+		out, err = mailSessionRotateExecute(tx, r, me, now)
+		commit = true
 	case "close-unknown":
 		out, err = mailCloseUnknown(tx, r, me, now)
 		commit = true
@@ -1270,6 +1276,32 @@ func mailTarget(tx *sql.Tx, project, address string) (Member, error) {
 	return target, nil
 }
 
+func isSameOrRotatedSuccessor(q sqlRowQueryer, project, origID, currentID string) bool {
+	if origID == "" || currentID == "" {
+		return false
+	}
+	if origID == currentID {
+		return true
+	}
+	visited := map[string]bool{origID: true}
+	cur := origID
+	for hop := 0; hop < 16; hop++ {
+		var next string
+		if err := q.QueryRow(`SELECT COALESCE(rotated_to_member_id,'') FROM members WHERE project=? AND id=?`, project, cur).Scan(&next); err != nil || next == "" {
+			return false
+		}
+		if next == currentID {
+			return true
+		}
+		if visited[next] {
+			return false
+		}
+		visited[next] = true
+		cur = next
+	}
+	return false
+}
+
 func validateMailRef(tx sqlRowQueryer, project, senderID, targetID, ref string, now int64) error {
 	var refProject, refSender, refTarget, refState string
 	var expiresAt int64
@@ -1280,7 +1312,7 @@ func validateMailRef(tx sqlRowQueryer, project, senderID, targetID, ref string, 
 		}
 		return err
 	}
-	if refProject != project || refSender != targetID || refTarget != senderID {
+	if refProject != project || !isSameOrRotatedSuccessor(tx, project, refSender, targetID) || !isSameOrRotatedSuccessor(tx, project, refTarget, senderID) {
 		return errors.New("reference must point to a reverse-direction message in this project")
 	}
 	if refState == "CLOSED_UNKNOWN" || (expiresAt > 0 && expiresAt <= now) {

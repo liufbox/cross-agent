@@ -209,6 +209,7 @@ type DashboardMember struct {
 	GroupID                          string           `json:"group_id,omitempty"`
 	GroupLead                        bool             `json:"group_lead,omitempty"`
 	LeadEpoch                        int64            `json:"lead_epoch,omitempty"`
+	HandoffBriefUpdatedAt            int64            `json:"handoff_brief_updated_at,omitempty"`
 	Sent                             int64            `json:"sent"`
 	Consumed                         int64            `json:"consumed"`
 	Center                           int64            `json:"center"`
@@ -429,11 +430,12 @@ func ReadDashboardWithNames(ctx context.Context, path string, resolve func([]Das
 	if hasMainEpoch {
 		mainEpochCol = "p.main_epoch"
 	}
-	var hasTierMode, hasCrossGroupPolicy, hasMemberGroupID, hasGroupsTable bool
+	var hasTierMode, hasCrossGroupPolicy, hasMemberGroupID, hasGroupsTable, hasBriefsTable bool
 	_ = db.QueryRowContext(bg, "SELECT EXISTS(SELECT 1 FROM pragma_table_info('projects') WHERE name='tier_mode')").Scan(&hasTierMode)
 	_ = db.QueryRowContext(bg, "SELECT EXISTS(SELECT 1 FROM pragma_table_info('projects') WHERE name='cross_group_policy')").Scan(&hasCrossGroupPolicy)
 	_ = db.QueryRowContext(bg, "SELECT EXISTS(SELECT 1 FROM pragma_table_info('members') WHERE name='group_id')").Scan(&hasMemberGroupID)
 	_ = db.QueryRowContext(bg, "SELECT EXISTS(SELECT 1 FROM sqlite_master WHERE type='table' AND name='groups')").Scan(&hasGroupsTable)
+	_ = db.QueryRowContext(bg, "SELECT EXISTS(SELECT 1 FROM sqlite_master WHERE type='table' AND name='session_handoff_briefs')").Scan(&hasBriefsTable)
 	tierModeCol := "'flat'"
 	if hasTierMode {
 		tierModeCol = "p.tier_mode"
@@ -538,6 +540,25 @@ ORDER BY p.id`)
 			return nil, err
 		}
 		p.Members = members
+		if hasBriefsTable && len(p.Members) > 0 {
+			bRows, bErr := db.QueryContext(bg, `SELECT member_id,updated_at FROM session_handoff_briefs WHERE project=?`, p.Project)
+			if bErr == nil {
+				briefByMember := map[string]int64{}
+				for bRows.Next() {
+					var mid string
+					var uat int64
+					if sErr := bRows.Scan(&mid, &uat); sErr == nil {
+						briefByMember[mid] = uat
+					}
+				}
+				bRows.Close()
+				for i := range p.Members {
+					if uat := briefByMember[p.Members[i].ID]; uat > 0 {
+						p.Members[i].HandoffBriefUpdatedAt = uat
+					}
+				}
+			}
+		}
 		if hasGroupsTable {
 			groups, err := dashboardGroups(ctx, db, p.Project, p.Members)
 			if err != nil {

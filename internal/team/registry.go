@@ -237,7 +237,7 @@ func (s *Store) Do(r Request) (Response, error) {
 	}
 	if err == nil && r.Op != "events" && r.Op != "leave" && r.Platform != "" && r.Native != "" {
 		switch r.Op {
-		case "whoami", "members", "find", "profile", "profile-bound", "verify", "status", "inbox", "ack", "checkpoint", "takeover", "takeover-authorize", "takeover-escalate", "session-takeover", "session-takeover-authorize", "send", "consume", "task-create", "task-update", "task-accept", "task-list", "task-show", "task-tracker", "group-create", "group-update", "group-delete", "group-disband", "group-list", "group-lead", "group-assign", "project-tier":
+		case "whoami", "members", "find", "profile", "profile-bound", "verify", "status", "inbox", "ack", "checkpoint", "takeover", "takeover-authorize", "takeover-escalate", "session-takeover", "session-takeover-authorize", "handoff-brief", "session-rotate", "send", "consume", "task-create", "task-update", "task-accept", "task-list", "task-show", "task-tracker", "group-create", "group-update", "group-delete", "group-disband", "group-list", "group-lead", "group-assign", "project-tier":
 			var mainProject string
 			var mainEpoch int64
 			e := s.db.QueryRow(`SELECT p.id,p.main_epoch FROM members m JOIN projects p ON p.id=m.project
@@ -1318,6 +1318,22 @@ func secretDigest(secret string) string {
 }
 
 func secretMatches(digest, secret string) bool { return digest != "" && digest == secretDigest(secret) }
+
+// IsRetiredSecret reports whether the supplied platform/secret matches a
+// retired member row (native LIKE 'retired:%') so channel long-polls can stop
+// spinning after session rotation.
+func (s *Store) IsRetiredSecret(platform, secret string) bool {
+	if platform == "" || secret == "" {
+		return false
+	}
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	var exists bool
+	if err := s.db.QueryRow(`SELECT EXISTS(SELECT 1 FROM members WHERE platform=? AND native LIKE 'retired:%' AND secret=?)`, platform, secretDigest(secret)).Scan(&exists); err != nil {
+		return false
+	}
+	return exists
+}
 
 func peerFor(r Request) (string, error) {
 	switch r.Platform {

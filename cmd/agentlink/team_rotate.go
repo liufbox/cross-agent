@@ -1,0 +1,419 @@
+package main
+
+import (
+	"context"
+	"encoding/json"
+	"errors"
+	"flag"
+	"fmt"
+	"net/http"
+	"path/filepath"
+	"strings"
+
+	"agentlink/internal/team"
+)
+
+func (c *command) teamHandoffBrief(ctx context.Context, args []string) error {
+	fs := flag.NewFlagSet("team handoff-brief", flag.ContinueOnError)
+	fs.SetOutput(c.stderr)
+	goal := fs.String("goal", "", "current goal")
+	decisions := fs.String("decisions", "", "locked decisions")
+	inFlight := fs.String("in-flight", "", "in-flight items")
+	pendingHuman := fs.String("pending-human", "", "items waiting for human confirmation")
+	nextSteps := fs.String("next-steps", "", "immediate next steps for successor")
+	platformFlag := fs.String("platform", "", "native platform when multiple identities are available")
+	if err := fs.Parse(args); err != nil {
+		return err
+	}
+	if fs.NArg() != 0 {
+		return errors.New("usage: agentlink team handoff-brief --goal \"...\" [--decisions \"...\"] [--in-flight \"...\"] [--pending-human \"...\"] [--next-steps \"...\"]")
+	}
+	req, err := c.teamCurrentIdentity()
+	if err != nil {
+		return err
+	}
+	home, err := teamHomeCLI()
+	if err != nil {
+		return err
+	}
+	if strings.TrimSpace(*platformFlag) != "" {
+		req.Platform = strings.TrimSpace(*platformFlag)
+	}
+	req.Op = "handoff-brief"
+	req.Goal = *goal
+	req.Decisions = *decisions
+	req.InFlight = *inFlight
+	req.PendingHuman = *pendingHuman
+	req.NextSteps = *nextSteps
+	resp, err := teamCallCLI(ctx, home, req)
+	if err != nil {
+		return err
+	}
+	return json.NewEncoder(c.stdout).Encode(resp)
+}
+
+func (c *command) teamSessionRotate(ctx context.Context, args []string) error {
+	fs := flag.NewFlagSet("team session-rotate", flag.ContinueOnError)
+	fs.SetOutput(c.stderr)
+	from := fs.String("from", "", "predecessor @alias to rotate from")
+	noMigrate := fs.Bool("no-migrate-tasks", false, "do not migrate unsettled task ledger ownership")
+	reason := fs.String("reason", "", "optional rotation reason")
+	platformFlag := fs.String("platform", "", "native platform when multiple identities are available")
+	if err := fs.Parse(args); err != nil {
+		return err
+	}
+	cleanFrom := strings.TrimPrefix(strings.TrimSpace(*from), "@")
+	if fs.NArg() != 0 || cleanFrom == "" {
+		return errors.New("usage: agentlink team session-rotate --from @<alias> [--no-migrate-tasks]")
+	}
+	req, err := c.teamCurrentIdentity()
+	if err != nil {
+		return err
+	}
+	home, err := teamHomeCLI()
+	if err != nil {
+		return err
+	}
+	if strings.TrimSpace(*platformFlag) != "" {
+		req.Platform = strings.TrimSpace(*platformFlag)
+	}
+	req.Op = "session-rotate"
+	req.Target = "@" + cleanFrom
+	req.NoMigrateTasks = *noMigrate
+	req.Reason = *reason
+	resp, err := teamCallCLI(ctx, home, req)
+	if err != nil {
+		return err
+	}
+	return json.NewEncoder(c.stdout).Encode(resp)
+}
+
+func buildDashboardHandoffBriefPrompt(exePath, project, alias string) string {
+	return fmt.Sprintf(
+		"用户准备对你执行「主动瘦身换班」（新会话故意不读旧日志，请精简落盘交接简报）。请使用 & '%s' 执行 team handoff-brief --goal '...' --decisions '...' --in-flight '...' --pending-human '...' --next-steps '...'（合计 <= 8 KiB，只写当前项目 %s / @%s 的关键上下文、已定决策、在途项和下一步，勿贴日志原文）。落盘成功并回复「简报已存盘」后，请等待用户退出本会话。",
+		exePath, project, alias,
+	)
+}
+
+// buildDashboardClaudeRotatePrompt builds a quote-free initial prompt (no double
+// quotes '"') for a newly launched Claude successor window so cleanInitialPromptArg
+// preserves every character intact, explicitly stating the multi-turn boundary.
+func buildDashboardClaudeRotatePrompt(exePath, project, fromAlias, groupID string) string {
+	joinCmd := fmt.Sprintf("& '%s' team join --project %s", exePath, project)
+	if strings.TrimSpace(groupID) != "" {
+		joinCmd += " --group " + strings.ToLower(strings.TrimSpace(groupID))
+	}
+	return fmt.Sprintf(
+		"我授权你作为 @%s 的主动瘦身接班会话（故意不读取旧会话日志）。请严格按两回合执行：第 1 回合运行 %s ；若返回 PENDING，立即结束本回合等待 AgentLink Channel 推送验证挑战并完成 verify 变为 READY。变为 READY 后在下一回合执行 & '%s' team session-rotate --from @%s ；成功后根据返回的精简 handoff_brief、groups、tasks 与未结消息继续推进，严禁读取旧会话大日志文件。只报 READY/ROTATED 结果或真实错误。",
+		fromAlias, joinCmd, exePath, fromAlias,
+	)
+}
+
+func buildDashboardDesktopRotatePrompt(exePath, project, fromAlias, fromPlatform, groupID string) string {
+	joinCmd := fmt.Sprintf("& '%s' team join --project %s", exePath, project)
+	if strings.TrimSpace(groupID) != "" {
+		joinCmd += " --group " + strings.ToLower(strings.TrimSpace(groupID))
+	}
+	return fmt.Sprintf(
+		"我授权你作为 @%s（原 %s）的主动瘦身接班会话（故意不读取旧会话日志）。请使用 & '%s' 按序执行：1) 先查 team health；2) 执行 %s（Antigravity 根会话加 --verify-now），PENDING 期间按正常协议完成 verify 变为 READY；3) 变为 READY 后执行 & '%s' team session-rotate --from @%s ；4) 成功后仅依据返回的精简 handoff_brief、groups、tasks 与未结消息继续推进，严禁读取旧会话大日志文件。只报 ROTATED 结果或真实错误。",
+		fromAlias, fromPlatform, exePath, joinCmd, exePath, fromAlias,
+	)
+}
+
+func handleDashboardSessionRotatePreview(w http.ResponseWriter, r *http.Request, home string) {
+	var req struct {
+		Project string `json:"project"`
+		Alias   string `json:"alias"`
+	}
+	if !decodeDashboardJSON(w, r, &req) {
+		return
+	}
+	if !uuidPattern.MatchString(req.Project) || strings.TrimSpace(req.Alias) == "" || strings.ContainsAny(req.Alias, "\r\n\x00") {
+		writeDashboardJSON(w, http.StatusBadRequest, map[string]any{"ok": false, "error": "invalid_request"})
+		return
+	}
+	ctx, cancel := context.WithTimeout(r.Context(), teamDashboardCheckTimeout)
+	defer cancel()
+	resp, err := callTeamAdminOp(ctx, home, team.Request{
+		Op:      "admin-session-rotate-preview",
+		Project: strings.ToLower(req.Project),
+		Target:  "@" + strings.TrimPrefix(strings.TrimSpace(req.Alias), "@"),
+	})
+	if err != nil {
+		writeDashboardGroupAdminError(w, err)
+		return
+	}
+	if resp.SessionTakeoverPreview == nil {
+		writeDashboardJSON(w, http.StatusConflict, map[string]any{"ok": false, "code": "UNSUPPORTED_SERVICE", "error": "当前后台服务版本过旧，请先重启 AgentLink 服务。"})
+		return
+	}
+	writeDashboardJSON(w, http.StatusOK, map[string]any{
+		"ok":      true,
+		"preview": resp.SessionTakeoverPreview,
+	})
+}
+
+func handleDashboardSessionRotateNotifyBrief(w http.ResponseWriter, r *http.Request, home string) {
+	var req struct {
+		Project string `json:"project"`
+		Alias   string `json:"alias"`
+	}
+	if !decodeDashboardJSON(w, r, &req) {
+		return
+	}
+	cleanAlias := strings.TrimPrefix(strings.TrimSpace(req.Alias), "@")
+	if !uuidPattern.MatchString(req.Project) || cleanAlias == "" || strings.ContainsAny(cleanAlias, "\r\n\x00") {
+		writeDashboardJSON(w, http.StatusBadRequest, map[string]any{"ok": false, "error": "invalid_request"})
+		return
+	}
+	ctx, cancel := context.WithTimeout(r.Context(), teamDashboardCheckTimeout)
+	defer cancel()
+	exePath := teamDashboardExePath()
+	fallbackPrompt := buildDashboardHandoffBriefPrompt(exePath, strings.ToLower(req.Project), cleanAlias)
+	snap, err := readTeamDashboardSnapshot(ctx, home, teamDashboardNow())
+	if err != nil {
+		writeDashboardJSON(w, http.StatusOK, map[string]any{"ok": true, "pushed": false, "reason": "snapshot_unavailable", "fallback_prompt": fallbackPrompt})
+		return
+	}
+	var targetMember *team.DashboardMember
+	for i := range snap.Projects {
+		if strings.EqualFold(snap.Projects[i].Project, req.Project) {
+			for j := range snap.Projects[i].Members {
+				if strings.EqualFold(snap.Projects[i].Members[j].Alias, cleanAlias) {
+					targetMember = &snap.Projects[i].Members[j]
+					break
+				}
+			}
+			break
+		}
+	}
+	if targetMember == nil || targetMember.State != "READY" || targetMember.Handoff {
+		writeDashboardJSON(w, http.StatusOK, map[string]any{"ok": true, "pushed": false, "reason": "member_not_ready", "fallback_prompt": fallbackPrompt})
+		return
+	}
+	online := false
+	switch strings.ToLower(targetMember.Platform) {
+	case "claude":
+		online = snap.PresenceOK && targetMember.SessionStatus == "CHANNEL"
+	case "antigravity":
+		online = snap.PresenceOK && (targetMember.SessionStatus == "IDLE" || targetMember.SessionStatus == "BUSY" || targetMember.SessionStatus == "DELIVERING")
+	case "codex":
+		online = targetMember.State == "READY" && !targetMember.Handoff
+	}
+	if !online {
+		writeDashboardJSON(w, http.StatusOK, map[string]any{"ok": true, "pushed": false, "reason": "member_offline", "fallback_prompt": fallbackPrompt})
+		return
+	}
+	resp, callErr := callTeamAdminOp(ctx, home, team.Request{
+		Op:            "admin-group-notify",
+		Project:       strings.ToLower(req.Project),
+		MemberAliases: targetMember.Alias,
+		Text:          fallbackPrompt,
+	})
+	if callErr != nil {
+		writeDashboardGroupAdminError(w, callErr)
+		return
+	}
+	writeDashboardJSON(w, http.StatusOK, map[string]any{
+		"ok":              true,
+		"pushed":          len(resp.Messages) > 0,
+		"fallback_prompt": fallbackPrompt,
+	})
+}
+
+func dashboardRotatePrecheck(w http.ResponseWriter, r *http.Request, home, project, alias string, releaseAttemptedLease, requireDirAndScript bool) (*team.SessionTakeoverPreview, string, bool) {
+	exePath := teamDashboardExePath()
+	project = strings.ToLower(strings.TrimSpace(project))
+	cleanAlias := strings.TrimPrefix(strings.TrimSpace(alias), "@")
+
+	// P1-3: validate dir & Start-TeamClaude.ps1 BEFORE popping any desktop confirmation dialog or issuing a grant.
+	preDir := ""
+	if requireDirAndScript {
+		if _, err := teamDashboardResolveStartScript(exePath); err != nil {
+			writeDashboardJSON(w, http.StatusOK, map[string]any{"ok": false, "code": "SCRIPT_MISSING", "error": err.Error()})
+			return nil, "", false
+		}
+		ctxDir, cancelDir := context.WithTimeout(r.Context(), teamDashboardCheckTimeout)
+		nativeByID, _ := readTeamDashboardNativeMembers(ctxDir, filepath.Join(home, "team.db"))
+		cancelDir()
+		var claudeIDs []string
+		for _, item := range nativeByID {
+			if strings.EqualFold(item.Project, project) && strings.EqualFold(item.Platform, "claude") {
+				claudeIDs = append(claudeIDs, item.Native)
+			}
+		}
+		d, _ := resolveProjectDefaultDir(home, project, claudeIDs)
+		cleaned, ok := cleanOrdinaryLocalDir(d)
+		if !ok {
+			writeDashboardJSON(w, http.StatusOK, map[string]any{"ok": false, "code": "DIR_REQUIRED", "error": "尚未记录该项目的本地目录，请先在项目设置中保存默认目录。"})
+			return nil, "", false
+		}
+		preDir = cleaned
+	}
+
+	preCtx, cancelPre := context.WithTimeout(r.Context(), teamDashboardCheckTimeout)
+	pvResp, err := callTeamAdminOp(preCtx, home, team.Request{
+		Op:      "admin-session-rotate-preview",
+		Project: project,
+		Target:  "@" + cleanAlias,
+	})
+	cancelPre()
+	if err != nil {
+		writeDashboardGroupAdminError(w, err)
+		return nil, "", false
+	}
+	pv := pvResp.SessionTakeoverPreview
+	if pv == nil {
+		writeDashboardJSON(w, http.StatusConflict, map[string]any{"ok": false, "code": "UNSUPPORTED_SERVICE", "error": "当前后台服务版本过旧，请先重启 AgentLink 服务。"})
+		return nil, "", false
+	}
+	if !pv.CanTakeover {
+		if pv.BlockReason == "ACTIVE_DELIVERY_LEASE" && releaseAttemptedLease && pv.CanReleaseAttemptedLease {
+			// User explicitly confirmed releasing ATTEMPTED lease.
+		} else if pv.BlockReason == "ACTIVE_DELIVERY_LEASE" {
+			msg := fmt.Sprintf("原会话 @%s 有 %d 条未到期投递租约（剩余约 %s），请稍候或确认原会话已停止后释放租约。", pv.FromAlias, pv.ActiveLeaseCount, formatTakeoverLeaseRemaining(pv.ActiveLeaseRemainingSeconds))
+			writeDashboardJSON(w, http.StatusOK, dashboardTakeoverErrorJSON("ACTIVE_DELIVERY_LEASE", msg, pv))
+			return nil, "", false
+		} else {
+			msg := fmt.Sprintf("暂不能瘦身换班 @%s（%s）。", pv.FromAlias, pv.BlockReason)
+			if strings.HasPrefix(pv.BlockReason, "OWNER_STILL_RUNNING") {
+				msg = fmt.Sprintf("原会话 @%s 仍在运行（%s），请先退出原会话后再接班。", pv.FromAlias, strings.TrimSpace(strings.TrimPrefix(pv.BlockReason, "OWNER_STILL_RUNNING:")))
+			}
+			writeDashboardJSON(w, http.StatusOK, dashboardTakeoverErrorJSON(pv.BlockReason, msg, nil))
+			return nil, "", false
+		}
+	}
+	if requireDirAndScript && preDir == "" {
+		d := resolveDashboardTakeoverDir(r.Context(), home, project, pv)
+		cleaned, ok := cleanOrdinaryLocalDir(d)
+		if !ok {
+			writeDashboardJSON(w, http.StatusOK, map[string]any{"ok": false, "code": "DIR_REQUIRED", "error": "尚未记录该项目的本地目录，请先在项目设置中保存默认目录。"})
+			return nil, "", false
+		}
+		preDir = cleaned
+	}
+	if pv.FromIsMaster {
+		clearDashboardWriteDeadline(w)
+		confirmErr := teamDashboardConfirmMainRotate(pv.ProjectName, pv.FromAlias, pv.FromMainEpoch, 10, pv.UnsettledCount)
+		restoreDashboardWriteDeadline(w)
+		if confirmErr != nil {
+			writeDashboardJSON(w, http.StatusOK, map[string]any{"ok": false, "code": "CANCELLED", "error": "已取消总控瘦身换班确认。"})
+			return nil, "", false
+		}
+	}
+	return pv, preDir, true
+}
+
+func handleDashboardSessionRotateAuthorize(w http.ResponseWriter, r *http.Request, home string) {
+	var req struct {
+		Project               string `json:"project"`
+		Alias                 string `json:"alias"`
+		ToAlias               string `json:"to_alias"`
+		ReleaseAttemptedLease bool   `json:"release_attempted_lease"`
+	}
+	if !decodeDashboardJSON(w, r, &req) {
+		return
+	}
+	if !uuidPattern.MatchString(req.Project) || strings.TrimSpace(req.Alias) == "" || strings.ContainsAny(req.Alias, "\r\n\x00") {
+		writeDashboardJSON(w, http.StatusBadRequest, map[string]any{"ok": false, "error": "invalid_request"})
+		return
+	}
+	pv, _, ok := dashboardRotatePrecheck(w, r, home, req.Project, req.Alias, req.ReleaseAttemptedLease, false)
+	if !ok {
+		return
+	}
+	postCtx, cancelPost := context.WithTimeout(r.Context(), teamDashboardCheckTimeout)
+	defer cancelPost()
+	authResp, err := callTeamAdminOp(postCtx, home, team.Request{
+		Op:                    "admin-session-rotate-authorize",
+		Project:               strings.ToLower(req.Project),
+		Target:                "@" + pv.FromAlias,
+		ToAlias:               strings.TrimSpace(req.ToAlias),
+		Reason:                "DASHBOARD_ROTATE",
+		ReleaseAttemptedLease: req.ReleaseAttemptedLease,
+	})
+	if err != nil {
+		writeDashboardGroupAdminError(w, err)
+		return
+	}
+	if authResp.SessionTakeoverPreview != nil {
+		pv = authResp.SessionTakeoverPreview
+	}
+	exePath := teamDashboardExePath()
+	prompt := buildDashboardDesktopRotatePrompt(exePath, strings.ToLower(req.Project), pv.FromAlias, pv.FromPlatform, pv.FromGroupID)
+	writeDashboardJSON(w, http.StatusOK, map[string]any{
+		"ok":         true,
+		"prompt":     prompt,
+		"from_alias": pv.FromAlias,
+		"group_id":   pv.FromGroupID,
+		"expires_at": pv.AuthorizedUntil,
+		"is_master":  pv.FromIsMaster,
+	})
+}
+
+func handleDashboardSessionRotateLaunchClaude(w http.ResponseWriter, r *http.Request, home string) {
+	var req struct {
+		Project               string `json:"project"`
+		Alias                 string `json:"alias"`
+		ReleaseAttemptedLease bool   `json:"release_attempted_lease"`
+	}
+	if !decodeDashboardJSON(w, r, &req) {
+		return
+	}
+	if !uuidPattern.MatchString(req.Project) || strings.TrimSpace(req.Alias) == "" || strings.ContainsAny(req.Alias, "\r\n\x00") {
+		writeDashboardJSON(w, http.StatusBadRequest, map[string]any{"ok": false, "error": "invalid_request"})
+		return
+	}
+	project := strings.ToLower(req.Project)
+	pv, dir, ok := dashboardRotatePrecheck(w, r, home, project, req.Alias, req.ReleaseAttemptedLease, true)
+	if !ok {
+		return
+	}
+	postCtx, cancelPost := context.WithTimeout(r.Context(), teamDashboardCheckTimeout)
+	defer cancelPost()
+	authResp, err := callTeamAdminOp(postCtx, home, team.Request{
+		Op:                    "admin-session-rotate-authorize",
+		Project:               project,
+		Target:                "@" + pv.FromAlias,
+		Reason:                "DASHBOARD_ROTATE_CLAUDE",
+		ReleaseAttemptedLease: req.ReleaseAttemptedLease,
+	})
+	if err != nil {
+		writeDashboardGroupAdminError(w, err)
+		return
+	}
+	if authResp.SessionTakeoverPreview != nil {
+		pv = authResp.SessionTakeoverPreview
+	}
+	exePath := teamDashboardExePath()
+	projName := pv.ProjectName
+	if projName == "" {
+		projName = lookupProjectName(postCtx, filepath.Join(home, "team.db"), project)
+	}
+	wsCfg := readTeamWorkspaceConfig(home)
+	extraArgs := effectiveClaudeDefaultArgs(wsCfg, project)
+	display := cleanWindowTitle("接班 " + pv.FromAlias)
+	prompt := buildDashboardClaudeRotatePrompt(exePath, project, pv.FromAlias, pv.FromGroupID)
+	if launchErr := teamDashboardLaunchClaude(home, exePath, project, projName, "", dir, display, "", prompt, extraArgs, false); launchErr != nil {
+		// P1-3: immediately roll back the open rotate grant when launching Claude fails.
+		revCtx, cancelRev := context.WithTimeout(context.Background(), teamDashboardCheckTimeout)
+		_, _ = callTeamAdminOp(revCtx, home, team.Request{
+			Op:      "admin-session-rotate-revoke",
+			Project: project,
+			Target:  "@" + pv.FromAlias,
+		})
+		cancelRev()
+		writeDashboardJSON(w, http.StatusBadRequest, map[string]any{"ok": false, "code": "LAUNCH_FAILED", "error": launchErr.Error()})
+		return
+	}
+	writeDashboardJSON(w, http.StatusOK, map[string]any{
+		"ok":           true,
+		"dir":          dir,
+		"window_title": formatClaudeWindowTitle(projName, display),
+		"prompt":       prompt,
+		"from_alias":   pv.FromAlias,
+		"group_id":     pv.FromGroupID,
+		"expires_at":   pv.AuthorizedUntil,
+		"is_master":    pv.FromIsMaster,
+	})
+}

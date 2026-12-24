@@ -822,7 +822,7 @@ func teamAdminHandler(s *team.Store, adminKey string, handle func(context.Contex
 			}
 			return handle(ctx, r)
 		}
-		if r.Op == "admin-session-takeover-preview" || r.Op == "admin-session-takeover-authorize" {
+		if r.Op == "admin-session-takeover-preview" || r.Op == "admin-session-takeover-authorize" || r.Op == "admin-session-rotate-preview" || r.Op == "admin-session-rotate-authorize" || r.Op == "admin-session-rotate-revoke" {
 			if r.Platform != "" || r.Native != "" || r.Secret != "" || !hmac.Equal([]byte(r.AdminSecret), []byte(adminKey)) {
 				return team.Response{}, errors.New("unauthorized session takeover request")
 			}

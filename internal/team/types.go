@@ -45,6 +45,13 @@ type Request struct {
 	Verification   string `json:"verification,omitempty"`
 	ExpectedEpoch         int64  `json:"expected_epoch,omitempty"`
 	ReleaseAttemptedLease bool   `json:"release_attempted_lease,omitempty"`
+	Goal                  string `json:"goal,omitempty"`
+	Decisions             string `json:"decisions,omitempty"`
+	InFlight              string `json:"in_flight,omitempty"`
+	PendingHuman          string `json:"pending_human,omitempty"`
+	NextSteps             string `json:"next_steps,omitempty"`
+	NoMigrateTasks        bool   `json:"no_migrate_tasks,omitempty"`
+	ToAlias               string `json:"to_alias,omitempty"`
 	CallMS         *int64 `json:"call_ms,omitempty"`
 	ResultAt       int64  `json:"result_at,omitempty"`
 	SidecarID       string `json:"sidecar_id,omitempty"`
@@ -151,6 +158,8 @@ type Response struct {
 	Takeover               *TakeoverBundle         `json:"takeover,omitempty"`
 	SessionTakeoverPreview *SessionTakeoverPreview `json:"session_takeover_preview,omitempty"`
 	SessionTakeover        *SessionTakeoverBundle  `json:"session_takeover,omitempty"`
+	HandoffBrief           *HandoffBrief           `json:"handoff_brief,omitempty"`
+	SessionRotate          *SessionRotateBundle    `json:"session_rotate,omitempty"`
 	MasterAlias       string           `json:"master_alias,omitempty"`
 	RoleHint          string           `json:"role_hint,omitempty"`
 	Self              Member           `json:"self,omitempty"`
@@ -424,10 +433,64 @@ type SessionTakeoverPreview struct {
 	WorkingDir        string                `json:"working_dir,omitempty"`
 	Worktree          string                `json:"worktree,omitempty"`
 	GitBranch         string                `json:"git_branch,omitempty"`
-	AuthorizedToAlias string                `json:"authorized_to_alias,omitempty"`
-	AuthorizedUntil   int64                 `json:"authorized_until,omitempty"`
-	MasterAlias       string                `json:"master_alias,omitempty"`
-	Tasks             []SessionTakeoverTask `json:"tasks,omitempty"`
+	AuthorizedToAlias     string                `json:"authorized_to_alias,omitempty"`
+	AuthorizedUntil       int64                 `json:"authorized_until,omitempty"`
+	AuthorizedMode        string                `json:"authorized_mode,omitempty"`
+	FromGroupID           string                `json:"from_group_id,omitempty"`
+	FromIsLead            bool                  `json:"from_is_lead,omitempty"`
+	FromMainEpoch         int64                 `json:"from_main_epoch,omitempty"`
+	FromLeadEpoch         int64                 `json:"from_lead_epoch,omitempty"`
+	HasHandoffBrief       bool                  `json:"has_handoff_brief,omitempty"`
+	HandoffBriefUpdatedAt int64                 `json:"handoff_brief_updated_at,omitempty"`
+	UnsettledTaskCount    int                   `json:"unsettled_task_count,omitempty"`
+	MasterAlias           string                `json:"master_alias,omitempty"`
+	Tasks                 []SessionTakeoverTask `json:"tasks,omitempty"`
+}
+
+// HandoffBrief stores a compact (<= 8 KiB) sanitized handoff summary written by
+// a session before proactive rotation (or synthesized automatically from groups,
+// tasks, and unsettled message metadata when absent).
+type HandoffBrief struct {
+	Project      string `json:"project"`
+	MemberAlias  string `json:"member_alias,omitempty"`
+	Goal         string `json:"goal,omitempty"`
+	Decisions    string `json:"decisions,omitempty"`
+	InFlight     string `json:"in_flight,omitempty"`
+	PendingHuman string `json:"pending_human,omitempty"`
+	NextSteps    string `json:"next_steps,omitempty"`
+	UpdatedAt    int64  `json:"updated_at"`
+	Synthesized  bool   `json:"synthesized,omitempty"`
+}
+
+// SessionRotateBundle delivers the compact handoff context and transferred
+// ownership/leadership state to the successor session. It intentionally omits
+// previous session log paths so the fresh session starts lean.
+type SessionRotateBundle struct {
+	Project                string                `json:"project"`
+	ProjectName            string                `json:"project_name,omitempty"`
+	PreviousOwnerAlias     string                `json:"previous_owner_alias"`
+	PreviousOwnerPlatform  string                `json:"previous_owner_platform,omitempty"`
+	PreviousOwnerRole      string                `json:"previous_owner_role,omitempty"`
+	PreviousOwnerWasMaster bool                  `json:"previous_owner_was_master,omitempty"`
+	PreviousOwnerWasLead   bool                  `json:"previous_owner_was_lead,omitempty"`
+	PreviousGroupID        string                `json:"previous_group_id,omitempty"`
+	PreviousOwnerRetired   bool                  `json:"previous_owner_retired,omitempty"`
+	NewOwnerAlias          string                `json:"new_owner_alias"`
+	NewOwnerPlatform       string                `json:"new_owner_platform,omitempty"`
+	NewOwnerRole           string                `json:"new_owner_role,omitempty"`
+	AdoptedRole            bool                  `json:"adopted_role,omitempty"`
+	InheritedGroupID       string                `json:"inherited_group_id,omitempty"`
+	InheritedTaskTracker   bool                  `json:"inherited_task_tracker,omitempty"`
+	NewMainEpoch           int64                 `json:"new_main_epoch,omitempty"`
+	NewLeadEpoch           int64                 `json:"new_lead_epoch,omitempty"`
+	AuthorizedBy           string                `json:"authorized_by,omitempty"`
+	MasterAlias            string                `json:"master_alias,omitempty"`
+	HandoffBrief           *HandoffBrief         `json:"handoff_brief,omitempty"`
+	TransferredCount       int                   `json:"transferred_count"`
+	SkippedCount           int                   `json:"skipped_count,omitempty"`
+	MigratedTaskIDs        []string              `json:"migrated_task_ids,omitempty"`
+	Tasks                  []SessionTakeoverTask `json:"tasks,omitempty"`
+	Warning                string                `json:"warning,omitempty"`
 }
 
 // SessionTakeoverBundle delivers the transferred task set, inherited role, and

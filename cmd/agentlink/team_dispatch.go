@@ -74,6 +74,7 @@ type teamDispatch struct {
 	claudeChannelInstance     map[teamPresenceKey]string
 	claudeSupersededInstances map[teamPresenceKey][]string
 	claudeHalfOpenProbeAt     map[teamPresenceKey]int64
+	channelEOF                map[teamPresenceKey]int64
 	presence                  map[teamPresenceKey]team.Presence
 	wake               chan struct{}
 	locksMu            sync.Mutex
@@ -83,7 +84,7 @@ type teamDispatch struct {
 }
 
 func newTeamDispatch(home string, s *team.Store) *teamDispatch {
-	d := &teamDispatch{home: home, s: s, now: time.Now, agy: make(map[string]*agyEndpoint), challenges: make(map[teamNativeID]teamChallenge), challengeFailures: make(map[teamNativeID]teamChallengeFailure), claudeUnknownHints: make(map[teamNativeID]claudeUnknownHintState), claudeSuspect: make(map[teamPresenceKey]bool), claudeInboundHeal: make(map[teamPresenceKey]int64), claudeChannelInstance: make(map[teamPresenceKey]string), claudeSupersededInstances: make(map[teamPresenceKey][]string), claudeHalfOpenProbeAt: make(map[teamPresenceKey]int64), presence: make(map[teamPresenceKey]team.Presence), wake: make(chan struct{}), locks: make(map[teamNativeID]*sync.Mutex)}
+	d := &teamDispatch{home: home, s: s, now: time.Now, agy: make(map[string]*agyEndpoint), challenges: make(map[teamNativeID]teamChallenge), challengeFailures: make(map[teamNativeID]teamChallengeFailure), claudeUnknownHints: make(map[teamNativeID]claudeUnknownHintState), claudeSuspect: make(map[teamPresenceKey]bool), claudeInboundHeal: make(map[teamPresenceKey]int64), claudeChannelInstance: make(map[teamPresenceKey]string), claudeSupersededInstances: make(map[teamPresenceKey][]string), claudeHalfOpenProbeAt: make(map[teamPresenceKey]int64), channelEOF: make(map[teamPresenceKey]int64), presence: make(map[teamPresenceKey]team.Presence), wake: make(chan struct{}), locks: make(map[teamNativeID]*sync.Mutex)}
 	if home != "" && s != nil {
 		d.loadAGYIdleState()
 	}
@@ -215,7 +216,7 @@ func (d *teamDispatch) handle(ctx context.Context, r team.Request) (team.Respons
 	// Binding changes and their challenge cache changes must be ordered together.
 	// Neither a long poll nor a native subprocess runs under this lock.
 	switch r.Op {
-	case "create", "join", "agy-create-now", "agy-join-now", "verify", "leave", "remove", "admin-remove-preview", "admin-remove", "inbox", "ack", "checkpoint", "takeover-preview", "takeover-authorize", "takeover", "takeover-escalate", "session-takeover-preview", "session-takeover-authorize", "session-takeover", "admin-session-takeover-preview", "admin-session-takeover-authorize", "consume", "close-unknown", "whoami", "pull", "pull-id", "busy-notify", "busy-schedule", "busy-check", "task-create", "task-update", "task-accept", "task-list", "task-show", "task-tracker", "group-create", "group-update", "group-delete", "group-disband", "group-list", "group-lead", "group-assign", "project-tier", "admin-group-create", "admin-group-update", "admin-group-delete", "admin-group-disband", "admin-group-set-lead", "admin-group-assign-member", "admin-project-tier", "admin-group-notify":
+	case "create", "join", "agy-create-now", "agy-join-now", "verify", "leave", "remove", "admin-remove-preview", "admin-remove", "inbox", "ack", "checkpoint", "takeover-preview", "takeover-authorize", "takeover", "takeover-escalate", "session-takeover-preview", "session-takeover-authorize", "session-takeover", "admin-session-takeover-preview", "admin-session-takeover-authorize", "handoff-brief", "session-rotate", "admin-session-rotate-preview", "admin-session-rotate-authorize", "admin-session-rotate-revoke", "consume", "close-unknown", "whoami", "pull", "pull-id", "busy-notify", "busy-schedule", "busy-check", "task-create", "task-update", "task-accept", "task-list", "task-show", "task-tracker", "group-create", "group-update", "group-delete", "group-disband", "group-list", "group-lead", "group-assign", "project-tier", "admin-group-create", "admin-group-update", "admin-group-delete", "admin-group-disband", "admin-group-set-lead", "admin-group-assign-member", "admin-project-tier", "admin-group-notify":
 		d.bindingMu.Lock()
 		defer d.bindingMu.Unlock()
 	}
@@ -369,7 +370,36 @@ func (d *teamDispatch) handle(ctx context.Context, r team.Request) (team.Respons
 			d.signal()
 		}
 		return response, err
-	case "verify", "send", "result", "ack", "checkpoint", "takeover-preview", "takeover-authorize", "takeover", "takeover-escalate", "session-takeover-preview", "session-takeover-authorize", "session-takeover", "consume", "close-unknown":
+	case "admin-session-rotate-preview":
+		response, err := d.s.AdminSessionRotatePreview(r.Project, r.Target)
+		if err == nil && response.SessionTakeoverPreview != nil && response.SessionTakeoverPreview.BlockReason != "ALREADY_OWNER" {
+			if _, ownerAlias, ownerPlatform, ownerNative, _, bErr := d.s.MemberBindingByAlias(response.Project, response.SessionTakeoverPreview.FromAlias); bErr == nil {
+				if running, detail := d.checkOwnerRunning(response.Project, ownerAlias, ownerPlatform, ownerNative); running {
+					response.SessionTakeoverPreview.CanTakeover = false
+					response.SessionTakeoverPreview.BlockReason = "OWNER_STILL_RUNNING: " + detail
+					response.SessionTakeoverPreview.CanReleaseAttemptedLease = false
+				}
+			}
+		}
+		return response, err
+	case "admin-session-rotate-authorize":
+		if _, ownerAlias, ownerPlatform, ownerNative, _, bErr := d.s.MemberBindingByAlias(r.Project, r.Target); bErr == nil {
+			if running, detail := d.checkOwnerRunning(r.Project, ownerAlias, ownerPlatform, ownerNative); running {
+				return team.Response{}, fmt.Errorf("cannot authorize session rotation: previous session @%s is still running (%s)", ownerAlias, detail)
+			}
+		}
+		response, err := d.s.AdminSessionRotateAuthorize(r.Project, r.Target, r.ToAlias, r.Reason, r.ReleaseAttemptedLease)
+		if err == nil {
+			d.signal()
+		}
+		return response, err
+	case "admin-session-rotate-revoke":
+		response, err := d.s.AdminSessionRotateRevoke(r.Project, r.Target)
+		if err == nil {
+			d.signal()
+		}
+		return response, err
+	case "verify", "send", "result", "ack", "checkpoint", "takeover-preview", "takeover-authorize", "takeover", "takeover-escalate", "session-takeover-preview", "session-takeover-authorize", "session-takeover", "handoff-brief", "session-rotate", "consume", "close-unknown":
 		if (r.Op == "takeover-authorize" || r.Op == "takeover") && r.ID != "" {
 			checkProj := r.Project
 			crossProjectMismatch := false
@@ -392,7 +422,7 @@ func (d *teamDispatch) handle(ctx context.Context, r team.Request) (team.Respons
 				}
 			}
 		}
-		if r.Op == "session-takeover-authorize" || r.Op == "session-takeover" {
+		if r.Op == "session-takeover-authorize" || r.Op == "session-takeover" || r.Op == "session-rotate" {
 			checkProj := r.Project
 			if checkProj == "" && r.Platform != "" && r.Native != "" {
 				if who, wErr := d.s.Do(team.Request{Op: "whoami", Platform: r.Platform, Native: r.Native, Secret: r.Secret}); wErr == nil {
@@ -445,6 +475,12 @@ func (d *teamDispatch) handle(ctx context.Context, r team.Request) (team.Respons
 					}
 				}
 				st.MemoryPaths, st.PreviousSessionLog = discoverCrossAgentContext(d.home, st.WorkingDir, st.Worktree, st.PreviousOwnerPlatform, response.FromNative)
+			}
+			if r.Op == "session-rotate" && response.SessionRotate != nil {
+				sr := response.SessionRotate
+				if sr.PreviousOwnerRetired && response.FromNative != "" {
+					d.cleanupRetiredMemberLocked(response.Project, sr.PreviousOwnerAlias, sr.PreviousOwnerPlatform, response.FromNative)
+				}
 			}
 			response.FromNative = ""
 			if r.Op == "verify" {
@@ -900,7 +936,16 @@ func (d *teamDispatch) wait(ctx context.Context, r team.Request) (team.Response,
 	who.ChannelInstance = ""
 	identity, err := d.s.Do(who)
 	if err != nil {
+		if strings.Contains(err.Error(), "authentication failed") && d.s.IsRetiredSecret(r.Platform, r.Secret) {
+			return team.Response{}, errors.New("member_retired: this session has been retired")
+		}
 		return team.Response{}, err
+	}
+	waitKey := teamPresenceKey{project: identity.Project, alias: identity.Self.Alias}
+	if waitKey.project != "" && waitKey.alias != "" {
+		d.mu.Lock()
+		delete(d.channelEOF, waitKey)
+		d.mu.Unlock()
 	}
 	if challenge := d.takeChallengeFor(r.Platform, r.Native, r.Secret); challenge != "" {
 		return team.Response{Challenge: challenge}, nil
@@ -919,6 +964,9 @@ func (d *teamDispatch) wait(ctx context.Context, r team.Request) (team.Response,
 		whoNow, whoErr := d.s.Do(who)
 		if whoErr != nil {
 			lock.Unlock()
+			if strings.Contains(whoErr.Error(), "authentication failed") && d.s.IsRetiredSecret(r.Platform, r.Secret) {
+				return team.Response{}, errors.New("member_retired: this session has been retired")
+			}
 			return team.Response{}, whoErr
 		}
 		if whoNow.Self.ID != identity.Self.ID || (whoNow.Self.State != "READY" && whoNow.Self.State != "HANDOFF") {
@@ -979,6 +1027,14 @@ func (d *teamDispatch) wait(ctx context.Context, r team.Request) (team.Response,
 		}
 		select {
 		case <-ctx.Done():
+			if waitKey.project != "" && waitKey.alias != "" {
+				d.mu.Lock()
+				if d.channelEOF == nil {
+					d.channelEOF = make(map[teamPresenceKey]int64)
+				}
+				d.channelEOF[waitKey] = d.now().UTC().Unix()
+				d.mu.Unlock()
+			}
 			return team.Response{}, ctx.Err()
 		case <-deadline.C:
 			return team.Response{Project: identity.Project}, nil
@@ -1767,6 +1823,10 @@ func (c *command) pollTeamChannel(ctx context.Context, home, platform, native st
 		req.ChannelInstance = channelInstance
 		response, err := teamCallCLI(ctx, home, req)
 		if err != nil {
+			if strings.Contains(err.Error(), "member_retired") {
+				_, _ = fmt.Fprintln(c.stderr, "agentlink team channel: this session has been retired; stopping channel polling.")
+				return
+			}
 			if pauseTeam(ctx, time.Second) != nil {
 				return
 			}

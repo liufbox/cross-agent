@@ -61,11 +61,55 @@ CREATE TABLE IF NOT EXISTS session_takeover_grants (
 	authorized_until INTEGER NOT NULL,
 	reason TEXT NOT NULL DEFAULT '',
 	created_at INTEGER NOT NULL,
+	mode TEXT NOT NULL DEFAULT 'takeover',
+	expected_main_epoch INTEGER NOT NULL DEFAULT 0,
+	expected_lead_epoch INTEGER NOT NULL DEFAULT 0,
 	PRIMARY KEY(project, from_member_id)
+);
+CREATE TABLE IF NOT EXISTS session_handoff_briefs (
+	project TEXT NOT NULL,
+	member_id TEXT NOT NULL,
+	goal TEXT NOT NULL DEFAULT '',
+	decisions TEXT NOT NULL DEFAULT '',
+	in_flight TEXT NOT NULL DEFAULT '',
+	pending_human TEXT NOT NULL DEFAULT '',
+	next_steps TEXT NOT NULL DEFAULT '',
+	updated_at INTEGER NOT NULL,
+	PRIMARY KEY(project, member_id)
 );
 CREATE INDEX IF NOT EXISTS mail_work_state_project ON mail_work_state(project,owner_member_id);
 CREATE INDEX IF NOT EXISTS mail_ownership_message ON mail_ownership_history(message_id,id);`)
-	return err
+	if err != nil {
+		return err
+	}
+	for _, col := range []struct {
+		table string
+		name  string
+		ddl   string
+	}{
+		{"members", "rotated_to_member_id", `ALTER TABLE members ADD COLUMN rotated_to_member_id TEXT NOT NULL DEFAULT ''`},
+		{"session_takeover_grants", "mode", `ALTER TABLE session_takeover_grants ADD COLUMN mode TEXT NOT NULL DEFAULT 'takeover'`},
+		{"session_takeover_grants", "expected_main_epoch", `ALTER TABLE session_takeover_grants ADD COLUMN expected_main_epoch INTEGER NOT NULL DEFAULT 0`},
+		{"session_takeover_grants", "expected_lead_epoch", `ALTER TABLE session_takeover_grants ADD COLUMN expected_lead_epoch INTEGER NOT NULL DEFAULT 0`},
+	} {
+		var hasTable bool
+		if err := db.QueryRow(`SELECT EXISTS(SELECT 1 FROM sqlite_master WHERE type='table' AND name=?)`, col.table).Scan(&hasTable); err != nil {
+			return err
+		}
+		if !hasTable {
+			continue
+		}
+		var exists bool
+		if err := db.QueryRow(`SELECT EXISTS(SELECT 1 FROM pragma_table_info('`+col.table+`') WHERE name=?)`, col.name).Scan(&exists); err != nil {
+			return err
+		}
+		if !exists {
+			if _, err := db.Exec(col.ddl); err != nil {
+				return err
+			}
+		}
+	}
+	return nil
 }
 
 // SanitizeWorkText scrubs common credential patterns while preserving newlines

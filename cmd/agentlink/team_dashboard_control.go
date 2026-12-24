@@ -47,9 +47,11 @@ type teamDashboardMemberControl struct {
 	DirSource          string `json:"dir_source,omitempty"`
 	CanResume          bool   `json:"can_resume,omitempty"`
 	CanAdminRemove     bool   `json:"can_admin_remove,omitempty"`
-	AwaitingHuman      bool   `json:"awaiting_human,omitempty"`
-	AwaitingHumanKind  string `json:"awaiting_human_kind,omitempty"`
-	AwaitingHumanSince int64  `json:"awaiting_human_since,omitempty"`
+	AwaitingHuman       bool   `json:"awaiting_human,omitempty"`
+	AwaitingHumanKind   string `json:"awaiting_human_kind,omitempty"`
+	AwaitingHumanSince  int64  `json:"awaiting_human_since,omitempty"`
+	SessionLogBytes     int64  `json:"session_log_bytes,omitempty"`
+	RotationRecommended bool   `json:"rotation_recommended,omitempty"`
 }
 
 type teamDashboardControls struct {
@@ -180,6 +182,7 @@ func buildTeamDashboardControls(ctx context.Context, home string, snap teamDashb
 			claudeByProject[item.Project] = append(claudeByProject[item.Project], item.Native)
 		}
 	}
+	logDeadline := time.Now().Add(500 * time.Millisecond)
 	for _, proj := range snap.Projects {
 		if ctx.Err() != nil {
 			break
@@ -228,6 +231,17 @@ func buildTeamDashboardControls(ctx context.Context, home string, snap teamDashb
 						mc.AwaitingHuman = true
 						mc.AwaitingHumanKind = hw.Kind
 						mc.AwaitingHumanSince = hw.Since
+					}
+					if time.Now().Before(logDeadline) {
+						isActive := mc.RunningLocal || member.SessionStatus == "CHANNEL" || member.SessionStatus == "IDLE" || member.SessionStatus == "BUSY" || member.SessionStatus == "DELIVERING" || member.SessionStatus == "ACTIVE"
+						if sz, ok := teamDashboardInspectLogBytes(native.Platform, native.Native, isActive, time.Now()); ok && sz > 0 {
+							mc.SessionLogBytes = sz
+							threshold := int64(25 << 20)
+							if strings.EqualFold(native.Platform, "claude") {
+								threshold = int64(40 << 20)
+							}
+							mc.RotationRecommended = sz >= threshold
+						}
 					}
 				}
 			}
@@ -312,6 +326,14 @@ func handleTeamDashboardAPI(w http.ResponseWriter, r *http.Request, apiPath, hom
 		handleDashboardCloseHistoricalUnknown(w, r, home)
 	case "project/tier":
 		handleDashboardProjectTier(w, r, home)
+	case "session-rotate/preview":
+		handleDashboardSessionRotatePreview(w, r, home)
+	case "session-rotate/notify-brief":
+		handleDashboardSessionRotateNotifyBrief(w, r, home)
+	case "session-rotate/authorize":
+		handleDashboardSessionRotateAuthorize(w, r, home)
+	case "session-rotate/launch-claude":
+		handleDashboardSessionRotateLaunchClaude(w, r, home)
 	default:
 		http.NotFound(w, r)
 	}

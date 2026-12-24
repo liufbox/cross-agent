@@ -33,11 +33,11 @@ func loadSessionTakeoverPreviewTx(tx *sql.Tx, project, rawFromAlias, callerID st
 	}
 	var from Member
 	var exitState string
-	err := tx.QueryRow(`SELECT m.id,m.project,m.platform,m.native,m.alias,m.role,m.state,COALESCE(e.state,'')
+	err := tx.QueryRow(`SELECT m.id,m.project,m.platform,m.native,m.alias,m.role,m.state,m.group_id,m.task_tracker,COALESCE(e.state,'')
 		FROM members m LEFT JOIN member_exits e ON e.member_id=m.id
 		WHERE m.project=? AND m.alias=? AND m.native NOT LIKE 'retired:%'
 		AND COALESCE(e.state,'') NOT IN ('LEFT','WITHDRAWN')`,
-		project, fromAlias).Scan(&from.ID, &from.Project, &from.Platform, &from.Native, &from.Alias, &from.Role, &from.State, &exitState)
+		project, fromAlias).Scan(&from.ID, &from.Project, &from.Platform, &from.Native, &from.Alias, &from.Role, &from.State, &from.GroupID, &from.TaskTracker, &exitState)
 	if errors.Is(err, sql.ErrNoRows) {
 		return nil, Member{}, false, fmt.Errorf("member @%s not found or already retired in project", fromAlias)
 	}
@@ -53,23 +53,41 @@ func loadSessionTakeoverPreviewTx(tx *sql.Tx, project, rawFromAlias, callerID st
 	}
 
 	var projName, mainID, masterAlias string
-	if err := tx.QueryRow(`SELECT p.name,p.main_id,COALESCE(mm.alias,'')
+	var mainEpoch int64
+	if err := tx.QueryRow(`SELECT p.name,p.main_id,COALESCE(mm.alias,''),p.main_epoch
 		FROM projects p LEFT JOIN members mm ON mm.id=p.main_id AND mm.project=p.id
-		WHERE p.id=?`, project).Scan(&projName, &mainID, &masterAlias); err != nil {
+		WHERE p.id=?`, project).Scan(&projName, &mainID, &masterAlias, &mainEpoch); err != nil {
 		return nil, Member{}, false, err
 	}
 	fromIsMaster := mainID != "" && mainID == from.ID
 
+	var leadGroupID string
+	var leadEpoch int64
+	leadErr := tx.QueryRow(`SELECT group_id,lead_epoch FROM groups WHERE project=? AND lead_member_id=?`, project, from.ID).Scan(&leadGroupID, &leadEpoch)
+	fromIsLead := leadErr == nil && leadGroupID != ""
+
+	var briefUpdatedAt int64
+	_ = tx.QueryRow(`SELECT updated_at FROM session_handoff_briefs WHERE project=? AND member_id=?`, project, from.ID).Scan(&briefUpdatedAt)
+	var unsettledTaskCount int
+	_ = tx.QueryRow(`SELECT COUNT(*) FROM tasks WHERE project=? AND state NOT IN ('DONE','CANCELLED') AND (owner_id=? OR reviewer_id=?)`, project, from.ID, from.ID).Scan(&unsettledTaskCount)
+
 	preview := &SessionTakeoverPreview{
-		Project:      project,
-		ProjectName:  projName,
-		FromAlias:    from.Alias,
-		FromPlatform: from.Platform,
-		FromState:    effectiveState,
-		FromRole:     from.Role,
-		FromIsMaster: fromIsMaster,
-		MasterAlias:  masterAlias,
-		CanTakeover:  true,
+		Project:               project,
+		ProjectName:           projName,
+		FromAlias:             from.Alias,
+		FromPlatform:          from.Platform,
+		FromState:             effectiveState,
+		FromRole:              from.Role,
+		FromIsMaster:          fromIsMaster,
+		FromGroupID:           from.GroupID,
+		FromIsLead:            fromIsLead,
+		FromMainEpoch:         mainEpoch,
+		FromLeadEpoch:         leadEpoch,
+		HasHandoffBrief:       briefUpdatedAt > 0,
+		HandoffBriefUpdatedAt: briefUpdatedAt,
+		UnsettledTaskCount:    unsettledTaskCount,
+		MasterAlias:           masterAlias,
+		CanTakeover:           true,
 	}
 
 	rows, err := tx.Query(`SELECT x.id,COALESCE(NULLIF(NULLIF(w.task_id,''),x.id),NULLIF(x.task_id,''),x.id),COALESCE(a.alias,''),x.msg_type,x.state,
@@ -142,11 +160,12 @@ func loadSessionTakeoverPreviewTx(tx *sql.Tx, project, rawFromAlias, callerID st
 		preview.ActiveLeaseRemainingSeconds = preview.ActiveLeaseMaxUntil - now
 	}
 
-	var grantTo string
+	var grantTo, grantMode string
 	var grantUntil int64
-	if err := tx.QueryRow(`SELECT to_member_id,authorized_until FROM session_takeover_grants
-		WHERE project=? AND from_member_id=? AND authorized_until>=?`, project, from.ID, now).Scan(&grantTo, &grantUntil); err == nil {
+	if err := tx.QueryRow(`SELECT to_member_id,authorized_until,COALESCE(mode,'takeover') FROM session_takeover_grants
+		WHERE project=? AND from_member_id=? AND authorized_until>=?`, project, from.ID, now).Scan(&grantTo, &grantUntil, &grantMode); err == nil {
 		preview.AuthorizedUntil = grantUntil
+		preview.AuthorizedMode = grantMode
 		if grantTo == "" {
 			preview.AuthorizedToAlias = "(any READY member)"
 		} else {
@@ -239,16 +258,22 @@ func mailSessionTakeoverAuthorize(tx *sql.Tx, r Request, me Member, now int64) (
 	if !pv.CanTakeover {
 		return Response{}, fmt.Errorf("session takeover cannot be authorized (%s)", pv.BlockReason)
 	}
+	if err := checkGrantModeConflictTx(tx, me.Project, from.ID, "takeover", now); err != nil {
+		return Response{}, err
+	}
 	until := now + sessionTakeoverGrantTTLSeconds
 	reason := SanitizeAuditNote(r.Reason)
-	if _, err := tx.Exec(`INSERT INTO session_takeover_grants(project,from_member_id,to_member_id,authorized_by,authorized_until,reason,created_at)
-		VALUES(?,?,?,?,?,?,?)
+	if _, err := tx.Exec(`INSERT INTO session_takeover_grants(project,from_member_id,to_member_id,authorized_by,authorized_until,reason,created_at,mode,expected_main_epoch,expected_lead_epoch)
+		VALUES(?,?,?,?,?,?,?,'takeover',0,0)
 		ON CONFLICT(project,from_member_id) DO UPDATE SET
 			to_member_id=excluded.to_member_id,
 			authorized_by=excluded.authorized_by,
 			authorized_until=excluded.authorized_until,
 			reason=excluded.reason,
-			created_at=excluded.created_at`,
+			created_at=excluded.created_at,
+			mode='takeover',
+			expected_main_epoch=0,
+			expected_lead_epoch=0`,
 		me.Project, from.ID, target.ID, "@"+me.Alias, until, reason, now); err != nil {
 		return Response{}, err
 	}
@@ -293,67 +318,8 @@ func (s *Store) AdminSessionTakeoverAuthorizeWithOptions(project, fromAlias, rea
 		return Response{}, err
 	}
 	if !pv.CanTakeover && releaseAttemptedLease && pv.BlockReason == "ACTIVE_DELIVERY_LEASE" && pv.ActiveClaimedLeaseCount == 0 && pv.ActiveAttemptedLeaseCount > 0 {
-		type attemptedRow struct {
-			id             string
-			senderID       string
-			deliveryMethod string
-			deliveryFormat string
-			bodyDigest     string
-			deliveryDigest string
-			updatedAt      int64
-		}
-		rows, err := tx.Query(`SELECT id,sender_id,delivery_method,delivery_format,digest,delivery_digest,updated_at
-			FROM mail_messages
-			WHERE project=? AND target_id=? AND state='ATTEMPTED' AND claim_until>? AND consumed_at=0`,
-			project, from.ID, now)
-		if err != nil {
+		if err := releaseAttemptedLeasesTx(tx, project, from.ID, now, "dashboard_takeover_release_attempted_lease"); err != nil {
 			return Response{}, err
-		}
-		var attempted []attemptedRow
-		for rows.Next() {
-			var row attemptedRow
-			if err := rows.Scan(&row.id, &row.senderID, &row.deliveryMethod, &row.deliveryFormat, &row.bodyDigest, &row.deliveryDigest, &row.updatedAt); err != nil {
-				rows.Close()
-				return Response{}, err
-			}
-			attempted = append(attempted, row)
-		}
-		if err := rows.Err(); err != nil {
-			rows.Close()
-			return Response{}, err
-		}
-		rows.Close()
-		for _, row := range attempted {
-			res, err := tx.Exec(`UPDATE mail_messages SET state='UNKNOWN', claim_until=0, updated_at=?, unknown_at=?, unknown_reason='TAKEOVER_LEASE_RELEASED', anomaly_kind=CASE WHEN anomaly_kind='' THEN 'SESSION_INTERRUPTED' ELSE anomaly_kind END, unknown_from='ATTEMPTED', unknown_wait_seconds=MAX(0, ?-updated_at) WHERE id=? AND project=? AND target_id=? AND state='ATTEMPTED' AND claim_until>? AND consumed_at=0`,
-				now, now, now, row.id, project, from.ID, now)
-			if err != nil {
-				return Response{}, err
-			}
-			if n, err := res.RowsAffected(); err != nil {
-				return Response{}, err
-			} else if n != 1 {
-				return Response{}, fmt.Errorf("session takeover lease release conflict: message %s changed concurrently", row.id)
-			}
-			fromAliasMsg, toAliasMsg := lookupMailAliasesTx(tx, project, row.senderID, from.ID)
-			if err := recordMailEventTx(tx, MailEvent{
-				MessageID:      row.id,
-				Project:        project,
-				From:           fromAliasMsg,
-				To:             toAliasMsg,
-				Event:          "UNKNOWN",
-				FromState:      "ATTEMPTED",
-				ToState:        "UNKNOWN",
-				Reason:         "TAKEOVER_LEASE_RELEASED",
-				AnomalyKind:    "SESSION_INTERRUPTED",
-				DeliveryMethod: row.deliveryMethod,
-				DeliveryFormat: row.deliveryFormat,
-				BodyDigest:     row.bodyDigest,
-				DeliveryDigest: row.deliveryDigest,
-				Note:           "dashboard_takeover_release_attempted_lease",
-				At:             now,
-			}); err != nil {
-				return Response{}, err
-			}
 		}
 		pv, from, _, err = loadSessionTakeoverPreviewTx(tx, project, fromAlias, "", now)
 		if err != nil {
@@ -366,19 +332,25 @@ func (s *Store) AdminSessionTakeoverAuthorizeWithOptions(project, fromAlias, rea
 	if !pv.CanTakeover {
 		return Response{}, fmt.Errorf("session takeover cannot be authorized (%s)", pv.BlockReason)
 	}
+	if err := checkGrantModeConflictTx(tx, project, from.ID, "takeover", now); err != nil {
+		return Response{}, err
+	}
 	until := now + sessionTakeoverGrantTTLSeconds
 	cleanReason := SanitizeAuditNote(reason)
 	if cleanReason == "" {
 		cleanReason = "DASHBOARD_TAKEOVER"
 	}
-	if _, err := tx.Exec(`INSERT INTO session_takeover_grants(project,from_member_id,to_member_id,authorized_by,authorized_until,reason,created_at)
-		VALUES(?,?,?,?,?,?,?)
+	if _, err := tx.Exec(`INSERT INTO session_takeover_grants(project,from_member_id,to_member_id,authorized_by,authorized_until,reason,created_at,mode,expected_main_epoch,expected_lead_epoch)
+		VALUES(?,?,?,?,?,?,?,'takeover',0,0)
 		ON CONFLICT(project,from_member_id) DO UPDATE SET
 			to_member_id=excluded.to_member_id,
 			authorized_by=excluded.authorized_by,
 			authorized_until=excluded.authorized_until,
 			reason=excluded.reason,
-			created_at=excluded.created_at`,
+			created_at=excluded.created_at,
+			mode='takeover',
+			expected_main_epoch=0,
+			expected_lead_epoch=0`,
 		project, from.ID, "", "dashboard", until, cleanReason, now); err != nil {
 		return Response{}, err
 	}
@@ -420,11 +392,11 @@ func mailSessionTakeoverExecute(tx *sql.Tx, r Request, me Member, now int64) (Re
 	var grantTo, grantBy string
 	var grantUntil int64
 	grantErr := tx.QueryRow(`SELECT to_member_id,authorized_by,authorized_until FROM session_takeover_grants
-		WHERE project=? AND from_member_id=? AND authorized_until>=?`,
+		WHERE project=? AND from_member_id=? AND mode='takeover' AND authorized_until>=?`,
 		me.Project, from.ID, now).Scan(&grantTo, &grantBy, &grantUntil)
 	if grantErr == nil && (grantTo == "" || grantTo == me.ID) {
 		res, delErr := tx.Exec(`DELETE FROM session_takeover_grants
-			WHERE project=? AND from_member_id=? AND authorized_until>=? AND (to_member_id='' OR to_member_id=?)`,
+			WHERE project=? AND from_member_id=? AND mode='takeover' AND authorized_until>=? AND (to_member_id='' OR to_member_id=?)`,
 			me.Project, from.ID, now, me.ID)
 		if delErr != nil {
 			return Response{}, delErr

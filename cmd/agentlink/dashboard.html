@@ -188,6 +188,11 @@
     .task-departed{display:inline-block;margin-left:4px;border-radius:4px;background:#fdeceb;color:#9d2d25;padding:1px 5px;font-size:10px;font-weight:600}
     .task-meta-note{font-size:11px;color:#687771;margin:8px 0 0}
     .member-tracker{display:inline-block;margin-left:5px;border-radius:4px;background:#e6f0fa;color:#215487;padding:1px 5px;font-size:10px;font-weight:600}
+    .rotate-hint-badge{display:inline-flex;align-items:center;gap:4px;margin-top:4px;border:1px solid #ebd0a0;border-radius:999px;background:#fff8e9;color:#8c5216;padding:2px 7px;font:inherit;font-size:10px;font-weight:600;cursor:pointer;white-space:nowrap}
+    .rotate-hint-badge:hover{background:#ffeed1}
+    .rotate-status-row{display:flex;gap:8px;flex-wrap:wrap;margin:8px 0 10px}
+    .rotate-step{border:1px solid #e1e8e0;border-radius:8px;background:#f7faf6;padding:10px 12px;margin-top:9px}
+    .rotate-step h4{margin:0 0 6px;font-size:12px;color:#223836}
     .member-search{height:30px;min-width:175px;max-width:240px;border:1px solid #dfe3dc;border-radius:7px;background:#fff;color:#2e3e3d;padding:0 10px;font-size:12px}
     .member-search::placeholder{color:#909a94}
     .quick-filters{background:#eef4f0;border-color:#d6e3da}
@@ -1381,16 +1386,50 @@
       renderGroupSyncBar(p);
     }
     function closeCtrlModal(){
-      state.ctrlPanel='';state.lastJoinPrompt='';state.promptTitle='';state.promptText='';state.removePreview=null;state.takeoverLease=null;state.argsDraft=null;state.batchChecked=null;state.dirDraft='';state.newDraft.groupId='';state.groupManageId='';state.groupManageTab='members';state.groupManageFilter='';state.groupDisbandConfirm=false;
+      if(state.rotatePollTimer){clearInterval(state.rotatePollTimer);state.rotatePollTimer=0}
+      state.ctrlPanel='';state.lastJoinPrompt='';state.promptTitle='';state.promptText='';state.removePreview=null;state.takeoverLease=null;state.rotateTarget=null;state.rotatePreview=null;state.rotateFallbackPrompt='';state.rotateNoticePushed=false;state.argsDraft=null;state.batchChecked=null;state.dirDraft='';state.newDraft.groupId='';state.groupManageId='';state.groupManageTab='members';state.groupManageFilter='';state.groupDisbandConfirm=false;
       const modal=$('#ctrl-modal'),panel=$('#ctrl-panel');
       if(modal)modal.hidden=true;
       if(panel){panel.classList.remove('show');panel.dataset.mode='';panel.dataset.project='';panel.dataset.target='';panel.replaceChildren()}
+    }
+    function formatLogMB(bytes){
+      const n=Number(bytes)||0;
+      if(n<=0)return '';
+      return `${Math.max(1,Math.round(n/1048576))} MB`;
+    }
+    async function openSessionRotateWizard(p,m){
+      if(!p||!m)return;
+      if(state.rotatePollTimer){clearInterval(state.rotatePollTimer);state.rotatePollTimer=0}
+      state.rotateTarget={project:p.project,alias:m.alias,name:memberDisplayTitle(m),platform:m.platform,main:!!m.main,group_lead:!!m.group_lead,group_id:m.group_id||''};
+      state.rotatePreview=null;
+      state.rotateFallbackPrompt='';
+      state.rotateNoticePushed=false;
+      state.ctrlPanel='session-rotate';
+      renderCtrlPanel(p,true);
+      await pollSessionRotatePreview(p.project,m.alias);
+      state.rotatePollTimer=setInterval(()=>{
+        if(state.ctrlPanel!=='session-rotate'||!state.rotateTarget||state.rotateTarget.project!==p.project||state.rotateTarget.alias!==m.alias){
+          clearInterval(state.rotatePollTimer);state.rotatePollTimer=0;return;
+        }
+        pollSessionRotatePreview(p.project,m.alias);
+      },2500);
+    }
+    async function pollSessionRotatePreview(projectId,alias){
+      const {status,data}=await postControlAPI('session-rotate/preview',{project:projectId,alias});
+      if(state.ctrlPanel!=='session-rotate'||!state.rotateTarget||state.rotateTarget.alias!==alias)return;
+      if(status===200&&data?.ok&&data.preview){
+        state.rotatePreview=data.preview;
+      }else{
+        state.rotatePreview={error:data?.error||'预览失败，请确认后台服务已重启到最新版本。'};
+      }
+      const p=activeProject();
+      if(p&&p.project===projectId)renderCtrlPanel(p,true);
     }
     function renderCtrlPanel(p,force=false){
       const modal=$('#ctrl-modal'),panel=$('#ctrl-panel');
       if(!modal||!panel)return;
       if(!p||!state.ctrlPanel){closeCtrlModal();return}
-      const targetKey=state.ctrlPanel==='remove'?(state.removePreview?.alias||''):state.ctrlPanel==='takeover-lease'?(state.takeoverLease?.alias||''):state.ctrlPanel==='group-manage'?(state.groupManageId||''):'';
+      const targetKey=state.ctrlPanel==='remove'?(state.removePreview?.alias||''):state.ctrlPanel==='takeover-lease'?(state.takeoverLease?.alias||''):state.ctrlPanel==='session-rotate'?(state.rotateTarget?.alias||''):state.ctrlPanel==='group-manage'?(state.groupManageId||''):'';
       if(!force&&!modal.hidden&&panel.dataset.mode===state.ctrlPanel&&panel.dataset.project===p.project&&panel.dataset.target===targetKey){
         return;
       }
@@ -1544,6 +1583,130 @@
         actions.append(confirmBtn,cancelBtn);
         panel.append(actions);
         setTimeout(()=>{try{(confirmBtn.disabled?cancelBtn:confirmBtn).focus()}catch{}},0);
+        return;
+      }
+      if(state.ctrlPanel==='session-rotate'){
+        const rt=state.rotateTarget;
+        if(!rt||rt.project!==p.project){closeCtrlModal();return}
+        const pv=state.rotatePreview;
+        const mObj=(p.members||[]).find(x=>x.alias===rt.alias);
+        const mc=mObj?memberControl(mObj):null;
+        const logTxt=mc?.session_log_bytes?`（当前日志约 ${formatLogMB(mc.session_log_bytes)}）`:'';
+        panel.append(el('h3','',`瘦身换班 · ${rt.name} (@${rt.alias})`));
+        panel.append(el('p','detection-note',`主动换班会启动全新轻装会话${logTxt}，故意不读百兆旧日志，只继承精简交接简报（≤ 8 KiB）、分组结构、未结任务和未结消息；旧会话自动退役。`));
+        const statusRow=el('div','rotate-status-row');
+        if(!pv){
+          statusRow.append(el('span','sync-pill pending','⏳ 正在检查会话与简报状态…'));
+        }else if(pv.error){
+          statusRow.append(el('span','sync-pill warn',`⚠ ${pv.error}`));
+        }else{
+          if(pv.has_handoff_brief){
+            const ts=pv.handoff_brief_updated_at?new Date(Number(pv.handoff_brief_updated_at)*1000).toLocaleTimeString('zh-CN',{hour:'2-digit',minute:'2-digit',second:'2-digit'}):'';
+            statusRow.append(el('span','sync-pill done',ts?`✓ 简报已存盘（${ts}）`:'✓ 简报已存盘'));
+          }else{
+            statusRow.append(el('span','sync-pill warn','○ 未写简报（可直接换班，系统将自动合成）'));
+          }
+          const isRunning=String(pv.block_reason||'').startsWith('OWNER_STILL_RUNNING');
+          const hasLease=pv.block_reason==='ACTIVE_DELIVERY_LEASE';
+          if(isRunning){
+            const detail=String(pv.block_reason||'').replace(/^OWNER_STILL_RUNNING:\s*/,'');
+            statusRow.append(el('span','sync-pill pending',`⏳ 旧会话仍在运行（${detail}）`));
+          }else if(hasLease){
+            statusRow.append(el('span','sync-pill warn',`⚠ 存在未到期投递租约（约 ${safeCount(pv.active_lease_remaining_seconds||0)}s）`));
+          }else if(pv.can_takeover){
+            statusRow.append(el('span','sync-pill done','✓ 旧会话已退出，可立即接班'));
+          }else{
+            statusRow.append(el('span','sync-pill warn',`⚠ ${pv.block_reason||'暂不可换班'}`));
+          }
+        }
+        panel.append(statusRow);
+        if(pv&&!pv.error){
+          const isRunning=String(pv.block_reason||'').startsWith('OWNER_STILL_RUNNING');
+          const hasLease=pv.block_reason==='ACTIVE_DELIVERY_LEASE';
+          const canProceed=!!pv.can_takeover;
+          if(isRunning){
+            const step1=el('div','rotate-step');
+            step1.append(el('h4','','第 1 步：让旧会话写简报，然后退出'));
+            step1.append(el('p','detection-note',rt.platform==='claude'?'点下方按钮自动通知旧会话写简报；看到上方「✓ 简报已存盘」后，切到旧 Claude 窗口输 /exit，本向导会自动侦测退出并解锁第 2 步。':'点下方按钮自动通知旧会话写简报；看到上方「✓ 简报已存盘」后，关闭/停止旧对话，本向导会自动解锁第 2 步。'));
+            const s1Act=el('div','ctrl-actions');
+            const notifyBtn=el('button','ctrl-btn primary',state.rotateNoticePushed?'重新通知旧会话写简报':'通知旧会话写简报');
+            notifyBtn.type='button';
+            notifyBtn.addEventListener('click',async()=>{
+              notifyBtn.disabled=true;
+              const {data}=await postControlAPI('session-rotate/notify-brief',{project:p.project,alias:rt.alias});
+              notifyBtn.disabled=false;
+              if(data?.fallback_prompt)state.rotateFallbackPrompt=data.fallback_prompt;
+              if(data?.pushed){
+                state.rotateNoticePushed=true;
+                showCtrlToast('已自动推送写简报通知给旧会话，请等待「✓ 简报已存盘」。','ok');
+              }else{
+                showCtrlToast(data?.reason==='member_offline'?'旧会话当前不在线，可点备用按钮复制简报提示或直接退出旧窗口。':'未能自动推送，请使用备用复制按钮。','warn');
+              }
+              renderCtrlPanel(p,true);
+            });
+            s1Act.append(notifyBtn);
+            if(state.rotateFallbackPrompt){
+              const fbBtn=el('button','ctrl-btn','复制简报提示（备用）');fbBtn.type='button';
+              fbBtn.addEventListener('click',()=>copyPromptWithFallback(p,'写交接简报提示',state.rotateFallbackPrompt,'已复制写简报提示，请粘贴到旧会话。'));
+              s1Act.append(fbBtn);
+            }
+            step1.append(s1Act);
+            panel.append(step1);
+          }
+          const step2=el('div','rotate-step');
+          step2.append(el('h4','',isRunning?'第 2 步：退出后启动轻装新会话（自动解锁）':'已可直接接班（跳过第 1 步）'));
+          if(pv.from_is_master){
+            step2.append(el('p','detection-note','提示：当前为项目总控，点击接班后会弹出 Windows 本机桌面确认框（10 分钟单次有效）。'));
+          }
+          const metaNote=[];
+          metaNote.push(`未结消息 ${safeCount(pv.unsettled_count||0)} 条`);
+          metaNote.push(`未结任务 ${safeCount(pv.unsettled_task_count||0)} 项`);
+          if(pv.from_is_lead&&pv.from_group_id)metaNote.push(`将自动过户二级组长 @group:${pv.from_group_id}`);
+          step2.append(el('p','detection-note',metaNote.join(' · ')));
+          const s2Act=el('div','ctrl-actions');
+          const launchBtn=el('button','ctrl-btn primary','新开 Claude 接班（0 粘贴）');
+          launchBtn.type='button';
+          launchBtn.disabled=!canProceed&&!(hasLease&&pv.can_release_attempted_lease);
+          launchBtn.addEventListener('click',async()=>{
+            const release=hasLease&&!!pv.can_release_attempted_lease;
+            if(release&&!window.confirm(`确认旧会话 @${rt.alias} 已停止，释放未签收租约并继续拉起新 Claude 接班？`))return;
+            launchBtn.disabled=true;
+            if(pv.from_is_master)showCtrlToast('请在弹出的 Windows 确认窗口中点击「是」…','warn');
+            const {data}=await postControlAPI('session-rotate/launch-claude',{project:p.project,alias:rt.alias,release_attempted_lease:release});
+            if(!data?.ok){
+              launchBtn.disabled=false;
+              showCtrlToast(data?.error||'拉起 Claude 接班失败。',data?.code==='CANCELLED'?'warn':'err');
+              pollSessionRotatePreview(p.project,rt.alias);
+              return;
+            }
+            closeCtrlModal();
+            showCtrlToast(`已打开全新 Claude 接班窗口（${data.window_title||rt.alias}），完成后自动过户并退役旧会话。`,'ok');
+            await refresh();
+          });
+          const copyBtn=el('button','ctrl-btn','复制接班提示（Codex / AGY）');
+          copyBtn.type='button';
+          copyBtn.disabled=!canProceed&&!(hasLease&&pv.can_release_attempted_lease);
+          copyBtn.addEventListener('click',async()=>{
+            const release=hasLease&&!!pv.can_release_attempted_lease;
+            if(release&&!window.confirm(`确认旧会话 @${rt.alias} 已停止，释放未签收租约并签发接班授权？`))return;
+            copyBtn.disabled=true;
+            if(pv.from_is_master)showCtrlToast('请在弹出的 Windows 确认窗口中点击「是」…','warn');
+            const {data}=await postControlAPI('session-rotate/authorize',{project:p.project,alias:rt.alias,release_attempted_lease:release});
+            copyBtn.disabled=false;
+            if(!data?.ok){
+              showCtrlToast(data?.error||'签发接班授权失败。',data?.code==='CANCELLED'?'warn':'err');
+              pollSessionRotatePreview(p.project,rt.alias);
+              return;
+            }
+            await copyPromptWithFallback(p,`瘦身换班接班提示（@${rt.alias}）`,data.prompt,`已复制接班提示！请新建 Codex / Antigravity 会话并 Ctrl+V 粘贴一次。`);
+            closeCtrlModal();
+            await refresh();
+          });
+          s2Act.append(launchBtn,copyBtn);
+          step2.append(s2Act);
+          panel.append(step2);
+        }
+        const foot=el('div','ctrl-actions');foot.append(closeBtn);panel.append(foot);
         return;
       }
       if(state.ctrlPanel==='takeover-lease'){
@@ -2007,6 +2170,12 @@
       const tr=el('tr');tr.tabIndex=0;tr.setAttribute('aria-selected',key===state.memberId?'true':'false');
       if(opts.tierChild){tr.classList.add('tier-child-row');if(opts.tierLast)tr.classList.add('tier-child-last')}
       const name=el('td');name.dataset.label='成员';const wrap=el('div','member-name');const av=el('span','avatar',(m.alias||'?').slice(0,2).toUpperCase());const titles=el('span','member-title');const aliasRow=el('span','member-alias-row');const alias=el('span','member-primary',memberLabel(m));alias.title=memberLabel(m);aliasRow.append(alias);if(m.main){const main=el('span','member-main','主控');aliasRow.append(main)}if(m.group_lead){const gl=el('span','tier-badge lead','组长');gl.title=`二级组 @group:${m.group_id} 组长 · e${safeCount(m.lead_epoch||1)}`;aliasRow.append(gl)}if(m.task_tracker){const trk=el('span','member-tracker','助理');trk.title='任务进度助理（可创建与更新非指派字段）';aliasRow.append(trk)}if(opts.tierChild&&m.group_id&&!m.group_lead){aliasRow.append(el('span','tier-report-note',`汇报 @group:${m.group_id}`))}titles.append(aliasRow);const sessionInfo=el('span','member-session-info');const display=sessionNameDisplay(m);const nativeSession=el('span','native-session'+(!display.title?' native-missing':''),display.title||(display.missingClaudeTitle?'未取得 Claude 标题':'未取得原生会话名'));if(display.title){nativeSession.title=display.title;sessionInfo.append(nativeSession);if(display.source)sessionInfo.append(el('span','native-source',display.source))}else sessionInfo.append(nativeSession);titles.append(sessionInfo);
+      if(!isObserved(m)&&mc?.rotation_recommended&&mc?.session_log_bytes){
+        const rBadge=el('button','rotate-hint-badge',`日志 ${formatLogMB(mc.session_log_bytes)} · 建议瘦身换班`);
+        rBadge.type='button';rBadge.title='主动换为全新轻装会话（故意不读旧日志）';
+        rBadge.addEventListener('click',ev=>{ev.stopPropagation();openSessionRotateWizard(p,m)});
+        titles.append(rBadge);
+      }
       wrap.append(av,titles);name.append(wrap);
       const platform=el('td');platform.dataset.label='平台';const pp=el('span','platform');pp.append(el('i',`platform-mark ${m.platform==='claude'?'claude':m.platform==='antigravity'?'antigravity':''}`),el('span','platform-name',platformName(m.platform)));pp.title=platformName(m.platform);pp.lastChild.title=platformName(m.platform);platform.append(pp);
       const role=el('td','role');role.dataset.label='职责';role.title=m.role||'未设置';const roleText=el('span','role-text',m.role||'未设置');roleText.title=m.role||'未设置';role.append(roleText);if(!isObserved(m)){const source=roleSourceLabel(m.role_source);const detail=m.role_source==='main_default'?`${source} · 随身份变化`: `${source} · 更新 ${roleUpdatedLabel(m.role_updated_at,m)}${m.role_reminder?' · 需同步':''}`;role.append(el('span','role-meta',detail))}
@@ -2093,6 +2262,13 @@
         const rootTitle=el('span','group-title',`总控层 · ${masterDisplay}`);
         rootTitle.append(modeBadge,el('span','group-count',`二级组 ${safeCount((p.groups||[]).length)} 个`));
         const rootActions=el('div','group-actions');
+        if(masterRow){
+          const rotMasterBtn=el('button','ctrl-btn','瘦身换班');rotMasterBtn.type='button';
+          rotMasterBtn.title='主动把总控换为全新轻装会话（故意不读旧日志，保留桌面确认弹窗）';
+          rotMasterBtn.disabled=unavailable;
+          rotMasterBtn.addEventListener('click',()=>openSessionRotateWizard(p,masterRow));
+          rootActions.append(rotMasterBtn);
+        }
         if((p.groups||[]).length>0){
           const mSync=masterRow?syncNoticeStatusFor(p,masterRow.alias):null;
           if(mSync){
@@ -2237,11 +2413,13 @@
         actions.append(jp);
       }
       if(registration(m)!=='PENDING'){
-        const tkCopy=el('button','ctrl-btn primary','复制接管提示');tkCopy.type='button';tkCopy.disabled=unavailable;tkCopy.title=unavailable?'看板已断开，请通过开始菜单「AgentLink 项目看板」或启动器菜单 9 重新打开看板。':'预授 30 分钟单次接管授权并复制提示，粘贴到任意 Codex / Claude / AGY 新会话发送即可';
+        const rotBtn=el('button','ctrl-btn primary','瘦身换班');rotBtn.type='button';rotBtn.disabled=unavailable;rotBtn.title=unavailable?'看板已断开，请通过开始菜单「AgentLink 项目看板」或启动器菜单 9 重新打开看板。':'主动瘦身换为全新轻装会话（故意不读百兆旧日志，只继承精简简报、分组、任务与未结消息）';
+        rotBtn.addEventListener('click',()=>openSessionRotateWizard(p,m));
+        const tkCopy=el('button','ctrl-btn','复制接管提示');tkCopy.type='button';tkCopy.disabled=unavailable;tkCopy.title=unavailable?'看板已断开，请通过开始菜单「AgentLink 项目看板」或启动器菜单 9 重新打开看板。':'故障/崩溃接管：预授 30 分钟单次接管授权并复制提示，读取旧日志抢救现场';
         tkCopy.addEventListener('click',()=>triggerCopyTakeoverPrompt(p,m,tkCopy));
-        const tkClaude=el('button','ctrl-btn','新开 Claude 接管');tkClaude.type='button';tkClaude.disabled=unavailable;tkClaude.title=unavailable?'看板已断开，请通过开始菜单「AgentLink 项目看板」或启动器菜单 9 重新打开看板。':'直接打开新 Claude 窗口自动接管此会话并通知主控';
+        const tkClaude=el('button','ctrl-btn','新开 Claude 接管');tkClaude.type='button';tkClaude.disabled=unavailable;tkClaude.title=unavailable?'看板已断开，请通过开始菜单「AgentLink 项目看板」或启动器菜单 9 重新打开看板。':'故障/崩溃接管：直接打开新 Claude 窗口读取旧日志抢救现场';
         tkClaude.addEventListener('click',()=>triggerLaunchClaudeTakeover(p,m,tkClaude));
-        actions.append(tkCopy,tkClaude);
+        actions.append(rotBtn,tkCopy,tkClaude);
       }
       if(registration(m)==='READY'&&!m.main&&!m.handoff){
         const mp=el('button','ctrl-btn','复制设为主控提示');mp.type='button';

@@ -17,6 +17,8 @@ const (
 	humanWaitMaxAge             = 24 * time.Hour
 	humanWaitCacheTTL           = 5 * time.Minute
 	humanWaitNegCacheTTL        = 5 * time.Minute
+	logBytesHitCacheTTL         = 60 * time.Second
+	logBytesMissCacheTTL        = 5 * time.Minute
 )
 
 type memberHumanWaitState struct {
@@ -25,7 +27,83 @@ type memberHumanWaitState struct {
 	Since   int64  // Unix seconds (0 if unavailable)
 }
 
-var teamDashboardInspectHumanWait = inspectMemberHumanWait
+var (
+	teamDashboardInspectHumanWait = inspectMemberHumanWait
+	teamDashboardInspectLogBytes  = inspectMemberLogBytes
+	sessionLogBytesCacheMu        sync.Mutex
+	sessionLogBytesCache          = make(map[string]sessionLogBytesCacheEntry)
+)
+
+type sessionLogBytesCacheEntry struct {
+	path      string
+	size      int64
+	expiresAt time.Time
+}
+
+func resetSessionLogBytesCache() {
+	sessionLogBytesCacheMu.Lock()
+	sessionLogBytesCache = make(map[string]sessionLogBytesCacheEntry)
+	sessionLogBytesCacheMu.Unlock()
+}
+
+// inspectMemberLogBytes returns the byte size of a member's local session log
+// using os.Lstat only (rejecting symlinks, zero file content reads). To protect
+// the dashboard's 3s control budget, cold misses on stopped sessions are skipped.
+func inspectMemberLogBytes(platform, native string, isActive bool, now time.Time) (int64, bool) {
+	platform = strings.ToLower(strings.TrimSpace(platform))
+	native = strings.ToLower(strings.TrimSpace(native))
+	if native == "" || (!teamRefPattern.MatchString(native) && !teamTitleUUID.MatchString(native)) {
+		return 0, false
+	}
+	if now.IsZero() {
+		now = time.Now()
+	}
+	cacheKey := platform + "\x00" + native
+	sessionLogBytesCacheMu.Lock()
+	entry, cached := sessionLogBytesCache[cacheKey]
+	sessionLogBytesCacheMu.Unlock()
+	if cached && now.Before(entry.expiresAt) {
+		if entry.path == "" {
+			return 0, false
+		}
+		info, err := os.Lstat(entry.path)
+		if err == nil && info.Mode().IsRegular() && info.Mode()&os.ModeSymlink == 0 {
+			return info.Size(), true
+		}
+	}
+	if !isActive && (!cached || entry.path == "") {
+		return 0, false
+	}
+	var path string
+	switch platform {
+	case "claude":
+		path = resolveClaudeHumanWaitPath(native, now)
+	case "codex":
+		path = resolveCodexHumanWaitPath(native, now)
+	case "antigravity":
+		path = resolveAGYHumanWaitPath(native)
+	default:
+		return 0, false
+	}
+	if path == "" {
+		sessionLogBytesCacheMu.Lock()
+		sessionLogBytesCache[cacheKey] = sessionLogBytesCacheEntry{expiresAt: now.Add(logBytesMissCacheTTL)}
+		sessionLogBytesCacheMu.Unlock()
+		return 0, false
+	}
+	info, err := os.Lstat(path)
+	if err != nil || !info.Mode().IsRegular() || info.Mode()&os.ModeSymlink != 0 {
+		sessionLogBytesCacheMu.Lock()
+		sessionLogBytesCache[cacheKey] = sessionLogBytesCacheEntry{expiresAt: now.Add(logBytesMissCacheTTL)}
+		sessionLogBytesCacheMu.Unlock()
+		return 0, false
+	}
+	size := info.Size()
+	sessionLogBytesCacheMu.Lock()
+	sessionLogBytesCache[cacheKey] = sessionLogBytesCacheEntry{path: path, size: size, expiresAt: now.Add(logBytesHitCacheTTL)}
+	sessionLogBytesCacheMu.Unlock()
+	return size, true
+}
 
 type humanWaitPathCacheEntry struct {
 	path      string
