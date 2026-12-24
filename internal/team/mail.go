@@ -986,9 +986,7 @@ func mailSend(tx *sql.Tx, r Request, me Member, now int64) (Response, error) {
 		}
 	}
 	var seq int64
-	if err := tx.QueryRow(`SELECT sent+1 FROM mail_stats WHERE project=?`, me.Project).Scan(&seq); errors.Is(err, sql.ErrNoRows) {
-		seq = 1
-	} else if err != nil {
+	if err := tx.QueryRow(`SELECT MAX(COALESCE((SELECT sent FROM mail_stats WHERE project=?),0), COALESCE((SELECT MAX(seq) FROM mail_messages WHERE project=?),0)) + 1`, me.Project, me.Project).Scan(&seq); err != nil {
 		return Response{}, err
 	}
 	serverID := uid()
@@ -1919,6 +1917,117 @@ func mailCloseUnknown(tx *sql.Tx, r Request, me Member, now int64) (Response, er
 		return Response{}, err
 	}
 	return Response{Project: project, ID: r.ID, State: "CLOSED_UNKNOWN"}, nil
+}
+
+// AdminCloseHistoricalUnknown closes UNKNOWN messages older than 24 hours
+// (using unknown_at when recorded, otherwise created_at) as CLOSED_UNKNOWN
+// with an explicit audit mail_events entry. When targetAlias is empty, it
+// closes all eligible non-departed recipients in the project.
+func (s *Store) AdminCloseHistoricalUnknown(project, targetAlias string) (Response, error) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	project = strings.TrimSpace(project)
+	if project == "" {
+		return Response{}, errors.New("project is required")
+	}
+	target := strings.ToLower(strings.TrimPrefix(strings.TrimSpace(targetAlias), "@"))
+	tx, err := s.db.Begin()
+	if err != nil {
+		return Response{}, err
+	}
+	defer tx.Rollback()
+	var exists int
+	if err := tx.QueryRow(`SELECT 1 FROM projects WHERE id=?`, project).Scan(&exists); err != nil {
+		if errors.Is(err, sql.ErrNoRows) {
+			return Response{}, errors.New("project not found")
+		}
+		return Response{}, err
+	}
+	targetID := ""
+	if target != "" {
+		err := tx.QueryRow(`SELECT m.id FROM members m
+			WHERE m.project=? AND lower(m.alias)=? AND m.native NOT LIKE 'retired:%'
+			AND NOT EXISTS (SELECT 1 FROM member_exits d WHERE d.member_id=m.id AND d.state IN ('LEFT','WITHDRAWN'))`, project, target).Scan(&targetID)
+		if err != nil {
+			if errors.Is(err, sql.ErrNoRows) {
+				return Response{}, fmt.Errorf("active member @%s not found in project", target)
+			}
+			return Response{}, err
+		}
+	}
+	now := time.Now().Unix()
+	cutoff := now - anomalyRecentSeconds
+	expires := now + int64(mailRequestTTL.Seconds()) + 300
+	type pendingRow struct {
+		id, senderID, targetID, bodyDigest, deliveryMethod, deliveryFormat, deliveryDigest string
+	}
+	query := `SELECT id,sender_id,target_id,digest,delivery_method,delivery_format,delivery_digest
+		FROM mail_messages
+		WHERE project=? AND state='UNKNOWN' AND consumed_at=0
+		AND ((unknown_at>0 AND unknown_at<?) OR (unknown_at<=0 AND created_at<?))`
+	args := []any{project, cutoff, cutoff}
+	if targetID != "" {
+		query += ` AND target_id=?`
+		args = append(args, targetID)
+	} else {
+		query += ` AND NOT EXISTS (SELECT 1 FROM member_exits d WHERE d.member_id=mail_messages.target_id AND d.state IN ('LEFT','WITHDRAWN'))`
+	}
+	query += ` ORDER BY created_at, seq`
+	rows, err := tx.Query(query, args...)
+	if err != nil {
+		return Response{}, err
+	}
+	var matches []pendingRow
+	for rows.Next() {
+		var row pendingRow
+		if err := rows.Scan(&row.id, &row.senderID, &row.targetID, &row.bodyDigest, &row.deliveryMethod, &row.deliveryFormat, &row.deliveryDigest); err != nil {
+			rows.Close()
+			return Response{}, err
+		}
+		matches = append(matches, row)
+	}
+	if err := rows.Err(); err != nil {
+		rows.Close()
+		return Response{}, err
+	}
+	rows.Close()
+	closed := make([]Message, 0, len(matches))
+	for _, row := range matches {
+		res, err := tx.Exec(`UPDATE mail_messages SET state='CLOSED_UNKNOWN',text='',scope='',acceptance='',claim_until=0,expires_at=?,updated_at=? WHERE id=? AND project=? AND state='UNKNOWN' AND consumed_at=0`, expires, now, row.id, project)
+		if err != nil {
+			return Response{}, err
+		}
+		changed, err := res.RowsAffected()
+		if err != nil {
+			return Response{}, err
+		}
+		if changed != 1 {
+			continue
+		}
+		fromAlias, toAlias := lookupMailAliasesTx(tx, project, row.senderID, row.targetID)
+		if err := recordMailEventTx(tx, MailEvent{
+			MessageID: row.id, Project: project, From: fromAlias, To: toAlias,
+			Event: "CLOSED_UNKNOWN", FromState: "UNKNOWN", ToState: "CLOSED_UNKNOWN",
+			Disposition:    "admin_historical_close",
+			Reason:         "dashboard_admin_close_historical",
+			DeliveryMethod: row.deliveryMethod, DeliveryFormat: row.deliveryFormat,
+			BodyDigest: row.bodyDigest, DeliveryDigest: row.deliveryDigest, At: now,
+		}); err != nil {
+			return Response{}, err
+		}
+		closed = append(closed, Message{
+			ID: row.id, From: fromAlias, To: toAlias, State: "CLOSED_UNKNOWN",
+		})
+	}
+	if err := tx.Commit(); err != nil {
+		return Response{}, err
+	}
+	return Response{
+		Project:  project,
+		State:    "CLOSED_UNKNOWN",
+		Messages: closed,
+		Counts:   map[string]int64{"closed": int64(len(closed))},
+	}, nil
 }
 
 func mailStatus(tx *sql.Tx, r Request, me Member) (Response, error) {

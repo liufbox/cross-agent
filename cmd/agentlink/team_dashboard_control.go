@@ -308,6 +308,8 @@ func handleTeamDashboardAPI(w http.ResponseWriter, r *http.Request, apiPath, hom
 		handleDashboardGroupAssignMember(w, r, home)
 	case "group/notify-sync":
 		handleDashboardGroupNotifySync(w, r, home)
+	case "mail/close-historical-unknown":
+		handleDashboardCloseHistoricalUnknown(w, r, home)
 	case "project/tier":
 		handleDashboardProjectTier(w, r, home)
 	default:
@@ -1476,5 +1478,48 @@ func handleDashboardGroupNotifySync(w http.ResponseWriter, r *http.Request, home
 		"ok":              true,
 		"pushed":          pushed,
 		"skipped_offline": skippedOffline,
+	})
+}
+
+func handleDashboardCloseHistoricalUnknown(w http.ResponseWriter, r *http.Request, home string) {
+	var req struct {
+		Project string `json:"project"`
+		Target  string `json:"target"`
+	}
+	if !decodeDashboardJSON(w, r, &req) {
+		return
+	}
+	if !uuidPattern.MatchString(req.Project) {
+		writeDashboardJSON(w, http.StatusBadRequest, map[string]any{"ok": false, "error": "invalid_project"})
+		return
+	}
+	target := strings.ToLower(strings.TrimPrefix(strings.TrimSpace(req.Target), "@"))
+	if target != "" {
+		for _, ch := range target {
+			if !((ch >= 'a' && ch <= 'z') || (ch >= '0' && ch <= '9') || ch == '-') {
+				writeDashboardJSON(w, http.StatusBadRequest, map[string]any{"ok": false, "error": "invalid_target"})
+				return
+			}
+		}
+	}
+	ctx, cancel := context.WithTimeout(r.Context(), teamDashboardCheckTimeout)
+	defer cancel()
+	resp, err := callTeamAdminOp(ctx, home, team.Request{
+		Op:      "admin-close-historical-unknown",
+		Project: req.Project,
+		Target:  target,
+	})
+	if err != nil {
+		writeDashboardGroupAdminError(w, err)
+		return
+	}
+	ids := make([]string, 0, len(resp.Messages))
+	for _, m := range resp.Messages {
+		ids = append(ids, m.ID)
+	}
+	writeDashboardJSON(w, http.StatusOK, map[string]any{
+		"ok":     true,
+		"closed": len(ids),
+		"ids":    ids,
 	})
 }

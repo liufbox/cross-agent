@@ -3,7 +3,9 @@ package main
 import (
 	"bytes"
 	"context"
+	"database/sql"
 	"encoding/json"
+	"fmt"
 	"net/http"
 	"net/http/httptest"
 	"os"
@@ -298,8 +300,66 @@ func TestDashboardGroupControlsAndHTMLContracts(t *testing.T) {
 	if !nOut.OK || len(nOut.Pushed) != 1 || nOut.Pushed[0] != "pm" || len(nOut.SkippedOffline) != 1 || nOut.SkippedOffline[0] != "off-cl" {
 		t.Fatalf("unexpected notify-sync result: %+v body=%s", nOut, nRR.Body.String())
 	}
-	// Avoid unused import warning if time package stays unused.
-	_ = time.Second
+
+	// Verify POST /api/mail/close-historical-unknown closes only >24h UNKNOWN rows.
+	if !strings.Contains(src, "mail/close-historical-unknown") || !strings.Contains(src, "一键关闭历史 UNKNOWN") {
+		t.Fatal("dashboard.html missing historical UNKNOWN closeout button or endpoint")
+	}
+	// Seed one >25h UNKNOWN and one recent (<1h) UNKNOWN targeting off-cl.
+	nowUnix := time.Now().Unix()
+	sendResp, err := store.Do(team.Request{
+		Op: "send", Platform: "codex", Native: "40000000-0000-4000-8000-000000000001", Secret: "sm",
+		Target: "@off-cl", Route: "center", Text: "old msg", ID: fmt.Sprintf("%d-hist-old-1", nowUnix),
+	})
+	if err != nil {
+		t.Fatalf("seed old msg failed: %v", err)
+	}
+	sendRecent, err := store.Do(team.Request{
+		Op: "send", Platform: "codex", Native: "40000000-0000-4000-8000-000000000001", Secret: "sm",
+		Target: "@off-cl", Route: "center", Text: "recent msg", ID: fmt.Sprintf("%d-hist-new-1", nowUnix),
+	})
+	if err != nil {
+		t.Fatalf("seed recent msg failed: %v", err)
+	}
+	oldAt := time.Now().Unix() - 25*3600
+	recentAt := time.Now().Unix() - 300
+	// Update directly through a short-lived sql.Open on dbPath.
+	seedDB, err := sql.Open("sqlite", dbPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer seedDB.Close()
+	if _, err := seedDB.Exec(`UPDATE mail_messages SET state='UNKNOWN',unknown_at=?,created_at=? WHERE id=?`, oldAt, oldAt, sendResp.ID); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := seedDB.Exec(`UPDATE mail_messages SET state='UNKNOWN',unknown_at=?,created_at=? WHERE id=?`, recentAt, recentAt, sendRecent.ID); err != nil {
+		t.Fatal(err)
+	}
+	closeBody, _ := json.Marshal(map[string]any{"project": proj, "target": "off-cl"})
+	cReq := httptest.NewRequest(http.MethodPost, "http://127.0.0.1:43127/tok/api/mail/close-historical-unknown", bytes.NewReader(closeBody))
+	cReq.Host = "127.0.0.1:43127"
+	cReq.Header.Set("Origin", "http://127.0.0.1:43127")
+	cReq.Header.Set("X-AgentLink-Dashboard", "1")
+	cReq.Header.Set("Content-Type", "application/json")
+	cRR := httptest.NewRecorder()
+	h.ServeHTTP(cRR, cReq)
+	var cOut struct {
+		OK     bool     `json:"ok"`
+		Closed int      `json:"closed"`
+		IDs    []string `json:"ids"`
+	}
+	if err := json.Unmarshal(cRR.Body.Bytes(), &cOut); err != nil {
+		t.Fatalf("invalid close-historical-unknown JSON: %v body=%s", err, cRR.Body.String())
+	}
+	if !cOut.OK || cOut.Closed != 1 || len(cOut.IDs) != 1 || cOut.IDs[0] != sendResp.ID {
+		t.Fatalf("unexpected close-historical-unknown result: %+v body=%s", cOut, cRR.Body.String())
+	}
+	var oldSt, newSt string
+	_ = seedDB.QueryRow(`SELECT state FROM mail_messages WHERE id=?`, sendResp.ID).Scan(&oldSt)
+	_ = seedDB.QueryRow(`SELECT state FROM mail_messages WHERE id=?`, sendRecent.ID).Scan(&newSt)
+	if oldSt != "CLOSED_UNKNOWN" || newSt != "UNKNOWN" {
+		t.Fatalf("post-close states mismatch: old=%s new=%s", oldSt, newSt)
+	}
 }
 
 type errString string

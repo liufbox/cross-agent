@@ -1173,3 +1173,71 @@ func TestMailSendWarnsOnTargetRecentAckTimeouts(t *testing.T) {
 		t.Fatalf("expected resolved alias @alice in warning, got %q", masterSent.Warning)
 	}
 }
+
+func TestAdminCloseHistoricalUnknown(t *testing.T) {
+	s, alice, carol := mailTestStore(t)
+	if _, err := s.db.Exec(`INSERT INTO members(id,project,platform,native,alias,role,peer,secret,state) VALUES('d','p','claude','native-d','dave','worker','','s-d','READY')`); err != nil {
+		t.Fatal(err)
+	}
+	now := time.Now().Unix()
+	oldAt := now - anomalyRecentSeconds - 3600
+	recentAt := now - 300
+	seed := func(id, sender, target, state, body string, createdAt, unknownAt int64) {
+		t.Helper()
+		_, err := s.db.Exec(`INSERT INTO mail_messages(id,project,seq,sender_id,target_id,request_id,target_address,route,digest,text,state,created_at,updated_at,unknown_at,consumed_at)
+			VALUES(?,'p',(SELECT COALESCE(MAX(seq),0)+1 FROM mail_messages WHERE project='p'),?,?,?,?,'center','d',?,?,?,?,?,0)`,
+			id, sender, target, "req-"+id, "@target", body, state, createdAt, createdAt, unknownAt)
+		if err != nil {
+			t.Fatal(err)
+		}
+	}
+	seed("carol-old", alice.ID, carol.ID, "UNKNOWN", "old-body", oldAt, oldAt)
+	seed("carol-undated-old", alice.ID, carol.ID, "UNKNOWN", "undated-body", oldAt, 0)
+	seed("carol-recent", alice.ID, carol.ID, "UNKNOWN", "recent-body", recentAt, recentAt)
+	seed("carol-queued", alice.ID, carol.ID, "QUEUED", "queued-body", oldAt, 0)
+	seed("dave-old", alice.ID, "d", "UNKNOWN", "dave-body", oldAt, oldAt)
+
+	resp, err := s.AdminCloseHistoricalUnknown("p", "@carol")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if resp.Counts["closed"] != 2 || len(resp.Messages) != 2 {
+		t.Fatalf("expected 2 closed for @carol, got %+v", resp)
+	}
+	for _, id := range []string{"carol-old", "carol-undated-old"} {
+		var st, body string
+		if err := s.db.QueryRow(`SELECT state,text FROM mail_messages WHERE id=?`, id).Scan(&st, &body); err != nil {
+			t.Fatal(err)
+		}
+		if st != "CLOSED_UNKNOWN" || body != "" {
+			t.Fatalf("%s expected CLOSED_UNKNOWN empty body, got %s/%q", id, st, body)
+		}
+		var evCount int
+		if err := s.db.QueryRow(`SELECT COUNT(*) FROM mail_events WHERE message_id=? AND event='CLOSED_UNKNOWN' AND disposition='admin_historical_close'`, id).Scan(&evCount); err != nil || evCount != 1 {
+			t.Fatalf("%s expected 1 audit event, got %d err=%v", id, evCount, err)
+		}
+	}
+	for id, want := range map[string]string{"carol-recent": "UNKNOWN", "carol-queued": "QUEUED", "dave-old": "UNKNOWN"} {
+		var st string
+		if err := s.db.QueryRow(`SELECT state FROM mail_messages WHERE id=?`, id).Scan(&st); err != nil {
+			t.Fatal(err)
+		}
+		if st != want {
+			t.Fatalf("%s state=%s, want %s", id, st, want)
+		}
+	}
+
+	respAll, err := s.AdminCloseHistoricalUnknown("p", "")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if respAll.Counts["closed"] != 1 || len(respAll.Messages) != 1 || respAll.Messages[0].ID != "dave-old" {
+		t.Fatalf("expected only dave-old closed in project sweep, got %+v", respAll)
+	}
+	var carolRecentState, carolQueuedState string
+	_ = s.db.QueryRow(`SELECT state FROM mail_messages WHERE id='carol-recent'`).Scan(&carolRecentState)
+	_ = s.db.QueryRow(`SELECT state FROM mail_messages WHERE id='carol-queued'`).Scan(&carolQueuedState)
+	if carolRecentState != "UNKNOWN" || carolQueuedState != "QUEUED" {
+		t.Fatalf("project sweep touched non-historical messages: recent=%s queued=%s", carolRecentState, carolQueuedState)
+	}
+}

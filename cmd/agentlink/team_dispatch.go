@@ -334,6 +334,12 @@ func (d *teamDispatch) handle(ctx context.Context, r team.Request) (team.Respons
 			d.signal()
 		}
 		return response, err
+	case "admin-close-historical-unknown":
+		response, err := d.s.AdminCloseHistoricalUnknown(r.Project, r.Target)
+		if err == nil && len(response.Messages) > 0 {
+			d.signal()
+		}
+		return response, err
 	case "admin-project-tier":
 		response, err := d.s.AdminProjectTier(r)
 		if err == nil {

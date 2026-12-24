@@ -817,7 +817,11 @@
       }
       const histUnknown=memberUnknownBreakdown(m).historical||0;
       if(histUnknown>0){
-        const histNote=el('p','detection-note',`@${m.alias} 有 ${safeCount(histUnknown)} 件超过 24 小时的历史 UNKNOWN 旧件（须由原发件人或主控核实后结案，不自动清理）。`);
+        const histNote=el('p','detection-note',`@${m.alias} 有 ${safeCount(histUnknown)} 件超过 24 小时的历史 UNKNOWN 旧件（须由原发件人或本机看板核实后结案，不自动清理）。`);
+        const histActions=el('div','detection-actions');
+        const closeHistBtn=el('button','refresh','一键关闭历史 UNKNOWN');
+        closeHistBtn.type='button';
+        closeHistBtn.addEventListener('click',()=>closeHistoricalUnknown(p,m.alias,memberHumanName(m)||`@${m.alias}`,histUnknown));
         const histBtn=el('button','refresh','复制历史旧件结案提示');
         histBtn.type='button';
         histBtn.addEventListener('click',()=>{
@@ -827,9 +831,25 @@
           }
           copyPromptWithFallback(p,'历史旧件结案提示',historicalUnknownCloseoutPrompt(p,m,histUnknown),'已复制历史旧件结案提示，请粘贴给原发件人或主控会话。');
         });
-        section.append(histNote,histBtn);
+        histActions.append(closeHistBtn,histBtn);
+        section.append(histNote,histActions);
       }
       return section;
+    }
+    async function closeHistoricalUnknown(p,targetAlias,label,count){
+      if(!p||snapshotUnavailable()){showCtrlToast('快照已失效，请先刷新后再操作。','warn');return}
+      const scope=targetAlias?`成员「${label}」（@${targetAlias}）`:`项目「${label}」`;
+      const ok=window.confirm(`确定关闭 ${scope} 中超过 24 小时的历史 UNKNOWN 旧件（约 ${safeCount(count)} 条）吗？\n\n仅将 >24 小时历史旧件标记为 CLOSED_UNKNOWN 并写入审计日志；不会删除或退役成员，也不会影响近 24 小时活跃项和在途消息。`);
+      if(!ok)return;
+      const {status,data}=await postControlAPI('mail/close-historical-unknown',{project:p.project,target:targetAlias||''});
+      if(status!==200||!data?.ok){
+        showCtrlToast(data?.error||'关闭历史 UNKNOWN 失败，请确认服务已重启到最新版本。','err');
+        return;
+      }
+      const n=Number(data.closed)||0;
+      if(n>0)showCtrlToast(`已关闭 ${safeCount(n)} 条历史 UNKNOWN 旧件（已记审计日志）。`,'ok');
+      else showCtrlToast('当前没有可关闭的超过 24 小时历史 UNKNOWN 旧件。','ok');
+      await refresh();
     }
     function detectionReason(p,m){if(!p)return '请选择项目。';if(snapshotUnavailable())return state.freshness==='stale'?'快照已过期，请刷新后再复制。':'刷新或采样时间待核实，请刷新后再复制。';if(!state.snapshot?.service_ok)return '消息服务不可用，暂不能检测。';if(!detectionEligible(p,m))return '目标须为同项目已验证、未交接的正式会话。';if(!p.version||!/^\d+$/.test(String(p.version)))return '缺少有效名册版本，暂不能检测。';if(!membersHaveUniqueAliases(p))return '成员地址缺失或重复，暂不能检测。';return ''}
     function membersHaveUniqueAliases(p){const list=(p.members||[]).filter(x=>detectionEligible(p,x));return new Set(list.map(x=>x.alias)).size===list.length}
@@ -2487,7 +2507,7 @@
         if(suspectTargets.length)alertItems.push(`${suspectTargets.slice(0,4).map(m=>`${memberLabel(m)}（连续 ${safeCount(Math.max(Number(m.channel_suspect_count)||0,Number(m.recent_ack_timeouts)||0))} 条）`).join('、')}${suspectTargets.length>4?' 等':''} 通道疑似静默失活，服务端已暂停认领防黑洞，请在原 Claude 终端输入 /exit 后点击「一键恢复」。`);
         const unackedTargets=(p.members||[]).filter(m=>{if(memberControl(m)?.awaiting_human)return false;const a=claudeUnackedAlert(m,sessionCode(m));return !!a&&!a.suspect;});
         if(unackedTargets.length)alertItems.push(`${unackedTargets.slice(0,4).map(m=>`${memberLabel(m)}（${safeCount(m.recent_ack_timeouts)} 条）`).join('、')}${unackedTargets.length>4?' 等':''} 通道在线但近期签收超时（可能拒收或卡在确认），请到原 Claude 终端核对，勿重发。`);
-      }if(p.anomaly_detail_limited)alertItems.push('异常明细超过展示上限；仅显示成员汇总，逐件核对请使用原会话。');for(const key of ['unknown','stalled','unconfirmed']){const count=Number(p[key])||0;if(count>0){const label={unknown:'消息结果未知',stalled:'消息投递超时',unconfirmed:'消息尚未得到投递确认'}[key];if(key==='unknown'&&Number(p.unknown_historical)>0){alertItems.push(`${label}：${safeCount(count)} 条（近 24h 活跃 ${safeCount(p.unknown_active)} 条，超过 24h 历史 ${safeCount(p.unknown_historical)} 条）`)}else{alertItems.push(`${label}：${safeCount(count)} 条`)}}}}if(alertItems.length){issues.classList.add('show');const fold=el('details','issues-fold');fold.open=!!(typeof humanWaitTargets!=='undefined'&&humanWaitTargets.length)||!!(typeof suspectTargets!=='undefined'&&suspectTargets.length);const sum=el('summary','');sum.append(el('span','',`⚠ 需要关注（${alertItems.length} 项）`),el('span','issues-fold-hint',fold.open?'点击收起':'点击展开详情'));fold.addEventListener('toggle',()=>{const h=sum.querySelector('.issues-fold-hint');if(h)h.textContent=fold.open?'点击收起':'点击展开详情'});const list=el('ul');for(const issue of alertItems)list.append(el('li','',issue));fold.append(sum,list);issues.append(fold)}else issues.classList.remove('show');if(state.lastSuccess){$('#updated-at').textContent=freshness==='stale'?`数据已过期 · ${new Date(state.lastSuccess*1000).toLocaleTimeString('zh-CN',{hour:'2-digit',minute:'2-digit'})}`:freshness!=='fresh'?'时间待核实':`更新于 ${new Date(state.lastSuccess*1000).toLocaleTimeString('zh-CN',{hour:'2-digit',minute:'2-digit',second:'2-digit'})}`}else $('#updated-at').textContent='尚未刷新';state.displaySignature=displaySignature();}
+      }if(p.anomaly_detail_limited)alertItems.push('异常明细超过展示上限；仅显示成员汇总，逐件核对请使用原会话。');for(const key of ['unknown','stalled','unconfirmed']){const count=Number(p[key])||0;if(count>0){const label={unknown:'消息结果未知',stalled:'消息投递超时',unconfirmed:'消息尚未得到投递确认'}[key];if(key==='unknown'&&Number(p.unknown_historical)>0){alertItems.push(`${label}：${safeCount(count)} 条（近 24h 活跃 ${safeCount(p.unknown_active)} 条，超过 24h 历史 ${safeCount(p.unknown_historical)} 条）`)}else{alertItems.push(`${label}：${safeCount(count)} 条`)}}}}if(alertItems.length){issues.classList.add('show');const fold=el('details','issues-fold');fold.open=!!(typeof humanWaitTargets!=='undefined'&&humanWaitTargets.length)||!!(typeof suspectTargets!=='undefined'&&suspectTargets.length);const sum=el('summary','');sum.append(el('span','',`⚠ 需要关注（${alertItems.length} 项）`),el('span','issues-fold-hint',fold.open?'点击收起':'点击展开详情'));fold.addEventListener('toggle',()=>{const h=sum.querySelector('.issues-fold-hint');if(h)h.textContent=fold.open?'点击收起':'点击展开详情'});const list=el('ul');for(const issue of alertItems)list.append(el('li','',issue));fold.append(sum,list);if(p&&freshness==='fresh'&&Number(p.unknown_historical)>0){const act=el('div','detection-actions');act.style.padding='0 14px 10px 30px';act.style.marginTop='0';const closeAllBtn=el('button','refresh',`一键关闭历史 UNKNOWN（超过 24h · ${safeCount(p.unknown_historical)} 条）`);closeAllBtn.type='button';closeAllBtn.addEventListener('click',()=>closeHistoricalUnknown(p,'',p.name,Number(p.unknown_historical)));act.append(closeAllBtn);fold.append(act)}issues.append(fold)}else issues.classList.remove('show');if(state.lastSuccess){$('#updated-at').textContent=freshness==='stale'?`数据已过期 · ${new Date(state.lastSuccess*1000).toLocaleTimeString('zh-CN',{hour:'2-digit',minute:'2-digit'})}`:freshness!=='fresh'?'时间待核实':`更新于 ${new Date(state.lastSuccess*1000).toLocaleTimeString('zh-CN',{hour:'2-digit',minute:'2-digit',second:'2-digit'})}`}else $('#updated-at').textContent='尚未刷新';state.displaySignature=displaySignature();}
     let refreshPending=false;
     async function refresh(){
       if(state.loading){refreshPending=true;return}
