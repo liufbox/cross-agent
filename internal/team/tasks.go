@@ -75,6 +75,7 @@ func initTasksSchema(db *sql.DB) error {
 CREATE TABLE IF NOT EXISTS tasks (
 	project TEXT NOT NULL,
 	task_id TEXT NOT NULL,
+	group_id TEXT NOT NULL DEFAULT '',
 	title TEXT NOT NULL,
 	state TEXT NOT NULL CHECK(state IN ('TODO','IN_PROGRESS','BLOCKED','IN_REVIEW','DONE','CANCELLED')),
 	owner_id TEXT NOT NULL DEFAULT '',
@@ -101,7 +102,80 @@ CREATE TABLE IF NOT EXISTS task_events (
 );
 CREATE INDEX IF NOT EXISTS task_events_project_task ON task_events(project, task_id, id);
 `)
+	if err != nil {
+		return err
+	}
+	var hasGroupID bool
+	if err := db.QueryRow(`SELECT EXISTS(SELECT 1 FROM pragma_table_info('tasks') WHERE name='group_id')`).Scan(&hasGroupID); err != nil {
+		return err
+	}
+	if !hasGroupID {
+		if _, err := db.Exec(`ALTER TABLE tasks ADD COLUMN group_id TEXT NOT NULL DEFAULT ''`); err != nil {
+			return err
+		}
+	}
+	_, err = db.Exec(`CREATE INDEX IF NOT EXISTS tasks_project_group ON tasks(project, group_id, state)`)
 	return err
+}
+
+func normalizeTaskGroupInput(raw string) (string, error) {
+	gid := strings.ToLower(strings.TrimSpace(raw))
+	if gid == "" || gid == "none" {
+		return "", nil
+	}
+	if !validGroupID(gid) {
+		return "", taskErr("task_invalid_field", fmt.Sprintf("invalid task group_id %q", raw))
+	}
+	return gid, nil
+}
+
+func ensureTaskGroupExistsTx(tx *sql.Tx, project, groupID string) error {
+	if groupID == "" {
+		return nil
+	}
+	var exists bool
+	if err := tx.QueryRow(`SELECT EXISTS(SELECT 1 FROM groups WHERE project=? AND group_id=?)`, project, groupID).Scan(&exists); err != nil {
+		return err
+	}
+	if !exists {
+		return groupErr("group_not_found", groupID, "", fmt.Sprintf("group @group:%s was not found in this project", groupID))
+	}
+	return nil
+}
+
+func lookupActiveLeadGroupTx(q sqlQuerier, project, memberID string) (string, error) {
+	if project == "" || memberID == "" {
+		return "", nil
+	}
+	var groupID string
+	err := q.QueryRow(`SELECT g.group_id FROM groups g
+		JOIN members m ON m.id=g.lead_member_id AND m.project=g.project
+		WHERE g.project=? AND g.lead_member_id=?
+		AND m.state='READY' AND m.native NOT LIKE 'retired:%'
+		AND NOT EXISTS (SELECT 1 FROM member_exits x WHERE x.member_id=m.id AND x.state IN ('HANDOFF','LEFT','WITHDRAWN'))
+		LIMIT 1`, project, memberID).Scan(&groupID)
+	if errors.Is(err, sql.ErrNoRows) {
+		return "", nil
+	}
+	if err != nil {
+		return "", err
+	}
+	return groupID, nil
+}
+
+func memberBelongsToGroupTx(tx *sql.Tx, project, memberID, groupID string) (bool, error) {
+	if memberID == "" || groupID == "" {
+		return false, nil
+	}
+	var memberGroup string
+	err := tx.QueryRow(`SELECT group_id FROM members WHERE project=? AND id=?`, project, memberID).Scan(&memberGroup)
+	if errors.Is(err, sql.ErrNoRows) {
+		return false, nil
+	}
+	if err != nil {
+		return false, err
+	}
+	return memberGroup == groupID, nil
 }
 
 type taskMemberInfo struct {
@@ -112,6 +186,7 @@ type taskMemberInfo struct {
 type taskRow struct {
 	taskID     string
 	project    string
+	groupID    string
 	title      string
 	state      string
 	ownerID    string
@@ -192,6 +267,7 @@ func hydrateTask(row taskRow, states map[string]string, members map[string]taskM
 	t := Task{
 		TaskID:           row.taskID,
 		Project:          row.project,
+		GroupID:          row.groupID,
 		Title:            row.title,
 		State:            row.state,
 		Ready:            row.state == "TODO" && len(waiting) == 0,
@@ -212,7 +288,7 @@ func hydrateTask(row taskRow, states map[string]string, members map[string]taskM
 }
 
 func loadProjectTaskRows(q sqlQuerier, project string) ([]taskRow, map[string]string, error) {
-	rows, err := q.Query(`SELECT task_id,project,title,state,owner_id,reviewer_id,deps_json,spec_ref,summary,version,updated_by,created_at,updated_at FROM tasks WHERE project=? ORDER BY task_id ASC`, project)
+	rows, err := q.Query(`SELECT task_id,project,group_id,title,state,owner_id,reviewer_id,deps_json,spec_ref,summary,version,updated_by,created_at,updated_at FROM tasks WHERE project=? ORDER BY task_id ASC`, project)
 	if err != nil {
 		return nil, nil, err
 	}
@@ -221,7 +297,7 @@ func loadProjectTaskRows(q sqlQuerier, project string) ([]taskRow, map[string]st
 	states := make(map[string]string)
 	for rows.Next() {
 		var r taskRow
-		if err := rows.Scan(&r.taskID, &r.project, &r.title, &r.state, &r.ownerID, &r.reviewerID, &r.depsJSON, &r.specRef, &r.summary, &r.version, &r.updatedBy, &r.createdAt, &r.updatedAt); err != nil {
+		if err := rows.Scan(&r.taskID, &r.project, &r.groupID, &r.title, &r.state, &r.ownerID, &r.reviewerID, &r.depsJSON, &r.specRef, &r.summary, &r.version, &r.updatedBy, &r.createdAt, &r.updatedAt); err != nil {
 			return nil, nil, err
 		}
 		list = append(list, r)
@@ -426,8 +502,8 @@ func loadTaskRowTx(tx *sql.Tx, project, rawID string) (taskRow, error) {
 		return taskRow{}, taskErr("task_not_found", fmt.Sprintf("task %q not found in this project", rawID))
 	}
 	var r taskRow
-	err := tx.QueryRow(`SELECT task_id,project,title,state,owner_id,reviewer_id,deps_json,spec_ref,summary,version,updated_by,created_at,updated_at FROM tasks WHERE project=? AND lower(task_id)=lower(?) LIMIT 1`, project, id).Scan(
-		&r.taskID, &r.project, &r.title, &r.state, &r.ownerID, &r.reviewerID, &r.depsJSON, &r.specRef, &r.summary, &r.version, &r.updatedBy, &r.createdAt, &r.updatedAt,
+	err := tx.QueryRow(`SELECT task_id,project,group_id,title,state,owner_id,reviewer_id,deps_json,spec_ref,summary,version,updated_by,created_at,updated_at FROM tasks WHERE project=? AND lower(task_id)=lower(?) LIMIT 1`, project, id).Scan(
+		&r.taskID, &r.project, &r.groupID, &r.title, &r.state, &r.ownerID, &r.reviewerID, &r.depsJSON, &r.specRef, &r.summary, &r.version, &r.updatedBy, &r.createdAt, &r.updatedAt,
 	)
 	if errors.Is(err, sql.ErrNoRows) {
 		return taskRow{}, taskErr("task_not_found", fmt.Sprintf("task %q not found in this project", rawID))
@@ -464,9 +540,6 @@ func (s *Store) taskOp(r Request, me Member) (Response, error) {
 }
 
 func (s *Store) taskCreate(r Request, me Member) (Response, error) {
-	if !me.Main && !me.TaskTracker {
-		return Response{}, taskErr("task_unauthorized", "only @master or a task tracker can create tasks")
-	}
 	tr := r.Task
 	title, err := cleanTaskSingleLine(tr.Title, maxTaskTitleRunes)
 	if err != nil {
@@ -486,6 +559,37 @@ func (s *Store) taskCreate(r Request, me Member) (Response, error) {
 		return Response{}, err
 	}
 	defer tx.Rollback()
+
+	myLeadGroup, err := lookupActiveLeadGroupTx(tx, me.Project, me.ID)
+	if err != nil {
+		return Response{}, err
+	}
+	if !me.Main && !me.TaskTracker && myLeadGroup == "" {
+		return Response{}, taskErr("task_unauthorized", "only @master, a task tracker, or a tier-2 group lead can create tasks")
+	}
+	isPureGroupLead := !me.Main && !me.TaskTracker && myLeadGroup != ""
+
+	var groupID string
+	if isPureGroupLead {
+		if strings.TrimSpace(tr.GroupID) != "" {
+			normGID, gErr := normalizeTaskGroupInput(tr.GroupID)
+			if gErr != nil {
+				return Response{}, gErr
+			}
+			if normGID != myLeadGroup {
+				return Response{}, taskErr("task_unauthorized", fmt.Sprintf("group lead can only create tasks for their own group @group:%s", myLeadGroup))
+			}
+		}
+		groupID = myLeadGroup
+	} else {
+		groupID, err = normalizeTaskGroupInput(tr.GroupID)
+		if err != nil {
+			return Response{}, err
+		}
+		if err := ensureTaskGroupExistsTx(tx, me.Project, groupID); err != nil {
+			return Response{}, err
+		}
+	}
 
 	taskID := strings.TrimSpace(tr.ID)
 	if taskID == "" {
@@ -511,6 +615,15 @@ func (s *Store) taskCreate(r Request, me Member) (Response, error) {
 		if err != nil {
 			return Response{}, err
 		}
+		if isPureGroupLead {
+			inGroup, mErr := memberBelongsToGroupTx(tx, me.Project, ownerID, myLeadGroup)
+			if mErr != nil {
+				return Response{}, mErr
+			}
+			if !inGroup {
+				return Response{}, taskErr("task_unauthorized", fmt.Sprintf("group lead can only assign task owner within group @group:%s", myLeadGroup))
+			}
+		}
 	}
 	if strings.TrimSpace(tr.Reviewer) != "" {
 		reviewerID, reviewerAlias, err = resolveTaskMemberTx(tx, me.Project, tr.Reviewer, true)
@@ -518,16 +631,22 @@ func (s *Store) taskCreate(r Request, me Member) (Response, error) {
 			return Response{}, err
 		}
 	}
+	if isPureGroupLead && ownerID != "" && reviewerID == ownerID {
+		return Response{}, taskErr("task_self_accept", "reviewer cannot be the same as owner")
+	}
 	deps, err := parseAndValidateDepsTx(tx, me.Project, taskID, tr.Deps)
 	if err != nil {
 		return Response{}, err
 	}
 	now := time.Now().Unix()
-	if _, err := tx.Exec(`INSERT INTO tasks(project,task_id,title,state,owner_id,reviewer_id,deps_json,spec_ref,summary,version,updated_by,created_at,updated_at) VALUES(?,?,?,'TODO',?,?,?,?,?,1,?,?,?)`,
-		me.Project, taskID, title, ownerID, reviewerID, encodeTaskDeps(deps), specRef, summary, me.ID, now, now); err != nil {
+	if _, err := tx.Exec(`INSERT INTO tasks(project,task_id,group_id,title,state,owner_id,reviewer_id,deps_json,spec_ref,summary,version,updated_by,created_at,updated_at) VALUES(?,?,?,?,'TODO',?,?,?,?,?,1,?,?,?)`,
+		me.Project, taskID, groupID, title, ownerID, reviewerID, encodeTaskDeps(deps), specRef, summary, me.ID, now, now); err != nil {
 		return Response{}, err
 	}
 	detail := title
+	if groupID != "" {
+		detail += " group=@group:" + groupID
+	}
 	if ownerAlias != "" {
 		detail += " owner=@" + ownerAlias
 	}
@@ -546,7 +665,7 @@ func (s *Store) taskCreate(r Request, me Member) (Response, error) {
 		return Response{}, err
 	}
 	row := taskRow{
-		taskID: taskID, project: me.Project, title: title, state: "TODO",
+		taskID: taskID, project: me.Project, groupID: groupID, title: title, state: "TODO",
 		ownerID: ownerID, reviewerID: reviewerID, depsJSON: encodeTaskDeps(deps),
 		specRef: specRef, summary: summary, version: 1, updatedBy: me.ID,
 		createdAt: now, updatedAt: now,
@@ -560,7 +679,7 @@ func (s *Store) taskCreate(r Request, me Member) (Response, error) {
 
 func (s *Store) taskUpdate(r Request, me Member) (Response, error) {
 	tr := r.Task
-	if !tr.TitleSet && !tr.StateSet && !tr.OwnerSet && !tr.ReviewerSet && !tr.DepsSet && !tr.SpecRefSet && !tr.SummarySet {
+	if !tr.TitleSet && !tr.StateSet && !tr.OwnerSet && !tr.ReviewerSet && !tr.DepsSet && !tr.SpecRefSet && !tr.SummarySet && !tr.GroupIDSet {
 		return Response{}, taskErr("task_invalid_field", "no fields specified for task update")
 	}
 
@@ -594,26 +713,54 @@ func (s *Store) taskUpdate(r Request, me Member) (Response, error) {
 		}
 	}
 
+	myLeadGroup, err := lookupActiveLeadGroupTx(tx, me.Project, me.ID)
+	if err != nil {
+		return Response{}, err
+	}
+	isGroupLeadForTask := myLeadGroup != "" && existing.groupID != "" && existing.groupID == myLeadGroup
 	isOwner := existing.ownerID != "" && existing.ownerID == me.ID
 	switch {
 	case me.Main:
 		// Master may update all fields except DONE (handled above).
+	case isGroupLeadForTask:
+		if tr.GroupIDSet {
+			return Response{}, taskErr("task_unauthorized", "only @master or a task tracker can change task group_id")
+		}
 	case me.TaskTracker:
 		if tr.OwnerSet || tr.ReviewerSet {
-			return Response{}, taskErr("task_unauthorized", "only @master can reassign owner or reviewer")
+			return Response{}, taskErr("task_unauthorized", "only @master or the group lead can reassign owner or reviewer")
 		}
 		if tr.StateSet && nextState == "CANCELLED" {
-			return Response{}, taskErr("task_unauthorized", "only @master can cancel tasks")
+			return Response{}, taskErr("task_unauthorized", "only @master or the group lead can cancel tasks")
 		}
 	case isOwner:
-		if tr.TitleSet || tr.OwnerSet || tr.ReviewerSet || tr.DepsSet || tr.SpecRefSet {
+		if tr.TitleSet || tr.OwnerSet || tr.ReviewerSet || tr.DepsSet || tr.SpecRefSet || tr.GroupIDSet {
 			return Response{}, taskErr("task_unauthorized", "task owner can only update state and summary")
 		}
 		if tr.StateSet && nextState == "CANCELLED" {
-			return Response{}, taskErr("task_unauthorized", "only @master can cancel tasks")
+			return Response{}, taskErr("task_unauthorized", "only @master or the group lead can cancel tasks")
 		}
 	default:
 		return Response{}, taskErr("task_unauthorized", "not authorized to update this task")
+	}
+
+	nextGroupID := existing.groupID
+	var groupNote string
+	if tr.GroupIDSet {
+		nextGroupID, err = normalizeTaskGroupInput(tr.GroupID)
+		if err != nil {
+			return Response{}, err
+		}
+		if err := ensureTaskGroupExistsTx(tx, me.Project, nextGroupID); err != nil {
+			return Response{}, err
+		}
+		if nextGroupID != existing.groupID {
+			if nextGroupID == "" {
+				groupNote = "group=none"
+			} else {
+				groupNote = "group=@group:" + nextGroupID
+			}
+		}
 	}
 
 	nextTitle := existing.title
@@ -649,6 +796,15 @@ func (s *Store) taskUpdate(r Request, me Member) (Response, error) {
 			if err != nil {
 				return Response{}, err
 			}
+			if isGroupLeadForTask && !me.Main {
+				inGroup, mErr := memberBelongsToGroupTx(tx, me.Project, nextOwnerID, myLeadGroup)
+				if mErr != nil {
+					return Response{}, mErr
+				}
+				if !inGroup {
+					return Response{}, taskErr("task_unauthorized", fmt.Sprintf("group lead can only assign task owner within group @group:%s", myLeadGroup))
+				}
+			}
 			ownerNote = "owner=@" + alias
 		}
 	}
@@ -667,6 +823,9 @@ func (s *Store) taskUpdate(r Request, me Member) (Response, error) {
 			reviewerNote = "reviewer=@" + alias
 		}
 	}
+	if isGroupLeadForTask && !me.Main && (tr.OwnerSet || tr.ReviewerSet) && nextOwnerID != "" && nextReviewerID == nextOwnerID {
+		return Response{}, taskErr("task_self_accept", "reviewer cannot be the same as owner")
+	}
 	nextDepsJSON := existing.depsJSON
 	if tr.DepsSet {
 		deps, err := parseAndValidateDepsTx(tx, me.Project, existing.taskID, tr.Deps)
@@ -680,11 +839,11 @@ func (s *Store) taskUpdate(r Request, me Member) (Response, error) {
 	nextVersion := existing.version + 1
 	var res sql.Result
 	if tr.Version > 0 {
-		res, err = tx.Exec(`UPDATE tasks SET title=?,state=?,owner_id=?,reviewer_id=?,deps_json=?,spec_ref=?,summary=?,version=?,updated_by=?,updated_at=? WHERE project=? AND task_id=? AND version=?`,
-			nextTitle, nextState, nextOwnerID, nextReviewerID, nextDepsJSON, nextSpecRef, nextSummary, nextVersion, me.ID, now, me.Project, existing.taskID, tr.Version)
+		res, err = tx.Exec(`UPDATE tasks SET group_id=?,title=?,state=?,owner_id=?,reviewer_id=?,deps_json=?,spec_ref=?,summary=?,version=?,updated_by=?,updated_at=? WHERE project=? AND task_id=? AND version=?`,
+			nextGroupID, nextTitle, nextState, nextOwnerID, nextReviewerID, nextDepsJSON, nextSpecRef, nextSummary, nextVersion, me.ID, now, me.Project, existing.taskID, tr.Version)
 	} else {
-		res, err = tx.Exec(`UPDATE tasks SET title=?,state=?,owner_id=?,reviewer_id=?,deps_json=?,spec_ref=?,summary=?,version=?,updated_by=?,updated_at=? WHERE project=? AND task_id=? AND version=?`,
-			nextTitle, nextState, nextOwnerID, nextReviewerID, nextDepsJSON, nextSpecRef, nextSummary, nextVersion, me.ID, now, me.Project, existing.taskID, existing.version)
+		res, err = tx.Exec(`UPDATE tasks SET group_id=?,title=?,state=?,owner_id=?,reviewer_id=?,deps_json=?,spec_ref=?,summary=?,version=?,updated_by=?,updated_at=? WHERE project=? AND task_id=? AND version=?`,
+			nextGroupID, nextTitle, nextState, nextOwnerID, nextReviewerID, nextDepsJSON, nextSpecRef, nextSummary, nextVersion, me.ID, now, me.Project, existing.taskID, existing.version)
 	}
 	if err != nil {
 		return Response{}, err
@@ -698,6 +857,9 @@ func (s *Store) taskUpdate(r Request, me Member) (Response, error) {
 	if tr.StateSet && nextState != existing.state {
 		kind = "STATE_CHANGED"
 		parts = append(parts, existing.state+"->"+nextState)
+	}
+	if groupNote != "" {
+		parts = append(parts, groupNote)
 	}
 	if ownerNote != "" {
 		if kind == "UPDATED" {
@@ -739,7 +901,7 @@ func (s *Store) taskUpdate(r Request, me Member) (Response, error) {
 		return Response{}, err
 	}
 	updated := taskRow{
-		taskID: existing.taskID, project: me.Project, title: nextTitle, state: nextState,
+		taskID: existing.taskID, project: me.Project, groupID: nextGroupID, title: nextTitle, state: nextState,
 		ownerID: nextOwnerID, reviewerID: nextReviewerID, depsJSON: nextDepsJSON,
 		specRef: nextSpecRef, summary: nextSummary, version: nextVersion, updatedBy: me.ID,
 		createdAt: existing.createdAt, updatedAt: now,
@@ -780,8 +942,18 @@ func (s *Store) taskAccept(r Request, me Member) (Response, error) {
 		if me.ID != existing.reviewerID {
 			return Response{}, taskErr("task_unauthorized", "only the assigned reviewer can accept this task")
 		}
+	} else if existing.groupID == "" {
+		if !me.Main {
+			return Response{}, taskErr("task_unauthorized", "only @master can accept top-level tasks without an assigned reviewer")
+		}
 	} else if !me.Main {
-		return Response{}, taskErr("task_unauthorized", "only @master can accept tasks without an assigned reviewer")
+		myLeadGroup, gErr := lookupActiveLeadGroupTx(tx, me.Project, me.ID)
+		if gErr != nil {
+			return Response{}, gErr
+		}
+		if myLeadGroup != existing.groupID {
+			return Response{}, taskErr("task_unauthorized", fmt.Sprintf("only @master or lead of group @group:%s can accept this task without an assigned reviewer", existing.groupID))
+		}
 	}
 
 	nextState := "DONE"
@@ -833,6 +1005,16 @@ func (s *Store) taskList(r Request, me Member) (Response, error) {
 	if stateFilter != "" && !ValidTaskState(stateFilter) {
 		return Response{}, taskErr("task_invalid_state", fmt.Sprintf("invalid task state filter %q", tr.State))
 	}
+	groupFilterRaw := strings.TrimSpace(tr.GroupID)
+	groupFilterNone := strings.EqualFold(groupFilterRaw, "none") || strings.EqualFold(groupFilterRaw, "unassigned")
+	groupFilterID := ""
+	if groupFilterRaw != "" && !groupFilterNone {
+		var gErr error
+		groupFilterID, gErr = normalizeTaskGroupInput(groupFilterRaw)
+		if gErr != nil {
+			return Response{}, gErr
+		}
+	}
 	ownerFilter := strings.TrimSpace(tr.Owner)
 	ownerUnassigned := strings.EqualFold(ownerFilter, "unassigned")
 	ownerAlias := ""
@@ -860,6 +1042,12 @@ func (s *Store) taskList(r Request, me Member) (Response, error) {
 	for _, row := range list {
 		t := hydrateTask(row, states, members)
 		if stateFilter != "" && t.State != stateFilter {
+			continue
+		}
+		if groupFilterNone && t.GroupID != "" {
+			continue
+		}
+		if groupFilterID != "" && t.GroupID != groupFilterID {
 			continue
 		}
 		if tr.ReadyOnly && !t.Ready {
@@ -1070,7 +1258,10 @@ func taskSummaryForMemberTx(q sqlQuerier, project string, me Member) (*TaskSumma
 		}
 	}
 	if !me.Main && !me.TaskTracker && sum.MyReviewCount == 0 {
-		return nil, nil
+		myLeadGroup, _ := lookupActiveLeadGroupTx(q, project, me.ID)
+		if myLeadGroup == "" {
+			return nil, nil
+		}
 	}
 	return sum, nil
 }

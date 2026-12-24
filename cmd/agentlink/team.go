@@ -1875,6 +1875,9 @@ func (c *command) teamCallPrint(ctx context.Context, req team.Request) error {
 		if response.AwaitingConsumption >= 5 {
 			guidance += fmt.Sprintf(" Note: you currently have %d ACKED message(s) awaiting consumption; run `agentlink team recover` and `agentlink team consume --id <ID>` for items already completed or reliably saved.", response.AwaitingConsumption)
 		}
+		if note := formatUnackedAttemptedHint(response.UnackedAttemptedCount, response.UnackedAttemptedIDs, false); note != "" {
+			guidance += " " + note
+		}
 		return printTeamValue(c.stdout, struct {
 			team.Response
 			AckGuidance string `json:"ack_guidance"`

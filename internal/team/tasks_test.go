@@ -551,3 +551,210 @@ func TestClaudeAckTimeoutUnknownAwaitingCountAndDashboardSplit(t *testing.T) {
 		t.Fatalf("expected PullAGY EMPTY with AwaitingConsumption=5, got %+v", pullRes)
 	}
 }
+
+func TestGroupLeadTaskPermissionsAndDashboard(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "group-tasks.db")
+	s, err := Open(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer s.Close()
+
+	p := taskTestMember(t, s, "create", "GrpTaskProj", "codex", "11111111-1111-4111-8111-111111111101", "sec-m", "master")
+	taskTestMember(t, s, "join", p.Project, "claude", "22222222-2222-4222-8222-222222222101", "sec-l1", "lead1")
+	taskTestMember(t, s, "join", p.Project, "claude", "22222222-2222-4222-8222-222222222102", "sec-d1", "dev1")
+	taskTestMember(t, s, "join", p.Project, "codex", "22222222-2222-4222-8222-222222222103", "sec-d2", "dev2")
+	taskTestMember(t, s, "join", p.Project, "claude", "22222222-2222-4222-8222-222222222104", "sec-trk", "trk")
+
+	mReq := Request{Platform: "codex", Native: "11111111-1111-4111-8111-111111111101", Secret: "sec-m"}
+	l1Req := Request{Platform: "claude", Native: "22222222-2222-4222-8222-222222222101", Secret: "sec-l1"}
+	d1Req := Request{Platform: "claude", Native: "22222222-2222-4222-8222-222222222102", Secret: "sec-d1"}
+	d2Req := Request{Platform: "codex", Native: "22222222-2222-4222-8222-222222222103", Secret: "sec-d2"}
+	trkReq := Request{Platform: "claude", Native: "22222222-2222-4222-8222-222222222104", Secret: "sec-trk"}
+
+	// Create two groups: g1 (lead1 + dev1) and g2 (dev2).
+	if _, err := s.Do(Request{Op: "group-create", Platform: mReq.Platform, Native: mReq.Native, Secret: mReq.Secret, GroupID: "g1", GroupName: "组一", Target: "@lead1", MemberAliases: "@lead1,@dev1"}); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := s.Do(Request{Op: "group-create", Platform: mReq.Platform, Native: mReq.Native, Secret: mReq.Secret, GroupID: "g2", GroupName: "组二", MemberAliases: "@dev2"}); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := s.Do(Request{Op: "task-tracker", Platform: mReq.Platform, Native: mReq.Native, Secret: mReq.Secret, Target: "@trk", Task: &TaskRequest{Enabled: true}}); err != nil {
+		t.Fatal(err)
+	}
+
+	// Lead1 creates task without specifying --group => forced into g1.
+	c1 := l1Req
+	c1.Op, c1.Task = "task-create", &TaskRequest{Title: "G1 task", Owner: "@dev1", Reviewer: "@dev2"} // cross-group reviewer allowed
+	res1, err := s.Do(c1)
+	if err != nil || res1.Task == nil || res1.Task.GroupID != "g1" {
+		t.Fatalf("expected lead1 task forced into g1 with cross-group reviewer, got %+v err=%v", res1.Task, err)
+	}
+
+	// Lead1 cannot create task in g2 or top-level (none).
+	for _, gid := range []string{"g2", "none"} {
+		bad := l1Req
+		bad.Op, bad.Task = "task-create", &TaskRequest{Title: "Bad group", GroupID: gid}
+		if _, err := s.Do(bad); TaskErrorCode(err) != "task_unauthorized" {
+			t.Fatalf("expected task_unauthorized for lead1 group=%s, got %v", gid, err)
+		}
+	}
+	// Lead1 cannot assign owner outside g1 or set owner==reviewer.
+	badOwn := l1Req
+	badOwn.Op, badOwn.Task = "task-create", &TaskRequest{Title: "Out owner", Owner: "@dev2"}
+	if _, err := s.Do(badOwn); TaskErrorCode(err) != "task_unauthorized" {
+		t.Fatalf("expected task_unauthorized for out-of-group owner, got %v", err)
+	}
+	badSelf := l1Req
+	badSelf.Op, badSelf.Task = "task-create", &TaskRequest{Title: "Self rev", Owner: "@dev1", Reviewer: "@dev1"}
+	if _, err := s.Do(badSelf); TaskErrorCode(err) != "task_self_accept" {
+		t.Fatalf("expected task_self_accept for lead1 owner==reviewer, got %v", err)
+	}
+
+	// Tracker must validate group existence.
+	badTrk := trkReq
+	badTrk.Op, badTrk.Task = "task-create", &TaskRequest{Title: "Missing group", GroupID: "missing"}
+	if _, err := s.Do(badTrk); GroupErrorCode(err) != "group_not_found" {
+		t.Fatalf("expected group_not_found for tracker missing group, got %v", err)
+	}
+
+	// Master creates top-level task (no reviewer) and g2 task.
+	ct := mReq
+	ct.Op, ct.Task = "task-create", &TaskRequest{Title: "Top task"}
+	resTop, err := s.Do(ct)
+	if err != nil || resTop.Task.GroupID != "" {
+		t.Fatalf("expected top task created, got %+v err=%v", resTop.Task, err)
+	}
+	cg2 := mReq
+	cg2.Op, cg2.Task = "task-create", &TaskRequest{Title: "G2 task", GroupID: "g2", Owner: "@dev2"}
+	resG2, err := s.Do(cg2)
+	if err != nil || resG2.Task.GroupID != "g2" {
+		t.Fatalf("expected g2 task created, got %+v err=%v", resG2.Task, err)
+	}
+
+	// Lead1 cannot change task.group_id on g1 task, nor touch g2/top task.
+	chgGrp := l1Req
+	chgGrp.Op, chgGrp.Task = "task-update", &TaskRequest{ID: res1.Task.TaskID, GroupID: "g2", GroupIDSet: true}
+	if _, err := s.Do(chgGrp); TaskErrorCode(err) != "task_unauthorized" {
+		t.Fatalf("expected task_unauthorized when lead1 changes group_id, got %v", err)
+	}
+	crossUpd := l1Req
+	crossUpd.Op, crossUpd.Task = "task-update", &TaskRequest{ID: resG2.Task.TaskID, Summary: "nope", SummarySet: true}
+	if _, err := s.Do(crossUpd); TaskErrorCode(err) != "task_unauthorized" {
+		t.Fatalf("expected task_unauthorized for lead1 updating g2 task, got %v", err)
+	}
+
+	// Lead1 can clear reviewer & reassign owner within g1, then accept when IN_REVIEW (not self).
+	clrRev := l1Req
+	clrRev.Op, clrRev.Task = "task-update", &TaskRequest{ID: res1.Task.TaskID, Reviewer: "", ReviewerSet: true}
+	if _, err := s.Do(clrRev); err != nil {
+		t.Fatalf("lead1 failed clearing reviewer: %v", err)
+	}
+	revState := d1Req
+	revState.Op, revState.Task = "task-update", &TaskRequest{ID: res1.Task.TaskID, State: "IN_REVIEW", StateSet: true}
+	if _, err := s.Do(revState); err != nil {
+		t.Fatalf("dev1 failed moving to IN_REVIEW: %v", err)
+	}
+	// Top-level task without reviewer cannot be accepted by lead1.
+	topRev := mReq
+	topRev.Op, topRev.Task = "task-update", &TaskRequest{ID: resTop.Task.TaskID, State: "IN_REVIEW", StateSet: true}
+	if _, err := s.Do(topRev); err != nil {
+		t.Fatal(err)
+	}
+	badTopAcc := l1Req
+	badTopAcc.Op, badTopAcc.Task = "task-accept", &TaskRequest{ID: resTop.Task.TaskID, Decision: "pass"}
+	if _, err := s.Do(badTopAcc); TaskErrorCode(err) != "task_unauthorized" {
+		t.Fatalf("expected task_unauthorized for lead1 accepting top-level task, got %v", err)
+	}
+	// Lead1 can accept g1 task with no explicit reviewer since owner=dev1 != lead1.
+	okAcc := l1Req
+	okAcc.Op, okAcc.Task = "task-accept", &TaskRequest{ID: res1.Task.TaskID, Decision: "pass"}
+	if _, err := s.Do(okAcc); err != nil {
+		t.Fatalf("expected lead1 to accept g1 task without reviewer, got %v", err)
+	}
+	// Lead1 cannot reopen terminal DONE task.
+	reopen := l1Req
+	reopen.Op, reopen.Task = "task-update", &TaskRequest{ID: res1.Task.TaskID, State: "IN_PROGRESS", StateSet: true}
+	if _, err := s.Do(reopen); TaskErrorCode(err) != "task_terminal_state" {
+		t.Fatalf("expected task_terminal_state for lead1 reopening DONE, got %v", err)
+	}
+
+	// Lead1 receives TaskSummary on whoami; ordinary non-lead dev2 without review duties gets nil.
+	l1Who, err := s.Do(Request{Op: "whoami", Platform: l1Req.Platform, Native: l1Req.Native, Secret: l1Req.Secret})
+	if err != nil || l1Who.TaskSummary == nil || l1Who.TaskSummary.Total != 3 {
+		t.Fatalf("expected lead1 TaskSummary total=3, got %+v err=%v", l1Who.TaskSummary, err)
+	}
+	d2Who, err := s.Do(Request{Op: "whoami", Platform: d2Req.Platform, Native: d2Req.Native, Secret: d2Req.Secret})
+	if err != nil || d2Who.TaskSummary != nil {
+		t.Fatalf("expected ordinary member TaskSummary nil, got %+v err=%v", d2Who.TaskSummary, err)
+	}
+
+	// task-list --group g2 and --group none.
+	lg2, err := s.Do(Request{Op: "task-list", Platform: mReq.Platform, Native: mReq.Native, Secret: mReq.Secret, Task: &TaskRequest{GroupID: "g2"}})
+	if err != nil || len(lg2.Tasks) != 1 || lg2.Tasks[0].TaskID != resG2.Task.TaskID {
+		t.Fatalf("unexpected g2 task list: %+v err=%v", lg2.Tasks, err)
+	}
+	lNone, err := s.Do(Request{Op: "task-list", Platform: mReq.Platform, Native: mReq.Native, Secret: mReq.Secret, Task: &TaskRequest{GroupID: "none"}})
+	if err != nil || len(lNone.Tasks) != 1 || lNone.Tasks[0].TaskID != resTop.Task.TaskID {
+		t.Fatalf("unexpected top-level task list: %+v err=%v", lNone.Tasks, err)
+	}
+
+	// Lead1 can cancel an open g1 task.
+	c1b := l1Req
+	c1b.Op, c1b.Task = "task-create", &TaskRequest{Title: "G1 cancel me"}
+	res1b, err := s.Do(c1b)
+	if err != nil {
+		t.Fatal(err)
+	}
+	can1b := l1Req
+	can1b.Op, can1b.Task = "task-update", &TaskRequest{ID: res1b.Task.TaskID, State: "CANCELLED", StateSet: true}
+	if _, err := s.Do(can1b); err != nil {
+		t.Fatalf("lead1 failed cancelling g1 task: %v", err)
+	}
+
+	// Dashboard exposes ActiveTaskCount on g2 (=1) and g1 (=0 because DONE/CANCELLED) and GroupID on tasks.
+	dash, err := ReadDashboard(context.Background(), path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(dash) != 1 || len(dash[0].Groups) != 2 {
+		t.Fatalf("unexpected dashboard groups: %+v", dash)
+	}
+	activeByG := map[string]int64{}
+	for _, g := range dash[0].Groups {
+		activeByG[g.GroupID] = g.ActiveTaskCount
+	}
+	if activeByG["g1"] != 0 || activeByG["g2"] != 1 {
+		t.Fatalf("expected active tasks g1=0 g2=1, got %+v", activeByG)
+	}
+
+	// Disbanding g2 moves its open task to top-level (group_id='').
+	if _, err := s.Do(Request{Op: "group-disband", Platform: mReq.Platform, Native: mReq.Native, Secret: mReq.Secret, GroupID: "g2"}); err != nil {
+		t.Fatalf("group-disband g2 failed: %v", err)
+	}
+	showG2, err := s.Do(Request{Op: "task-show", Platform: mReq.Platform, Native: mReq.Native, Secret: mReq.Secret, Task: &TaskRequest{ID: resG2.Task.TaskID}})
+	if err != nil || showG2.Task.GroupID != "" {
+		t.Fatalf("expected disbanded g2 task moved to top-level, got %+v err=%v", showG2.Task, err)
+	}
+
+	// Legacy fallback: ReadDashboard succeeds on a tasks table without group_id column.
+	legPath := filepath.Join(t.TempDir(), "legacy-tasks.db")
+	ls, err := Open(legPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	lp := taskTestMember(t, ls, "create", "LegProj", "codex", "33333333-3333-4333-8333-333333333101", "sec-lm", "lead")
+	_, err = ls.Do(Request{Op: "task-create", Platform: "codex", Native: "33333333-3333-4333-8333-333333333101", Secret: "sec-lm", Task: &TaskRequest{Title: "Old task"}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	_, _ = ls.db.Exec(`DROP INDEX IF EXISTS tasks_project_group`)
+	if _, err := ls.db.Exec(`ALTER TABLE tasks DROP COLUMN group_id`); err != nil {
+		t.Fatalf("drop group_id failed: %v", err)
+	}
+	_ = ls.Close()
+	legDash, err := ReadDashboard(context.Background(), legPath)
+	if err != nil || len(legDash) != 1 || legDash[0].Project != lp.Project || len(legDash[0].Tasks) != 1 {
+		t.Fatalf("legacy ReadDashboard without tasks.group_id failed: %+v err=%v", legDash, err)
+	}
+}

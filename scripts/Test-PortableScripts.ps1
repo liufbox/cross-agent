@@ -377,7 +377,7 @@ public static class MockClaudeSanitize { public static int Main(string[] args) {
         if ($mergedSettings.env.KEEP_ME -cne '1') { throw 'settings.json merge lost existing env key.' }
         if (@($mergedSettings.permissions.deny) -cnotcontains 'Read(.env)') { throw 'settings.json merge lost permissions.deny.' }
         $allowList = @($mergedSettings.permissions.allow)
-        foreach ($entry in @('Bash(git:*)', 'mcp__agentlink__inbox', 'mcp__agentlink__recover_list', 'mcp__agentlink__ack', 'mcp__agentlink__consume')) {
+        foreach ($entry in @('Bash(git:*)', 'mcp__agentlink__inbox', 'mcp__agentlink__inbox_batch', 'mcp__agentlink__recover_list', 'mcp__agentlink__ack', 'mcp__agentlink__ack_batch', 'mcp__agentlink__consume')) {
             if ($allowList -cnotcontains $entry) { throw "settings.json merge missing allow entry: $entry" }
         }
         if (@($allowList | Where-Object { $_ -ceq 'mcp__agentlink__inbox' }).Count -ne 1) { throw 'settings.json merge duplicated mcp__agentlink__inbox.' }
@@ -387,7 +387,7 @@ public static class MockClaudeSanitize { public static int Main(string[] args) {
         & (Join-Path $PSScriptRoot 'Start-TeamClaude.ps1') -Session $claudeSession -Exe $exe -SessionName 'ok'
         if ($LASTEXITCODE -ne 0) { throw 'Start-TeamClaude.ps1 failed on invalid existing settings.json.' }
         $recoveredSettings = [System.IO.File]::ReadAllText($existingSettingsPath, (New-Object System.Text.UTF8Encoding($false))) | ConvertFrom-Json
-        if (@($recoveredSettings.permissions.allow).Count -ne 4) { throw 'settings.json fallback did not create the 4 required allow entries.' }
+        if (@($recoveredSettings.permissions.allow).Count -ne 6) { throw 'settings.json fallback did not create the 6 required allow entries.' }
     } finally {
         $env:PATH = $oldTestPath
         $env:AGENTLINK_TEST_CAPTURE = $oldTestCapture

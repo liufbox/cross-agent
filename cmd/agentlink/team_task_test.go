@@ -204,6 +204,23 @@ func TestTeamTaskCLICommandsEndToEnd(t *testing.T) {
 	if _, err := run("CODEX_THREAD_ID", masterNative, "send", "--target", "@dev", "--type", "task", "--task-id", "T-001", "--text", "follow-up"); err != nil {
 		t.Fatalf("team send --task-id failed: %v", err)
 	}
+
+	// Stage 3: team task --group flags on create, update, list.
+	if _, err := store.Do(team.Request{Op: "group-create", Platform: "codex", Native: masterNative, Secret: "sec-m", GroupID: "core", GroupName: "核心组", MemberAliases: "@dev"}); err != nil {
+		t.Fatal(err)
+	}
+	out, err = run("CODEX_THREAD_ID", masterNative, "task", "create", "--title", "Grouped task", "--group", "core", "--owner", "@dev")
+	if err != nil || !strings.Contains(out, `"group_id": "core"`) && !strings.Contains(out, `"group_id":"core"`) {
+		t.Fatalf("team task create --group failed: out=%s err=%v", out, err)
+	}
+	out, err = run("CODEX_THREAD_ID", masterNative, "task", "list", "--group", "core")
+	if err != nil || !strings.Contains(out, "T-002") || strings.Contains(out, "T-001") {
+		t.Fatalf("team task list --group core unexpected: out=%s err=%v", out, err)
+	}
+	out, err = run("CODEX_THREAD_ID", masterNative, "task", "update", "--id", "T-002", "--group", "none")
+	if err != nil || strings.Contains(out, `"group_id":"core"`) || strings.Contains(out, `"group_id": "core"`) {
+		t.Fatalf("team task update --group none unexpected: out=%s err=%v", out, err)
+	}
 }
 
 func TestClaudeUnknownReminderBoundedAndPrompt(t *testing.T) {

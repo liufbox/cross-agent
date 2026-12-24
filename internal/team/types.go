@@ -69,6 +69,7 @@ type Request struct {
 	Clear               bool   `json:"clear,omitempty"`
 	ForceVacateLead     bool   `json:"force_vacate_lead,omitempty"`
 	ExpectedLeadGroupID string `json:"expected_lead_group_id,omitempty"`
+	BatchIDs            string `json:"batch_ids,omitempty"`
 }
 
 type Member struct {
@@ -160,6 +161,11 @@ type Response struct {
 	SessionTakeover        *SessionTakeoverBundle  `json:"session_takeover,omitempty"`
 	HandoffBrief           *HandoffBrief           `json:"handoff_brief,omitempty"`
 	SessionRotate          *SessionRotateBundle    `json:"session_rotate,omitempty"`
+	UnackedAttemptedCount  int                     `json:"unacked_attempted_count,omitempty"`
+	UnackedAttemptedIDs    []string                `json:"unacked_attempted_ids,omitempty"`
+	BatchInbox             []BatchInboxItem        `json:"batch_inbox,omitempty"`
+	BatchTruncated         bool                    `json:"batch_truncated,omitempty"`
+	BatchAck               []BatchAckItem          `json:"batch_ack,omitempty"`
 	MasterAlias       string           `json:"master_alias,omitempty"`
 	RoleHint          string           `json:"role_hint,omitempty"`
 	Self              Member           `json:"self,omitempty"`
@@ -539,6 +545,8 @@ type TaskRequest struct {
 	SpecRefSet  bool   `json:"spec_ref_set,omitempty"`
 	Summary     string `json:"summary,omitempty"`
 	SummarySet  bool   `json:"summary_set,omitempty"`
+	GroupID     string `json:"group_id,omitempty"`
+	GroupIDSet  bool   `json:"group_id_set,omitempty"`
 	Note        string `json:"note,omitempty"`
 	Version     int64  `json:"version,omitempty"`
 	Decision    string `json:"decision,omitempty"`
@@ -546,11 +554,33 @@ type TaskRequest struct {
 	Enabled     bool   `json:"enabled,omitempty"`
 }
 
+// BatchInboxItem holds the result of reading one message ID in a batch inbox call.
+type BatchInboxItem struct {
+	ID               string   `json:"id"`
+	OK               bool     `json:"ok"`
+	RecipientChecked bool     `json:"recipient_checked,omitempty"`
+	Message          *Message `json:"message,omitempty"`
+	Error            string   `json:"error,omitempty"`
+}
+
+// BatchAckItem holds the result of acknowledging one message ID in a batch ack call.
+type BatchAckItem struct {
+	ID          string `json:"id"`
+	OK          bool   `json:"ok"`
+	State       string `json:"state,omitempty"`
+	Disposition string `json:"disposition,omitempty"`
+	WorkStage   string `json:"work_stage,omitempty"`
+	AnomalyKind string `json:"anomaly_kind,omitempty"`
+	WorkNote    string `json:"work_note,omitempty"`
+	Error       string `json:"error,omitempty"`
+}
+
 // Task represents one project-scoped ledger item. Member aliases are exposed
 // instead of internal member or native session IDs.
 type Task struct {
 	TaskID           string   `json:"task_id"`
 	Project          string   `json:"project"`
+	GroupID          string   `json:"group_id,omitempty"`
 	Title            string   `json:"title"`
 	State            string   `json:"state"`
 	Ready            bool     `json:"ready,omitempty"`

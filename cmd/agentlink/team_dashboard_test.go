@@ -278,6 +278,12 @@ func TestTeamDashboardSnapshotRequiresHeaderAndServesEmbeddedPage(t *testing.T) 
 	if strings.Contains(page.Body.String(), "innerHTML") {
 		t.Fatal("embedded dashboard page must not use innerHTML")
 	}
+	if !strings.Contains(page.Body.String(), `id="task-group-filter"`) {
+		t.Fatal("embedded dashboard page must include task group filter")
+	}
+	if got := strings.Count(page.Body.String(), "sessionNameDisplay(m)"); got != 3 {
+		t.Fatalf("expected exactly 3 occurrences of sessionNameDisplay(m), got %d", got)
+	}
 	base := time.Unix(2000, 0)
 	if !teamDashboardExpired(base.Add(teamDashboardIdle), base.UnixNano()) || teamDashboardExpired(base.Add(teamDashboardIdle-time.Nanosecond), base.UnixNano()) {
 		t.Fatal("dashboard idle expiry boundary is incorrect")

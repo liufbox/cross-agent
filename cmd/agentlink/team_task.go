@@ -14,10 +14,10 @@ import (
 const teamTaskUsage = `usage: agentlink team task <create|update|accept|list|show|tracker> [flags]
 
 Subcommands:
-  create   --title "..." [--id T-001] [--owner @alias] [--reviewer @alias] [--deps T-001,T-002] [--spec-ref "..."] [--summary "..."]
-  update   --id T-001 [--version N] [--title "..."] [--state TODO|IN_PROGRESS|BLOCKED|IN_REVIEW|CANCELLED] [--owner @alias|""] [--reviewer @alias|""] [--deps T-001|""] [--spec-ref "..."] [--summary "..."] [--note "..."]
+  create   --title "..." [--id T-001] [--group <group_id|none>] [--owner @alias] [--reviewer @alias] [--deps T-001,T-002] [--spec-ref "..."] [--summary "..."]
+  update   --id T-001 [--version N] [--title "..."] [--group <group_id|none>] [--state TODO|IN_PROGRESS|BLOCKED|IN_REVIEW|CANCELLED] [--owner @alias|""] [--reviewer @alias|""] [--deps T-001|""] [--spec-ref "..."] [--summary "..."] [--note "..."]
   accept   --id T-001 (--pass | --reject) [--note "..."] [--version N]
-  list     [--state TODO|IN_PROGRESS|BLOCKED|IN_REVIEW|DONE|CANCELLED] [--owner @alias|unassigned] [--ready]
+  list     [--group <group_id|none>] [--state TODO|IN_PROGRESS|BLOCKED|IN_REVIEW|DONE|CANCELLED] [--owner @alias|unassigned] [--ready]
   show     --id T-001
   tracker  --target @alias (--on | --off)`
 
@@ -53,6 +53,7 @@ func (c *command) teamTaskCreate(ctx context.Context, args []string) error {
 	fs := flag.NewFlagSet("team task create", flag.ContinueOnError)
 	fs.SetOutput(c.stderr)
 	id := fs.String("id", "", "optional custom task ID (default auto T-001, T-002...)")
+	group := fs.String("group", "", "optional tier-2 group_id (or none for top-level)")
 	title := fs.String("title", "", "task title (required)")
 	owner := fs.String("owner", "", "optional owner @alias")
 	reviewer := fs.String("reviewer", "", "optional independent reviewer @alias")
@@ -75,6 +76,7 @@ func (c *command) teamTaskCreate(ctx context.Context, args []string) error {
 	req.Op = "task-create"
 	req.Task = &team.TaskRequest{
 		ID:       strings.TrimSpace(*id),
+		GroupID:  strings.TrimSpace(*group),
 		Title:    *title,
 		Owner:    strings.TrimSpace(*owner),
 		Reviewer: strings.TrimSpace(*reviewer),
@@ -90,6 +92,7 @@ func (c *command) teamTaskUpdate(ctx context.Context, args []string) error {
 	fs.SetOutput(c.stderr)
 	id := fs.String("id", "", "task ID (required)")
 	version := fs.Int64("version", 0, "optional expected version for CAS")
+	group := fs.String("group", "", "tier-2 group_id (or none/empty string to move to top-level)")
 	title := fs.String("title", "", "new task title")
 	state := fs.String("state", "", "new state: TODO|IN_PROGRESS|BLOCKED|IN_REVIEW|CANCELLED")
 	owner := fs.String("owner", "", "new owner @alias (empty string clears)")
@@ -117,6 +120,8 @@ func (c *command) teamTaskUpdate(ctx context.Context, args []string) error {
 	}
 	fs.Visit(func(f *flag.Flag) {
 		switch f.Name {
+		case "group":
+			tr.GroupID, tr.GroupIDSet = strings.TrimSpace(*group), true
 		case "title":
 			tr.Title, tr.TitleSet = *title, true
 		case "state":
@@ -133,8 +138,8 @@ func (c *command) teamTaskUpdate(ctx context.Context, args []string) error {
 			tr.Summary, tr.SummarySet = *summary, true
 		}
 	})
-	if !tr.TitleSet && !tr.StateSet && !tr.OwnerSet && !tr.ReviewerSet && !tr.DepsSet && !tr.SpecRefSet && !tr.SummarySet {
-		return errors.New("team task update requires at least one field flag (--title, --state, --owner, --reviewer, --deps, --spec-ref, or --summary)")
+	if !tr.TitleSet && !tr.StateSet && !tr.OwnerSet && !tr.ReviewerSet && !tr.DepsSet && !tr.SpecRefSet && !tr.SummarySet && !tr.GroupIDSet {
+		return errors.New("team task update requires at least one field flag (--title, --group, --state, --owner, --reviewer, --deps, --spec-ref, or --summary)")
 	}
 	req, err := c.teamCurrentIdentity()
 	if err != nil {
@@ -189,6 +194,7 @@ func (c *command) teamTaskAccept(ctx context.Context, args []string) error {
 func (c *command) teamTaskList(ctx context.Context, args []string) error {
 	fs := flag.NewFlagSet("team task list", flag.ContinueOnError)
 	fs.SetOutput(c.stderr)
+	group := fs.String("group", "", "filter by tier-2 group_id or none")
 	state := fs.String("state", "", "filter by state: TODO|IN_PROGRESS|BLOCKED|IN_REVIEW|DONE|CANCELLED")
 	owner := fs.String("owner", "", "filter by owner @alias, @master, or unassigned")
 	ready := fs.Bool("ready", false, "show only TODO tasks whose dependencies are all DONE")
@@ -204,6 +210,7 @@ func (c *command) teamTaskList(ctx context.Context, args []string) error {
 	}
 	req.Op = "task-list"
 	req.Task = &team.TaskRequest{
+		GroupID:   strings.TrimSpace(*group),
 		State:     strings.TrimSpace(*state),
 		Owner:     strings.TrimSpace(*owner),
 		ReadyOnly: *ready,

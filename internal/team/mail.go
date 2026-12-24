@@ -204,6 +204,9 @@ func (s *Store) mail(r Request, me Member) (Response, error) {
 	case "inbox":
 		out, err = mailInbox(tx, r, me)
 		commit = true
+	case "mail-inbox-batch":
+		out, err = mailInboxBatch(tx, r, me)
+		commit = true
 	case "result":
 		err = mailResult(tx, r, me, now)
 		if err == nil {
@@ -220,6 +223,9 @@ func (s *Store) mail(r Request, me Member) (Response, error) {
 		commit = true
 	case "ack", "consume":
 		out, err = mailReceipt(tx, r, me, now)
+		commit = true
+	case "mail-ack-batch":
+		out, err = mailAckBatch(tx, r, me, now)
 		commit = true
 	case "checkpoint":
 		out, err = mailCheckpoint(tx, r, me, now)
@@ -1850,7 +1856,8 @@ func mailReceipt(tx *sql.Tx, r Request, me Member, now int64) (Response, error) 
 			queuedRemaining = agyQueuedCountTx(tx, project, me.ID)
 		}
 		unknownID, latestUnknownID, unknownCount := unknownSummaryTx(tx, project, me.ID)
-		return Response{Project: project, ID: r.ID, State: "CONSUMED", Disposition: "consumed", WorkStage: workStage, QueuedRemaining: queuedRemaining, UnknownID: unknownID, LatestUnknownID: latestUnknownID, UnknownCount: unknownCount}, nil
+		unackedCount, unackedIDs := unackedAttemptedSummaryTx(tx, project, me.ID, r.ID)
+		return Response{Project: project, ID: r.ID, State: "CONSUMED", Disposition: "consumed", WorkStage: workStage, QueuedRemaining: queuedRemaining, UnknownID: unknownID, LatestUnknownID: latestUnknownID, UnknownCount: unknownCount, UnackedAttemptedCount: unackedCount, UnackedAttemptedIDs: unackedIDs}, nil
 	}
 	if r.Op == "ack" && state == "ACKED" {
 		if _, err := tx.Exec(`UPDATE mail_messages SET duplicate_acks=duplicate_acks+1 WHERE id=? AND consumed_at=0 AND state='ACKED'`, r.ID); err != nil {
@@ -1871,7 +1878,8 @@ func mailReceipt(tx *sql.Tx, r Request, me Member, now int64) (Response, error) 
 		}
 		unknownID, latestUnknownID, unknownCount := unknownSummaryTx(tx, project, me.ID)
 		awaitingCount := awaitingConsumptionCountTx(tx, project, me.ID)
-		return Response{Project: project, ID: r.ID, State: "ACKED", Disposition: "already_acked", WorkStage: workStage, AnomalyKind: anomalyKind, WorkNote: SanitizeAuditNote(workNote), QueuedRemaining: queuedRemaining, UnknownID: unknownID, LatestUnknownID: latestUnknownID, UnknownCount: unknownCount, AwaitingConsumption: awaitingCount}, nil
+		unackedCount, unackedIDs := unackedAttemptedSummaryTx(tx, project, me.ID, r.ID)
+		return Response{Project: project, ID: r.ID, State: "ACKED", Disposition: "already_acked", WorkStage: workStage, AnomalyKind: anomalyKind, WorkNote: SanitizeAuditNote(workNote), QueuedRemaining: queuedRemaining, UnknownID: unknownID, LatestUnknownID: latestUnknownID, UnknownCount: unknownCount, AwaitingConsumption: awaitingCount, UnackedAttemptedCount: unackedCount, UnackedAttemptedIDs: unackedIDs}, nil
 	}
 	prevState := state
 	var ws *WorkState
@@ -1913,7 +1921,164 @@ func mailReceipt(tx *sql.Tx, r Request, me Member, now int64) (Response, error) 
 	}
 	unknownID, latestUnknownID, unknownCount := unknownSummaryTx(tx, project, me.ID)
 	awaitingCount := awaitingConsumptionCountTx(tx, project, me.ID)
-	return Response{Project: project, ID: r.ID, State: state, Disposition: "first", WorkStage: workStage, AnomalyKind: anomalyKind, WorkNote: SanitizeAuditNote(workNote), WorkState: ws, QueuedRemaining: queuedRemaining, UnknownID: unknownID, LatestUnknownID: latestUnknownID, UnknownCount: unknownCount, AwaitingConsumption: awaitingCount}, nil
+	unackedCount, unackedIDs := unackedAttemptedSummaryTx(tx, project, me.ID, r.ID)
+	return Response{Project: project, ID: r.ID, State: state, Disposition: "first", WorkStage: workStage, AnomalyKind: anomalyKind, WorkNote: SanitizeAuditNote(workNote), WorkState: ws, QueuedRemaining: queuedRemaining, UnknownID: unknownID, LatestUnknownID: latestUnknownID, UnknownCount: unknownCount, AwaitingConsumption: awaitingCount, UnackedAttemptedCount: unackedCount, UnackedAttemptedIDs: unackedIDs}, nil
+}
+
+const (
+	maxBatchInboxItems = 8
+	maxBatchAckItems   = 16
+	maxBatchInboxBytes = 256 << 10
+	maxUnackedIDsShow  = 8
+)
+
+func unackedAttemptedSummaryTx(tx *sql.Tx, project, targetID, excludeID string) (int, []string) {
+	rows, err := tx.Query(`SELECT id FROM mail_messages WHERE project=? AND target_id=? AND state='ATTEMPTED' AND consumed_at=0 ORDER BY seq ASC`, project, targetID)
+	if err != nil {
+		return 0, nil
+	}
+	defer rows.Close()
+	total := 0
+	var ids []string
+	for rows.Next() {
+		var id string
+		if err := rows.Scan(&id); err != nil {
+			continue
+		}
+		if excludeID != "" && strings.EqualFold(id, excludeID) {
+			continue
+		}
+		total++
+		if len(ids) < maxUnackedIDsShow {
+			ids = append(ids, id)
+		}
+	}
+	if total == 0 {
+		return 0, nil
+	}
+	return total, ids
+}
+
+func parseBatchUUIDs(raw string, minCount, maxCount int) ([]string, error) {
+	trimmed := strings.TrimSpace(raw)
+	if trimmed == "" {
+		return nil, fmt.Errorf("batch_ids must contain between %d and %d UUIDs", minCount, maxCount)
+	}
+	parts := strings.Split(trimmed, ",")
+	if len(parts) < minCount || len(parts) > maxCount {
+		return nil, fmt.Errorf("batch_ids must contain between %d and %d UUIDs", minCount, maxCount)
+	}
+	seen := make(map[string]bool, len(parts))
+	out := make([]string, 0, len(parts))
+	for _, p := range parts {
+		id := strings.ToLower(strings.TrimSpace(p))
+		if !uuidNative.MatchString(id) {
+			return nil, fmt.Errorf("invalid message UUID in batch_ids: %q", p)
+		}
+		if seen[id] {
+			return nil, fmt.Errorf("duplicate message UUID in batch_ids: %s", id)
+		}
+		seen[id] = true
+		out = append(out, id)
+	}
+	return out, nil
+}
+
+func mailInboxBatch(tx *sql.Tx, r Request, me Member) (Response, error) {
+	ids, err := parseBatchUUIDs(r.BatchIDs, 1, maxBatchInboxItems)
+	if err != nil {
+		return Response{}, err
+	}
+	var projectName string
+	_ = tx.QueryRow(`SELECT name FROM projects WHERE id=?`, me.Project).Scan(&projectName)
+	out := Response{
+		Project:       me.Project,
+		Name:          projectName,
+		Self:          publicMember(me),
+		BatchInbox:    make([]BatchInboxItem, 0, len(ids)),
+		ContactMember: publicMember(me),
+	}
+	for i, id := range ids {
+		subResp, subErr := mailInbox(tx, Request{Op: "inbox", ID: id}, me)
+		var item BatchInboxItem
+		if subErr != nil {
+			item = BatchInboxItem{ID: id, OK: false, Error: subErr.Error()}
+		} else if len(subResp.Messages) == 0 {
+			item = BatchInboxItem{ID: id, OK: false, Error: "message not found or already consumed"}
+		} else {
+			msg := subResp.Messages[0]
+			checked := me.State == "READY" && msg.ID == id && msg.To == me.Alias && msg.To != "" && msg.Text != "" && (msg.State == "CLAIMED" || msg.State == "ATTEMPTED")
+			item = BatchInboxItem{
+				ID:               id,
+				OK:               true,
+				RecipientChecked: checked,
+				Message:          &msg,
+			}
+		}
+		out.BatchInbox = append(out.BatchInbox, item)
+		encoded, mErr := json.Marshal(out)
+		if mErr != nil {
+			return Response{}, mErr
+		}
+		if len(encoded) > maxBatchInboxBytes {
+			if i == 0 {
+				out.BatchInbox[0] = BatchInboxItem{
+					ID:    id,
+					OK:    false,
+					Error: "message exceeds 256 KiB batch limit; use inbox(id=...)",
+				}
+			} else {
+				out.BatchInbox = out.BatchInbox[:len(out.BatchInbox)-1]
+			}
+			out.BatchTruncated = true
+			break
+		}
+	}
+	return out, nil
+}
+
+func mailAckBatch(tx *sql.Tx, r Request, me Member, now int64) (Response, error) {
+	ids, err := parseBatchUUIDs(r.BatchIDs, 1, maxBatchAckItems)
+	if err != nil {
+		return Response{}, err
+	}
+	out := Response{
+		Project:       me.Project,
+		Self:          publicMember(me),
+		BatchAck:      make([]BatchAckItem, 0, len(ids)),
+		ContactMember: publicMember(me),
+	}
+	for _, id := range ids {
+		subReq := Request{
+			Op:         "ack",
+			ID:         id,
+			WorkingDir: r.WorkingDir,
+			Worktree:   r.Worktree,
+			GitBranch:  r.GitBranch,
+		}
+		subResp, subErr := mailReceipt(tx, subReq, me, now)
+		if subErr != nil {
+			out.BatchAck = append(out.BatchAck, BatchAckItem{
+				ID:    id,
+				OK:    false,
+				Error: subErr.Error(),
+			})
+			continue
+		}
+		out.BatchAck = append(out.BatchAck, BatchAckItem{
+			ID:          id,
+			OK:          true,
+			State:       subResp.State,
+			Disposition: subResp.Disposition,
+			WorkStage:   subResp.WorkStage,
+			AnomalyKind: subResp.AnomalyKind,
+			WorkNote:    subResp.WorkNote,
+		})
+	}
+	out.UnknownID, out.LatestUnknownID, out.UnknownCount = unknownSummaryTx(tx, me.Project, me.ID)
+	out.AwaitingConsumption = awaitingConsumptionCountTx(tx, me.Project, me.ID)
+	out.UnackedAttemptedCount, out.UnackedAttemptedIDs = unackedAttemptedSummaryTx(tx, me.Project, me.ID, "")
+	return out, nil
 }
 
 func mailCloseUnknown(tx *sql.Tx, r Request, me Member, now int64) (Response, error) {

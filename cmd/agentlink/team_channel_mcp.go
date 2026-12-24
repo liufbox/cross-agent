@@ -95,6 +95,30 @@ func teamChannelMCPTools() []map[string]any {
 			},
 		},
 		{
+			"name":        "inbox_batch",
+			"description": "Read-only batch lookup of 1-8 unique incoming AgentLink message UUIDs in a single RPC call. Total returned payload is capped at 256 KiB; if truncated, retry remaining IDs with inbox(id=...).",
+			"annotations": map[string]any{
+				"readOnlyHint":    true,
+				"destructiveHint": false,
+				"idempotentHint":  true,
+				"openWorldHint":   false,
+			},
+			"inputSchema": map[string]any{
+				"type":                 "object",
+				"additionalProperties": false,
+				"required":             []string{"ids"},
+				"properties": map[string]any{
+					"ids": map[string]any{
+						"type":        "array",
+						"minItems":    1,
+						"maxItems":    8,
+						"items":       map[string]any{"type": "string"},
+						"description": "Array of 1-8 unique message UUIDs to read.",
+					},
+				},
+			},
+		},
+		{
 			"name":        "ack",
 			"description": "Acknowledge receipt of an incoming AgentLink message addressed to this Claude session. ACK records receipt only; start new work only when disposition is \"first\".",
 			"annotations": map[string]any{
@@ -111,6 +135,30 @@ func teamChannelMCPTools() []map[string]any {
 					"id": map[string]any{
 						"type":        "string",
 						"description": "Exact message UUID to acknowledge.",
+					},
+				},
+			},
+		},
+		{
+			"name":        "ack_batch",
+			"description": "Acknowledge receipt of 1-16 unique incoming AgentLink message UUIDs in a single RPC call. Start new work only for items whose disposition is \"first\".",
+			"annotations": map[string]any{
+				"readOnlyHint":    false,
+				"destructiveHint": false,
+				"idempotentHint":  true,
+				"openWorldHint":   false,
+			},
+			"inputSchema": map[string]any{
+				"type":                 "object",
+				"additionalProperties": false,
+				"required":             []string{"ids"},
+				"properties": map[string]any{
+					"ids": map[string]any{
+						"type":        "array",
+						"minItems":    1,
+						"maxItems":    16,
+						"items":       map[string]any{"type": "string"},
+						"description": "Array of 1-16 unique message UUIDs to acknowledge.",
 					},
 				},
 			},
@@ -194,7 +242,7 @@ func (c *command) handleTeamChannelToolCall(ctx context.Context, cancel context.
 		return
 	}
 	switch params.Name {
-	case "inbox", "recover_list", "ack", "consume":
+	case "inbox", "inbox_batch", "recover_list", "ack", "ack_batch", "consume":
 	default:
 		c.writeTeamChannelRPCError(cancel, writeMu, req.ID, -32602, fmt.Sprintf("unknown tool: %s", params.Name))
 		return
@@ -205,7 +253,11 @@ func (c *command) handleTeamChannelToolCall(ctx context.Context, cancel context.
 		rawArgs = []byte("{}")
 	}
 
-	callCtx, callCancel := context.WithTimeout(ctx, 15*time.Second)
+	timeout := 15 * time.Second
+	if params.Name == "inbox_batch" || params.Name == "ack_batch" {
+		timeout = 30 * time.Second
+	}
+	callCtx, callCancel := context.WithTimeout(ctx, timeout)
 	defer callCancel()
 
 	identity, err := teamIdentity(home, "claude", session)
@@ -219,10 +271,14 @@ func (c *command) handleTeamChannelToolCall(ctx context.Context, cancel context.
 	switch params.Name {
 	case "inbox":
 		out, err = runTeamChannelInboxTool(callCtx, home, identity, rawArgs)
+	case "inbox_batch":
+		out, isErr, err = runTeamChannelInboxBatchTool(callCtx, home, identity, rawArgs)
 	case "recover_list":
 		out, err = runTeamChannelRecoverListTool(callCtx, home, identity, rawArgs)
 	case "ack":
 		out, err = runTeamChannelAckTool(callCtx, home, identity, rawArgs)
+	case "ack_batch":
+		out, isErr, err = runTeamChannelAckBatchTool(callCtx, home, identity, rawArgs)
 	case "consume":
 		out, isErr, err = runTeamChannelConsumeTool(callCtx, home, identity, rawArgs)
 	}
@@ -418,10 +474,203 @@ func runTeamChannelAckTool(ctx context.Context, home string, identity team.Reque
 	if response.AwaitingConsumption >= 5 {
 		guidance += fmt.Sprintf(" Note: you currently have %d ACKED message(s) awaiting consumption; inspect with mcp__agentlink__recover_list() and call mcp__agentlink__consume(id=\"<ID>\") for items already completed or reliably saved.", response.AwaitingConsumption)
 	}
+	if note := formatUnackedAttemptedHint(response.UnackedAttemptedCount, response.UnackedAttemptedIDs, true); note != "" {
+		guidance += " " + note
+	}
 	return marshalToolJSON(struct {
 		team.Response
 		AckGuidance string `json:"ack_guidance"`
 	}{Response: response, AckGuidance: guidance})
+}
+
+func formatUnackedAttemptedHint(count int, ids []string, isMCP bool) string {
+	if count <= 0 {
+		return ""
+	}
+	idList := strings.Join(ids, ", ")
+	if isMCP {
+		if idList != "" {
+			return fmt.Sprintf("Note: you still have %d unacknowledged ATTEMPTED message(s) (%s); call mcp__agentlink__ack_batch or mcp__agentlink__ack promptly before the 600s lease expires.", count, idList)
+		}
+		return fmt.Sprintf("Note: you still have %d unacknowledged ATTEMPTED message(s); call mcp__agentlink__ack_batch or mcp__agentlink__ack promptly before the 600s lease expires.", count)
+	}
+	if idList != "" {
+		return fmt.Sprintf("Note: you still have %d unacknowledged ATTEMPTED message(s) (%s); run `agentlink team ack --id <ID>` promptly before the 600s lease expires.", count, idList)
+	}
+	return fmt.Sprintf("Note: you still have %d unacknowledged ATTEMPTED message(s); run `agentlink team ack --id <ID>` promptly before the 600s lease expires.", count)
+}
+
+func validateBatchToolIDs(raw []string, minCount, maxCount int, label string) ([]string, error) {
+	if len(raw) < minCount || len(raw) > maxCount {
+		return nil, fmt.Errorf("%s ids must contain between %d and %d UUIDs", label, minCount, maxCount)
+	}
+	seen := make(map[string]bool, len(raw))
+	out := make([]string, 0, len(raw))
+	for _, item := range raw {
+		id := strings.ToLower(strings.TrimSpace(item))
+		if !teamRefPattern.MatchString(id) {
+			return nil, fmt.Errorf("invalid message UUID in %s ids: %q", label, item)
+		}
+		if seen[id] {
+			return nil, fmt.Errorf("duplicate message UUID in %s ids: %s", label, id)
+		}
+		seen[id] = true
+		out = append(out, id)
+	}
+	return out, nil
+}
+
+type batchInboxResult struct {
+	Project    string                `json:"project"`
+	Count      int                   `json:"count"`
+	Truncated  bool                  `json:"truncated"`
+	Hint       string                `json:"hint,omitempty"`
+	MasterHint string                `json:"master_hint,omitempty"`
+	LeadHint   string                `json:"lead_hint,omitempty"`
+	Results    []team.BatchInboxItem `json:"results"`
+}
+
+func runTeamChannelInboxBatchTool(ctx context.Context, home string, identity team.Request, rawArgs []byte) (string, bool, error) {
+	var args struct {
+		IDs []string `json:"ids"`
+	}
+	if err := decodeStrictToolArgs(rawArgs, &args); err != nil {
+		return "", true, err
+	}
+	ids, err := validateBatchToolIDs(args.IDs, 1, 8, "inbox_batch")
+	if err != nil {
+		return "", true, err
+	}
+	req := identity
+	req.Op = "mail-inbox-batch"
+	req.BatchIDs = strings.Join(ids, ",")
+	response, err := teamCallCLI(ctx, home, req)
+	if err != nil {
+		return "", true, err
+	}
+	response.Challenge, response.Peer = "", ""
+	okCount, failCount := 0, 0
+	for _, item := range response.BatchInbox {
+		if item.OK {
+			okCount++
+		} else {
+			failCount++
+		}
+	}
+	res := batchInboxResult{
+		Project:    response.Project,
+		Count:      len(response.BatchInbox),
+		Truncated:  response.BatchTruncated,
+		MasterHint: response.MasterHint,
+		LeadHint:   response.LeadHint,
+		Results:    response.BatchInbox,
+	}
+	if res.Results == nil {
+		res.Results = []team.BatchInboxItem{}
+	}
+	if res.Truncated {
+		res.Hint = "Batch payload hit the 256 KiB cap; fetch remaining or oversized messages with mcp__agentlink__inbox(id=\"<ID>\")."
+	}
+	out, err := marshalToolJSON(res)
+	if err != nil {
+		return "", true, err
+	}
+	return out, okCount == 0 && failCount > 0, nil
+}
+
+type batchAckResult struct {
+	Project               string              `json:"project"`
+	Acked                 int                 `json:"acked"`
+	Failed                int                 `json:"failed"`
+	TimedOut              bool                `json:"timed_out,omitempty"`
+	UnknownCount          int64               `json:"unknown_count,omitempty"`
+	LatestUnknownID       string              `json:"latest_unknown_id,omitempty"`
+	AwaitingConsumption   int64               `json:"awaiting_consumption,omitempty"`
+	UnackedAttemptedCount int                 `json:"unacked_attempted_count,omitempty"`
+	UnackedAttemptedIDs   []string            `json:"unacked_attempted_ids,omitempty"`
+	MasterHint            string              `json:"master_hint,omitempty"`
+	LeadHint              string              `json:"lead_hint,omitempty"`
+	AckGuidance           string              `json:"ack_guidance,omitempty"`
+	Results               []team.BatchAckItem `json:"results"`
+}
+
+func runTeamChannelAckBatchTool(ctx context.Context, home string, identity team.Request, rawArgs []byte) (string, bool, error) {
+	var args struct {
+		IDs []string `json:"ids"`
+	}
+	if err := decodeStrictToolArgs(rawArgs, &args); err != nil {
+		return "", true, err
+	}
+	ids, err := validateBatchToolIDs(args.IDs, 1, 16, "ack_batch")
+	if err != nil {
+		return "", true, err
+	}
+	req := identity
+	req.Op = "mail-ack-batch"
+	req.BatchIDs = strings.Join(ids, ",")
+	// Detect local git context exactly once per batch call.
+	wd, wt, br := detectLocalGitContext("")
+	req.WorkingDir, req.Worktree, req.GitBranch = wd, wt, br
+	response, err := teamCallCLI(ctx, home, req)
+	if err != nil {
+		if errors.Is(err, context.DeadlineExceeded) {
+			timedOut := batchAckResult{
+				Project:  identity.Project,
+				Acked:    0,
+				Failed:   len(ids),
+				TimedOut: true,
+				Results:  []team.BatchAckItem{},
+			}
+			out, mErr := marshalToolJSON(timedOut)
+			if mErr != nil {
+				return "", true, err
+			}
+			return out, true, nil
+		}
+		return "", true, err
+	}
+	response.Challenge, response.Peer = "", ""
+	sanitizeTeamUnknownSummary(&response)
+	res := batchAckResult{
+		Project:               response.Project,
+		UnknownCount:          response.UnknownCount,
+		LatestUnknownID:       response.LatestUnknownID,
+		AwaitingConsumption:   response.AwaitingConsumption,
+		UnackedAttemptedCount: response.UnackedAttemptedCount,
+		UnackedAttemptedIDs:   response.UnackedAttemptedIDs,
+		MasterHint:            response.MasterHint,
+		LeadHint:              response.LeadHint,
+		Results:               response.BatchAck,
+	}
+	if res.Results == nil {
+		res.Results = []team.BatchAckItem{}
+	}
+	for _, item := range res.Results {
+		if item.OK {
+			res.Acked++
+		} else {
+			res.Failed++
+		}
+	}
+	if !strings.EqualFold(response.State, "PENDING") && !strings.EqualFold(response.Self.State, "PENDING") && res.MasterHint == "" {
+		res.MasterHint = teamMasterHint(response)
+	}
+	parts := []string{"Start new work only for items with disposition=\"first\". Call mcp__agentlink__consume(ids=[...]) once finished or reliably saved."}
+	if response.UnknownCount > 0 && response.LatestUnknownID != "" {
+		parts = append(parts, fmt.Sprintf("Note: you also have %d unrecovered UNKNOWN incoming message(s) (latest %s); inspect with mcp__agentlink__recover_list(state=\"UNKNOWN\") without asking the sender to resend.", response.UnknownCount, response.LatestUnknownID))
+	}
+	if response.AwaitingConsumption >= 5 {
+		parts = append(parts, fmt.Sprintf("Note: you currently have %d ACKED message(s) awaiting consumption; call mcp__agentlink__consume(ids=[...]) for items already completed or saved.", response.AwaitingConsumption))
+	}
+	if note := formatUnackedAttemptedHint(response.UnackedAttemptedCount, response.UnackedAttemptedIDs, true); note != "" {
+		parts = append(parts, note)
+	}
+	res.AckGuidance = strings.Join(parts, " ")
+	out, err := marshalToolJSON(res)
+	if err != nil {
+		return "", true, err
+	}
+	return out, res.Acked == 0 && res.Failed > 0, nil
 }
 
 type batchConsumeItem struct {
@@ -523,6 +772,13 @@ func runTeamChannelConsumeTool(ctx context.Context, home string, identity team.R
 	if !strings.EqualFold(response.State, "PENDING") && !strings.EqualFold(response.Self.State, "PENDING") && response.MasterHint == "" {
 		response.MasterHint = teamMasterHint(response)
 	}
+	if note := formatUnackedAttemptedHint(response.UnackedAttemptedCount, response.UnackedAttemptedIDs, true); note != "" {
+		if response.Warning != "" {
+			response.Warning += " " + note
+		} else {
+			response.Warning = note
+		}
+	}
 	out, err := marshalToolJSON(response)
 	if err != nil {
 		return "", true, err
@@ -532,8 +788,10 @@ func runTeamChannelConsumeTool(ctx context.Context, home string, identity team.R
 
 var claudeChannelMCPPermissionTools = []string{
 	"mcp__agentlink__inbox",
+	"mcp__agentlink__inbox_batch",
 	"mcp__agentlink__recover_list",
 	"mcp__agentlink__ack",
+	"mcp__agentlink__ack_batch",
 	"mcp__agentlink__consume",
 }
 

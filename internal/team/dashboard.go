@@ -73,6 +73,7 @@ type DashboardGroup struct {
 // or native session IDs.
 type DashboardTask struct {
 	TaskID           string   `json:"task_id"`
+	GroupID          string   `json:"group_id,omitempty"`
 	Title            string   `json:"title"`
 	State            string   `json:"state"`
 	Ready            bool     `json:"ready,omitempty"`
@@ -408,9 +409,12 @@ func ReadDashboardWithNames(ctx context.Context, path string, resolve func([]Das
 	if err := ctx.Err(); err != nil {
 		return nil, err
 	}
-	var hasTasksTable bool
+	var hasTasksTable, hasTaskGroupID bool
 	if err := db.QueryRowContext(bg, `SELECT EXISTS(SELECT 1 FROM sqlite_master WHERE type='table' AND name='tasks')`).Scan(&hasTasksTable); err != nil {
 		return nil, err
+	}
+	if hasTasksTable {
+		_ = db.QueryRowContext(bg, `SELECT EXISTS(SELECT 1 FROM pragma_table_info('tasks') WHERE name='group_id')`).Scan(&hasTaskGroupID)
 	}
 	if err := ctx.Err(); err != nil {
 		return nil, err
@@ -572,12 +576,23 @@ ORDER BY p.id`)
 			p.GroupSyncNotices = notices
 		}
 		if hasTasksTable {
-			tasks, err := dashboardTasks(ctx, db, p.Project, exitSource)
+			tasks, err := dashboardTasks(ctx, db, p.Project, exitSource, hasTaskGroupID)
 			if err != nil {
 				return nil, err
 			}
 			if len(tasks) > 0 {
 				p.Tasks = tasks
+				if len(p.Groups) > 0 {
+					activeByGroup := make(map[string]int64, len(p.Groups))
+					for _, t := range tasks {
+						if t.GroupID != "" && t.State != "DONE" && t.State != "CANCELLED" {
+							activeByGroup[t.GroupID]++
+						}
+					}
+					for gi := range p.Groups {
+						p.Groups[gi].ActiveTaskCount = activeByGroup[p.Groups[gi].GroupID]
+					}
+				}
 			}
 		}
 		if exitSource == "member_exits" {
@@ -855,12 +870,16 @@ func dashboardActivity(ctx context.Context, db *sql.Tx, cutoff, now, receiptMin,
 	return activity, nil
 }
 
-func dashboardTasks(ctx context.Context, db *sql.Tx, project, exitSource string) ([]DashboardTask, error) {
+func dashboardTasks(ctx context.Context, db *sql.Tx, project, exitSource string, hasTaskGroupID bool) ([]DashboardTask, error) {
 	if err := ctx.Err(); err != nil {
 		return nil, err
 	}
 	bg := context.Background()
-	rows, err := db.QueryContext(bg, `SELECT task_id,project,title,state,owner_id,reviewer_id,deps_json,spec_ref,summary,version,updated_by,created_at,updated_at FROM tasks WHERE project=? ORDER BY task_id ASC`, project)
+	groupExpr := "''"
+	if hasTaskGroupID {
+		groupExpr = "group_id"
+	}
+	rows, err := db.QueryContext(bg, `SELECT task_id,project,`+groupExpr+`,title,state,owner_id,reviewer_id,deps_json,spec_ref,summary,version,updated_by,created_at,updated_at FROM tasks WHERE project=? ORDER BY task_id ASC`, project)
 	if err != nil {
 		return nil, err
 	}
@@ -872,7 +891,7 @@ func dashboardTasks(ctx context.Context, db *sql.Tx, project, exitSource string)
 			return nil, err
 		}
 		var r taskRow
-		if err := rows.Scan(&r.taskID, &r.project, &r.title, &r.state, &r.ownerID, &r.reviewerID, &r.depsJSON, &r.specRef, &r.summary, &r.version, &r.updatedBy, &r.createdAt, &r.updatedAt); err != nil {
+		if err := rows.Scan(&r.taskID, &r.project, &r.groupID, &r.title, &r.state, &r.ownerID, &r.reviewerID, &r.depsJSON, &r.specRef, &r.summary, &r.version, &r.updatedBy, &r.createdAt, &r.updatedAt); err != nil {
 			rows.Close()
 			return nil, err
 		}
@@ -926,6 +945,7 @@ func dashboardTasks(ctx context.Context, db *sql.Tx, project, exitSource string)
 		t := hydrateTask(row, states, members)
 		out = append(out, DashboardTask{
 			TaskID:           t.TaskID,
+			GroupID:          t.GroupID,
 			Title:            t.Title,
 			State:            t.State,
 			Ready:            t.Ready,

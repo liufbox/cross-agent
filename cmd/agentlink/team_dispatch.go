@@ -216,7 +216,7 @@ func (d *teamDispatch) handle(ctx context.Context, r team.Request) (team.Respons
 	// Binding changes and their challenge cache changes must be ordered together.
 	// Neither a long poll nor a native subprocess runs under this lock.
 	switch r.Op {
-	case "create", "join", "agy-create-now", "agy-join-now", "verify", "leave", "remove", "admin-remove-preview", "admin-remove", "inbox", "ack", "checkpoint", "takeover-preview", "takeover-authorize", "takeover", "takeover-escalate", "session-takeover-preview", "session-takeover-authorize", "session-takeover", "admin-session-takeover-preview", "admin-session-takeover-authorize", "handoff-brief", "session-rotate", "admin-session-rotate-preview", "admin-session-rotate-authorize", "admin-session-rotate-revoke", "consume", "close-unknown", "whoami", "pull", "pull-id", "busy-notify", "busy-schedule", "busy-check", "task-create", "task-update", "task-accept", "task-list", "task-show", "task-tracker", "group-create", "group-update", "group-delete", "group-disband", "group-list", "group-lead", "group-assign", "project-tier", "admin-group-create", "admin-group-update", "admin-group-delete", "admin-group-disband", "admin-group-set-lead", "admin-group-assign-member", "admin-project-tier", "admin-group-notify":
+	case "create", "join", "agy-create-now", "agy-join-now", "verify", "leave", "remove", "admin-remove-preview", "admin-remove", "inbox", "mail-inbox-batch", "ack", "mail-ack-batch", "checkpoint", "takeover-preview", "takeover-authorize", "takeover", "takeover-escalate", "session-takeover-preview", "session-takeover-authorize", "session-takeover", "admin-session-takeover-preview", "admin-session-takeover-authorize", "handoff-brief", "session-rotate", "admin-session-rotate-preview", "admin-session-rotate-authorize", "admin-session-rotate-revoke", "consume", "close-unknown", "whoami", "pull", "pull-id", "busy-notify", "busy-schedule", "busy-check", "task-create", "task-update", "task-accept", "task-list", "task-show", "task-tracker", "group-create", "group-update", "group-delete", "group-disband", "group-list", "group-lead", "group-assign", "project-tier", "admin-group-create", "admin-group-update", "admin-group-delete", "admin-group-disband", "admin-group-set-lead", "admin-group-assign-member", "admin-project-tier", "admin-group-notify":
 		d.bindingMu.Lock()
 		defer d.bindingMu.Unlock()
 	}
@@ -399,7 +399,7 @@ func (d *teamDispatch) handle(ctx context.Context, r team.Request) (team.Respons
 			d.signal()
 		}
 		return response, err
-	case "verify", "send", "result", "ack", "checkpoint", "takeover-preview", "takeover-authorize", "takeover", "takeover-escalate", "session-takeover-preview", "session-takeover-authorize", "session-takeover", "handoff-brief", "session-rotate", "consume", "close-unknown":
+	case "verify", "send", "result", "ack", "mail-ack-batch", "checkpoint", "takeover-preview", "takeover-authorize", "takeover", "takeover-escalate", "session-takeover-preview", "session-takeover-authorize", "session-takeover", "handoff-brief", "session-rotate", "consume", "close-unknown":
 		if (r.Op == "takeover-authorize" || r.Op == "takeover") && r.ID != "" {
 			checkProj := r.Project
 			crossProjectMismatch := false
@@ -490,6 +490,22 @@ func (d *teamDispatch) handle(ctx context.Context, r team.Request) (team.Respons
 					d.agyVerified(r.Native, response.Self)
 				}
 				d.recordPresence(response, false)
+			} else if r.Op == "mail-ack-batch" {
+				for _, item := range response.BatchAck {
+					if !item.OK {
+						continue
+					}
+					appendTeamMailAudit(d.home, team.MailEvent{
+						MessageID:   item.ID,
+						Project:     response.Project,
+						Event:       "ACK",
+						ToState:     item.State,
+						Disposition: item.Disposition,
+						WorkStage:   item.WorkStage,
+						AnomalyKind: item.AnomalyKind,
+						Note:        item.WorkNote,
+					})
+				}
 			} else if r.Op != "result" && r.Op != "takeover-preview" && r.Op != "session-takeover-preview" {
 				ev := team.MailEvent{
 					MessageID:   response.ID,
@@ -516,6 +532,13 @@ func (d *teamDispatch) handle(ctx context.Context, r team.Request) (team.Respons
 			}
 			if r.Op == "ack" && response.State == "ACKED" {
 				d.recordInboundHeal(response.ContactMember, "INBOUND_ACK")
+			} else if r.Op == "mail-ack-batch" {
+				for _, item := range response.BatchAck {
+					if item.OK && item.State == "ACKED" {
+						d.recordInboundHeal(response.ContactMember, "INBOUND_ACK")
+						break
+					}
+				}
 			}
 			d.recordContact(response.ContactMember)
 			d.signal()
@@ -557,7 +580,7 @@ func (d *teamDispatch) handle(ctx context.Context, r team.Request) (team.Respons
 				m := response.Messages[0]
 				response.RecipientChecked = m.ID == r.ID && m.To == response.Self.Alias && m.To != "" && m.Text != "" && (m.State == "CLAIMED" || m.State == "ATTEMPTED")
 			}
-			if r.Op == "inbox" || r.Op == "status" {
+			if r.Op == "inbox" || r.Op == "mail-inbox-batch" || r.Op == "status" {
 				response.Self = team.Member{}
 			}
 		}
@@ -567,7 +590,7 @@ func (d *teamDispatch) handle(ctx context.Context, r team.Request) (team.Respons
 
 func clientPresenceOperation(op string) bool {
 	switch op {
-	case "whoami", "members", "find", "profile", "profile-bound", "inbox", "status", "task-create", "task-update", "task-accept", "task-list", "task-show", "task-tracker", "group-create", "group-update", "group-delete", "group-disband", "group-list", "group-lead", "group-assign", "project-tier":
+	case "whoami", "members", "find", "profile", "profile-bound", "inbox", "mail-inbox-batch", "status", "task-create", "task-update", "task-accept", "task-list", "task-show", "task-tracker", "group-create", "group-update", "group-delete", "group-disband", "group-list", "group-lead", "group-assign", "project-tier":
 		return true
 	default:
 		return false

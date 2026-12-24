@@ -198,7 +198,7 @@ func TestTeamChannelMCPInitializeToolsAndCalls(t *testing.T) {
 	for _, tool := range listRes.Tools {
 		gotTools[tool.Name] = tool.Annotations.ReadOnlyHint
 	}
-	if len(gotTools) != 4 || !gotTools["inbox"] || !gotTools["recover_list"] || gotTools["ack"] || gotTools["consume"] {
+	if len(gotTools) != 6 || !gotTools["inbox"] || !gotTools["inbox_batch"] || !gotTools["recover_list"] || gotTools["ack"] || gotTools["ack_batch"] || gotTools["consume"] {
 		t.Fatalf("unexpected tools/list readOnlyHint map: %+v", gotTools)
 	}
 
@@ -605,8 +605,10 @@ func TestEnsureClaudeChannelMCPPermissions(t *testing.T) {
 	wantAllow := []string{
 		"Bash(ls:*)",
 		"mcp__agentlink__inbox",
+		"mcp__agentlink__inbox_batch",
 		"mcp__agentlink__recover_list",
 		"mcp__agentlink__ack",
+		"mcp__agentlink__ack_batch",
 		"mcp__agentlink__consume",
 	}
 	if len(allowRaw) != len(wantAllow) {
@@ -751,4 +753,133 @@ func TestTeamCLIConsumeBatch(t *testing.T) {
 	if strings.Contains(out, `"results"`) || !strings.Contains(out, `"CONSUMED"`) || !strings.Contains(out, msg1) {
 		t.Fatalf("unexpected single consume output: %s", out)
 	}
+}
+
+func TestTeamChannelMCPInboxAndAckBatch(t *testing.T) {
+	home, s, d, project, claudeNative, codexNative := setupClaudeSilentDropFixture(t)
+	now := time.Now()
+	d.now = func() time.Time { return now }
+
+	m1 := sendToPM(t, d, codexNative, "batch-1")
+	m2 := sendToPM(t, d, codexNative, "batch-2")
+	m3 := sendToPM(t, d, codexNative, "batch-3")
+	missingID := "99999999-9999-4999-8999-999999999998"
+
+	for i, id := range []string{m1, m2, m3} {
+		if i < 2 {
+			waitResp, err := d.handle(context.Background(), team.Request{Op: "wait", Platform: "claude", Native: claudeNative, Secret: "sec-c", ChannelVersion: teamChannelVersion, ChannelInstance: "inst-batch"})
+			if err != nil || len(waitResp.Messages) != 1 || waitResp.Messages[0].ID != id {
+				t.Fatalf("expected claimed %s, got err=%v resp=%+v", id, err, waitResp)
+			}
+		} else {
+			// Bypass suspect breaker on the 3rd message so we can verify unacked_attempted reminder.
+			nextResp, err := s.Do(team.Request{Op: "next", Platform: "claude", Native: claudeNative, Secret: "sec-c"})
+			if err != nil || nextResp.ID != id {
+				t.Fatalf("expected next %s, got err=%v resp=%+v", id, err, nextResp)
+			}
+		}
+		if _, err := s.Do(team.Request{Op: "result", Platform: "claude", Native: claudeNative, Secret: "sec-c", ID: id, State: "ATTEMPTED"}); err != nil {
+			t.Fatal(err)
+		}
+	}
+
+	who, err := s.Do(team.Request{Op: "whoami", Platform: "claude", Native: claudeNative, Secret: "sec-c"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	d.recordChannelState(who, teamChannelVersion, true, 2)
+
+	writeClaudeTeamIdentity(t, home, claudeNative, "sec-c")
+	withTeamCLIFakes(t, home, func(_ context.Context, _ string, req team.Request) (team.Response, error) {
+		return d.handle(context.Background(), req)
+	})
+
+	_, inW, outR, done, cancel := startTestChannel(t, home, claudeNative)
+	defer cancel()
+
+	// inbox_batch with 2 valid + 1 missing ID.
+	sendRPC(t, inW, `{"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":"inbox_batch","arguments":{"ids":["`+m1+`","`+m2+`","`+missingID+`"]}}}`)
+	ibEnv := readRPCByID(t, outR, "1")
+	var ibWrap struct {
+		IsError bool `json:"isError"`
+		Content []struct {
+			Text string `json:"text"`
+		} `json:"content"`
+	}
+	if err := json.Unmarshal(ibEnv.Result, &ibWrap); err != nil {
+		t.Fatal(err)
+	}
+	if ibWrap.IsError || len(ibWrap.Content) != 1 {
+		t.Fatalf("unexpected inbox_batch envelope: %s", string(ibEnv.Result))
+	}
+	var ibRes batchInboxResult
+	if err := json.Unmarshal([]byte(ibWrap.Content[0].Text), &ibRes); err != nil {
+		t.Fatal(err)
+	}
+	if ibRes.Count != 3 || !ibRes.Results[0].OK || !ibRes.Results[0].RecipientChecked || ibRes.Results[2].OK {
+		t.Fatalf("unexpected inbox_batch payload: %+v", ibRes)
+	}
+
+	// ack_batch for m1, m2 (leaving m3 ATTEMPTED) + missingID -> partial ok, isError=false, heals suspect breaker, mentions m3.
+	sendRPC(t, inW, `{"jsonrpc":"2.0","id":2,"method":"tools/call","params":{"name":"ack_batch","arguments":{"ids":["`+m1+`","`+m2+`","`+missingID+`"]}}}`)
+	abEnv := readRPCByID(t, outR, "2")
+	var abWrap struct {
+		IsError bool `json:"isError"`
+		Content []struct {
+			Text string `json:"text"`
+		} `json:"content"`
+	}
+	if err := json.Unmarshal(abEnv.Result, &abWrap); err != nil {
+		t.Fatal(err)
+	}
+	if abWrap.IsError || len(abWrap.Content) != 1 {
+		t.Fatalf("unexpected ack_batch envelope: %s", string(abEnv.Result))
+	}
+	var abRes batchAckResult
+	if err := json.Unmarshal([]byte(abWrap.Content[0].Text), &abRes); err != nil {
+		t.Fatal(err)
+	}
+	if abRes.Acked != 2 || abRes.Failed != 1 || abRes.UnackedAttemptedCount != 1 || len(abRes.UnackedAttemptedIDs) != 1 || abRes.UnackedAttemptedIDs[0] != m3 {
+		t.Fatalf("unexpected ack_batch payload: %+v", abRes)
+	}
+	if !strings.Contains(abRes.AckGuidance, m3) {
+		t.Fatalf("expected ack_guidance to remind about unacked ATTEMPTED %s, got %q", m3, abRes.AckGuidance)
+	}
+
+	// Verify suspect breaker was healed by ack_batch.
+	presAfter, err := d.dashboardPresence()
+	if err != nil {
+		t.Fatal(err)
+	}
+	healed := false
+	for _, p := range presAfter.Presence {
+		if p.Project == project && p.Alias == "pm" && !p.ChannelSuspect {
+			healed = true
+		}
+	}
+	if !healed {
+		t.Fatalf("expected ack_batch to clear CLAUDE_CHANNEL_SUSPECT, presence=%+v", presAfter.Presence)
+	}
+
+	// Validation: inbox_batch rejects 9 IDs with isError=true.
+	var nine []string
+	for i := 1; i <= 9; i++ {
+		nine = append(nine, fmt.Sprintf("123e4567-e89b-42d3-a456-42661417%04x", i))
+	}
+	nineJSON, _ := json.Marshal(nine)
+	sendRPC(t, inW, `{"jsonrpc":"2.0","id":3,"method":"tools/call","params":{"name":"inbox_batch","arguments":{"ids":`+string(nineJSON)+`}}}`)
+	badEnv := readRPCByID(t, outR, "3")
+	if !strings.Contains(string(badEnv.Result), `"isError":true`) {
+		t.Fatalf("expected isError:true for 9 inbox_batch IDs, got %s", string(badEnv.Result))
+	}
+
+	// All-failed ack_batch -> isError:true.
+	sendRPC(t, inW, `{"jsonrpc":"2.0","id":4,"method":"tools/call","params":{"name":"ack_batch","arguments":{"ids":["`+missingID+`"]}}}`)
+	failEnv := readRPCByID(t, outR, "4")
+	if !strings.Contains(string(failEnv.Result), `"isError":true`) {
+		t.Fatalf("expected isError:true for all-failed ack_batch, got %s", string(failEnv.Result))
+	}
+
+	cancel()
+	<-done
 }
