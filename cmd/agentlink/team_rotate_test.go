@@ -239,6 +239,25 @@ func TestDashboardSessionRotateAPIsAndRollback(t *testing.T) {
 		t.Fatalf("expected rotate grant rolled back after launch failure, pv=%+v err=%v", pvResp.SessionTakeoverPreview, err)
 	}
 
+	// Verify session_name reuse for launch-claude (displayName & sessionName args + JSON response).
+	var gotDisplay, gotSessionName string
+	teamDashboardLaunchClaude = func(_, _, _, _, _, _, displayName, sessionName, _ string, _ []string, _ bool) error {
+		gotDisplay, gotSessionName = displayName, sessionName
+		return nil
+	}
+	rr = postJSON("session-rotate/launch-claude", map[string]any{"project": proj, "alias": "pm", "session_name": "业务2"})
+	if !strings.Contains(rr.Body.String(), `"session_name":"业务2"`) || gotDisplay != "业务2" || gotSessionName != "业务2" {
+		t.Fatalf("expected session_name 业务2 reused in launch-claude, got display=%q session=%q body=%s", gotDisplay, gotSessionName, rr.Body.String())
+	}
+	// Clean up open grant before testing authorize.
+	_, _ = store.AdminSessionRotateRevoke(proj, "pm")
+
+	// Verify session_name reuse embedded in authorize desktop prompt (for Antigravity).
+	rr = postJSON("session-rotate/authorize", map[string]any{"project": proj, "alias": "pm", "session_name": "E2E验证协调"})
+	if !strings.Contains(rr.Body.String(), `"session_name":"E2E验证协调"`) || !strings.Contains(rr.Body.String(), "team session-name --name 'E2E验证协调'") {
+		t.Fatalf("expected session-name instruction in authorize prompt, body=%s", rr.Body.String())
+	}
+
 	// Claude rotate prompt has ZERO double quotes and explicit multi-turn boundary.
 	prompt := buildDashboardClaudeRotatePrompt(`C:\AgentLink\agentlink.exe`, proj, "pm", "buy")
 	if strings.Contains(prompt, `"`) || !strings.Contains(prompt, "PENDING") || !strings.Contains(prompt, "session-rotate --from @pm") {

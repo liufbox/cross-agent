@@ -1387,7 +1387,7 @@
     }
     function closeCtrlModal(){
       if(state.rotatePollTimer){clearInterval(state.rotatePollTimer);state.rotatePollTimer=0}
-      state.ctrlPanel='';state.lastJoinPrompt='';state.promptTitle='';state.promptText='';state.removePreview=null;state.takeoverLease=null;state.rotateTarget=null;state.rotatePreview=null;state.rotateFallbackPrompt='';state.rotateNoticePushed=false;state.argsDraft=null;state.batchChecked=null;state.dirDraft='';state.newDraft.groupId='';state.groupManageId='';state.groupManageTab='members';state.groupManageFilter='';state.groupDisbandConfirm=false;
+      state.ctrlPanel='';state.lastJoinPrompt='';state.promptTitle='';state.promptText='';state.removePreview=null;state.takeoverLease=null;state.rotateTarget=null;state.rotatePreview=null;state.rotateFallbackPrompt='';state.rotateNoticePushed=false;state.rotateSessionName='';state.argsDraft=null;state.batchChecked=null;state.dirDraft='';state.newDraft.groupId='';state.groupManageId='';state.groupManageTab='members';state.groupManageFilter='';state.groupDisbandConfirm=false;
       const modal=$('#ctrl-modal'),panel=$('#ctrl-panel');
       if(modal)modal.hidden=true;
       if(panel){panel.classList.remove('show');panel.dataset.mode='';panel.dataset.project='';panel.dataset.target='';panel.replaceChildren()}
@@ -1404,6 +1404,7 @@
       state.rotatePreview=null;
       state.rotateFallbackPrompt='';
       state.rotateNoticePushed=false;
+      state.rotateSessionName=memberHumanName(m)||'';
       state.ctrlPanel='session-rotate';
       renderCtrlPanel(p,true);
       await pollSessionRotatePreview(p.project,m.alias);
@@ -1663,6 +1664,12 @@
           metaNote.push(`未结任务 ${safeCount(pv.unsettled_task_count||0)} 项`);
           if(pv.from_is_lead&&pv.from_group_id)metaNote.push(`将自动过户二级组长 @group:${pv.from_group_id}`);
           step2.append(el('p','detection-note',metaNote.join(' · ')));
+          const nameField=el('label','ctrl-field','新会话显示名（默认沿用原名，方便识别）');
+          const nameInput=el('input');nameInput.type='text';nameInput.placeholder='例如：业务2 / PM';
+          nameInput.value=state.rotateSessionName||'';
+          nameInput.addEventListener('input',()=>{state.rotateSessionName=nameInput.value});
+          nameField.append(nameInput);
+          step2.append(nameField);
           const s2Act=el('div','ctrl-actions');
           const launchBtn=el('button','ctrl-btn primary','新开 Claude 接班（0 粘贴）');
           launchBtn.type='button';
@@ -1672,7 +1679,7 @@
             if(release&&!window.confirm(`确认旧会话 @${rt.alias} 已停止，释放未签收租约并继续拉起新 Claude 接班？`))return;
             launchBtn.disabled=true;
             if(pv.from_is_master)showCtrlToast('请在弹出的 Windows 确认窗口中点击「是」…','warn');
-            const {data}=await postControlAPI('session-rotate/launch-claude',{project:p.project,alias:rt.alias,release_attempted_lease:release});
+            const {data}=await postControlAPI('session-rotate/launch-claude',{project:p.project,alias:rt.alias,session_name:(state.rotateSessionName||'').trim(),release_attempted_lease:release});
             if(!data?.ok){
               launchBtn.disabled=false;
               showCtrlToast(data?.error||'拉起 Claude 接班失败。',data?.code==='CANCELLED'?'warn':'err');
@@ -1691,7 +1698,7 @@
             if(release&&!window.confirm(`确认旧会话 @${rt.alias} 已停止，释放未签收租约并签发接班授权？`))return;
             copyBtn.disabled=true;
             if(pv.from_is_master)showCtrlToast('请在弹出的 Windows 确认窗口中点击「是」…','warn');
-            const {data}=await postControlAPI('session-rotate/authorize',{project:p.project,alias:rt.alias,release_attempted_lease:release});
+            const {data}=await postControlAPI('session-rotate/authorize',{project:p.project,alias:rt.alias,session_name:(state.rotateSessionName||'').trim(),release_attempted_lease:release});
             copyBtn.disabled=false;
             if(!data?.ok){
               showCtrlToast(data?.error||'签发接班授权失败。',data?.code==='CANCELLED'?'warn':'err');

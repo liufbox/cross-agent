@@ -109,14 +109,43 @@ func buildDashboardClaudeRotatePrompt(exePath, project, fromAlias, groupID strin
 	)
 }
 
-func buildDashboardDesktopRotatePrompt(exePath, project, fromAlias, fromPlatform, groupID string) string {
+func resolveRotateSessionName(ctx context.Context, home, project, alias, requested string) string {
+	clean := cleanWindowTitle(requested)
+	if clean != "" && !teamClaudeMetadataLaunchName.MatchString(clean) {
+		return clean
+	}
+	projects, err := teamDashboardRead(ctx, filepath.Join(home, "team.db"))
+	if err != nil {
+		return ""
+	}
+	for _, p := range projects {
+		if !strings.EqualFold(p.Project, project) {
+			continue
+		}
+		for _, m := range p.Members {
+			if strings.EqualFold(m.Alias, alias) && m.NameSource != "agy_role" {
+				cand := cleanWindowTitle(m.SessionName)
+				if cand != "" && !teamClaudeMetadataLaunchName.MatchString(cand) {
+					return cand
+				}
+			}
+		}
+	}
+	return ""
+}
+
+func buildDashboardDesktopRotatePrompt(exePath, project, fromAlias, fromPlatform, groupID, sessionName string) string {
 	joinCmd := fmt.Sprintf("& '%s' team join --project %s", exePath, project)
 	if strings.TrimSpace(groupID) != "" {
 		joinCmd += " --group " + strings.ToLower(strings.TrimSpace(groupID))
 	}
+	nameStep := ""
+	if clean := cleanWindowTitle(sessionName); clean != "" && !teamClaudeMetadataLaunchName.MatchString(clean) {
+		nameStep = fmt.Sprintf("（若是 Antigravity 接班会话，紧接着执行 & '%s' team session-name --name %s 沿用原显示名，方便看板识别）", exePath, psSingleQuote(clean))
+	}
 	return fmt.Sprintf(
-		"我授权你作为 @%s（原 %s）的主动瘦身接班会话（故意不读取旧会话日志）。请使用 & '%s' 按序执行：1) 先查 team health；2) 执行 %s（Antigravity 根会话加 --verify-now），PENDING 期间按正常协议完成 verify 变为 READY；3) 变为 READY 后执行 & '%s' team session-rotate --from @%s ；4) 成功后仅依据返回的精简 handoff_brief、groups、tasks 与未结消息继续推进，严禁读取旧会话大日志文件。只报 ROTATED 结果或真实错误。",
-		fromAlias, fromPlatform, exePath, joinCmd, exePath, fromAlias,
+		"我授权你作为 @%s（原 %s）的主动瘦身接班会话（故意不读取旧会话日志）。请使用 & '%s' 按序执行：1) 先查 team health；2) 执行 %s（Antigravity 根会话加 --verify-now），PENDING 期间按正常协议完成 verify 变为 READY；3) 变为 READY 后执行 & '%s' team session-rotate --from @%s %s；4) 成功后仅依据返回的精简 handoff_brief、groups、tasks 与未结消息继续推进，严禁读取旧会话大日志文件。只报 ROTATED 结果或真实错误。",
+		fromAlias, fromPlatform, exePath, joinCmd, exePath, fromAlias, nameStep,
 	)
 }
 
@@ -309,6 +338,7 @@ func handleDashboardSessionRotateAuthorize(w http.ResponseWriter, r *http.Reques
 		Project               string `json:"project"`
 		Alias                 string `json:"alias"`
 		ToAlias               string `json:"to_alias"`
+		SessionName           string `json:"session_name"`
 		ReleaseAttemptedLease bool   `json:"release_attempted_lease"`
 	}
 	if !decodeDashboardJSON(w, r, &req) {
@@ -340,14 +370,16 @@ func handleDashboardSessionRotateAuthorize(w http.ResponseWriter, r *http.Reques
 		pv = authResp.SessionTakeoverPreview
 	}
 	exePath := teamDashboardExePath()
-	prompt := buildDashboardDesktopRotatePrompt(exePath, strings.ToLower(req.Project), pv.FromAlias, pv.FromPlatform, pv.FromGroupID)
+	reuseName := resolveRotateSessionName(postCtx, home, strings.ToLower(req.Project), pv.FromAlias, req.SessionName)
+	prompt := buildDashboardDesktopRotatePrompt(exePath, strings.ToLower(req.Project), pv.FromAlias, pv.FromPlatform, pv.FromGroupID, reuseName)
 	writeDashboardJSON(w, http.StatusOK, map[string]any{
-		"ok":         true,
-		"prompt":     prompt,
-		"from_alias": pv.FromAlias,
-		"group_id":   pv.FromGroupID,
-		"expires_at": pv.AuthorizedUntil,
-		"is_master":  pv.FromIsMaster,
+		"ok":           true,
+		"prompt":       prompt,
+		"from_alias":   pv.FromAlias,
+		"group_id":     pv.FromGroupID,
+		"session_name": reuseName,
+		"expires_at":   pv.AuthorizedUntil,
+		"is_master":    pv.FromIsMaster,
 	})
 }
 
@@ -355,6 +387,7 @@ func handleDashboardSessionRotateLaunchClaude(w http.ResponseWriter, r *http.Req
 	var req struct {
 		Project               string `json:"project"`
 		Alias                 string `json:"alias"`
+		SessionName           string `json:"session_name"`
 		ReleaseAttemptedLease bool   `json:"release_attempted_lease"`
 	}
 	if !decodeDashboardJSON(w, r, &req) {
@@ -392,9 +425,13 @@ func handleDashboardSessionRotateLaunchClaude(w http.ResponseWriter, r *http.Req
 	}
 	wsCfg := readTeamWorkspaceConfig(home)
 	extraArgs := effectiveClaudeDefaultArgs(wsCfg, project)
-	display := cleanWindowTitle("接班 " + pv.FromAlias)
+	reuseName := resolveRotateSessionName(postCtx, home, project, pv.FromAlias, req.SessionName)
+	display := reuseName
+	if display == "" {
+		display = cleanWindowTitle("接班 " + pv.FromAlias)
+	}
 	prompt := buildDashboardClaudeRotatePrompt(exePath, project, pv.FromAlias, pv.FromGroupID)
-	if launchErr := teamDashboardLaunchClaude(home, exePath, project, projName, "", dir, display, "", prompt, extraArgs, false); launchErr != nil {
+	if launchErr := teamDashboardLaunchClaude(home, exePath, project, projName, "", dir, display, reuseName, prompt, extraArgs, false); launchErr != nil {
 		// P1-3: immediately roll back the open rotate grant when launching Claude fails.
 		revCtx, cancelRev := context.WithTimeout(context.Background(), teamDashboardCheckTimeout)
 		_, _ = callTeamAdminOp(revCtx, home, team.Request{
@@ -410,6 +447,7 @@ func handleDashboardSessionRotateLaunchClaude(w http.ResponseWriter, r *http.Req
 		"ok":           true,
 		"dir":          dir,
 		"window_title": formatClaudeWindowTitle(projName, display),
+		"session_name": reuseName,
 		"prompt":       prompt,
 		"from_alias":   pv.FromAlias,
 		"group_id":     pv.FromGroupID,

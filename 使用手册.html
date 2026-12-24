@@ -172,7 +172,7 @@ blockquote,.note{margin:12px 0;padding:13px 17px;background:#eaf5f2;border-left:
   <li><b>第 2 步（旧会话退出后自动解锁）</b>：向导实时侦测退出状态。接班方为 Claude 时点<b>新开 Claude 接班（0 粘贴）</b>自动拉起干净新窗口并完成加入、验证与接班过户（总控换班保留 Windows 本机桌面确认弹窗，10 分钟有效；组长与成员在看板内直接确认）；接班方为 Codex / Antigravity 时点<b>复制接班提示（Codex / AGY）</b>粘贴到新会话一次即可。</li>
   </ul>
 </li>
-<li><b>换班后自动过户</b>：总控/组长职务与代次、所属分组、未结任务和未结消息全部单事务原子过户，旧会话自动退役（旧 Claude Channel 收到 <code>member_retired</code> 后自动停止空转轮询），成员使用 <code>--ref</code> 回复换班前旧消息仍会自动路由至继任者。对应 CLI：<code>team handoff-brief --goal "..."</code> 与 <code>team session-rotate --from @&lt;别名&gt; [--no-migrate-tasks]</code>。</li>
+<li><b>换班后自动过户</b>：总控/组长职务与代次、所属分组、未结任务和未结消息全部单事务原子过户，旧会话自动退役（旧 Claude Channel 收到 <code>member_retired</code> 后自动停止空转轮询），成员使用 <code>--ref</code> 回复换班前旧消息仍会自动路由至继任者。接班会话<b>默认自动复用原人类显示名</b>（如 <code>业务2</code>、<code>PM</code>、<code>E2E验证协调</code>；向导中可编辑，Claude 通过 <code>--name</code> 与窗口标题直接沿用，Antigravity 通过 <code>team session-name --name</code> 沿用），底层个人 <code>@地址</code> 则分配新编号以保证历史审计不混淆。对应 CLI：<code>team handoff-brief --goal "..."</code> 与 <code>team session-rotate --from @&lt;别名&gt; [--no-migrate-tasks]</code>。</li>
 </ul>
 <h3>正式退出或加错项目</h3>
 <p>菜单选 <kbd>3</kbd>，把退出提示粘贴到要退出的原会话。先运行 <code>team leave</code> 预览未结收发，预览不是退出确认。<code>begin</code> 只进入 HANDOFF，<code>cancel</code> 取消；旧 <code>finish</code> 仍要求未结收发均为 0。确有未结且本人明确确认把跟进责任和元数据交给当前主控时，用 <code>team leave --state transfer --project 项目UUID --id 本人UUID --version 最新版本</code> 正式退出。原信、双方和状态保留，不删信、重发、改投或伪造回执；未到期 CLAIMED/ATTEMPTED 须稍后重预览。</p>
