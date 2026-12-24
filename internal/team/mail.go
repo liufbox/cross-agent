@@ -16,7 +16,11 @@ import (
 	"unicode/utf8"
 )
 
-const mailRequestTTL = 48 * time.Hour
+const (
+	mailRequestTTL             = 48 * time.Hour
+	SystemDashboardSenderID    = "__dashboard__"
+	SystemDashboardSenderAlias = "dashboard"
+)
 
 func initMail(db *sql.DB) error {
 	_, err := db.Exec(`
@@ -456,8 +460,8 @@ func (s *Store) mailRecover(r Request, me Member) (Response, error) {
 	if r.State == "UNKNOWN" {
 		stateFilter = " AND x.state='UNKNOWN'"
 	}
-	rows, err := s.db.Query(`SELECT x.id,x.seq,a.alias,b.alias,x.route,x.state,x.created_at,x.updated_at,x.claim_until,x.acked_at,x.consumed_at,x.unknown_reason,x.unknown_at,(x.text<>''),x.delivery_method,x.msg_type,x.work_stage,x.anomaly_kind,x.work_note,x.task_id
-	FROM mail_messages x JOIN members a ON a.id=x.sender_id AND a.project=x.project JOIN members b ON b.id=x.target_id AND b.project=x.project
+	rows, err := s.db.Query(`SELECT x.id,x.seq,COALESCE(a.alias,CASE WHEN x.sender_id='__dashboard__' THEN 'dashboard' ELSE '' END),b.alias,x.route,x.state,x.created_at,x.updated_at,x.claim_until,x.acked_at,x.consumed_at,x.unknown_reason,x.unknown_at,(x.text<>''),x.delivery_method,x.msg_type,x.work_stage,x.anomaly_kind,x.work_note,x.task_id
+	FROM mail_messages x LEFT JOIN members a ON a.id=x.sender_id AND a.project=x.project JOIN members b ON b.id=x.target_id AND b.project=x.project
 	WHERE x.project=? AND x.target_id=? AND x.consumed_at=0 AND x.state<>'CLOSED_UNKNOWN' AND x.state<>'CONSUMED' AND x.seq>?`+stateFilter+` ORDER BY x.seq LIMIT ?`, me.Project, me.ID, cursor, limit)
 	if err != nil {
 		return Response{}, err
@@ -495,14 +499,14 @@ func mailDiagnosticQuery(op string, isMain bool) string {
 	if op == "status-unknown" {
 		from += ` INDEXED BY mail_status_active`
 	}
-	query := `SELECT x.id,x.seq,a.alias,b.alias,x.route,
+	query := `SELECT x.id,x.seq,COALESCE(a.alias,CASE WHEN x.sender_id='__dashboard__' THEN 'dashboard' ELSE '' END),b.alias,x.route,
 CASE WHEN x.consumed_at>0 THEN 'CONSUMED' ELSE x.state END,
 x.created_at,x.updated_at,x.claim_until,x.acked_at,x.consumed_at,
 x.unknown_reason,x.unknown_at,x.unknown_from,x.unknown_wait_seconds,
 COALESCE(l.acked_at,0),x.delivery_method,x.claimed_at,x.call_ms,x.result_retried,
 x.msg_type,x.digest,x.delivery_digest,x.delivery_format,x.work_stage,x.anomaly_kind,x.work_note,x.task_id
 ` + from + `
-JOIN members a ON a.id=x.sender_id AND a.project=x.project
+LEFT JOIN members a ON a.id=x.sender_id AND a.project=x.project
 JOIN members b ON b.id=x.target_id AND b.project=x.project
 LEFT JOIN mail_late_acks l ON l.message_id=x.id AND l.project=x.project AND l.receiver_id=x.target_id
 WHERE x.project=?`
@@ -1382,7 +1386,7 @@ func mailInbox(tx *sql.Tx, r Request, me Member) (Response, error) {
 		}
 		cursor = v
 	}
-	query := `SELECT x.id,x.seq,a.alias,b.alias,x.route,COALESCE(x.text,''),x.state,x.ref,x.msg_type,x.scope,x.acceptance,x.digest,x.work_stage,x.anomaly_kind,x.work_note,x.delivery_digest,x.delivery_format,x.task_id FROM mail_messages x JOIN members a ON a.id=x.sender_id AND a.project=x.project JOIN members b ON b.id=x.target_id AND b.project=x.project WHERE x.project=? AND x.target_id=? AND x.consumed_at=0 AND x.state<>'CLOSED_UNKNOWN' AND x.state<>'CONSUMED'`
+	query := `SELECT x.id,x.seq,COALESCE(a.alias,CASE WHEN x.sender_id='__dashboard__' THEN 'dashboard' ELSE '' END),b.alias,x.route,COALESCE(x.text,''),x.state,x.ref,x.msg_type,x.scope,x.acceptance,x.digest,x.work_stage,x.anomaly_kind,x.work_note,x.delivery_digest,x.delivery_format,x.task_id FROM mail_messages x LEFT JOIN members a ON a.id=x.sender_id AND a.project=x.project JOIN members b ON b.id=x.target_id AND b.project=x.project WHERE x.project=? AND x.target_id=? AND x.consumed_at=0 AND x.state<>'CLOSED_UNKNOWN' AND x.state<>'CONSUMED'`
 	args := []any{me.Project, me.ID}
 	if r.ID != "" {
 		query += ` AND x.id=?`
@@ -1468,7 +1472,9 @@ func mailMessage(tx *sql.Tx, id string, includeText bool) (Message, error) {
 	if err != nil {
 		return Message{}, err
 	}
-	if err := tx.QueryRow(`SELECT alias FROM members WHERE id=?`, sender).Scan(&m.From); err != nil {
+	if sender == SystemDashboardSenderID {
+		m.From = SystemDashboardSenderAlias
+	} else if err := tx.QueryRow(`SELECT alias FROM members WHERE id=?`, sender).Scan(&m.From); err != nil {
 		return Message{}, err
 	}
 	if err := tx.QueryRow(`SELECT alias FROM members WHERE id=?`, target).Scan(&m.To); err != nil {
@@ -1792,11 +1798,13 @@ func mailReceipt(tx *sql.Tx, r Request, me Member, now int64) (Response, error) 
 		if _, err := tx.Exec(`UPDATE mail_messages SET state=CASE WHEN state='ACKED' THEN state ELSE 'ACKED' END,text='',scope='',acceptance='',consumed_at=?,expires_at=?,claim_until=0,updated_at=? WHERE id=? AND consumed_at=0`, now, now+int64(mailRequestTTL.Seconds())+300, now, r.ID); err != nil {
 			return Response{}, err
 		}
-		if _, err := tx.Exec(`INSERT INTO mail_stats(project,sent,consumed) VALUES(?,0,1) ON CONFLICT(project) DO UPDATE SET consumed=consumed+1`, project); err != nil {
-			return Response{}, err
-		}
-		if _, err := tx.Exec(`INSERT INTO member_mail_stats(project,member_id,consumed) VALUES(?,?,1) ON CONFLICT(project,member_id) DO UPDATE SET consumed=consumed+1`, project, me.ID); err != nil {
-			return Response{}, err
+		if sender != SystemDashboardSenderID {
+			if _, err := tx.Exec(`INSERT INTO mail_stats(project,sent,consumed) VALUES(?,0,1) ON CONFLICT(project) DO UPDATE SET consumed=consumed+1`, project); err != nil {
+				return Response{}, err
+			}
+			if _, err := tx.Exec(`INSERT INTO member_mail_stats(project,member_id,consumed) VALUES(?,?,1) ON CONFLICT(project,member_id) DO UPDATE SET consumed=consumed+1`, project, me.ID); err != nil {
+				return Response{}, err
+			}
 		}
 		if err := recordMailEventTx(tx, MailEvent{
 			MessageID: r.ID, Project: project, From: fromAlias, To: toAlias,
@@ -1958,7 +1966,7 @@ func mailStatus(tx *sql.Tx, r Request, me Member) (Response, error) {
 		}
 		cursor = v
 	}
-	q := `SELECT x.id,x.seq,a.alias,b.alias,x.route,'' AS text,CASE WHEN x.consumed_at>0 THEN 'CONSUMED' ELSE x.state END,x.ref,x.task_id FROM mail_messages x JOIN members a ON a.id=x.sender_id AND a.project=x.project JOIN members b ON b.id=x.target_id AND b.project=x.project WHERE x.project=? AND x.seq>?`
+	q := `SELECT x.id,x.seq,COALESCE(a.alias,CASE WHEN x.sender_id='__dashboard__' THEN 'dashboard' ELSE '' END),b.alias,x.route,'' AS text,CASE WHEN x.consumed_at>0 THEN 'CONSUMED' ELSE x.state END,x.ref,x.task_id FROM mail_messages x LEFT JOIN members a ON a.id=x.sender_id AND a.project=x.project JOIN members b ON b.id=x.target_id AND b.project=x.project WHERE x.project=? AND x.seq>?`
 	args := []any{me.Project, cursor}
 	if me.ID != mainID {
 		q += ` AND (x.sender_id=? OR x.target_id=?)`
@@ -2093,7 +2101,9 @@ func optionalCallMS(callMS int64) *int64 {
 }
 
 func lookupMailAliasesTx(tx *sql.Tx, project, senderID, targetID string) (from, to string) {
-	if senderID != "" {
+	if senderID == SystemDashboardSenderID {
+		from = SystemDashboardSenderAlias
+	} else if senderID != "" {
 		_ = tx.QueryRow(`SELECT alias FROM members WHERE project=? AND id=?`, project, senderID).Scan(&from)
 	}
 	if targetID != "" {

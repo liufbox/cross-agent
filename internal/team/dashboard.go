@@ -34,9 +34,22 @@ type DashboardProject struct {
 	HasDepartures        bool                    `json:"has_departures"`
 	Communications       DashboardCommunications `json:"communications"`
 	Tasks                []DashboardTask         `json:"tasks,omitempty"`
-	TierMode             string                  `json:"tier_mode,omitempty"`
-	CrossGroupPolicy     string                  `json:"cross_group_policy,omitempty"`
-	Groups               []DashboardGroup        `json:"groups,omitempty"`
+	TierMode             string                `json:"tier_mode,omitempty"`
+	CrossGroupPolicy     string                `json:"cross_group_policy,omitempty"`
+	Groups               []DashboardGroup      `json:"groups,omitempty"`
+	GroupSyncNotices     []DashboardSyncNotice `json:"group_sync_notices,omitempty"`
+}
+
+// DashboardSyncNotice exposes the latest dashboard-initiated group sync
+// notification status per member within the recent window (no message body).
+type DashboardSyncNotice struct {
+	MessageID  string `json:"message_id"`
+	Alias      string `json:"alias"`
+	State      string `json:"state"`
+	CreatedAt  int64  `json:"created_at"`
+	UpdatedAt  int64  `json:"updated_at"`
+	AckedAt    int64  `json:"acked_at,omitempty"`
+	ConsumedAt int64  `json:"consumed_at,omitempty"`
 }
 
 // DashboardGroup exposes read-only tier-2 group summary metadata and counts.
@@ -533,6 +546,9 @@ ORDER BY p.id`)
 			if len(groups) > 0 {
 				p.Groups = groups
 			}
+		}
+		if notices, nErr := dashboardSyncNotices(ctx, db, p.Project, now-3600); nErr == nil && len(notices) > 0 {
+			p.GroupSyncNotices = notices
 		}
 		if hasTasksTable {
 			tasks, err := dashboardTasks(ctx, db, p.Project, exitSource)
@@ -1110,4 +1126,30 @@ ORDER BY m.alias,m.id`,
 		return nil, err
 	}
 	return members, nil
+}
+
+func dashboardSyncNotices(ctx context.Context, db *sql.Tx, project string, since int64) ([]DashboardSyncNotice, error) {
+	rows, err := db.QueryContext(ctx, `SELECT x.id,b.alias,CASE WHEN x.consumed_at>0 THEN 'CONSUMED' ELSE x.state END,x.created_at,x.updated_at,x.acked_at,x.consumed_at
+		FROM mail_messages x
+		JOIN members b ON b.id=x.target_id AND b.project=x.project
+		WHERE x.project=? AND x.sender_id=? AND x.created_at>=?
+		ORDER BY x.seq DESC`, project, SystemDashboardSenderID, since)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	seen := make(map[string]bool)
+	var out []DashboardSyncNotice
+	for rows.Next() {
+		var n DashboardSyncNotice
+		if err := rows.Scan(&n.MessageID, &n.Alias, &n.State, &n.CreatedAt, &n.UpdatedAt, &n.AckedAt, &n.ConsumedAt); err != nil {
+			return nil, err
+		}
+		if seen[n.Alias] {
+			continue
+		}
+		seen[n.Alias] = true
+		out = append(out, n)
+	}
+	return out, rows.Err()
 }

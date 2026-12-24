@@ -112,6 +112,11 @@
     .sync-notice-bar{display:flex;align-items:center;justify-content:space-between;gap:10px;flex-wrap:wrap;margin:0 0 12px;padding:10px 14px;border:1px solid #b8dac9;background:#edf7f2;color:#184a3c;border-radius:10px;font-size:12px;line-height:1.5}
     .sync-notice-bar strong{color:#123c30}
     .sync-notice-actions{display:flex;align-items:center;gap:7px;flex-wrap:wrap}
+    .sync-pill-row{display:inline-flex;align-items:center;gap:6px;flex-wrap:wrap;margin-left:6px}
+    .sync-pill{display:inline-flex;align-items:center;gap:4px;border-radius:999px;padding:2px 8px;font-size:11px;font-weight:600;white-space:nowrap}
+    .sync-pill.done{background:#dcf2e6;color:#145c3c;border:1px solid #a9d9bf}
+    .sync-pill.pending{background:#e6f0fa;color:#1e5282;border:1px solid #bad3ea}
+    .sync-pill.warn{background:#fff2d8;color:#8c5216;border:1px solid #ebd0a0}
     .more-filters{position:relative}
     .more-filters summary{list-style:none}
     .more-filters summary::-webkit-details-marker{display:none}
@@ -1033,9 +1038,8 @@
       if(!g)return groupId?`@group:${groupId}`:'直属总控';
       return `${g.name}(@group:${g.group_id})`;
     }
-    function masterGroupSyncPrompt(p,changeSummary){
+    function groupSyncPrompt(p,changeSummary){
       const exe=dashboardExePath(),proj=String(p?.project||''),projName=String(p?.name||proj);
-      const master=(p?.members||[]).find(m=>m.main&&!isObserved(m));
       const modeLabel=p?.tier_mode==='two_tier'?'二级控制（按组汇报）':'扁平自由（自由直连）';
       const groups=Array.isArray(p?.groups)?p.groups:[];
       const groupLines=groups.length?groups.map(g=>{
@@ -1045,67 +1049,127 @@
       }).join('\n'):'- 当前无二级组（全员直属总控）';
       return [
         `我刚在 AgentLink 看板更新了项目「${projName}」(${proj}) 的分组结构：${changeSummary}。`,
-        `当前协作模式：${modeLabel}；主控：${master?memberDisplayTitle(master)+' (@'+master.alias+')':'@master'}。`,
-        `请立刻使用 & '${exe}' 按序核对最新结构：`,
-        `1) & '${exe}' team group list`,
-        `2) & '${exe}' team members`,
+        `当前协作模式：${modeLabel}。`,
+        `请先执行以下只读命令核对本人身份与最新结构：`,
+        `1) & '${exe}' team whoami`,
+        `2) & '${exe}' team group list`,
+        `（如你是总控，可顺手跑 & '${exe}' team members 核对归属。）`,
         `当前分组概览：\n${groupLines}`,
-        `后续规则：按组派活请优先发往 @group:<组ID>（或现任组长），不要直接穿透已入组组员；若刚刚解散小组，相关成员已恢复直连 @master。核对完成后简短汇报已同步即可，不要重发旧任务。`
+        `请按你的实际身份自动处理：`,
+        `- 若你是总控（@master）：同步最新分组，给本次新任或变动的组长发一条简短通知（确认其组长职责与组员），之后按组派活优先发往 @group:<组ID>（勿直接穿透已入组组员；如刚解散小组则恢复直连 @master）。`,
+        `- 若你是二级组长：确认组长身份与本组组员，后续承接 @master 发往 @group:<组ID> 的任务并汇总回报。`,
+        `- 若你是普通成员：记清所属分组与汇报组长。`,
+        `完成后简短回复「已同步」即可，不要重发旧任务。`
       ].join('\n');
     }
-    function leadGroupSyncPrompt(p,g,changeSummary){
-      const exe=dashboardExePath(),proj=String(p?.project||''),projName=String(p?.name||proj);
-      const master=(p?.members||[]).find(m=>m.main&&!isObserved(m));
-      const leadM=(p?.members||[]).find(m=>m.alias===g?.lead_alias);
-      const members=(p?.members||[]).filter(m=>m.group_id===g?.group_id&&!isObserved(m));
-      const memList=members.length?members.map(m=>`${memberDisplayTitle(m)} (@${m.alias}${m.alias===g.lead_alias?'，组长':''})`).join('、'):'暂无成员';
-      return [
-        `我刚在 AgentLink 看板更新了项目「${projName}」(${proj}) 中二级组「${g.name}」(@group:${g.group_id}) 的配置：${changeSummary}。`,
-        `你是本组现任组长：${leadM?memberDisplayTitle(leadM)+' (@'+leadM.alias+')':'@'+g.lead_alias}。`,
-        `请执行 & '${exe}' team whoami 与 & '${exe}' team group list 确认组长身份和最新组员：${memList}。`,
-        `后续职责：接收 @master（${master?memberDisplayTitle(master)+' @'+master.alias:'总控'}）派发给 @group:${g.group_id} 的任务，在组内统筹协调并汇总回报 @master。核对完成后简短回复已同步。`
-      ].join('\n');
+    let syncFollowupTimer=0;
+    function syncNoticeStatusFor(p,alias){
+      const list=Array.isArray(p?.group_sync_notices)?p.group_sync_notices:[];
+      return list.find(n=>String(n.alias||'').toLowerCase()===String(alias||'').toLowerCase())||null;
     }
-    function setGroupSyncNotice(p,summary,leadGroupId=''){
+    async function triggerGroupAutoNotify(p,summary,groupIds=[]){
       if(!p)return;
-      state.groupSyncNotice={project:p.project,summary:String(summary||'分组已更新'),leadGroupId:String(leadGroupId||''),at:Date.now()};
+      const gids=Array.isArray(groupIds)?groupIds.filter(Boolean):[];
+      const res=await postControlAPI('group/notify-sync',{project:p.project,group_ids:gids,summary});
+      const data=res?.data||{};
+      if(!data.ok){
+        state.groupSyncNotice={project:p.project,summary:String(summary||'分组已更新'),groupIds:gids,pushed:[],skippedOffline:[],error:data.error||'自动推送失败，可点备用复制',at:Date.now()};
+        showCtrlToast(`${summary}；自动通知暂不可用（${data.error||'未知错误'}），可在上方点备用复制。`,'warn');
+        renderGroupSyncBar(p);
+        return;
+      }
+      const pushed=Array.isArray(data.pushed)?data.pushed:[];
+      const skipped=Array.isArray(data.skipped_offline)?data.skipped_offline:[];
+      const nameOf=a=>{const m=(p.members||[]).find(x=>x.alias===a);return m?memberDisplayTitle(m):'@'+a};
+      state.groupSyncNotice={project:p.project,summary:String(summary||'分组已更新'),groupIds:gids,pushed,skippedOffline:skipped,error:'',at:Date.now()};
+      if(pushed.length>0&&skipped.length===0){
+        showCtrlToast(`✓ ${summary}；已自动通知 ${pushed.map(nameOf).join('、')}（无需手动粘贴）。`,'ok');
+      }else if(pushed.length>0){
+        showCtrlToast(`✓ ${summary}；已自动通知 ${pushed.map(nameOf).join('、')}；${skipped.map(nameOf).join('、')} 未在线。`,'warn');
+      }else if(skipped.length>0){
+        showCtrlToast(`✓ ${summary}；${skipped.map(nameOf).join('、')} 当前未在线，可点上方「复制备用提示」。`,'warn');
+      }else{
+        showCtrlToast(`✓ ${summary}。`,'ok');
+      }
+      await refresh();
+      clearTimeout(syncFollowupTimer);
+      if(pushed.length>0){syncFollowupTimer=setTimeout(()=>{refresh()},3500)}
+    }
+    function setGroupSyncNotice(p,summary){
+      if(!p)return;
+      state.groupSyncNotice={project:p.project,summary:String(summary||'分组已更新'),groupIds:[],pushed:[],skippedOffline:[],error:'',at:Date.now()};
     }
     function renderGroupSyncBar(p){
       const bar=$('#group-sync-bar');
       if(!bar)return;
       bar.replaceChildren();
       const notice=state.groupSyncNotice;
-      if(!p||!notice||notice.project!==p.project){bar.hidden=true;return}
+      const notices=Array.isArray(p?.group_sync_notices)?p.group_sync_notices:[];
+      const hasNotice=!!(p&&notice&&notice.project===p.project);
+      if(!p||(!hasNotice&&notices.length===0)){bar.hidden=true;return}
+      // Auto-hide historical server-side notices older than 15 minutes when user has no active notice bar.
+      const nowSec=Number(state.snapshot?.now)||Math.floor(Date.now()/1000);
+      const recentNotices=notices.filter(n=>nowSec-Number(n.updated_at||n.created_at||0)<=900);
+      if(!hasNotice&&recentNotices.length===0){bar.hidden=true;return}
       bar.hidden=false;
-      const master=(p.members||[]).find(m=>m.main&&!isObserved(m));
-      const masterName=master?memberDisplayTitle(master):'总控';
-      const leadGroup=notice.leadGroupId?(p.groups||[]).find(g=>g.group_id===notice.leadGroupId&&g.lead_alias):null;
-      const leadM=leadGroup?(p.members||[]).find(m=>m.alias===leadGroup.lead_alias):null;
+      const nameOf=a=>{const m=(p.members||[]).find(x=>x.alias===a);return m?memberDisplayTitle(m):'@'+a};
       const textWrap=el('span','');
-      textWrap.append(el('strong','',`✓ ${notice.summary}`),document.createTextNode(` — 下一步：点按钮复制提示，直接粘贴到对应会话窗口即可（无需记命令）。`));
+      textWrap.append(el('strong','',hasNotice?`✓ ${notice.summary}`:'分组同步状态'));
+      if(hasNotice&&notice.error)textWrap.append(document.createTextNode(` · ${notice.error}`));
+      const pillRow=el('span','sync-pill-row');
+      const seenAliases=new Set();
+      let needFallback=!!(hasNotice&&(notice.error||(notice.skippedOffline||[]).length>0));
+      for(const n of (hasNotice?notices:recentNotices)){
+        if(seenAliases.has(n.alias))continue;
+        seenAliases.add(n.alias);
+        const st=String(n.state||'').toUpperCase();
+        const nm=nameOf(n.alias);
+        if(st==='ACKED'||st==='CONSUMED'){
+          pillRow.append(el('span','sync-pill done',`✓ ${nm} 已同步`));
+        }else if(st==='UNKNOWN'){
+          needFallback=true;
+          pillRow.append(el('span','sync-pill warn',`⚠ ${nm} 待确认`));
+        }else{
+          pillRow.append(el('span','sync-pill pending',`⏳ ${nm} 推送中…`));
+        }
+      }
+      if(hasNotice){
+        for(const a of (notice.skippedOffline||[])){
+          if(seenAliases.has(a))continue;
+          seenAliases.add(a);
+          needFallback=true;
+          pillRow.append(el('span','sync-pill warn',`⚠ ${nameOf(a)} 未在线`));
+        }
+        for(const a of (notice.pushed||[])){
+          if(seenAliases.has(a))continue;
+          seenAliases.add(a);
+          pillRow.append(el('span','sync-pill pending',`⏳ ${nameOf(a)} 推送中…`));
+        }
+      }
+      if(pillRow.childNodes.length)textWrap.append(pillRow);
       const actions=el('div','sync-notice-actions');
       if(p.tier_mode!=='two_tier'&&(p.groups||[]).length>0){
-        const enableBtn=el('button','ctrl-btn','开启「按组汇报」');enableBtn.type='button';
+        const enableBtn=el('button','ctrl-btn primary','开启「按组汇报」');enableBtn.type='button';
         enableBtn.addEventListener('click',()=>{state.tierDraft={mode:'two_tier',policy:p.cross_group_policy==='allow'?'allow':'via_lead'};state.ctrlPanel='tier-mode';renderCtrlPanel(p,true)});
         actions.append(enableBtn);
       }
-      const copyMaster=el('button','ctrl-btn primary',`复制通知总控提示（${masterName}）`);copyMaster.type='button';
-      copyMaster.addEventListener('click',()=>{
-        const hint=master?`请切到 ${memberWindowHint(master)} 窗口直接 Ctrl+V 发送。`:'请切到总控会话窗口直接 Ctrl+V 发送。';
-        copyPromptWithFallback(p,`通知总控同步分组（${masterName}）`,masterGroupSyncPrompt(p,notice.summary),`已复制！${hint}`);
-      });
-      actions.append(copyMaster);
-      if(leadGroup){
-        const leadName=leadM?memberDisplayTitle(leadM):`@${leadGroup.lead_alias}`;
-        const copyLead=el('button','ctrl-btn',`复制通知组长提示（${leadName}）`);copyLead.type='button';
-        copyLead.addEventListener('click',()=>{
-          const hint=leadM?`请切到 ${memberWindowHint(leadM)} 窗口直接 Ctrl+V 发送。`:`请切到 @${leadGroup.lead_alias} 窗口直接 Ctrl+V 发送。`;
-          copyPromptWithFallback(p,`通知组长同步分组（${leadName}）`,leadGroupSyncPrompt(p,leadGroup,notice.summary),`已复制！${hint}`);
+      const repushBtn=el('button','ctrl-btn'+(p.tier_mode==='two_tier'?' primary':''),'重新推送');repushBtn.type='button';
+      repushBtn.title='自动推送分组更新通知给在线总控与组长（无需复制粘贴）';
+      repushBtn.addEventListener('click',()=>triggerGroupAutoNotify(p,hasNotice?notice.summary:'最新分组结构核对',hasNotice?(notice.groupIds||[]):[]));
+      actions.append(repushBtn);
+      if(needFallback){
+        const master=(p.members||[]).find(m=>m.main&&!isObserved(m));
+        const masterName=master?memberDisplayTitle(master):'总控';
+        const copyFallback=el('button','ctrl-btn','复制备用提示');copyFallback.type='button';
+        copyFallback.title=`复制通知总控提示（仅在会话离线时手动粘贴到 ${masterName} 窗口）`;
+        copyFallback.addEventListener('click',()=>{
+          const hint=master?`请切到 ${memberWindowHint(master)} 窗口 Ctrl+V 发送。`:'请切到总控窗口 Ctrl+V 发送。';
+          copyPromptWithFallback(p,`备用同步提示（${masterName}）`,groupSyncPrompt(p,hasNotice?notice.summary:'最新分组结构核对'),`已复制备用提示！${hint}`);
         });
-        actions.append(copyLead);
+        actions.append(copyFallback);
       }
       const dismiss=el('button','ctrl-btn','知道了');dismiss.type='button';
-      dismiss.addEventListener('click',()=>{state.groupSyncNotice=null;renderGroupSyncBar(p)});
+      dismiss.addEventListener('click',()=>{state.groupSyncNotice=null;bar.hidden=true});
       actions.append(dismiss);
       bar.append(textWrap,actions);
     }
@@ -1135,10 +1199,7 @@
         }
         const destTxt=nextGid?groupDisplayById(p,nextGid):'直属总控';
         const summary=`已将 ${mLabel} 调至「${destTxt}」`;
-        showCtrlToast(`${summary}。请点下方「复制通知总控提示」同步给总控。`,'ok');
-        const nextGroup=(p.groups||[]).find(g=>g.group_id===nextGid);
-        setGroupSyncNotice(p,summary,nextGroup?.lead_alias?nextGid:'');
-        await refresh();
+        await triggerGroupAutoNotify(p,summary,nextGid?[nextGid]:[]);
       }finally{if(selEl)selEl.disabled=snapshotUnavailable()}
     }
     function leaveMemberPrompt(p,m){
@@ -1520,10 +1581,8 @@
             const {data}=await postControlAPI('project/tier',{project:p.project,tier_mode:modeSel.value,cross_group_policy:polSel.value});
             if(!data.ok){showCtrlToast(data.error||'切换模式失败。',data.code==='UNSUPPORTED_SERVICE'?'warn':'err');saveBtn.disabled=false;return}
             const summary=data.tier_mode==='two_tier'?`已切换为「按组汇报（二级控制）」（跨组：${data.cross_group_policy==='allow'?'允许直连':'经组长'}）`:'已切换为「自由直连（扁平自由）」';
-            showCtrlToast(`${summary}。请点下方按钮复制提示通知总控。`,'ok');
             if(data.tier_mode==='two_tier'){state.viewModeByProject.set(p.project,'tier');savePrefs()}
-            setGroupSyncNotice(p,summary,'');
-            closeCtrlModal();await refresh();
+            closeCtrlModal();await triggerGroupAutoNotify(p,summary,[]);
           }catch{showCtrlToast('切换模式请求失败。','err');saveBtn.disabled=false}
         });
         actions.append(saveBtn,closeBtn);panel.append(actions);
@@ -1629,10 +1688,8 @@
             if(!data.ok){showCtrlToast(data.error||'创建二级组失败。',data.code==='UNSUPPORTED_SERVICE'?'warn':'err');createBtn.disabled=false;return}
             const gid=data.group?.group_id||'';
             const summary=`已创建二级组「${data.group?.name||nm}」(@group:${gid})，共 ${draft.members.size} 人${leadSel.value?`，已设组长`:''}`;
-            showCtrlToast(`${summary}。请点下方「复制通知总控提示」同步给总控。`,'ok');
             state.viewModeByProject.set(p.project,'tier');savePrefs();
-            setGroupSyncNotice(p,summary,leadSel.value?gid:'');
-            closeCtrlModal();await refresh();
+            closeCtrlModal();await triggerGroupAutoNotify(p,summary,gid?[gid]:[]);
           }catch{showCtrlToast('创建二级组请求失败。','err');createBtn.disabled=false}
         });
         actions.append(createBtn,closeBtn);panel.append(actions);
@@ -1676,9 +1733,7 @@
             if(!data.ok){showCtrlToast(data.error||'更新组长失败。',data.code==='UNSUPPORTED_SERVICE'?'warn':'err');setLeadBtn.disabled=false;return}
             const nmM=val!=='__clear__'?(p.members||[]).find(x=>x.alias===val):null;
             const summary=val==='__clear__'?`已清空 ${g.name}(@group:${g.group_id}) 组长`:`已将 ${nmM?memberDisplayTitle(nmM)+' (@'+val+')':'@'+val} 设为 ${g.name}(@group:${g.group_id}) 组长`;
-            showCtrlToast(`${summary}。请点下方按钮复制提示通知总控/新组长。`,'ok');
-            setGroupSyncNotice(p,summary,val==='__clear__'?'':g.group_id);
-            closeCtrlModal();await refresh();
+            closeCtrlModal();await triggerGroupAutoNotify(p,summary,[g.group_id]);
           });
           actions.append(setLeadBtn,closeBtn);leadSec.append(actions);panel.append(leadSec);
           return;
@@ -1710,9 +1765,7 @@
               const {data}=await postControlAPI('group/delete',{project:p.project,group_id:g.group_id});
               if(!data.ok){showCtrlToast(data.error||'删除失败。','err');delBtn.disabled=false;return}
               const summary=`已删除空组 ${g.name}(@group:${g.group_id})`;
-              showCtrlToast(summary+'。','ok');
-              setGroupSyncNotice(p,summary,'');
-              closeCtrlModal();await refresh();
+              closeCtrlModal();await triggerGroupAutoNotify(p,summary,[]);
             });
             delSec.append(delBtn);
           }else if(!state.groupDisbandConfirm){
@@ -1729,9 +1782,7 @@
               const {data}=await postControlAPI('group/disband',{project:p.project,group_id:g.group_id});
               if(!data.ok){showCtrlToast(data.error||'解散失败。','err');confirmDis.disabled=false;return}
               const summary=`已无损解散「${g.name}」(@group:${g.group_id})，全员已恢复直连 @master`;
-              showCtrlToast(`${summary}。请点下方按钮复制提示通知总控。`,'ok');
-              setGroupSyncNotice(p,summary,'');
-              closeCtrlModal();await refresh();
+              closeCtrlModal();await triggerGroupAutoNotify(p,summary,[]);
             });
             const cancelDis=el('button','ctrl-btn','取消');cancelDis.type='button';
             cancelDis.addEventListener('click',()=>{state.groupDisbandConfirm=false;renderCtrlPanel(p,true)});
@@ -1788,9 +1839,7 @@
             if(!data.ok){showCtrlToast(data.error||'批量移出失败。','err');batchBtn.disabled=false;return}
           }
           const summary=`已更新 ${g.name}(@group:${g.group_id}) 成员（入组 ${toAdd.length}，移回直属 ${toRemove.length}）`;
-          showCtrlToast(`${summary}。请点下方按钮复制提示通知总控。`,'ok');
-          setGroupSyncNotice(p,summary,g.lead_alias?g.group_id:'');
-          closeCtrlModal();await refresh();
+          closeCtrlModal();await triggerGroupAutoNotify(p,summary,[g.group_id]);
         });
         actions.append(batchBtn,closeBtn);batchSec.append(actions);panel.append(batchSec);
         return;
@@ -2025,12 +2074,17 @@
         rootTitle.append(modeBadge,el('span','group-count',`二级组 ${safeCount((p.groups||[]).length)} 个`));
         const rootActions=el('div','group-actions');
         if((p.groups||[]).length>0){
-          const syncMasterBtn=el('button','ctrl-btn','通知总控同步分组');syncMasterBtn.type='button';
-          syncMasterBtn.addEventListener('click',()=>{
-            const mName=masterRow?memberDisplayTitle(masterRow):'总控';
-            const hint=masterRow?`请切到 ${memberWindowHint(masterRow)} 窗口直接 Ctrl+V 发送。`:'请切到总控会话窗口直接 Ctrl+V 发送。';
-            copyPromptWithFallback(p,`通知总控同步分组（${mName}）`,masterGroupSyncPrompt(p,'当前项目最新分组核对'),`已复制！${hint}`);
-          });
+          const mSync=masterRow?syncNoticeStatusFor(p,masterRow.alias):null;
+          if(mSync){
+            const st=String(mSync.state||'').toUpperCase();
+            if(st==='ACKED'||st==='CONSUMED')rootTitle.append(el('span','sync-pill done','✓ 总控已同步'));
+            else if(st==='UNKNOWN')rootTitle.append(el('span','sync-pill warn','⚠ 同步待确认'));
+            else rootTitle.append(el('span','sync-pill pending','⏳ 同步中…'));
+          }
+          const syncMasterBtn=el('button','ctrl-btn','一键同步通知');syncMasterBtn.type='button';
+          syncMasterBtn.title='自动推送分组更新给在线总控与组长（通知总控同步分组）';
+          syncMasterBtn.disabled=unavailable;
+          syncMasterBtn.addEventListener('click',()=>triggerGroupAutoNotify(p,'手动同步最新分组',[]));
           rootActions.append(syncMasterBtn);
         }else{
           const firstGroupBtn=el('button','ctrl-btn primary','+ 创建第一个二级组');firstGroupBtn.type='button';firstGroupBtn.disabled=unavailable;
@@ -2190,9 +2244,7 @@
             const {data}=await postControlAPI('group/set-lead',payload);
             if(!data.ok){showCtrlToast(data.error||'更新组长失败。','err');leadBtn.disabled=snapshotUnavailable();return}
             const summary=m.group_lead?`已卸任 ${memberDisplayTitle(m)} (@${m.alias}) 组长身份`:`已将 ${memberDisplayTitle(m)} (@${m.alias}) 设为 ${groupDisplayById(p,m.group_id)} 组长`;
-            showCtrlToast(`${summary}。请点上方按钮复制提示通知总控。`,'ok');
-            setGroupSyncNotice(p,summary,m.group_lead?'':m.group_id);
-            await refresh();
+            await triggerGroupAutoNotify(p,summary,[m.group_id]);
           });
           actions.append(leadBtn);
         }

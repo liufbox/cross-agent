@@ -1,7 +1,9 @@
 package team
 
 import (
+	"crypto/sha256"
 	"database/sql"
+	"encoding/hex"
 	"errors"
 	"fmt"
 	"regexp"
@@ -1456,4 +1458,113 @@ func (s *Store) projectTierTx(project string, r Request, self Member) (Response,
 		return Response{}, err
 	}
 	return Response{Project: project, State: "TIER_UPDATED", Version: version + 1, TierMode: mode, CrossGroupPolicy: policy, Self: publicMember(self)}, nil
+}
+
+// AdminGroupNotify enqueues (or coalesces an existing QUEUED) read-only system
+// notification from the local dashboard to one or more READY non-HANDOFF
+// members so they sync tier-2 group changes automatically without copy-paste.
+func (s *Store) AdminGroupNotify(r Request) (Response, error) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	project := strings.TrimSpace(r.Project)
+	if !uuidNative.MatchString(project) {
+		return Response{}, errors.New("invalid project ID")
+	}
+	text := strings.TrimSpace(r.Text)
+	if text == "" {
+		return Response{}, errors.New("notification text is required")
+	}
+	if len(text) > 2048 {
+		return Response{}, errors.New("notification text exceeds 2048 bytes")
+	}
+	seen := make(map[string]bool)
+	var aliases []string
+	for _, raw := range strings.Split(r.MemberAliases, ",") {
+		a := strings.ToLower(strings.TrimPrefix(strings.TrimSpace(raw), "@"))
+		if a == "" || seen[a] {
+			continue
+		}
+		seen[a] = true
+		aliases = append(aliases, a)
+	}
+	if len(aliases) == 0 {
+		return Response{Project: project}, nil
+	}
+	tx, err := s.db.Begin()
+	if err != nil {
+		return Response{}, err
+	}
+	defer tx.Rollback()
+	var exists bool
+	if err := tx.QueryRow(`SELECT EXISTS(SELECT 1 FROM projects WHERE id=?)`, project).Scan(&exists); err != nil {
+		return Response{}, err
+	}
+	if !exists {
+		return Response{}, errors.New("project not found")
+	}
+	sum := sha256.Sum256([]byte(text))
+	digest := hex.EncodeToString(sum[:])
+	now := time.Now().Unix()
+	var out []Message
+	for _, alias := range aliases {
+		var memberID, platform string
+		qErr := tx.QueryRow(`SELECT m.id,m.platform FROM members m
+			WHERE m.project=? AND lower(m.alias)=? AND m.state='READY' AND m.native NOT LIKE 'retired:%'
+			AND NOT EXISTS (SELECT 1 FROM member_exits x WHERE x.member_id=m.id AND x.state IN ('HANDOFF','LEFT','WITHDRAWN'))
+			LIMIT 1`, project, alias).Scan(&memberID, &platform)
+		if errors.Is(qErr, sql.ErrNoRows) {
+			continue
+		}
+		if qErr != nil {
+			return Response{}, qErr
+		}
+		route := "center"
+		if platform == "antigravity" {
+			route = "agy_sidecar"
+		}
+		var existingID string
+		var existingSeq int64
+		cErr := tx.QueryRow(`SELECT id,seq FROM mail_messages
+			WHERE project=? AND sender_id=? AND target_id=? AND state='QUEUED' AND consumed_at=0
+			ORDER BY seq DESC LIMIT 1`, project, SystemDashboardSenderID, memberID).Scan(&existingID, &existingSeq)
+		if cErr == nil && existingID != "" {
+			if _, err := tx.Exec(`UPDATE mail_messages SET text=?,digest=?,updated_at=? WHERE id=? AND state='QUEUED' AND consumed_at=0`, text, digest, now, existingID); err != nil {
+				return Response{}, err
+			}
+			out = append(out, Message{
+				ID: existingID, Seq: existingSeq, From: SystemDashboardSenderAlias, To: alias,
+				Route: route, State: "QUEUED", MsgType: "notification", UpdatedAt: now,
+			})
+			continue
+		}
+		if cErr != nil && !errors.Is(cErr, sql.ErrNoRows) {
+			return Response{}, cErr
+		}
+		var nextSeq int64
+		if err := tx.QueryRow(`SELECT COALESCE(MAX(seq),0)+1 FROM mail_messages WHERE project=?`, project).Scan(&nextSeq); err != nil {
+			return Response{}, err
+		}
+		msgID := uid()
+		reqID := "dashboard-sync-" + msgID
+		if _, err := tx.Exec(`INSERT INTO mail_messages(
+			id,project,seq,sender_id,target_id,request_id,target_address,route,digest,text,ref,state,created_at,updated_at,msg_type
+		) VALUES(?,?,?,?,?,?,?,?,?,?,'','QUEUED',?,?,'notification')`,
+			msgID, project, nextSeq, SystemDashboardSenderID, memberID, reqID, "@"+alias, route, digest, text, now, now); err != nil {
+			return Response{}, err
+		}
+		if err := recordMailEventTx(tx, MailEvent{
+			MessageID: msgID, Project: project, From: SystemDashboardSenderAlias, To: alias,
+			Event: "QUEUED", ToState: "QUEUED", BodyDigest: digest, At: now,
+		}); err != nil {
+			return Response{}, err
+		}
+		out = append(out, Message{
+			ID: msgID, Seq: nextSeq, From: SystemDashboardSenderAlias, To: alias,
+			Route: route, State: "QUEUED", MsgType: "notification", CreatedAt: now, UpdatedAt: now,
+		})
+	}
+	if err := tx.Commit(); err != nil {
+		return Response{}, err
+	}
+	return Response{Project: project, Messages: out}, nil
 }

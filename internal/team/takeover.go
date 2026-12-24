@@ -360,13 +360,13 @@ type takeoverSnapshot struct {
 
 func loadTakeoverSnapshotTx(tx *sql.Tx, project, messageID string) (*takeoverSnapshot, error) {
 	var snap takeoverSnapshot
-	err := tx.QueryRow(`SELECT x.project,p.name,x.sender_id,a.alias,x.target_id,b.alias,b.platform,b.native,
+	err := tx.QueryRow(`SELECT x.project,p.name,x.sender_id,COALESCE(a.alias,CASE WHEN x.sender_id='__dashboard__' THEN 'dashboard' ELSE '' END),x.target_id,b.alias,b.platform,b.native,
 		x.state,x.msg_type,COALESCE(x.text,''),COALESCE(x.scope,''),COALESCE(x.acceptance,''),x.digest,
 		x.delivery_method,x.delivery_format,x.delivery_digest,x.work_stage,x.anomaly_kind,x.unknown_reason,x.work_note,
 		x.claim_until,x.consumed_at,x.task_id
 		FROM mail_messages x
 		JOIN projects p ON p.id=x.project
-		JOIN members a ON a.id=x.sender_id AND a.project=x.project
+		LEFT JOIN members a ON a.id=x.sender_id AND a.project=x.project
 		JOIN members b ON b.id=x.target_id AND b.project=x.project
 		WHERE x.id=? AND x.project=?`, messageID, project).Scan(
 		&snap.Project, &snap.ProjectName, &snap.SenderID, &snap.SenderAlias,

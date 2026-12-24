@@ -585,3 +585,104 @@ func itoa(n int64) string {
 func sha256Hex(s string) string {
 	return "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
 }
+
+func TestAdminGroupNotifyAndCoalesceAndDashboardReceipt(t *testing.T) {
+	dbPath := filepath.Join(t.TempDir(), "team.db")
+	s, err := Open(dbPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer s.Close()
+
+	cr, err := s.Do(Request{Op: "create", Project: "NotifyProj", Platform: "claude", Native: "70000000-0000-4000-8000-000000000001", Secret: "s-pm", Alias: "pm"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := s.Do(Request{Op: "verify", Platform: "claude", Native: "70000000-0000-4000-8000-000000000001", Secret: "s-pm", Challenge: cr.Challenge}); err != nil {
+		t.Fatal(err)
+	}
+	proj := cr.Project
+	agyLead := newGroupTestMember(t, s, proj, "codex", "70000000-0000-4000-8000-000000000002", "s-agy", "lead1", "")
+	if _, err := s.db.Exec(`UPDATE members SET platform='antigravity',peer='' WHERE id=?`, agyLead.ID); err != nil {
+		t.Fatal(err)
+	}
+
+	// First push creates QUEUED notification on center (claude) and agy_sidecar (antigravity).
+	res1, err := s.AdminGroupNotify(Request{Project: proj, MemberAliases: "@pm,lead1,pm", Text: "first notice"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(res1.Messages) != 2 {
+		t.Fatalf("expected 2 unique notified targets, got %+v", res1.Messages)
+	}
+	var pmMsgID string
+	for _, m := range res1.Messages {
+		if m.To == "pm" {
+			pmMsgID = m.ID
+			if m.Route != "center" || m.From != SystemDashboardSenderAlias || m.MsgType != "notification" {
+				t.Fatalf("unexpected pm notice: %+v", m)
+			}
+		} else if m.To == "lead1" && m.Route != "agy_sidecar" {
+			t.Fatalf("expected agy_sidecar route for lead1, got %+v", m)
+		}
+	}
+
+	// Second push while QUEUED coalesces in place (count stays 1 per target, text updates).
+	res2, err := s.AdminGroupNotify(Request{Project: proj, MemberAliases: "pm", Text: "updated notice"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(res2.Messages) != 1 || res2.Messages[0].ID != pmMsgID {
+		t.Fatalf("expected coalesced message ID %s, got %+v", pmMsgID, res2.Messages)
+	}
+	var cnt int
+	var text string
+	if err := s.db.QueryRow(`SELECT COUNT(*),MIN(text) FROM mail_messages WHERE project=? AND target_id=(SELECT id FROM members WHERE project=? AND alias='pm') AND sender_id=?`, proj, proj, SystemDashboardSenderID).Scan(&cnt, &text); err != nil {
+		t.Fatal(err)
+	}
+	if cnt != 1 || text != "updated notice" {
+		t.Fatalf("coalesce mismatch: cnt=%d text=%q", cnt, text)
+	}
+
+	// Recipient can next, inbox (From=dashboard), ack, consume without incrementing mail_stats.consumed.
+	nextResp, err := s.Do(Request{Op: "next", Platform: "claude", Native: "70000000-0000-4000-8000-000000000001", Secret: "s-pm"})
+	if err != nil || len(nextResp.Messages) != 1 || nextResp.Messages[0].From != "dashboard" || nextResp.Messages[0].ID != pmMsgID {
+		t.Fatalf("next failed: resp=%+v err=%v", nextResp, err)
+	}
+	inboxResp, err := s.Do(Request{Op: "inbox", Platform: "claude", Native: "70000000-0000-4000-8000-000000000001", Secret: "s-pm", ID: pmMsgID})
+	if err != nil || len(inboxResp.Messages) != 1 || inboxResp.Messages[0].From != "dashboard" || inboxResp.Messages[0].Text != "updated notice" {
+		t.Fatalf("inbox failed: resp=%+v err=%v", inboxResp, err)
+	}
+	if _, err := s.Do(Request{Op: "ack", Platform: "claude", Native: "70000000-0000-4000-8000-000000000001", Secret: "s-pm", ID: pmMsgID}); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := s.Do(Request{Op: "consume", Platform: "claude", Native: "70000000-0000-4000-8000-000000000001", Secret: "s-pm", ID: pmMsgID}); err != nil {
+		t.Fatal(err)
+	}
+	var statConsumed int64
+	_ = s.db.QueryRow(`SELECT COALESCE((SELECT consumed FROM mail_stats WHERE project=?),0)`, proj).Scan(&statConsumed)
+	if statConsumed != 0 {
+		t.Fatalf("system dashboard notification must not increment mail_stats.consumed, got %d", statConsumed)
+	}
+
+	// Dashboard snapshot exposes live GroupSyncNotices status.
+	dash, err := ReadDashboardWithNames(context.Background(), dbPath, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(dash) != 1 || len(dash[0].GroupSyncNotices) != 2 {
+		t.Fatalf("expected 2 GroupSyncNotices, got %+v", dash[0].GroupSyncNotices)
+	}
+	var foundPM, foundLead bool
+	for _, n := range dash[0].GroupSyncNotices {
+		if n.Alias == "pm" && n.State == "CONSUMED" && n.ConsumedAt > 0 {
+			foundPM = true
+		}
+		if n.Alias == agyLead.Alias && n.State == "QUEUED" {
+			foundLead = true
+		}
+	}
+	if !foundPM || !foundLead {
+		t.Fatalf("unexpected GroupSyncNotices: %+v", dash[0].GroupSyncNotices)
+	}
+}

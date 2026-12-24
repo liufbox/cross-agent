@@ -306,6 +306,8 @@ func handleTeamDashboardAPI(w http.ResponseWriter, r *http.Request, apiPath, hom
 		handleDashboardGroupSetLead(w, r, home)
 	case "group/assign-member":
 		handleDashboardGroupAssignMember(w, r, home)
+	case "group/notify-sync":
+		handleDashboardGroupNotifySync(w, r, home)
 	case "project/tier":
 		handleDashboardProjectTier(w, r, home)
 	default:
@@ -1314,4 +1316,165 @@ func lookupProjectName(ctx context.Context, dbPath, projectID string) string {
 		return projectID
 	}
 	return name
+}
+
+func buildDashboardGroupSyncNoticeText(proj team.DashboardProject, summary string) string {
+	modeLabel := "扁平自由（flat）"
+	if proj.TierMode == "two_tier" {
+		modeLabel = "二级控制 / 按组汇报（two_tier）"
+	}
+	var b strings.Builder
+	b.WriteString("[AgentLink 本机看板系统通知] ")
+	b.WriteString("项目「")
+	b.WriteString(proj.Name)
+	b.WriteString("」分组已更新")
+	if s := strings.TrimSpace(summary); s != "" {
+		b.WriteString("：")
+		b.WriteString(s)
+	}
+	b.WriteString("\n当前协作模式：")
+	b.WriteString(modeLabel)
+	if len(proj.Groups) > 0 {
+		b.WriteString("\n当前二级组：")
+		for i, g := range proj.Groups {
+			if i > 0 {
+				b.WriteString("；")
+			}
+			lead := "组长空缺"
+			if g.LeadAlias != "" {
+				lead = "组长 @" + g.LeadAlias
+			}
+			fmt.Fprintf(&b, "%s(@group:%s) %s %d人", g.Name, g.GroupID, lead, g.MemberCount)
+		}
+	} else {
+		b.WriteString("\n当前无二级组（全员直属总控）")
+	}
+	b.WriteString("\n请按需运行 team whoami 与 team group list 核对最新结构（总控同步通知新任组长，组长承接本组任务），完成后直接 ack 并 consume 本通知，无需回复确认或重发旧任务。")
+	return b.String()
+}
+
+func handleDashboardGroupNotifySync(w http.ResponseWriter, r *http.Request, home string) {
+	var req struct {
+		Project  string   `json:"project"`
+		Aliases  []string `json:"aliases"`
+		GroupIDs []string `json:"group_ids"`
+		Summary  string   `json:"summary"`
+	}
+	if !decodeDashboardJSON(w, r, &req) {
+		return
+	}
+	if !uuidPattern.MatchString(req.Project) {
+		writeDashboardJSON(w, http.StatusBadRequest, map[string]any{"ok": false, "error": "invalid_project"})
+		return
+	}
+	ctx, cancel := context.WithTimeout(r.Context(), teamDashboardCheckTimeout)
+	defer cancel()
+	snap, err := readTeamDashboardSnapshot(ctx, home, teamDashboardNow())
+	if err != nil {
+		writeDashboardJSON(w, http.StatusServiceUnavailable, map[string]any{"ok": false, "error": "无法读取当前团队快照"})
+		return
+	}
+	var proj *team.DashboardProject
+	for i := range snap.Projects {
+		if strings.EqualFold(snap.Projects[i].Project, req.Project) {
+			proj = &snap.Projects[i]
+			break
+		}
+	}
+	if proj == nil {
+		writeDashboardJSON(w, http.StatusNotFound, map[string]any{"ok": false, "error": "未找到项目"})
+		return
+	}
+	memberByAlias := make(map[string]team.DashboardMember, len(proj.Members))
+	var masterAlias string
+	for _, m := range proj.Members {
+		if strings.EqualFold(m.State, "OBSERVED") {
+			continue
+		}
+		key := strings.ToLower(m.Alias)
+		memberByAlias[key] = m
+		if m.Main && m.State == "READY" && !m.Handoff {
+			masterAlias = m.Alias
+		}
+	}
+	want := make(map[string]bool)
+	var ordered []string
+	addTarget := func(alias string) {
+		clean := strings.ToLower(strings.TrimPrefix(strings.TrimSpace(alias), "@"))
+		if clean == "" || want[clean] {
+			return
+		}
+		m, ok := memberByAlias[clean]
+		if !ok || m.State != "READY" || m.Handoff {
+			return
+		}
+		want[clean] = true
+		ordered = append(ordered, m.Alias)
+	}
+	if masterAlias != "" {
+		addTarget(masterAlias)
+	}
+	for _, a := range req.Aliases {
+		addTarget(a)
+	}
+	if len(req.GroupIDs) > 0 {
+		gidSet := make(map[string]bool, len(req.GroupIDs))
+		for _, gid := range req.GroupIDs {
+			if c := strings.ToLower(strings.TrimSpace(gid)); c != "" {
+				gidSet[c] = true
+			}
+		}
+		for _, g := range proj.Groups {
+			if gidSet[strings.ToLower(g.GroupID)] && g.LeadAlias != "" {
+				addTarget(g.LeadAlias)
+			}
+		}
+	} else if len(req.Aliases) == 0 {
+		for _, g := range proj.Groups {
+			if g.LeadAlias != "" {
+				addTarget(g.LeadAlias)
+			}
+		}
+	}
+	onlineAliases := make([]string, 0, len(ordered))
+	skippedOffline := make([]string, 0)
+	for _, alias := range ordered {
+		m := memberByAlias[strings.ToLower(alias)]
+		online := false
+		switch strings.ToLower(m.Platform) {
+		case "claude":
+			online = snap.PresenceOK && m.SessionStatus == "CHANNEL"
+		case "antigravity":
+			online = snap.PresenceOK && (m.SessionStatus == "IDLE" || m.SessionStatus == "BUSY" || m.SessionStatus == "DELIVERING")
+		case "codex":
+			online = m.State == "READY" && !m.Handoff
+		}
+		if online {
+			onlineAliases = append(onlineAliases, alias)
+		} else {
+			skippedOffline = append(skippedOffline, alias)
+		}
+	}
+	pushed := make([]string, 0, len(onlineAliases))
+	if len(onlineAliases) > 0 {
+		text := buildDashboardGroupSyncNoticeText(*proj, req.Summary)
+		resp, callErr := callTeamAdminOp(ctx, home, team.Request{
+			Op:            "admin-group-notify",
+			Project:       req.Project,
+			MemberAliases: strings.Join(onlineAliases, ","),
+			Text:          text,
+		})
+		if callErr != nil {
+			writeDashboardGroupAdminError(w, callErr)
+			return
+		}
+		for _, msg := range resp.Messages {
+			pushed = append(pushed, msg.To)
+		}
+	}
+	writeDashboardJSON(w, http.StatusOK, map[string]any{
+		"ok":              true,
+		"pushed":          pushed,
+		"skipped_offline": skippedOffline,
+	})
 }

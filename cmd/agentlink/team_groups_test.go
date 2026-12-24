@@ -234,8 +234,11 @@ func TestDashboardGroupControlsAndHTMLContracts(t *testing.T) {
 		`.ctrl-field input:not([type="checkbox"])`,
 		"function memberHumanName(m)",
 		"function memberPickLabel(m",
-		"function masterGroupSyncPrompt(",
-		"function leadGroupSyncPrompt(",
+		"function groupSyncPrompt(",
+		"triggerGroupAutoNotify",
+		"group/notify-sync",
+		"group_sync_notices",
+		"一键同步通知",
 		`id="group-sync-bar"`,
 		"复制通知总控提示",
 		"通知总控同步分组",
@@ -249,6 +252,51 @@ func TestDashboardGroupControlsAndHTMLContracts(t *testing.T) {
 	}
 	if strings.Contains(src, `id="group-toggle"`) {
 		t.Fatal("dashboard.html must remove the legacy duplicate #group-toggle button")
+	}
+	if strings.Contains(src, "复制通知组长提示") {
+		t.Fatal("dashboard.html must keep a single unified group sync prompt instead of a separate lead prompt button")
+	}
+
+	// Verify POST /api/group/notify-sync pushes online Claude/Codex and skips offline Claude.
+	adminKey := "dash-notify-admin-key"
+	if err := os.WriteFile(filepath.Join(home, teamMainAdminName), []byte(adminKey+"\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	offClaudeNative := "40000000-0000-4000-8000-000000000002"
+	offJR, err := store.Do(team.Request{Op: "join", Project: proj, Platform: "claude", Native: offClaudeNative, Secret: "s-off", Alias: "off-cl", GroupID: "buy"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := store.Do(team.Request{Op: "verify", Platform: "claude", Native: offClaudeNative, Secret: "s-off", Challenge: offJR.Challenge}); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := store.AdminGroupSetLead(team.Request{Project: proj, GroupID: "buy", Target: "@off-cl"}); err != nil {
+		t.Fatal(err)
+	}
+	d := newTeamDispatch(home, store)
+	apiSrv := httptest.NewServer(teamHTTPHandler("sec-1", teamAdminHandler(store, adminKey, d.handle)))
+	defer apiSrv.Close()
+	if err := writeTeamDiscovery(filepath.Join(home, teamDiscoveryName), teamDiscovery{Address: strings.TrimPrefix(apiSrv.URL, "http://"), Secret: "sec-1"}); err != nil {
+		t.Fatal(err)
+	}
+	notifyBody, _ := json.Marshal(map[string]any{"project": proj, "group_ids": []string{"buy"}, "summary": "新建购买模块"})
+	nReq := httptest.NewRequest(http.MethodPost, "http://127.0.0.1:43127/tok/api/group/notify-sync", bytes.NewReader(notifyBody))
+	nReq.Host = "127.0.0.1:43127"
+	nReq.Header.Set("Origin", "http://127.0.0.1:43127")
+	nReq.Header.Set("X-AgentLink-Dashboard", "1")
+	nReq.Header.Set("Content-Type", "application/json")
+	nRR := httptest.NewRecorder()
+	h.ServeHTTP(nRR, nReq)
+	var nOut struct {
+		OK             bool     `json:"ok"`
+		Pushed         []string `json:"pushed"`
+		SkippedOffline []string `json:"skipped_offline"`
+	}
+	if err := json.Unmarshal(nRR.Body.Bytes(), &nOut); err != nil {
+		t.Fatalf("invalid notify-sync JSON: %v body=%s", err, nRR.Body.String())
+	}
+	if !nOut.OK || len(nOut.Pushed) != 1 || nOut.Pushed[0] != "pm" || len(nOut.SkippedOffline) != 1 || nOut.SkippedOffline[0] != "off-cl" {
+		t.Fatalf("unexpected notify-sync result: %+v body=%s", nOut, nRR.Body.String())
 	}
 	// Avoid unused import warning if time package stays unused.
 	_ = time.Second

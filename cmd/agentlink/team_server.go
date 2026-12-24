@@ -828,7 +828,7 @@ func teamAdminHandler(s *team.Store, adminKey string, handle func(context.Contex
 			}
 			return handle(ctx, r)
 		}
-		if r.Op == "admin-group-create" || r.Op == "admin-group-update" || r.Op == "admin-group-delete" || r.Op == "admin-group-disband" || r.Op == "admin-group-set-lead" || r.Op == "admin-group-assign-member" || r.Op == "admin-project-tier" {
+		if r.Op == "admin-group-create" || r.Op == "admin-group-update" || r.Op == "admin-group-delete" || r.Op == "admin-group-disband" || r.Op == "admin-group-set-lead" || r.Op == "admin-group-assign-member" || r.Op == "admin-project-tier" || r.Op == "admin-group-notify" {
 			if r.Platform != "" || r.Native != "" || r.Secret != "" || !hmac.Equal([]byte(r.AdminSecret), []byte(adminKey)) {
 				return team.Response{}, errors.New("unauthorized group management request")
 			}
