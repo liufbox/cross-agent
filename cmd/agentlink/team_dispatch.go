@@ -57,10 +57,11 @@ type teamDispatch struct {
 	s    *team.Store
 	now  func() time.Time
 
-	bindingMu          sync.Mutex
-	agy                map[string]*agyEndpoint
-	agyPoll            time.Time
-	agySidecarID       string
+	bindingMu                 sync.Mutex
+	agy                       map[string]*agyEndpoint
+	agyPoll                   time.Time
+	agyPresenceSnap           atomic.Pointer[agyPresenceSnapshot]
+	agySidecarID              string
 	agySidecarStarted  int64
 	agySidecarSeen     time.Time
 	agySidecarFails    int
@@ -215,10 +216,18 @@ func (d *teamDispatch) handle(ctx context.Context, r team.Request) (team.Respons
 	}
 	// Binding changes and their challenge cache changes must be ordered together.
 	// Neither a long poll nor a native subprocess runs under this lock.
+	bindingLocked := false
+	unlockBinding := func() {
+		if bindingLocked {
+			bindingLocked = false
+			d.bindingMu.Unlock()
+		}
+	}
 	switch r.Op {
 	case "create", "join", "agy-create-now", "agy-join-now", "verify", "leave", "remove", "admin-remove-preview", "admin-remove", "inbox", "mail-inbox-batch", "ack", "mail-ack-batch", "checkpoint", "takeover-preview", "takeover-authorize", "takeover", "takeover-escalate", "session-takeover-preview", "session-takeover-authorize", "session-takeover", "admin-session-takeover-preview", "admin-session-takeover-authorize", "handoff-brief", "session-rotate", "admin-session-rotate-preview", "admin-session-rotate-authorize", "admin-session-rotate-revoke", "consume", "close-unknown", "whoami", "pull", "pull-id", "busy-notify", "busy-schedule", "busy-check", "task-create", "task-update", "task-accept", "task-list", "task-show", "task-tracker", "group-create", "group-update", "group-delete", "group-disband", "group-list", "group-lead", "group-assign", "project-tier", "admin-group-create", "admin-group-update", "admin-group-delete", "admin-group-disband", "admin-group-set-lead", "admin-group-assign-member", "admin-project-tier", "admin-group-notify":
 		d.bindingMu.Lock()
-		defer d.bindingMu.Unlock()
+		bindingLocked = true
+		defer unlockBinding()
 	}
 	switch r.Op {
 	case "agy-event":
@@ -268,6 +277,7 @@ func (d *teamDispatch) handle(ctx context.Context, r team.Request) (team.Respons
 				}
 				d.agy[r.Native].verifyNowUntil = time.Now().Add(90 * time.Second)
 				d.agy[r.Native].fastInvalid = false
+				d.syncAGYPresenceLocked()
 			}
 		}
 		if response.Challenge != "" {
@@ -466,15 +476,18 @@ func (d *teamDispatch) handle(ctx context.Context, r team.Request) (team.Respons
 			}
 			if r.Op == "session-takeover" && response.SessionTakeover != nil {
 				st := response.SessionTakeover
-				if st.PreviousOwnerRetired && response.FromNative != "" {
-					d.cleanupRetiredMemberLocked(response.Project, st.PreviousOwnerAlias, st.PreviousOwnerPlatform, response.FromNative)
+				takeoverFromNative := response.FromNative
+				response.FromNative = ""
+				if st.PreviousOwnerRetired && takeoverFromNative != "" {
+					d.cleanupRetiredMemberLocked(response.Project, st.PreviousOwnerAlias, st.PreviousOwnerPlatform, takeoverFromNative)
 				}
+				unlockBinding()
 				if st.WorkingDir == "" && st.Worktree == "" {
 					if dir, _ := resolveProjectDefaultDir(d.home, response.Project, nil); dir != "" {
 						st.WorkingDir = dir
 					}
 				}
-				st.MemoryPaths, st.PreviousSessionLog = discoverCrossAgentContext(d.home, st.WorkingDir, st.Worktree, st.PreviousOwnerPlatform, response.FromNative)
+				st.MemoryPaths, st.PreviousSessionLog = discoverCrossAgentContext(d.home, st.WorkingDir, st.Worktree, st.PreviousOwnerPlatform, takeoverFromNative)
 			}
 			if r.Op == "session-rotate" && response.SessionRotate != nil {
 				sr := response.SessionRotate
@@ -606,6 +619,7 @@ func (d *teamDispatch) cleanupRetiredMemberLocked(project, alias, platform, nati
 		d.clearChallengeFailure(platform, native)
 		if strings.EqualFold(platform, "antigravity") {
 			delete(d.agy, native)
+			d.syncAGYPresenceLocked()
 			d.saveAGYIdleStateLocked()
 		}
 	}
@@ -903,7 +917,7 @@ func (d *teamDispatch) dashboardPresence() (team.Response, error) {
 }
 
 func (d *teamDispatch) healthProbe(ctx context.Context) (team.Response, error) {
-	probeCtx, cancel := context.WithTimeout(ctx, time.Second)
+	probeCtx, cancel := context.WithTimeout(ctx, 3*time.Second)
 	defer cancel()
 	if err := d.s.PingHealth(probeCtx); err != nil {
 		return team.Response{}, errors.New("team database is not healthy")

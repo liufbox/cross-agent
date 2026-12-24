@@ -163,6 +163,7 @@ func (d *teamDispatch) loadAGYIdleState() {
 	nowNano := now.UnixNano()
 	d.bindingMu.Lock()
 	defer d.bindingMu.Unlock()
+	defer d.syncAGYPresenceLocked()
 	for native, rec := range states {
 		key := strings.ToLower(native)
 		m, ok := byNative[key]
@@ -295,11 +296,52 @@ type agyFlight struct {
 	fastDeadline     time.Time
 }
 
+type agyPresenceEntry struct {
+	project        string
+	alias          string
+	eventAt        int64
+	idleAt         time.Time
+	busy           bool
+	flightDeadline time.Time
+}
+
+type agyPresenceSnapshot struct {
+	poll    time.Time
+	entries []agyPresenceEntry
+}
+
+// syncAGYPresenceLocked publishes an immutable snapshot for lock-free reads.
+// The caller holds d.bindingMu.
+func (d *teamDispatch) syncAGYPresenceLocked() {
+	snap := &agyPresenceSnapshot{poll: d.agyPoll}
+	if len(d.agy) > 0 {
+		snap.entries = make([]agyPresenceEntry, 0, len(d.agy))
+		for _, e := range d.agy {
+			if e == nil {
+				continue
+			}
+			entry := agyPresenceEntry{
+				project: e.member.Project,
+				alias:   e.member.Alias,
+				eventAt: e.eventAt,
+				idleAt:  e.idleAt,
+				busy:    e.busy,
+			}
+			if e.flight != nil {
+				entry.flightDeadline = e.flight.deadline
+			}
+			snap.entries = append(snap.entries, entry)
+		}
+	}
+	d.agyPresenceSnap.Store(snap)
+}
+
 // agyEnsureMember registers an already-READY Antigravity member after a service
 // restart without fabricating either IDLE or a 15-minute BUSY blackout.
 func (d *teamDispatch) agyEnsureMember(native string, m team.Member) {
 	if d.agy[native] == nil {
 		d.agy[native] = &agyEndpoint{member: m}
+		d.syncAGYPresenceLocked()
 	}
 }
 
@@ -333,6 +375,7 @@ func (d *teamDispatch) agyJoined(native string, m team.Member) {
 	e.hint = nil
 	e.schedule = nil
 	e.eventAt = time.Now().UnixNano()
+	d.syncAGYPresenceLocked()
 	d.saveAGYIdleStateLocked()
 }
 
@@ -344,12 +387,14 @@ func (d *teamDispatch) agyVerified(native string, m team.Member) {
 		e.invalidateBackground()
 		e.eventAt = time.Now().UnixNano()
 		e.verifyNowUntil = time.Time{}
+		d.syncAGYPresenceLocked()
 		d.saveAGYIdleStateLocked()
 	}
 }
 func (d *teamDispatch) agyActivity(ctx context.Context, r team.Request) (team.Response, error) {
 	d.bindingMu.Lock()
 	defer d.bindingMu.Unlock()
+	defer d.syncAGYPresenceLocked()
 	m, err := d.s.AGYMember(r)
 	if err != nil {
 		return team.Response{}, err
@@ -444,20 +489,22 @@ func (e *agyEndpoint) activeBackgroundStop(now time.Time) bool {
 	return e != nil && e.backgroundStop && e.eventAt > 0 && now.Sub(time.Unix(0, e.eventAt)) <= agyBusyTTL
 }
 func (d *teamDispatch) agyPresence(out *team.Response) {
-	d.bindingMu.Lock()
-	defer d.bindingMu.Unlock()
-	now := time.Now()
-	if !d.agyPoll.IsZero() && now.Sub(d.agyPoll) <= 60*time.Second {
-		out.Presence = append(out.Presence, team.Presence{AGYState: "SIDECAR", LastChannel: d.agyPoll.Unix()})
+	snap := d.agyPresenceSnap.Load()
+	if snap == nil {
+		return
 	}
-	for _, e := range d.agy {
-		p := team.Presence{Project: e.member.Project, Alias: e.member.Alias, AGYState: "UNKNOWN"}
+	now := time.Now()
+	if !snap.poll.IsZero() && now.Sub(snap.poll) <= 60*time.Second {
+		out.Presence = append(out.Presence, team.Presence{AGYState: "SIDECAR", LastChannel: snap.poll.Unix()})
+	}
+	for _, e := range snap.entries {
+		p := team.Presence{Project: e.project, Alias: e.alias, AGYState: "UNKNOWN"}
 		switch {
-		case e.flight != nil && now.Before(e.flight.deadline):
+		case !e.flightDeadline.IsZero() && now.Before(e.flightDeadline):
 			p.AGYState = "DELIVERING"
-		case e.idle(now):
+		case !e.idleAt.IsZero() && !now.Before(e.idleAt) && now.Sub(e.idleAt) <= agyIdleTTL:
 			p.AGYState = "IDLE"
-		case e.activeBusy(now):
+		case e.busy && e.eventAt > 0 && now.Sub(time.Unix(0, e.eventAt)) < agyBusyTTL:
 			p.AGYState = "BUSY"
 		}
 		found := false
@@ -486,6 +533,7 @@ func (d *teamDispatch) agyClaimWithHints(allowHints bool) (team.Response, error)
 func (d *teamDispatch) agyClaimForSidecar(allowHints bool, sidecarID string) (team.Response, error) {
 	d.bindingMu.Lock()
 	defer d.bindingMu.Unlock()
+	defer d.syncAGYPresenceLocked()
 	now := time.Now()
 	d.agyPoll = now
 	var firstErr error
@@ -750,6 +798,7 @@ func (d *teamDispatch) agyTransport(ctx context.Context, r team.Request) (team.R
 	}
 	d.bindingMu.Lock()
 	defer d.bindingMu.Unlock()
+	defer d.syncAGYPresenceLocked()
 	if r.Op != "agy-finish" {
 		if fenceErr := d.checkAGYSidecarLocked(r, time.Now()); fenceErr != nil {
 			return team.Response{}, fenceErr

@@ -98,6 +98,7 @@ func (d *teamDispatch) agyBusyNotify(r team.Request) (team.Response, error) {
 	if e == nil {
 		e = &agyEndpoint{member: m}
 		d.agy[r.Native] = e
+		d.syncAGYPresenceLocked()
 	}
 	e.busyNotifyExplicit = true
 	e.busyNotifyOff = r.State == "OFF"
@@ -148,6 +149,7 @@ func (d *teamDispatch) agyBusySchedule(r team.Request) (team.Response, error) {
 	if e == nil || e.member.ID != m.ID {
 		e = &agyEndpoint{member: m}
 		d.agy[r.Native] = e
+		d.syncAGYPresenceLocked()
 	}
 	now := d.now()
 	exists := e.schedule != nil && now.Before(e.schedule.expires)
@@ -301,6 +303,7 @@ func (d *teamDispatch) agyPull(r team.Request) (team.Response, error) {
 			e.busyNoticeID = ""
 			e.busyNoticeAt = time.Time{}
 		}
+		d.syncAGYPresenceLocked()
 		d.saveAGYIdleStateLocked()
 	}
 	return out, err

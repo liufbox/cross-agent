@@ -359,12 +359,7 @@ func readTeamDashboardSnapshot(ctx context.Context, home string, now time.Time) 
 	probeCh := make(chan probeResult, 1)
 	go func() {
 		var res probeResult
-		probeCtx, cancelProbe := context.WithTimeout(ctx, teamMonitorProbeTimeout)
-		res.serviceErr = teamMonitorProbeService(probeCtx, home)
-		cancelProbe()
-		if res.serviceErr == nil && ctx.Err() == nil {
-			res.presence, res.presOK = teamMonitorReadPresence(ctx, home)
-		}
+		res.serviceErr, res.presence, res.presOK = probeTeamMonitorWithPresence(ctx, home)
 		probeCh <- res
 	}()
 
