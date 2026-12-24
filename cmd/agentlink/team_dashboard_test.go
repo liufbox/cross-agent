@@ -474,3 +474,86 @@ func TestTeamDashboardSnapshotRunsProbeConcurrentlyWithDBRead(t *testing.T) {
 		t.Fatalf("expected probe+presence to overlap with DB read (<180ms), elapsed=%s", elapsed)
 	}
 }
+
+func TestTeamDashboardSnapshotSingleFlightAndClaudeTitleCache(t *testing.T) {
+	oldRead, oldProbe, oldPres := teamDashboardRead, teamMonitorProbeService, teamMonitorReadPresence
+	t.Cleanup(func() {
+		teamDashboardRead, teamMonitorProbeService, teamMonitorReadPresence = oldRead, oldProbe, oldPres
+	})
+	var calls atomic.Int32
+	started := make(chan struct{}, 4)
+	release := make(chan struct{})
+	teamDashboardRead = func(context.Context, string) ([]team.DashboardProject, error) {
+		n := calls.Add(1)
+		started <- struct{}{}
+		if n == 1 {
+			<-release
+		}
+		return []team.DashboardProject{{Project: "11111111-1111-4111-8111-111111111111", Name: "p"}}, nil
+	}
+	teamMonitorProbeService = func(context.Context, string) error { return nil }
+	teamMonitorReadPresence = func(context.Context, string) ([]team.Presence, bool) { return nil, true }
+
+	var last atomic.Int64
+	handler := teamDashboardHandler("tok", "127.0.0.1:43127", t.TempDir(), &last)
+	done1, done2 := make(chan int, 1), make(chan int, 1)
+	go func() {
+		rr := httptest.NewRecorder()
+		handler.ServeHTTP(rr, request("GET", "http://127.0.0.1:43127/tok/snapshot", "127.0.0.1:43127", "", true))
+		done1 <- rr.Code
+	}()
+	<-started
+	go func() {
+		rr := httptest.NewRecorder()
+		handler.ServeHTTP(rr, request("GET", "http://127.0.0.1:43127/tok/snapshot", "127.0.0.1:43127", "", true))
+		done2 <- rr.Code
+	}()
+	time.Sleep(40 * time.Millisecond)
+	close(release)
+	if c1, c2 := <-done1, <-done2; c1 != http.StatusOK || c2 != http.StatusOK {
+		t.Fatalf("expected 200/200, got %d/%d", c1, c2)
+	}
+	if got := calls.Load(); got != 1 {
+		t.Fatalf("expected concurrent /snapshot calls to coalesce into 1 read, got %d", got)
+	}
+	// Sequential request triggers a fresh read (no stale cache).
+	rr3 := httptest.NewRecorder()
+	handler.ServeHTTP(rr3, request("GET", "http://127.0.0.1:43127/tok/snapshot", "127.0.0.1:43127", "", true))
+	if rr3.Code != http.StatusOK || calls.Load() != 2 {
+		t.Fatalf("expected sequential request to trigger fresh read (code=%d calls=%d)", rr3.Code, calls.Load())
+	}
+
+	// Claude custom-title cache hits and invalidates immediately on update/delete.
+	resetClaudeCustomTitleCache()
+	t.Cleanup(resetClaudeCustomTitleCache)
+	claudeCfg := t.TempDir()
+	t.Setenv("CLAUDE_CONFIG_DIR", claudeCfg)
+	const native = "123e4567-e89b-42d3-a456-426614175088"
+	sessDir := filepath.Join(claudeCfg, "projects", "proj-x", native)
+	if err := os.MkdirAll(sessDir, 0700); err != nil {
+		t.Fatal(err)
+	}
+	metaPath := filepath.Join(sessDir, "custom-title.json")
+	if err := os.WriteFile(metaPath, []byte(`{"customTitle":"Alpha","by":"user"}`), 0600); err != nil {
+		t.Fatal(err)
+	}
+	wanted := map[string]struct{}{native: {}}
+	if got := readTeamClaudeCustomTitles(wanted)[native]; got != "Alpha" {
+		t.Fatalf("expected Alpha, got %q", got)
+	}
+	if got := readTeamClaudeCustomTitles(wanted)[native]; got != "Alpha" {
+		t.Fatalf("expected cached Alpha, got %q", got)
+	}
+	if err := os.WriteFile(metaPath, []byte(`{"customTitle":"Beta-2","by":"user"}`), 0600); err != nil {
+		t.Fatal(err)
+	}
+	if got := readTeamClaudeCustomTitles(wanted)[native]; got != "Beta-2" {
+		t.Fatalf("expected updated Beta-2, got %q", got)
+	}
+	if err := os.Remove(metaPath); err != nil {
+		t.Fatal(err)
+	}
+	if got := readTeamClaudeCustomTitles(wanted)[native]; got != "" {
+		t.Fatalf("expected cleared title after delete, got %q", got)
+	}
+}

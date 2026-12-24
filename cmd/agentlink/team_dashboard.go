@@ -19,6 +19,7 @@ import (
 	"runtime"
 	"strconv"
 	"strings"
+	"sync"
 	"sync/atomic"
 	"time"
 
@@ -250,6 +251,13 @@ func teamDashboardHandler(token, host, home string, lastAccess *atomic.Int64) ht
 	snapshotPath := rootPath + "snapshot"
 	pingPath := rootPath + "ping"
 	apiPrefix := rootPath + "api/"
+	type snapshotCall struct {
+		done     chan struct{}
+		snapshot teamDashboardSnapshot
+		err      error
+	}
+	var snapMu sync.Mutex
+	var inflight *snapshotCall
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		setTeamDashboardHeaders(w)
 		if r.Host != host {
@@ -290,17 +298,42 @@ func teamDashboardHandler(token, host, home string, lastAccess *atomic.Int64) ht
 			_, _ = w.Write(page)
 			return
 		}
-		ctx, cancel := context.WithTimeout(r.Context(), teamDashboardReadTimeout)
-		defer cancel()
-		snapshot, err := readTeamDashboardSnapshot(ctx, home, teamDashboardNow())
-		if err != nil {
+		snapMu.Lock()
+		call := inflight
+		leader := call == nil
+		if leader {
+			call = &snapshotCall{done: make(chan struct{})}
+			inflight = call
+		}
+		snapMu.Unlock()
+		if leader {
+			go func() {
+				ctx, cancel := context.WithTimeout(context.Background(), teamDashboardReadTimeout)
+				defer cancel()
+				snapshot, err := readTeamDashboardSnapshot(ctx, home, teamDashboardNow())
+				call.snapshot = snapshot
+				call.err = err
+				snapMu.Lock()
+				if inflight == call {
+					inflight = nil
+				}
+				snapMu.Unlock()
+				close(call.done)
+			}()
+		}
+		select {
+		case <-call.done:
+		case <-r.Context().Done():
+			return
+		}
+		if call.err != nil {
 			w.Header().Set("Content-Type", "application/json; charset=utf-8")
 			w.WriteHeader(http.StatusServiceUnavailable)
 			_, _ = io.WriteString(w, `{"error":"local dashboard data unavailable"}`)
 			return
 		}
 		w.Header().Set("Content-Type", "application/json; charset=utf-8")
-		if err := json.NewEncoder(w).Encode(snapshot); err != nil {
+		if err := json.NewEncoder(w).Encode(call.snapshot); err != nil {
 			return
 		}
 	})

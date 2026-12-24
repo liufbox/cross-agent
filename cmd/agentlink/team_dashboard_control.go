@@ -181,13 +181,19 @@ func buildTeamDashboardControls(ctx context.Context, home string, snap teamDashb
 		}
 	}
 	for _, proj := range snap.Projects {
-		dir, src := resolveProjectDefaultDir(home, proj.Project, claudeByProject[proj.Project])
+		if ctx.Err() != nil {
+			break
+		}
+		dir, src := resolveProjectDefaultDirWithConfig(home, proj.Project, claudeByProject[proj.Project], wsCfg)
 		controls.Projects[proj.Project] = teamDashboardProjectControl{
 			DefaultDir:        dir,
 			DirSource:         src,
 			ClaudeDefaultArgs: wsCfg.ProjectClaudeArgs[strings.ToLower(proj.Project)],
 		}
 		for _, member := range proj.Members {
+			if ctx.Err() != nil {
+				break
+			}
 			if strings.EqualFold(member.State, "OBSERVED") || member.ID == "" {
 				continue
 			}
@@ -206,7 +212,7 @@ func buildTeamDashboardControls(ctx context.Context, home string, snap teamDashb
 					mc.RunningLocal = local.Running
 					mc.LocalPID = local.PID
 					mc.AmbiguousLocal = local.Ambiguous
-					savedDir, dirSrc := resolveClaudeSessionDir(home, proj.Project, native.Native)
+					savedDir, dirSrc := resolveClaudeSessionDirWithConfig(home, proj.Project, native.Native, wsCfg)
 					mc.SavedDir = savedDir
 					mc.DirSource = dirSrc
 					channelOnline := member.SessionStatus == "CHANNEL"
