@@ -1118,13 +1118,17 @@ func claudeSilentDropStateTx(q sqlRowQueryer, project, memberID string, now, las
 		minUnknownAt = lastLifeAt + 1
 	}
 	info := ClaudeSilentDropInfo{LastLifeAt: lastLifeAt}
+	// Separate new-channel isolation (lastInboundHealAt) from last observed
+	// inbound ACK (lastAck) so concurrent in-flight deliveries on the SAME
+	// channel instance are not masked when one message ACKs before another
+	// times out.
 	if err := q.QueryRow(`SELECT COUNT(*), COALESCE(MIN(unknown_at),0), COALESCE(MAX(unknown_at),0)
 		FROM mail_messages
 		WHERE project=? AND target_id=? AND route='center'
 		  AND state='UNKNOWN' AND consumed_at=0
 		  AND unknown_reason='ACK_TIMEOUT'
 		  AND unknown_at>0 AND unknown_at>=?
-		  AND (claimed_at=0 OR claimed_at>?)`, project, memberID, minUnknownAt, lastLifeAt).Scan(&info.ConsecutiveTimeouts, &info.OldestTimeoutAt, &info.LatestTimeoutAt); err != nil {
+		  AND (claimed_at=0 OR claimed_at>?)`, project, memberID, minUnknownAt, lastInboundHealAt).Scan(&info.ConsecutiveTimeouts, &info.OldestTimeoutAt, &info.LatestTimeoutAt); err != nil {
 		return ClaudeSilentDropInfo{}, err
 	}
 	// Active unexpired InFlight must NOT be hidden by an inbound ACK on an older
@@ -1135,7 +1139,7 @@ func claudeSilentDropStateTx(q sqlRowQueryer, project, memberID string, now, las
 		COALESCE(SUM(CASE WHEN state='ATTEMPTED' AND claim_until>0 AND claim_until<=? AND claim_until>? AND (claimed_at=0 OR claimed_at>?) THEN 1 ELSE 0 END),0)
 		FROM mail_messages
 		WHERE project=? AND target_id=? AND route='center'
-		  AND consumed_at=0 AND state IN ('CLAIMED','ATTEMPTED')`, now, now, lastLifeAt, lastLifeAt, project, memberID).Scan(&info.InFlight, &info.ExpiredInFlight); err != nil {
+		  AND consumed_at=0 AND state IN ('CLAIMED','ATTEMPTED')`, now, now, lastLifeAt, lastInboundHealAt, project, memberID).Scan(&info.InFlight, &info.ExpiredInFlight); err != nil {
 		return ClaudeSilentDropInfo{}, err
 	}
 	info.ConsecutiveTimeouts += info.ExpiredInFlight

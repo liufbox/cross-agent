@@ -281,3 +281,50 @@ func TestClaudeSilentDropClaimedAtAttributionAndReleaseSuperseded(t *testing.T) 
 		t.Fatalf("new1 must remain ATTEMPTED, got %s err=%v", sNew1, err)
 	}
 }
+
+func TestClaudeSilentDropCountsOverlappingSameChannelTimeouts(t *testing.T) {
+	s, alice, carol := mailTestStore(t)
+	now := time.Now().Unix()
+
+	sendCenter := func(suffix string) string {
+		t.Helper()
+		r := mailRequest("send", fmt.Sprintf("%d-ovl-%s", now, suffix))
+		r.Target, r.Route, r.Text = "@carol", "center", "msg "+suffix
+		out, err := s.mail(r, alice)
+		if err != nil {
+			t.Fatal(err)
+		}
+		return out.ID
+	}
+
+	m1 := sendCenter("1")
+	m2 := sendCenter("2")
+	m3 := sendCenter("3")
+	m4 := sendCenter("4")
+	healAt := now - 1000
+
+	// Concurrent m1 & m2 on the same channel instance:
+	// m1 claimed T-900, ACKed T-600; m2 claimed T-888, timed out T-280 (AFTER m1 ACK).
+	if _, err := s.db.Exec(`UPDATE mail_messages SET state='ACKED',claimed_at=?,acked_at=?,consumed_at=? WHERE id=?`, now-900, now-600, now-590, m1); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := s.db.Exec(`UPDATE mail_messages SET state='UNKNOWN',unknown_reason='ACK_TIMEOUT',claimed_at=?,unknown_at=?,claim_until=0 WHERE id=?`, now-888, now-280, m2); err != nil {
+		t.Fatal(err)
+	}
+	// Subsequent m3 claimed T-200, expired ATTEMPTED at T-10 (not yet cleaned to UNKNOWN).
+	if _, err := s.db.Exec(`UPDATE mail_messages SET state='ATTEMPTED',claimed_at=?,claim_until=? WHERE id=?`, now-200, now-10, m3); err != nil {
+		t.Fatal(err)
+	}
+	// m4 active in-flight.
+	if _, err := s.db.Exec(`UPDATE mail_messages SET state='ATTEMPTED',claimed_at=?,claim_until=? WHERE id=?`, now-5, now+595, m4); err != nil {
+		t.Fatal(err)
+	}
+
+	st, err := s.ClaudeSilentDropState("p", carol.ID, now, healAt)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if st.ConsecutiveTimeouts != 2 || st.ExpiredInFlight != 1 || st.InFlight != 1 {
+		t.Fatalf("expected overlapping same-channel timeout m2 + expired m3 to count as 2 (InFlight=1), got %+v", st)
+	}
+}
