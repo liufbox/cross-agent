@@ -44,12 +44,19 @@ func TestHandoffBriefWriteSanitizeLimitAndFallback(t *testing.T) {
 		t.Fatalf("secret leaked in handoff-brief: %q", saved.HandoffBrief.Decisions)
 	}
 
-	// Fallback synthesis when member never wrote a brief leaks ZERO message body.
-	if _, err := s.Do(Request{
+	// Fallback synthesis when member never wrote a brief leaks ZERO message body,
+	// while extracting .md ledger pointers from role and worktree/branch from mail_work_state.
+	w.Role = "业务线协调；台账 ledger-业务3-member17.md 与 PROGRESS.md"
+	sentBrief, err := s.Do(Request{
 		Op: "send", Platform: "claude", Native: "80000000-0000-4000-8000-000000000001", Secret: "s-pm",
 		Target: "@worker", Route: "center", Text: "TOP_SECRET_BODY_DO_NOT_LEAK",
 		ID: fmt.Sprintf("%d-brief-secret", time.Now().Unix()),
-	}); err != nil {
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := s.db.Exec(`INSERT INTO mail_work_state(message_id,project,task_id,owner_member_id,worktree,git_branch,updated_at) VALUES(?,?,?,?,?,?,?)`,
+		sentBrief.ID, proj, sentBrief.ID, w.ID, `F:\code\.worktrees\parked-b-f5`, "feat/parked-b-f5", time.Now().Unix()); err != nil {
 		t.Fatal(err)
 	}
 	tx, err := s.db.Begin()
@@ -63,6 +70,9 @@ func TestHandoffBriefWriteSanitizeLimitAndFallback(t *testing.T) {
 	}
 	if strings.Contains(synth.InFlight, "TOP_SECRET_BODY_DO_NOT_LEAK") {
 		t.Fatalf("synthesized brief leaked mail body: %q", synth.InFlight)
+	}
+	if !strings.Contains(synth.Decisions, "ledger-业务3-member17.md") || !strings.Contains(synth.Decisions, "PROGRESS.md") || !strings.Contains(synth.Decisions, "feat/parked-b-f5") {
+		t.Fatalf("synthesized brief missing ledger/worktree pointers: %q", synth.Decisions)
 	}
 }
 

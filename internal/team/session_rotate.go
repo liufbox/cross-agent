@@ -4,9 +4,12 @@ import (
 	"database/sql"
 	"errors"
 	"fmt"
+	"regexp"
 	"strings"
 	"time"
 )
+
+var briefMarkdownRefPattern = regexp.MustCompile(`(?i)[\p{L}\p{N}_./-]+\.md`)
 
 const (
 	handoffBriefMaxBytes          = 8192
@@ -171,6 +174,56 @@ func loadOrSynthesizeHandoffBriefTx(tx *sql.Tx, project string, from Member, now
 	}
 
 	// Synthesize a compact metadata-only brief (ZERO message bodies, <= 8 KiB).
+	var ledgerRefs []string
+	seenLedger := map[string]bool{}
+	for _, match := range briefMarkdownRefPattern.FindAllString(from.Role, -1) {
+		if len(ledgerRefs) >= 8 {
+			break
+		}
+		clean := strings.TrimSpace(match)
+		key := strings.ToLower(clean)
+		if clean == "" || seenLedger[key] {
+			continue
+		}
+		seenLedger[key] = true
+		ledgerRefs = append(ledgerRefs, clean)
+	}
+
+	var gitPointers []string
+	seenGit := map[string]bool{}
+	wRows, wErr := tx.Query(`SELECT worktree,working_dir,git_branch FROM mail_work_state
+		WHERE project=? AND owner_member_id=? AND (worktree<>'' OR working_dir<>'' OR git_branch<>'')
+		ORDER BY updated_at DESC LIMIT 16`, project, from.ID)
+	if wErr == nil {
+		for wRows.Next() {
+			if len(gitPointers) >= 4 {
+				break
+			}
+			var wt, wd, br string
+			if sErr := wRows.Scan(&wt, &wd, &br); sErr != nil {
+				continue
+			}
+			loc := strings.TrimSpace(wt)
+			if loc == "" {
+				loc = strings.TrimSpace(wd)
+			}
+			entry := loc
+			if strings.TrimSpace(br) != "" {
+				if entry != "" {
+					entry += " (branch=" + strings.TrimSpace(br) + ")"
+				} else {
+					entry = "branch=" + strings.TrimSpace(br)
+				}
+			}
+			if entry == "" || seenGit[entry] {
+				continue
+			}
+			seenGit[entry] = true
+			gitPointers = append(gitPointers, cleanSingleLineField(entry, 200))
+		}
+		wRows.Close()
+	}
+
 	var gLines []string
 	gRows, gErr := tx.Query(`SELECT group_id,name FROM groups WHERE project=? ORDER BY group_id LIMIT 16`, project)
 	if gErr == nil {
@@ -220,10 +273,17 @@ func loadOrSynthesizeHandoffBriefTx(tx *sql.Tx, project string, from Member, now
 	}
 
 	goal := SanitizeWorkText("Auto-synthesized brief for @"+from.Alias+" (role: "+from.Role+")", 512)
-	decisions := ""
+	var decisionParts []string
 	if len(gLines) > 0 {
-		decisions = SanitizeWorkText("Active groups: "+strings.Join(gLines, ", "), 1500)
+		decisionParts = append(decisionParts, "Active groups: "+strings.Join(gLines, ", "))
 	}
+	if len(ledgerRefs) > 0 {
+		decisionParts = append(decisionParts, "Referenced ledgers: "+strings.Join(ledgerRefs, ", "))
+	}
+	if len(gitPointers) > 0 {
+		decisionParts = append(decisionParts, "Local worktrees/branches (do NOT delete): "+strings.Join(gitPointers, "; "))
+	}
+	decisions := SanitizeWorkText(strings.Join(decisionParts, "\n"), 1800)
 	var inFlightParts []string
 	if len(tLines) > 0 {
 		inFlightParts = append(inFlightParts, "Unsettled tasks:\n- "+strings.Join(tLines, "\n- "))
@@ -232,7 +292,7 @@ func loadOrSynthesizeHandoffBriefTx(tx *sql.Tx, project string, from Member, now
 		inFlightParts = append(inFlightParts, fmt.Sprintf("Unsettled mail count: %d\n- %s", unsettledCount, strings.Join(mLines, "\n- ")))
 	}
 	inFlight := SanitizeWorkText(strings.Join(inFlightParts, "\n"), 4096)
-	nextSteps := SanitizeWorkText("Review migrated tasks/messages above and confirm current status before dispatching new work. Do NOT read previous session logs.", 512)
+	nextSteps := SanitizeWorkText("Read any referenced local ledger .md files and review migrated tasks/messages before dispatching new work. Do NOT read previous session logs and do NOT delete unconfirmed local branches or .worktrees.", 512)
 	return &HandoffBrief{
 		Project:     project,
 		MemberAlias: from.Alias,

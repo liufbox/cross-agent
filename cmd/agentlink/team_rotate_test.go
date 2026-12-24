@@ -258,10 +258,18 @@ func TestDashboardSessionRotateAPIsAndRollback(t *testing.T) {
 		t.Fatalf("expected session-name instruction in authorize prompt, body=%s", rr.Body.String())
 	}
 
-	// Claude rotate prompt has ZERO double quotes and explicit same-turn verify->rotate instruction.
+	// Claude rotate prompt has ZERO double quotes, explicit same-turn verify->rotate, and ledger/worktree preservation.
 	prompt := buildDashboardClaudeRotatePrompt(`C:\AgentLink\agentlink.exe`, proj, "pm", "buy")
-	if strings.Contains(prompt, `"`) || !strings.Contains(prompt, "PENDING") || !strings.Contains(prompt, "同一回合") || !strings.Contains(prompt, "session-rotate --from @pm") {
+	if strings.Contains(prompt, `"`) || !strings.Contains(prompt, "PENDING") || !strings.Contains(prompt, "同一回合") || !strings.Contains(prompt, "session-rotate --from @pm") || !strings.Contains(prompt, ".worktrees") || !strings.Contains(prompt, "台账 .md") {
 		t.Fatalf("invalid Claude rotate prompt: %q", prompt)
+	}
+	briefPrompt := buildDashboardHandoffBriefPrompt(`C:\AgentLink\agentlink.exe`, proj, "pm")
+	if !strings.Contains(briefPrompt, ".worktrees") || !strings.Contains(briefPrompt, "ledger-*.md") {
+		t.Fatalf("invalid handoff brief prompt: %q", briefPrompt)
+	}
+	desktopPrompt := buildDashboardDesktopRotatePrompt(`C:\AgentLink\agentlink.exe`, proj, "pm", "antigravity", "buy", "PM")
+	if !strings.Contains(desktopPrompt, ".worktrees") || !strings.Contains(desktopPrompt, "台账 .md") {
+		t.Fatalf("invalid desktop rotate prompt: %q", desktopPrompt)
 	}
 }
 
