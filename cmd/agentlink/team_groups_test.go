@@ -230,10 +230,25 @@ func TestDashboardGroupControlsAndHTMLContracts(t *testing.T) {
 		"GROUP_LEAD_VACATED",
 		"GROUP_LEAD_CHANGED",
 		"故障/崩溃接管",
+		"[hidden]{display:none!important}",
+		`.ctrl-field input:not([type="checkbox"])`,
+		"function memberHumanName(m)",
+		"function memberPickLabel(m",
+		"function masterGroupSyncPrompt(",
+		"function leadGroupSyncPrompt(",
+		`id="group-sync-bar"`,
+		"复制通知总控提示",
+		"通知总控同步分组",
+		"groupManageTab",
+		"issues-fold",
+		"compact-view",
 	} {
 		if !strings.Contains(src, want) {
 			t.Errorf("dashboard.html missing required R6.8 contract: %q", want)
 		}
+	}
+	if strings.Contains(src, `id="group-toggle"`) {
+		t.Fatal("dashboard.html must remove the legacy duplicate #group-toggle button")
 	}
 	// Avoid unused import warning if time package stays unused.
 	_ = time.Second
