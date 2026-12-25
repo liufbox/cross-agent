@@ -90,7 +90,7 @@ func (c *command) teamSessionRotate(ctx context.Context, args []string) error {
 
 func buildDashboardHandoffBriefPrompt(exePath, project, alias string) string {
 	return fmt.Sprintf(
-		"用户准备对你执行「主动瘦身换班」（新会话故意不读旧日志，请精简落盘交接简报）。请使用 & '%s' 执行 team handoff-brief --goal '...' --decisions '...' --in-flight '...' --pending-human '...' --next-steps '...'（合计 <= 8 KiB，只写当前项目 %s / @%s 的关键上下文、已定决策、在途项和下一步，勿贴日志原文）。请务必顺带列出：① 核心台账/进度 .md 文件路径（如 ledger-*.md、PROGRESS.md、REPORT.md）；② 尚未推送远端或标记 parked 的本地 git 分支 / .worktrees 路径（提醒继任者勿误删）。落盘成功并回复「简报已存盘」后，请等待用户退出本会话。",
+		"用户准备对你执行「主动瘦身换班」（新会话故意不读旧日志，请精简落盘交接简报）。请使用 & '%s' 执行 team handoff-brief --goal '...' --decisions '...' --in-flight '...' --pending-human '...' --next-steps '...'（合计 <= 8 KiB，只写当前项目 %s / @%s 的关键上下文、已定决策、在途项和下一步，勿贴日志原文）。请务必顺带列出：① 核心台账/进度 .md 文件路径（如 ledger-*.md、PROGRESS.md、REPORT.md）；② 尚未推送远端或标记 parked 的本地 git 分支 / .worktrees 路径（提醒继任者勿误删）；③ 原生持续调度清单（如 Claude 的 /loop 周期与指令、Codex 的 goal 目标与退出条件、Antigravity 的 /schedule cron 与 /goal）：如有请写入 --next-steps，并在退出前先取消旧的常驻定时任务（如 IsDaemon=true 的 cron）以防双跑；若无则写「无」。落盘成功并回复「简报已存盘」后，请等待用户退出本会话。",
 		exePath, project, alias,
 	)
 }
@@ -104,7 +104,7 @@ func buildDashboardClaudeRotatePrompt(exePath, project, fromAlias, groupID strin
 		joinCmd += " --group " + strings.ToLower(strings.TrimSpace(groupID))
 	}
 	return fmt.Sprintf(
-		"我授权你作为 @%s 的主动瘦身接班会话（故意不读取旧会话日志）。请严格按两回合完成接班：第 1 回合运行 %s ；若返回 PENDING，立即结束本回合等待 AgentLink Channel 推送验证挑战。第 2 回合收到验证挑战后，执行 team verify 变为 READY，并在同一回合内紧接着立刻执行 & '%s' team session-rotate --from @%s 完成过户并退役旧会话（不要停在 READY 等用户催）。成功后立即阅读返回的精简 handoff_brief 及其引用的本地台账 .md 文件（结合 groups、tasks 与未结消息无缝接续）；严禁读取旧会话大日志文件，也不要误删未确认的本地分支或 .worktrees 目录。最终只报 ROTATED 结果或真实错误。",
+		"我授权你作为 @%s 的主动瘦身接班会话（故意不读取旧会话日志）。请严格按两回合完成接班：第 1 回合运行 %s ；若返回 PENDING，立即结束本回合等待 AgentLink Channel 推送验证挑战。第 2 回合收到验证挑战后，执行 team verify 变为 READY，并在同一回合内紧接着立刻执行 & '%s' team session-rotate --from @%s 完成过户并退役旧会话（不要停在 READY 等用户催）。成功后立即阅读返回的精简 handoff_brief 及其引用的本地台账 .md 文件（结合 groups、tasks 与未结消息无缝接续）；若 handoff_brief 中记录了原会话的 /loop、goal 或定时任务，接班后按本平台能力向用户确认后重建（不擅自开启未授权的后台常驻循环）。严禁读取旧会话大日志文件，也不要误删未确认的本地分支或 .worktrees 目录。最终只报 ROTATED 结果或真实错误。",
 		fromAlias, joinCmd, exePath, fromAlias,
 	)
 }
@@ -144,7 +144,7 @@ func buildDashboardDesktopRotatePrompt(exePath, project, fromAlias, fromPlatform
 		nameStep = fmt.Sprintf("（若是 Antigravity 接班会话，紧接着执行 & '%s' team session-name --name %s 沿用原显示名，方便看板识别）", exePath, psSingleQuote(clean))
 	}
 	return fmt.Sprintf(
-		"我授权你作为 @%s（原 %s）的主动瘦身接班会话（故意不读取旧会话日志）。请使用 & '%s' 按序执行：1) 先查 team health；2) 执行 %s（Antigravity 根会话加 --verify-now），PENDING 期间按正常协议完成 verify 变为 READY；3) 变为 READY 后执行 & '%s' team session-rotate --from @%s %s；4) 成功后立即阅读返回的精简 handoff_brief 及其引用的本地台账 .md 文件（结合 groups、tasks 与未结消息无缝接续），严禁读取旧会话大日志文件，也不要误删未确认的本地分支或 .worktrees 目录。只报 ROTATED 结果或真实错误。",
+		"我授权你作为 @%s（原 %s）的主动瘦身接班会话（故意不读取旧会话日志）。请使用 & '%s' 按序执行：1) 先查 team health；2) 执行 %s（Antigravity 根会话加 --verify-now），PENDING 期间按正常协议完成 verify 变为 READY；3) 变为 READY 后执行 & '%s' team session-rotate --from @%s %s；4) 成功后立即阅读返回的精简 handoff_brief 及其引用的本地台账 .md 文件（结合 groups、tasks 与未结消息无缝接续）；若 handoff_brief 中记录了原会话的 /loop、goal 或定时任务，接班后按当前平台对应机制（Codex goal / Antigravity /schedule 或 /goal）向用户确认后重建，且勿在旧会话未停前双跑。严禁读取旧会话大日志文件，也不要误删未确认的本地分支或 .worktrees 目录。只报 ROTATED 结果或真实错误。",
 		fromAlias, fromPlatform, exePath, joinCmd, exePath, fromAlias, nameStep,
 	)
 }
