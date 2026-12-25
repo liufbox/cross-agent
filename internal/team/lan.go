@@ -70,6 +70,7 @@ type OutboxItem struct {
 	MsgType        string `json:"msg_type"`
 	Scope          string `json:"scope,omitempty"`
 	Acceptance     string `json:"acceptance,omitempty"`
+	BypassTier     bool   `json:"bypass_tier,omitempty"`
 	State          string `json:"state"`
 	MessageID      string `json:"message_id,omitempty"`
 	LastError      string `json:"last_error,omitempty"`
@@ -115,6 +116,8 @@ type ProjectSnapshot struct {
 	TaskEvents            []SnapshotTaskEvent             `json:"task_events"`
 	LanPeers              []SnapshotLanPeer               `json:"lan_peers"`
 	Allowlist             []string                        `json:"allowlist,omitempty"`
+	Groups                []SnapshotGroup                 `json:"groups,omitempty"`
+	SessionHandoffBriefs  []SnapshotHandoffBrief          `json:"session_handoff_briefs,omitempty"`
 }
 
 // LanTeamConfig stores the local machine's team LAN enrollment settings (row id=1).
@@ -174,25 +177,29 @@ type SnapshotProject struct {
 	LanEnabled      int64  `json:"lan_enabled"`
 	LanEpoch        int64  `json:"lan_epoch"`
 	LanLocator      string `json:"lan_locator"`
-	LanTokenHash    string `json:"lan_token_hash"`
-	LanTokenVersion int64  `json:"lan_token_version"`
-	LanRetired      int64  `json:"lan_retired"`
+	LanTokenHash     string `json:"lan_token_hash"`
+	LanTokenVersion  int64  `json:"lan_token_version"`
+	LanRetired       int64  `json:"lan_retired"`
+	TierMode         string `json:"tier_mode,omitempty"`
+	CrossGroupPolicy string `json:"cross_group_policy,omitempty"`
 }
 
 type SnapshotMember struct {
-	ID            string `json:"id"`
-	Project       string `json:"project"`
-	Platform      string `json:"platform"`
-	Native        string `json:"native"`
-	Alias         string `json:"alias"`
-	Role          string `json:"role"`
-	Peer          string `json:"peer"`
-	Secret        string `json:"secret"`
-	State         string `json:"state"`
-	RoleUpdatedAt int64  `json:"role_updated_at"`
-	TaskTracker   int64  `json:"task_tracker"`
-	MachineID     string `json:"machine_id"`
-	MachineName   string `json:"machine_name"`
+	ID                string `json:"id"`
+	Project           string `json:"project"`
+	Platform          string `json:"platform"`
+	Native            string `json:"native"`
+	Alias             string `json:"alias"`
+	Role              string `json:"role"`
+	Peer              string `json:"peer"`
+	Secret            string `json:"secret"`
+	State             string `json:"state"`
+	RoleUpdatedAt     int64  `json:"role_updated_at"`
+	TaskTracker       int64  `json:"task_tracker"`
+	MachineID         string `json:"machine_id"`
+	MachineName       string `json:"machine_name"`
+	GroupID           string `json:"group_id,omitempty"`
+	RotatedToMemberID string `json:"rotated_to_member_id,omitempty"`
 }
 
 type SnapshotMemberExit struct {
@@ -350,13 +357,16 @@ type SnapshotMailOwnershipChange struct {
 }
 
 type SnapshotSessionTakeoverGrant struct {
-	Project         string `json:"project"`
-	FromMemberID    string `json:"from_member_id"`
-	ToMemberID      string `json:"to_member_id"`
-	AuthorizedBy    string `json:"authorized_by"`
-	AuthorizedUntil int64  `json:"authorized_until"`
-	Reason          string `json:"reason"`
-	CreatedAt       int64  `json:"created_at"`
+	Project           string `json:"project"`
+	FromMemberID      string `json:"from_member_id"`
+	ToMemberID        string `json:"to_member_id"`
+	AuthorizedBy      string `json:"authorized_by"`
+	AuthorizedUntil   int64  `json:"authorized_until"`
+	Reason            string `json:"reason"`
+	CreatedAt         int64  `json:"created_at"`
+	Mode              string `json:"mode,omitempty"`
+	ExpectedMainEpoch int64  `json:"expected_main_epoch,omitempty"`
+	ExpectedLeadEpoch int64  `json:"expected_lead_epoch,omitempty"`
 }
 
 type SnapshotTask struct {
@@ -373,6 +383,31 @@ type SnapshotTask struct {
 	UpdatedBy  string `json:"updated_by"`
 	CreatedAt  int64  `json:"created_at"`
 	UpdatedAt  int64  `json:"updated_at"`
+	GroupID    string `json:"group_id,omitempty"`
+}
+
+type SnapshotGroup struct {
+	Project      string `json:"project"`
+	GroupID      string `json:"group_id"`
+	Name         string `json:"name"`
+	Kind         string `json:"kind"`
+	Scope        string `json:"scope"`
+	LeadMemberID string `json:"lead_member_id"`
+	LeadEpoch    int64  `json:"lead_epoch"`
+	Version      int64  `json:"version"`
+	CreatedAt    int64  `json:"created_at"`
+	UpdatedAt    int64  `json:"updated_at"`
+}
+
+type SnapshotHandoffBrief struct {
+	Project      string `json:"project"`
+	MemberID     string `json:"member_id"`
+	Goal         string `json:"goal"`
+	Decisions    string `json:"decisions"`
+	InFlight     string `json:"in_flight"`
+	PendingHuman string `json:"pending_human"`
+	NextSteps    string `json:"next_steps"`
+	UpdatedAt    int64  `json:"updated_at"`
 }
 
 type SnapshotTaskEvent struct {
@@ -425,7 +460,7 @@ func checkMachineOwnership(memberMachineID, reqMachineID string) error {
 
 func isReadOnlyTeamOp(op string) bool {
 	switch op {
-	case "whoami", "members", "find", "status", "status-id", "status-unknown", "events", "recover", "task-list", "task-show":
+	case "whoami", "members", "find", "status", "status-id", "status-unknown", "events", "recover", "task-list", "task-show", "group-list", "mail-inbox-batch":
 		return true
 	default:
 		return false
@@ -570,7 +605,10 @@ CREATE TABLE IF NOT EXISTS lan_backups (
 	if err != nil {
 		return err
 	}
-	return ensureColumn(db, "lan_machines", "issued_ms", "issued_ms INTEGER NOT NULL DEFAULT 0")
+	if err := ensureColumn(db, "lan_machines", "issued_ms", "issued_ms INTEGER NOT NULL DEFAULT 0"); err != nil {
+		return err
+	}
+	return ensureColumn(db, "lan_outbox", "bypass_tier", "bypass_tier INTEGER NOT NULL DEFAULT 0")
 }
 
 func scanLanProjectConfig(scanner interface{ Scan(...any) error }) (LanProjectConfig, error) {
@@ -1170,18 +1208,20 @@ WHERE project=?`, updateAddrs, addrsJSON, epoch, epoch, connectedAt, connectedAt
 	return nil
 }
 
-const outboxSelectCols = `request_id,project,sender_platform,sender_native,sender_secret,target,target_id,text,ref,task_id,msg_type,scope,acceptance,state,message_id,last_error,created_at,updated_at`
+const outboxSelectCols = `request_id,project,sender_platform,sender_native,sender_secret,target,target_id,text,ref,task_id,msg_type,scope,acceptance,bypass_tier,state,message_id,last_error,created_at,updated_at`
 
 func scanOutboxItem(scanner interface{ Scan(...any) error }) (OutboxItem, error) {
 	var item OutboxItem
+	var bypassTier int
 	if err := scanner.Scan(
 		&item.RequestID, &item.Project, &item.SenderPlatform, &item.SenderNative, &item.SenderSecret,
 		&item.Target, &item.TargetID, &item.Text, &item.Ref, &item.TaskID, &item.MsgType,
-		&item.Scope, &item.Acceptance, &item.State, &item.MessageID, &item.LastError,
+		&item.Scope, &item.Acceptance, &bypassTier, &item.State, &item.MessageID, &item.LastError,
 		&item.CreatedAt, &item.UpdatedAt,
 	); err != nil {
 		return OutboxItem{}, err
 	}
+	item.BypassTier = bypassTier != 0
 	return item, nil
 }
 
@@ -1221,7 +1261,8 @@ func (s *Store) StageOutbox(item OutboxItem) (OutboxItem, error) {
 			subtle.ConstantTimeCompare([]byte(existing.SenderSecret), []byte(item.SenderSecret)) != 1 ||
 			existing.Target != item.Target || existing.TargetID != item.TargetID ||
 			existing.Text != item.Text || existing.Ref != item.Ref || existing.TaskID != item.TaskID ||
-			existing.MsgType != item.MsgType || existing.Scope != item.Scope || existing.Acceptance != item.Acceptance {
+			existing.MsgType != item.MsgType || existing.Scope != item.Scope || existing.Acceptance != item.Acceptance ||
+			existing.BypassTier != item.BypassTier {
 			return OutboxItem{}, errors.New("outbox request_id was already used with different content")
 		}
 		return existing, nil
@@ -1230,11 +1271,11 @@ func (s *Store) StageOutbox(item OutboxItem) (OutboxItem, error) {
 		return OutboxItem{}, err
 	}
 	if _, err := tx.Exec(`
-INSERT INTO lan_outbox(request_id,project,sender_platform,sender_native,sender_secret,target,target_id,text,ref,task_id,msg_type,scope,acceptance,state,message_id,last_error,created_at,updated_at)
-VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,'STAGED','','',?,?)`,
+INSERT INTO lan_outbox(request_id,project,sender_platform,sender_native,sender_secret,target,target_id,text,ref,task_id,msg_type,scope,acceptance,bypass_tier,state,message_id,last_error,created_at,updated_at)
+VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,'STAGED','','',?,?)`,
 		item.RequestID, item.Project, item.SenderPlatform, item.SenderNative, item.SenderSecret,
 		item.Target, item.TargetID, item.Text, item.Ref, item.TaskID, item.MsgType,
-		item.Scope, item.Acceptance, item.CreatedAt, item.UpdatedAt,
+		item.Scope, item.Acceptance, boolInt(item.BypassTier), item.CreatedAt, item.UpdatedAt,
 	); err != nil {
 		return OutboxItem{}, err
 	}
@@ -1325,7 +1366,8 @@ func (s *Store) ProjectDataRevision(project string) (string, error) {
 	}
 	defer tx.Rollback()
 	var projVersion, lanEpoch int64
-	if err := tx.QueryRow(`SELECT version, lan_epoch FROM projects WHERE id=?`, project).Scan(&projVersion, &lanEpoch); err != nil {
+	var tierMode, crossGroupPolicy string
+	if err := tx.QueryRow(`SELECT version, lan_epoch, COALESCE(tier_mode,'flat'), COALESCE(cross_group_policy,'via_lead') FROM projects WHERE id=?`, project).Scan(&projVersion, &lanEpoch, &tierMode, &crossGroupPolicy); err != nil {
 		if errors.Is(err, sql.ErrNoRows) {
 			return "", errors.New("project not found")
 		}
@@ -1334,6 +1376,8 @@ func (s *Store) ProjectDataRevision(project string) (string, error) {
 	var mailEventsMaxID, taskEventsMaxID, memberEventsMaxID int64
 	var mailCount, taskCount, peerCount, allowCount int64
 	var mailMaxUpdated, taskMaxUpdated int64
+	var groupCount, groupMaxUpdated, groupVerSum int64
+	var briefCount, briefMaxUpdated int64
 	var peerStates string
 	var allowList string
 	if err := tx.QueryRow(`SELECT COALESCE(MAX(id),0) FROM mail_events WHERE project=?`, project).Scan(&mailEventsMaxID); err != nil {
@@ -1351,6 +1395,12 @@ func (s *Store) ProjectDataRevision(project string) (string, error) {
 	if err := tx.QueryRow(`SELECT COUNT(*), COALESCE(MAX(updated_at),0) FROM tasks WHERE project=?`, project).Scan(&taskCount, &taskMaxUpdated); err != nil {
 		return "", err
 	}
+	if err := tx.QueryRow(`SELECT COUNT(*), COALESCE(MAX(updated_at),0), COALESCE(SUM(version),0) FROM groups WHERE project=?`, project).Scan(&groupCount, &groupMaxUpdated, &groupVerSum); err != nil {
+		return "", err
+	}
+	if err := tx.QueryRow(`SELECT COUNT(*), COALESCE(MAX(updated_at),0) FROM session_handoff_briefs WHERE project=?`, project).Scan(&briefCount, &briefMaxUpdated); err != nil {
+		return "", err
+	}
 	if err := tx.QueryRow(`SELECT COUNT(*) FROM lan_peers WHERE project=?`, project).Scan(&peerCount); err != nil {
 		return "", err
 	}
@@ -1363,11 +1413,13 @@ func (s *Store) ProjectDataRevision(project string) (string, error) {
 	if err := tx.QueryRow(`SELECT COALESCE(GROUP_CONCAT(machine_id, ','), '') FROM (SELECT machine_id FROM lan_project_allowlist WHERE project=? ORDER BY machine_id ASC)`, project).Scan(&allowList); err != nil {
 		return "", err
 	}
-	payload := fmt.Sprintf("v1:%s:%d:%d:%d:%d:%d:%d:%d:%d:%d:%d:%d:%s:%s",
-		project, projVersion, lanEpoch,
+	payload := fmt.Sprintf("v2:%s:%d:%d:%s:%s:%d:%d:%d:%d:%d:%d:%d:%d:%d:%d:%d:%d:%d:%d:%s:%s",
+		project, projVersion, lanEpoch, tierMode, crossGroupPolicy,
 		mailEventsMaxID, taskEventsMaxID, memberEventsMaxID,
 		mailCount, taskCount, peerCount, allowCount,
 		mailMaxUpdated, taskMaxUpdated,
+		groupCount, groupMaxUpdated, groupVerSum,
+		briefCount, briefMaxUpdated,
 		peerStates, allowList,
 	)
 	sum := sha256.Sum256([]byte(payload))
@@ -1401,8 +1453,8 @@ func (s *Store) ExportProjectSnapshotForMachine(project string, retire bool, cen
 	defer tx.Rollback()
 
 	var p SnapshotProject
-	err = tx.QueryRow(`SELECT id,name,main_id,version,main_epoch,lan_enabled,lan_epoch,lan_locator,lan_token_hash,lan_token_version,lan_retired FROM projects WHERE id=?`, project).
-		Scan(&p.ID, &p.Name, &p.MainID, &p.Version, &p.MainEpoch, &p.LanEnabled, &p.LanEpoch, &p.LanLocator, &p.LanTokenHash, &p.LanTokenVersion, &p.LanRetired)
+	err = tx.QueryRow(`SELECT id,name,main_id,version,main_epoch,lan_enabled,lan_epoch,lan_locator,lan_token_hash,lan_token_version,lan_retired,COALESCE(tier_mode,'flat'),COALESCE(cross_group_policy,'via_lead') FROM projects WHERE id=?`, project).
+		Scan(&p.ID, &p.Name, &p.MainID, &p.Version, &p.MainEpoch, &p.LanEnabled, &p.LanEpoch, &p.LanLocator, &p.LanTokenHash, &p.LanTokenVersion, &p.LanRetired, &p.TierMode, &p.CrossGroupPolicy)
 	if errors.Is(err, sql.ErrNoRows) {
 		return ProjectSnapshot{}, errors.New("project not found")
 	}
@@ -1442,12 +1494,12 @@ func (s *Store) ExportProjectSnapshotForMachine(project string, retire bool, cen
 	}
 
 	// 2. members
-	if rows, err := tx.Query(`SELECT id,project,platform,native,alias,role,peer,secret,state,role_updated_at,task_tracker,machine_id,machine_name FROM members WHERE project=? ORDER BY id ASC`, project); err != nil {
+	if rows, err := tx.Query(`SELECT id,project,platform,native,alias,role,peer,secret,state,role_updated_at,task_tracker,machine_id,machine_name,COALESCE(group_id,''),COALESCE(rotated_to_member_id,'') FROM members WHERE project=? ORDER BY id ASC`, project); err != nil {
 		return ProjectSnapshot{}, err
 	} else {
 		for rows.Next() {
 			var r SnapshotMember
-			if err := rows.Scan(&r.ID, &r.Project, &r.Platform, &r.Native, &r.Alias, &r.Role, &r.Peer, &r.Secret, &r.State, &r.RoleUpdatedAt, &r.TaskTracker, &r.MachineID, &r.MachineName); err != nil {
+			if err := rows.Scan(&r.ID, &r.Project, &r.Platform, &r.Native, &r.Alias, &r.Role, &r.Peer, &r.Secret, &r.State, &r.RoleUpdatedAt, &r.TaskTracker, &r.MachineID, &r.MachineName, &r.GroupID, &r.RotatedToMemberID); err != nil {
 				rows.Close()
 				return ProjectSnapshot{}, err
 			}
@@ -1629,12 +1681,12 @@ func (s *Store) ExportProjectSnapshotForMachine(project string, retire bool, cen
 	}
 
 	// 12. session_takeover_grants
-	if rows, err := tx.Query(`SELECT project,from_member_id,to_member_id,authorized_by,authorized_until,reason,created_at FROM session_takeover_grants WHERE project=? ORDER BY from_member_id ASC`, project); err != nil {
+	if rows, err := tx.Query(`SELECT project,from_member_id,to_member_id,authorized_by,authorized_until,reason,created_at,COALESCE(mode,'takeover'),COALESCE(expected_main_epoch,0),COALESCE(expected_lead_epoch,0) FROM session_takeover_grants WHERE project=? ORDER BY from_member_id ASC`, project); err != nil {
 		return ProjectSnapshot{}, err
 	} else {
 		for rows.Next() {
 			var r SnapshotSessionTakeoverGrant
-			if err := rows.Scan(&r.Project, &r.FromMemberID, &r.ToMemberID, &r.AuthorizedBy, &r.AuthorizedUntil, &r.Reason, &r.CreatedAt); err != nil {
+			if err := rows.Scan(&r.Project, &r.FromMemberID, &r.ToMemberID, &r.AuthorizedBy, &r.AuthorizedUntil, &r.Reason, &r.CreatedAt, &r.Mode, &r.ExpectedMainEpoch, &r.ExpectedLeadEpoch); err != nil {
 				rows.Close()
 				return ProjectSnapshot{}, err
 			}
@@ -1648,12 +1700,12 @@ func (s *Store) ExportProjectSnapshotForMachine(project string, retire bool, cen
 	}
 
 	// 13. tasks
-	if rows, err := tx.Query(`SELECT project,task_id,title,state,owner_id,reviewer_id,deps_json,spec_ref,summary,version,updated_by,created_at,updated_at FROM tasks WHERE project=? ORDER BY task_id ASC`, project); err != nil {
+	if rows, err := tx.Query(`SELECT project,task_id,title,state,owner_id,reviewer_id,deps_json,spec_ref,summary,version,updated_by,created_at,updated_at,COALESCE(group_id,'') FROM tasks WHERE project=? ORDER BY task_id ASC`, project); err != nil {
 		return ProjectSnapshot{}, err
 	} else {
 		for rows.Next() {
 			var r SnapshotTask
-			if err := rows.Scan(&r.Project, &r.TaskID, &r.Title, &r.State, &r.OwnerID, &r.ReviewerID, &r.DepsJSON, &r.SpecRef, &r.Summary, &r.Version, &r.UpdatedBy, &r.CreatedAt, &r.UpdatedAt); err != nil {
+			if err := rows.Scan(&r.Project, &r.TaskID, &r.Title, &r.State, &r.OwnerID, &r.ReviewerID, &r.DepsJSON, &r.SpecRef, &r.Summary, &r.Version, &r.UpdatedBy, &r.CreatedAt, &r.UpdatedAt, &r.GroupID); err != nil {
 				rows.Close()
 				return ProjectSnapshot{}, err
 			}
@@ -1725,6 +1777,44 @@ func (s *Store) ExportProjectSnapshotForMachine(project string, retire bool, cen
 		rows.Close()
 	}
 
+	// 17. groups (R6.8)
+	if rows, err := tx.Query(`SELECT project,group_id,name,kind,scope,lead_member_id,lead_epoch,version,created_at,updated_at FROM groups WHERE project=? ORDER BY group_id ASC`, project); err != nil {
+		return ProjectSnapshot{}, err
+	} else {
+		for rows.Next() {
+			var r SnapshotGroup
+			if err := rows.Scan(&r.Project, &r.GroupID, &r.Name, &r.Kind, &r.Scope, &r.LeadMemberID, &r.LeadEpoch, &r.Version, &r.CreatedAt, &r.UpdatedAt); err != nil {
+				rows.Close()
+				return ProjectSnapshot{}, err
+			}
+			snap.Groups = append(snap.Groups, r)
+		}
+		if err := rows.Err(); err != nil {
+			rows.Close()
+			return ProjectSnapshot{}, err
+		}
+		rows.Close()
+	}
+
+	// 18. session_handoff_briefs (R6.8)
+	if rows, err := tx.Query(`SELECT project,member_id,goal,decisions,in_flight,pending_human,next_steps,updated_at FROM session_handoff_briefs WHERE project=? ORDER BY member_id ASC`, project); err != nil {
+		return ProjectSnapshot{}, err
+	} else {
+		for rows.Next() {
+			var r SnapshotHandoffBrief
+			if err := rows.Scan(&r.Project, &r.MemberID, &r.Goal, &r.Decisions, &r.InFlight, &r.PendingHuman, &r.NextSteps, &r.UpdatedAt); err != nil {
+				rows.Close()
+				return ProjectSnapshot{}, err
+			}
+			snap.SessionHandoffBriefs = append(snap.SessionHandoffBriefs, r)
+		}
+		if err := rows.Err(); err != nil {
+			rows.Close()
+			return ProjectSnapshot{}, err
+		}
+		rows.Close()
+	}
+
 	if retire {
 		if _, err := tx.Exec(`UPDATE projects SET lan_retired=1, lan_enabled=0 WHERE id=?`, project); err != nil {
 			return ProjectSnapshot{}, err
@@ -1786,8 +1876,16 @@ func (s *Store) ImportProjectSnapshot(snap ProjectSnapshot, activateCenter bool)
 	}
 
 	// 1. projects
-	if _, err := tx.Exec(`INSERT INTO projects(id,name,main_id,version,main_epoch,lan_enabled,lan_epoch,lan_locator,lan_token_hash,lan_token_version,lan_retired) VALUES(?,?,?,?,?,?,?,?,?,?,?)`,
-		p.ID, p.Name, p.MainID, p.Version, p.MainEpoch, p.LanEnabled, p.LanEpoch, p.LanLocator, p.LanTokenHash, p.LanTokenVersion, p.LanRetired,
+	tierMode := strings.TrimSpace(p.TierMode)
+	if tierMode == "" {
+		tierMode = "flat"
+	}
+	crossPolicy := strings.TrimSpace(p.CrossGroupPolicy)
+	if crossPolicy == "" {
+		crossPolicy = "via_lead"
+	}
+	if _, err := tx.Exec(`INSERT INTO projects(id,name,main_id,version,main_epoch,lan_enabled,lan_epoch,lan_locator,lan_token_hash,lan_token_version,lan_retired,tier_mode,cross_group_policy) VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?)`,
+		p.ID, p.Name, p.MainID, p.Version, p.MainEpoch, p.LanEnabled, p.LanEpoch, p.LanLocator, p.LanTokenHash, p.LanTokenVersion, p.LanRetired, tierMode, crossPolicy,
 	); err != nil {
 		return err
 	}
@@ -1814,8 +1912,8 @@ func (s *Store) ImportProjectSnapshot(snap ProjectSnapshot, activateCenter bool)
 				return err
 			}
 		}
-		if _, err := tx.Exec(`INSERT INTO members(id,project,platform,native,alias,role,peer,secret,state,role_updated_at,task_tracker,machine_id,machine_name) VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?)`,
-			r.ID, r.Project, r.Platform, r.Native, r.Alias, r.Role, r.Peer, r.Secret, r.State, r.RoleUpdatedAt, r.TaskTracker, r.MachineID, r.MachineName,
+		if _, err := tx.Exec(`INSERT INTO members(id,project,platform,native,alias,role,peer,secret,state,role_updated_at,task_tracker,machine_id,machine_name,group_id,rotated_to_member_id) VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)`,
+			r.ID, r.Project, r.Platform, r.Native, r.Alias, r.Role, r.Peer, r.Secret, r.State, r.RoleUpdatedAt, r.TaskTracker, r.MachineID, r.MachineName, r.GroupID, r.RotatedToMemberID,
 		); err != nil {
 			return err
 		}
@@ -1935,8 +2033,12 @@ func (s *Store) ImportProjectSnapshot(snap ProjectSnapshot, activateCenter bool)
 		if r.Project != snap.ProjectID {
 			return errors.New("snapshot session_takeover_grants project mismatch")
 		}
-		if _, err := tx.Exec(`INSERT INTO session_takeover_grants(project,from_member_id,to_member_id,authorized_by,authorized_until,reason,created_at) VALUES(?,?,?,?,?,?,?)`,
-			r.Project, r.FromMemberID, r.ToMemberID, r.AuthorizedBy, r.AuthorizedUntil, r.Reason, r.CreatedAt,
+		mode := strings.TrimSpace(r.Mode)
+		if mode == "" {
+			mode = "takeover"
+		}
+		if _, err := tx.Exec(`INSERT INTO session_takeover_grants(project,from_member_id,to_member_id,authorized_by,authorized_until,reason,created_at,mode,expected_main_epoch,expected_lead_epoch) VALUES(?,?,?,?,?,?,?,?,?,?)`,
+			r.Project, r.FromMemberID, r.ToMemberID, r.AuthorizedBy, r.AuthorizedUntil, r.Reason, r.CreatedAt, mode, r.ExpectedMainEpoch, r.ExpectedLeadEpoch,
 		); err != nil {
 			return err
 		}
@@ -1947,8 +2049,8 @@ func (s *Store) ImportProjectSnapshot(snap ProjectSnapshot, activateCenter bool)
 		if r.Project != snap.ProjectID {
 			return errors.New("snapshot tasks project mismatch")
 		}
-		if _, err := tx.Exec(`INSERT INTO tasks(project,task_id,title,state,owner_id,reviewer_id,deps_json,spec_ref,summary,version,updated_by,created_at,updated_at) VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?)`,
-			r.Project, r.TaskID, r.Title, r.State, r.OwnerID, r.ReviewerID, r.DepsJSON, r.SpecRef, r.Summary, r.Version, r.UpdatedBy, r.CreatedAt, r.UpdatedAt,
+		if _, err := tx.Exec(`INSERT INTO tasks(project,task_id,title,state,owner_id,reviewer_id,deps_json,spec_ref,summary,version,updated_by,created_at,updated_at,group_id) VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?)`,
+			r.Project, r.TaskID, r.Title, r.State, r.OwnerID, r.ReviewerID, r.DepsJSON, r.SpecRef, r.Summary, r.Version, r.UpdatedBy, r.CreatedAt, r.UpdatedAt, r.GroupID,
 		); err != nil {
 			return err
 		}
@@ -1991,6 +2093,30 @@ func (s *Store) ImportProjectSnapshot(snap ProjectSnapshot, activateCenter bool)
 		seenAllowlist[machineID] = struct{}{}
 		if _, err := tx.Exec(`INSERT INTO lan_project_allowlist(project,machine_id) VALUES(?,?)`,
 			snap.ProjectID, machineID,
+		); err != nil {
+			return err
+		}
+	}
+
+	// 17. groups (R6.8)
+	for _, r := range snap.Groups {
+		if r.Project != snap.ProjectID {
+			return errors.New("snapshot groups project mismatch")
+		}
+		if _, err := tx.Exec(`INSERT INTO groups(project,group_id,name,kind,scope,lead_member_id,lead_epoch,version,created_at,updated_at) VALUES(?,?,?,?,?,?,?,?,?,?)`,
+			r.Project, r.GroupID, r.Name, r.Kind, r.Scope, r.LeadMemberID, r.LeadEpoch, r.Version, r.CreatedAt, r.UpdatedAt,
+		); err != nil {
+			return err
+		}
+	}
+
+	// 18. session_handoff_briefs (R6.8)
+	for _, r := range snap.SessionHandoffBriefs {
+		if r.Project != snap.ProjectID {
+			return errors.New("snapshot session_handoff_briefs project mismatch")
+		}
+		if _, err := tx.Exec(`INSERT INTO session_handoff_briefs(project,member_id,goal,decisions,in_flight,pending_human,next_steps,updated_at) VALUES(?,?,?,?,?,?,?,?)`,
+			r.Project, r.MemberID, r.Goal, r.Decisions, r.InFlight, r.PendingHuman, r.NextSteps, r.UpdatedAt,
 		); err != nil {
 			return err
 		}

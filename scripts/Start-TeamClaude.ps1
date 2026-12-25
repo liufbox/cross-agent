@@ -135,8 +135,10 @@ $encoding = New-Object System.Text.UTF8Encoding($false)
 $hookCommand = '"$AGENTLINK_CLAUDE_TITLE_EXE" team claude-title --session ' + $Session
 $requiredAllow = @(
     'mcp__agentlink__inbox',
+    'mcp__agentlink__inbox_batch',
     'mcp__agentlink__recover_list',
     'mcp__agentlink__ack',
+    'mcp__agentlink__ack_batch',
     'mcp__agentlink__consume'
 )
 $settingsHooks = [ordered]@{

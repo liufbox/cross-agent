@@ -431,3 +431,57 @@ func TestCheckOwnerRunningAGYRecentContactAndExplicitTakeoverFlags(t *testing.T)
 		t.Fatalf("safeTeamReason(TAKEOVER_LEASE_RELEASED) = %q, want TAKEOVER_LEASE_RELEASED", got)
 	}
 }
+
+func TestSessionTakeoverEarlyUnlockAndNoFromNativeLeak(t *testing.T) {
+	home := t.TempDir()
+	s, err := team.Open(filepath.Join(home, "team.db"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer s.Close()
+	d := newTeamDispatch(home, s)
+	oldInspect := teamTakeoverInspectClaude
+	teamTakeoverInspectClaude = func(string) claudeLocalSessionInfo {
+		return claudeLocalSessionInfo{RecordFound: true, Running: false}
+	}
+	t.Cleanup(func() { teamTakeoverInspectClaude = oldInspect })
+
+	ctx := context.Background()
+	master, err := d.handle(ctx, team.Request{Op: "create", Project: "EarlyUnlock", Platform: "codex", Native: "codex-master-eu", Secret: "s-master", Alias: "master"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	ch := d.peekChallenge("codex", "codex-master-eu")
+	if _, err := d.handle(ctx, team.Request{Op: "verify", Project: master.Project, Platform: "codex", Native: "codex-master-eu", Secret: "s-master", Challenge: ch}); err != nil {
+		t.Fatal(err)
+	}
+	oldNative := "22222222-2222-4222-8222-222222222222"
+	if _, err := d.handle(ctx, team.Request{Op: "join", Project: master.Project, Platform: "claude", Native: oldNative, Secret: "s-old", Alias: "old"}); err != nil {
+		t.Fatal(err)
+	}
+	chOld := d.peekChallenge("claude", oldNative)
+	if _, err := d.handle(ctx, team.Request{Op: "verify", Project: master.Project, Platform: "claude", Native: oldNative, Secret: "s-old", Challenge: chOld}); err != nil {
+		t.Fatal(err)
+	}
+	newNative := "33333333-3333-4333-8333-333333333333"
+	if _, err := d.handle(ctx, team.Request{Op: "join", Project: master.Project, Platform: "claude", Native: newNative, Secret: "s-new", Alias: "new"}); err != nil {
+		t.Fatal(err)
+	}
+	chNew := d.peekChallenge("claude", newNative)
+	if _, err := d.handle(ctx, team.Request{Op: "verify", Project: master.Project, Platform: "claude", Native: newNative, Secret: "s-new", Challenge: chNew}); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := d.handle(ctx, team.Request{Op: "session-takeover-authorize", Project: master.Project, Platform: "codex", Native: "codex-master-eu", Secret: "s-master", Ref: "@old", Target: "@new"}); err != nil {
+		t.Fatalf("authorize: %v", err)
+	}
+	resp, err := d.handle(ctx, team.Request{Op: "session-takeover", Project: master.Project, Platform: "claude", Native: newNative, Secret: "s-new", Target: "@old"})
+	if err != nil {
+		t.Fatalf("session-takeover: %v", err)
+	}
+	if resp.FromNative != "" {
+		t.Fatalf("FromNative leaked: %q", resp.FromNative)
+	}
+	if resp.SessionTakeover == nil {
+		t.Fatalf("missing SessionTakeover payload: %#v", resp)
+	}
+}

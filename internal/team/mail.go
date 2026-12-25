@@ -16,7 +16,11 @@ import (
 	"unicode/utf8"
 )
 
-const mailRequestTTL = 48 * time.Hour
+const (
+	mailRequestTTL             = 48 * time.Hour
+	SystemDashboardSenderID    = "__dashboard__"
+	SystemDashboardSenderAlias = "dashboard"
+)
 
 func initMail(db *sql.DB) error {
 	_, err := db.Exec(`
@@ -200,6 +204,9 @@ func (s *Store) mail(r Request, me Member) (Response, error) {
 	case "inbox":
 		out, err = mailInbox(tx, r, me)
 		commit = true
+	case "mail-inbox-batch":
+		out, err = mailInboxBatch(tx, r, me)
+		commit = true
 	case "result":
 		err = mailResult(tx, r, me, now)
 		if err == nil {
@@ -216,6 +223,9 @@ func (s *Store) mail(r Request, me Member) (Response, error) {
 		commit = true
 	case "ack", "consume":
 		out, err = mailReceipt(tx, r, me, now)
+		commit = true
+	case "mail-ack-batch":
+		out, err = mailAckBatch(tx, r, me, now)
 		commit = true
 	case "checkpoint":
 		out, err = mailCheckpoint(tx, r, me, now)
@@ -240,6 +250,12 @@ func (s *Store) mail(r Request, me Member) (Response, error) {
 		commit = true
 	case "session-takeover":
 		out, err = mailSessionTakeoverExecute(tx, r, me, now)
+		commit = true
+	case "handoff-brief":
+		out, err = mailHandoffBrief(tx, r, me, now)
+		commit = true
+	case "session-rotate":
+		out, err = mailSessionRotateExecute(tx, r, me, now)
 		commit = true
 	case "close-unknown":
 		out, err = mailCloseUnknown(tx, r, me, now)
@@ -456,8 +472,8 @@ func (s *Store) mailRecover(r Request, me Member) (Response, error) {
 	if r.State == "UNKNOWN" {
 		stateFilter = " AND x.state='UNKNOWN'"
 	}
-	rows, err := s.db.Query(`SELECT x.id,x.seq,a.alias,b.alias,x.route,x.state,x.created_at,x.updated_at,x.claim_until,x.acked_at,x.consumed_at,x.unknown_reason,x.unknown_at,(x.text<>''),x.delivery_method,x.msg_type,x.work_stage,x.anomaly_kind,x.work_note,x.task_id
-	FROM mail_messages x JOIN members a ON a.id=x.sender_id AND a.project=x.project JOIN members b ON b.id=x.target_id AND b.project=x.project
+	rows, err := s.db.Query(`SELECT x.id,x.seq,COALESCE(a.alias,CASE WHEN x.sender_id='__dashboard__' THEN 'dashboard' ELSE '' END),b.alias,x.route,x.state,x.created_at,x.updated_at,x.claim_until,x.acked_at,x.consumed_at,x.unknown_reason,x.unknown_at,(x.text<>''),x.delivery_method,x.msg_type,x.work_stage,x.anomaly_kind,x.work_note,x.task_id
+	FROM mail_messages x LEFT JOIN members a ON a.id=x.sender_id AND a.project=x.project JOIN members b ON b.id=x.target_id AND b.project=x.project
 	WHERE x.project=? AND x.target_id=? AND x.consumed_at=0 AND x.state<>'CLOSED_UNKNOWN' AND x.state<>'CONSUMED' AND x.seq>?`+stateFilter+` ORDER BY x.seq LIMIT ?`, me.Project, me.ID, cursor, limit)
 	if err != nil {
 		return Response{}, err
@@ -495,14 +511,14 @@ func mailDiagnosticQuery(op string, isMain bool) string {
 	if op == "status-unknown" {
 		from += ` INDEXED BY mail_status_active`
 	}
-	query := `SELECT x.id,x.seq,a.alias,b.alias,x.route,
+	query := `SELECT x.id,x.seq,COALESCE(a.alias,CASE WHEN x.sender_id='__dashboard__' THEN 'dashboard' ELSE '' END),b.alias,x.route,
 CASE WHEN x.consumed_at>0 THEN 'CONSUMED' ELSE x.state END,
 x.created_at,x.updated_at,x.claim_until,x.acked_at,x.consumed_at,
 x.unknown_reason,x.unknown_at,x.unknown_from,x.unknown_wait_seconds,
 COALESCE(l.acked_at,0),x.delivery_method,x.claimed_at,x.call_ms,x.result_retried,
 x.msg_type,x.digest,x.delivery_digest,x.delivery_format,x.work_stage,x.anomaly_kind,x.work_note,x.task_id
 ` + from + `
-JOIN members a ON a.id=x.sender_id AND a.project=x.project
+LEFT JOIN members a ON a.id=x.sender_id AND a.project=x.project
 JOIN members b ON b.id=x.target_id AND b.project=x.project
 LEFT JOIN mail_late_acks l ON l.message_id=x.id AND l.project=x.project AND l.receiver_id=x.target_id
 WHERE x.project=?`
@@ -678,7 +694,7 @@ func (s *Store) Cleanup() error {
 func (s *Store) mailResolve(r Request, me Member) (Response, error) {
 	self := me
 	self.Peer = ""
-	canonicalTarget, err := normalizeDynamicMasterAddress(r.Target)
+	canonicalTarget, err := normalizeTargetAddress(r.Target)
 	if err != nil {
 		return Response{}, err
 	}
@@ -730,6 +746,16 @@ func (s *Store) mailResolve(r Request, me Member) (Response, error) {
 	}
 	if !knownMailPlatform(target.Platform) {
 		return Response{}, errors.New("unrecognized target platform")
+	}
+	hasValidRef := false
+	if r.Ref != "" {
+		if err := validateMailRef(s.db, me.Project, me.ID, target.ID, r.Ref, time.Now().Unix()); err != nil {
+			return Response{}, err
+		}
+		hasValidRef = true
+	}
+	if err := checkTwoTierRoute(s.db, me.Project, me, target, hasValidRef, r.BypassTier); err != nil {
+		return Response{}, err
 	}
 	sameMachine := strings.EqualFold(me.MachineID, target.MachineID)
 	if sameMachine && strings.EqualFold(target.Platform, me.Platform) {
@@ -831,7 +857,7 @@ func knownMailPlatform(platform string) bool {
 }
 
 func mailSend(tx *sql.Tx, r Request, me Member, now int64) (Response, error) {
-	canonicalTarget, err := normalizeDynamicMasterAddress(r.Target)
+	canonicalTarget, err := normalizeTargetAddress(r.Target)
 	if err != nil {
 		return Response{}, err
 	}
@@ -913,6 +939,16 @@ func mailSend(tx *sql.Tx, r Request, me Member, now int64) (Response, error) {
 	if !knownMailPlatform(target.Platform) {
 		return Response{}, errors.New("unrecognized target platform")
 	}
+	hasValidRef := false
+	if r.Ref != "" {
+		if err := validateMailRef(tx, me.Project, me.ID, target.ID, r.Ref, now); err != nil {
+			return Response{}, err
+		}
+		hasValidRef = true
+	}
+	if err := checkTwoTierRoute(tx, me.Project, me, target, hasValidRef, r.BypassTier); err != nil {
+		return Response{}, err
+	}
 	sameMachine := strings.EqualFold(me.MachineID, target.MachineID)
 	if sameMachine && strings.EqualFold(target.Platform, me.Platform) {
 		targetNative := ""
@@ -963,15 +999,8 @@ func mailSend(tx *sql.Tx, r Request, me Member, now int64) (Response, error) {
 			}
 		}
 	}
-	if r.Ref != "" {
-		if err := validateMailRef(tx, me.Project, me.ID, target.ID, r.Ref, now); err != nil {
-			return Response{}, err
-		}
-	}
 	var seq int64
-	if err := tx.QueryRow(`SELECT sent+1 FROM mail_stats WHERE project=?`, me.Project).Scan(&seq); errors.Is(err, sql.ErrNoRows) {
-		seq = 1
-	} else if err != nil {
+	if err := tx.QueryRow(`SELECT MAX(COALESCE((SELECT sent FROM mail_stats WHERE project=?),0), COALESCE((SELECT MAX(seq) FROM mail_messages WHERE project=?),0)) + 1`, me.Project, me.Project).Scan(&seq); err != nil {
 		return Response{}, err
 	}
 	serverID := uid()
@@ -1120,13 +1149,17 @@ func claudeSilentDropStateTx(q sqlRowQueryer, project, memberID string, now, las
 		minUnknownAt = lastLifeAt + 1
 	}
 	info := ClaudeSilentDropInfo{LastLifeAt: lastLifeAt}
+	// Separate new-channel isolation (lastInboundHealAt) from last observed
+	// inbound ACK (lastAck) so concurrent in-flight deliveries on the SAME
+	// channel instance are not masked when one message ACKs before another
+	// times out.
 	if err := q.QueryRow(`SELECT COUNT(*), COALESCE(MIN(unknown_at),0), COALESCE(MAX(unknown_at),0)
 		FROM mail_messages
 		WHERE project=? AND target_id=? AND route='center'
 		  AND state='UNKNOWN' AND consumed_at=0
 		  AND unknown_reason='ACK_TIMEOUT'
 		  AND unknown_at>0 AND unknown_at>=?
-		  AND (claimed_at=0 OR claimed_at>?)`, project, memberID, minUnknownAt, lastLifeAt).Scan(&info.ConsecutiveTimeouts, &info.OldestTimeoutAt, &info.LatestTimeoutAt); err != nil {
+		  AND (claimed_at=0 OR claimed_at>?)`, project, memberID, minUnknownAt, lastInboundHealAt).Scan(&info.ConsecutiveTimeouts, &info.OldestTimeoutAt, &info.LatestTimeoutAt); err != nil {
 		return ClaudeSilentDropInfo{}, err
 	}
 	// Active unexpired InFlight must NOT be hidden by an inbound ACK on an older
@@ -1137,7 +1170,7 @@ func claudeSilentDropStateTx(q sqlRowQueryer, project, memberID string, now, las
 		COALESCE(SUM(CASE WHEN state='ATTEMPTED' AND claim_until>0 AND claim_until<=? AND claim_until>? AND (claimed_at=0 OR claimed_at>?) THEN 1 ELSE 0 END),0)
 		FROM mail_messages
 		WHERE project=? AND target_id=? AND route='center'
-		  AND consumed_at=0 AND state IN ('CLAIMED','ATTEMPTED')`, now, now, lastLifeAt, lastLifeAt, project, memberID).Scan(&info.InFlight, &info.ExpiredInFlight); err != nil {
+		  AND consumed_at=0 AND state IN ('CLAIMED','ATTEMPTED')`, now, now, lastLifeAt, lastInboundHealAt, project, memberID).Scan(&info.InFlight, &info.ExpiredInFlight); err != nil {
 		return ClaudeSilentDropInfo{}, err
 	}
 	info.ConsecutiveTimeouts += info.ExpiredInFlight
@@ -1221,6 +1254,10 @@ func (s *Store) ReleaseSupersededClaudeInFlight(project, memberID string, before
 func mailTarget(tx *sql.Tx, project, address string) (Member, error) {
 	var target Member
 	var mainID string
+	if len(address) >= 7 && strings.EqualFold(address[:7], "@group:") {
+		gid := strings.ToLower(strings.TrimSpace(address[7:]))
+		return resolveGroupLeadTargetTx(tx, project, gid)
+	}
 	if address == "@master" {
 		if err := tx.QueryRow(`SELECT main_id FROM projects WHERE id=?`, project).Scan(&mainID); err != nil {
 			return Member{}, fmt.Errorf("target not found or not READY: %w", err)
@@ -1228,23 +1265,52 @@ func mailTarget(tx *sql.Tx, project, address string) (Member, error) {
 		if mainID == "" {
 			return Member{}, errors.New("target not found or not READY: project has no master")
 		}
-		err := tx.QueryRow(`SELECT id,project,platform,alias,role,peer,state,machine_id,machine_name FROM members WHERE project=? AND id=? AND state='READY' AND native NOT LIKE 'retired:%' AND NOT EXISTS (SELECT 1 FROM member_exits x WHERE x.member_id=members.id AND x.state='HANDOFF')`, project, mainID).Scan(&target.ID, &target.Project, &target.Platform, &target.Alias, &target.Role, &target.Peer, &target.State, &target.MachineID, &target.MachineName)
+		err := tx.QueryRow(`SELECT id,project,platform,alias,role,peer,state,group_id,machine_id,machine_name FROM members WHERE project=? AND id=? AND state='READY' AND native NOT LIKE 'retired:%' AND NOT EXISTS (SELECT 1 FROM member_exits x WHERE x.member_id=members.id AND x.state='HANDOFF')`, project, mainID).Scan(&target.ID, &target.Project, &target.Platform, &target.Alias, &target.Role, &target.Peer, &target.State, &target.GroupID, &target.MachineID, &target.MachineName)
 		if err != nil {
 			return Member{}, fmt.Errorf("target not found or not READY: %w", err)
 		}
+		target.Main = true
 		return target, nil
 	}
 	if !strings.HasPrefix(address, "@") || len(address) == 1 {
 		return Member{}, errors.New("target must be @master or a member address")
 	}
-	err := tx.QueryRow(`SELECT id,project,platform,alias,role,peer,state,machine_id,machine_name FROM members WHERE project=? AND alias=? AND state='READY' AND native NOT LIKE 'retired:%' AND NOT EXISTS (SELECT 1 FROM member_exits x WHERE x.member_id=members.id AND x.state='HANDOFF')`, project, strings.TrimPrefix(address, "@")).Scan(&target.ID, &target.Project, &target.Platform, &target.Alias, &target.Role, &target.Peer, &target.State, &target.MachineID, &target.MachineName)
+	err := tx.QueryRow(`SELECT id,project,platform,alias,role,peer,state,group_id,machine_id,machine_name FROM members WHERE project=? AND alias=? AND state='READY' AND native NOT LIKE 'retired:%' AND NOT EXISTS (SELECT 1 FROM member_exits x WHERE x.member_id=members.id AND x.state='HANDOFF')`, project, strings.TrimPrefix(address, "@")).Scan(&target.ID, &target.Project, &target.Platform, &target.Alias, &target.Role, &target.Peer, &target.State, &target.GroupID, &target.MachineID, &target.MachineName)
 	if err != nil {
 		return Member{}, fmt.Errorf("target not found or not READY: %w", err)
 	}
+	_ = tx.QueryRow(`SELECT main_id FROM projects WHERE id=?`, project).Scan(&mainID)
+	target.Main = mainID != "" && target.ID == mainID
 	return target, nil
 }
 
-func validateMailRef(tx *sql.Tx, project, senderID, targetID, ref string, now int64) error {
+func isSameOrRotatedSuccessor(q sqlRowQueryer, project, origID, currentID string) bool {
+	if origID == "" || currentID == "" {
+		return false
+	}
+	if origID == currentID {
+		return true
+	}
+	visited := map[string]bool{origID: true}
+	cur := origID
+	for hop := 0; hop < 16; hop++ {
+		var next string
+		if err := q.QueryRow(`SELECT COALESCE(rotated_to_member_id,'') FROM members WHERE project=? AND id=?`, project, cur).Scan(&next); err != nil || next == "" {
+			return false
+		}
+		if next == currentID {
+			return true
+		}
+		if visited[next] {
+			return false
+		}
+		visited[next] = true
+		cur = next
+	}
+	return false
+}
+
+func validateMailRef(tx sqlRowQueryer, project, senderID, targetID, ref string, now int64) error {
 	var refProject, refSender, refTarget, refState string
 	var expiresAt int64
 	err := tx.QueryRow(`SELECT project,sender_id,target_id,state,expires_at FROM mail_messages WHERE id=?`, ref).Scan(&refProject, &refSender, &refTarget, &refState, &expiresAt)
@@ -1254,7 +1320,7 @@ func validateMailRef(tx *sql.Tx, project, senderID, targetID, ref string, now in
 		}
 		return err
 	}
-	if refProject != project || refSender != targetID || refTarget != senderID {
+	if refProject != project || !isSameOrRotatedSuccessor(tx, project, refSender, targetID) || !isSameOrRotatedSuccessor(tx, project, refTarget, senderID) {
 		return errors.New("reference must point to a reverse-direction message in this project")
 	}
 	if refState == "CLOSED_UNKNOWN" || (expiresAt > 0 && expiresAt <= now) {
@@ -1358,7 +1424,7 @@ func mailInbox(tx *sql.Tx, r Request, me Member) (Response, error) {
 		}
 		cursor = v
 	}
-	query := `SELECT x.id,x.seq,a.alias,b.alias,x.route,COALESCE(x.text,''),x.state,x.ref,x.msg_type,x.scope,x.acceptance,x.digest,x.work_stage,x.anomaly_kind,x.work_note,x.delivery_digest,x.delivery_format,x.task_id FROM mail_messages x JOIN members a ON a.id=x.sender_id AND a.project=x.project JOIN members b ON b.id=x.target_id AND b.project=x.project WHERE x.project=? AND x.target_id=? AND x.consumed_at=0 AND x.state<>'CLOSED_UNKNOWN' AND x.state<>'CONSUMED'`
+	query := `SELECT x.id,x.seq,COALESCE(a.alias,CASE WHEN x.sender_id='__dashboard__' THEN 'dashboard' ELSE '' END),b.alias,x.route,COALESCE(x.text,''),x.state,x.ref,x.msg_type,x.scope,x.acceptance,x.digest,x.work_stage,x.anomaly_kind,x.work_note,x.delivery_digest,x.delivery_format,x.task_id FROM mail_messages x LEFT JOIN members a ON a.id=x.sender_id AND a.project=x.project JOIN members b ON b.id=x.target_id AND b.project=x.project WHERE x.project=? AND x.target_id=? AND x.consumed_at=0 AND x.state<>'CLOSED_UNKNOWN' AND x.state<>'CONSUMED'`
 	args := []any{me.Project, me.ID}
 	if r.ID != "" {
 		query += ` AND x.id=?`
@@ -1444,7 +1510,9 @@ func mailMessage(tx *sql.Tx, id string, includeText bool) (Message, error) {
 	if err != nil {
 		return Message{}, err
 	}
-	if err := tx.QueryRow(`SELECT alias FROM members WHERE id=?`, sender).Scan(&m.From); err != nil {
+	if sender == SystemDashboardSenderID {
+		m.From = SystemDashboardSenderAlias
+	} else if err := tx.QueryRow(`SELECT alias FROM members WHERE id=?`, sender).Scan(&m.From); err != nil {
 		return Message{}, err
 	}
 	if err := tx.QueryRow(`SELECT alias FROM members WHERE id=?`, target).Scan(&m.To); err != nil {
@@ -1768,11 +1836,13 @@ func mailReceipt(tx *sql.Tx, r Request, me Member, now int64) (Response, error) 
 		if _, err := tx.Exec(`UPDATE mail_messages SET state=CASE WHEN state='ACKED' THEN state ELSE 'ACKED' END,text='',scope='',acceptance='',consumed_at=?,expires_at=?,claim_until=0,updated_at=? WHERE id=? AND consumed_at=0`, now, now+int64(mailRequestTTL.Seconds())+300, now, r.ID); err != nil {
 			return Response{}, err
 		}
-		if _, err := tx.Exec(`INSERT INTO mail_stats(project,sent,consumed) VALUES(?,0,1) ON CONFLICT(project) DO UPDATE SET consumed=consumed+1`, project); err != nil {
-			return Response{}, err
-		}
-		if _, err := tx.Exec(`INSERT INTO member_mail_stats(project,member_id,consumed) VALUES(?,?,1) ON CONFLICT(project,member_id) DO UPDATE SET consumed=consumed+1`, project, me.ID); err != nil {
-			return Response{}, err
+		if sender != SystemDashboardSenderID {
+			if _, err := tx.Exec(`INSERT INTO mail_stats(project,sent,consumed) VALUES(?,0,1) ON CONFLICT(project) DO UPDATE SET consumed=consumed+1`, project); err != nil {
+				return Response{}, err
+			}
+			if _, err := tx.Exec(`INSERT INTO member_mail_stats(project,member_id,consumed) VALUES(?,?,1) ON CONFLICT(project,member_id) DO UPDATE SET consumed=consumed+1`, project, me.ID); err != nil {
+				return Response{}, err
+			}
 		}
 		if err := recordMailEventTx(tx, MailEvent{
 			MessageID: r.ID, Project: project, From: fromAlias, To: toAlias,
@@ -1788,7 +1858,8 @@ func mailReceipt(tx *sql.Tx, r Request, me Member, now int64) (Response, error) 
 			queuedRemaining = agyQueuedCountTx(tx, project, me.ID)
 		}
 		unknownID, latestUnknownID, unknownCount := unknownSummaryTx(tx, project, me.ID)
-		return Response{Project: project, ID: r.ID, State: "CONSUMED", Disposition: "consumed", WorkStage: workStage, QueuedRemaining: queuedRemaining, UnknownID: unknownID, LatestUnknownID: latestUnknownID, UnknownCount: unknownCount}, nil
+		unackedCount, unackedIDs := unackedAttemptedSummaryTx(tx, project, me.ID, r.ID)
+		return Response{Project: project, ID: r.ID, State: "CONSUMED", Disposition: "consumed", WorkStage: workStage, QueuedRemaining: queuedRemaining, UnknownID: unknownID, LatestUnknownID: latestUnknownID, UnknownCount: unknownCount, UnackedAttemptedCount: unackedCount, UnackedAttemptedIDs: unackedIDs}, nil
 	}
 	if r.Op == "ack" && state == "ACKED" {
 		if _, err := tx.Exec(`UPDATE mail_messages SET duplicate_acks=duplicate_acks+1 WHERE id=? AND consumed_at=0 AND state='ACKED'`, r.ID); err != nil {
@@ -1809,7 +1880,8 @@ func mailReceipt(tx *sql.Tx, r Request, me Member, now int64) (Response, error) 
 		}
 		unknownID, latestUnknownID, unknownCount := unknownSummaryTx(tx, project, me.ID)
 		awaitingCount := awaitingConsumptionCountTx(tx, project, me.ID)
-		return Response{Project: project, ID: r.ID, State: "ACKED", Disposition: "already_acked", WorkStage: workStage, AnomalyKind: anomalyKind, WorkNote: SanitizeAuditNote(workNote), QueuedRemaining: queuedRemaining, UnknownID: unknownID, LatestUnknownID: latestUnknownID, UnknownCount: unknownCount, AwaitingConsumption: awaitingCount}, nil
+		unackedCount, unackedIDs := unackedAttemptedSummaryTx(tx, project, me.ID, r.ID)
+		return Response{Project: project, ID: r.ID, State: "ACKED", Disposition: "already_acked", WorkStage: workStage, AnomalyKind: anomalyKind, WorkNote: SanitizeAuditNote(workNote), QueuedRemaining: queuedRemaining, UnknownID: unknownID, LatestUnknownID: latestUnknownID, UnknownCount: unknownCount, AwaitingConsumption: awaitingCount, UnackedAttemptedCount: unackedCount, UnackedAttemptedIDs: unackedIDs}, nil
 	}
 	prevState := state
 	var ws *WorkState
@@ -1851,7 +1923,164 @@ func mailReceipt(tx *sql.Tx, r Request, me Member, now int64) (Response, error) 
 	}
 	unknownID, latestUnknownID, unknownCount := unknownSummaryTx(tx, project, me.ID)
 	awaitingCount := awaitingConsumptionCountTx(tx, project, me.ID)
-	return Response{Project: project, ID: r.ID, State: state, Disposition: "first", WorkStage: workStage, AnomalyKind: anomalyKind, WorkNote: SanitizeAuditNote(workNote), WorkState: ws, QueuedRemaining: queuedRemaining, UnknownID: unknownID, LatestUnknownID: latestUnknownID, UnknownCount: unknownCount, AwaitingConsumption: awaitingCount}, nil
+	unackedCount, unackedIDs := unackedAttemptedSummaryTx(tx, project, me.ID, r.ID)
+	return Response{Project: project, ID: r.ID, State: state, Disposition: "first", WorkStage: workStage, AnomalyKind: anomalyKind, WorkNote: SanitizeAuditNote(workNote), WorkState: ws, QueuedRemaining: queuedRemaining, UnknownID: unknownID, LatestUnknownID: latestUnknownID, UnknownCount: unknownCount, AwaitingConsumption: awaitingCount, UnackedAttemptedCount: unackedCount, UnackedAttemptedIDs: unackedIDs}, nil
+}
+
+const (
+	maxBatchInboxItems = 8
+	maxBatchAckItems   = 16
+	maxBatchInboxBytes = 256 << 10
+	maxUnackedIDsShow  = 8
+)
+
+func unackedAttemptedSummaryTx(tx *sql.Tx, project, targetID, excludeID string) (int, []string) {
+	rows, err := tx.Query(`SELECT id FROM mail_messages WHERE project=? AND target_id=? AND state='ATTEMPTED' AND consumed_at=0 ORDER BY seq ASC`, project, targetID)
+	if err != nil {
+		return 0, nil
+	}
+	defer rows.Close()
+	total := 0
+	var ids []string
+	for rows.Next() {
+		var id string
+		if err := rows.Scan(&id); err != nil {
+			continue
+		}
+		if excludeID != "" && strings.EqualFold(id, excludeID) {
+			continue
+		}
+		total++
+		if len(ids) < maxUnackedIDsShow {
+			ids = append(ids, id)
+		}
+	}
+	if total == 0 {
+		return 0, nil
+	}
+	return total, ids
+}
+
+func parseBatchUUIDs(raw string, minCount, maxCount int) ([]string, error) {
+	trimmed := strings.TrimSpace(raw)
+	if trimmed == "" {
+		return nil, fmt.Errorf("batch_ids must contain between %d and %d UUIDs", minCount, maxCount)
+	}
+	parts := strings.Split(trimmed, ",")
+	if len(parts) < minCount || len(parts) > maxCount {
+		return nil, fmt.Errorf("batch_ids must contain between %d and %d UUIDs", minCount, maxCount)
+	}
+	seen := make(map[string]bool, len(parts))
+	out := make([]string, 0, len(parts))
+	for _, p := range parts {
+		id := strings.ToLower(strings.TrimSpace(p))
+		if !uuidNative.MatchString(id) {
+			return nil, fmt.Errorf("invalid message UUID in batch_ids: %q", p)
+		}
+		if seen[id] {
+			return nil, fmt.Errorf("duplicate message UUID in batch_ids: %s", id)
+		}
+		seen[id] = true
+		out = append(out, id)
+	}
+	return out, nil
+}
+
+func mailInboxBatch(tx *sql.Tx, r Request, me Member) (Response, error) {
+	ids, err := parseBatchUUIDs(r.BatchIDs, 1, maxBatchInboxItems)
+	if err != nil {
+		return Response{}, err
+	}
+	var projectName string
+	_ = tx.QueryRow(`SELECT name FROM projects WHERE id=?`, me.Project).Scan(&projectName)
+	out := Response{
+		Project:       me.Project,
+		Name:          projectName,
+		Self:          publicMember(me),
+		BatchInbox:    make([]BatchInboxItem, 0, len(ids)),
+		ContactMember: publicMember(me),
+	}
+	for i, id := range ids {
+		subResp, subErr := mailInbox(tx, Request{Op: "inbox", ID: id}, me)
+		var item BatchInboxItem
+		if subErr != nil {
+			item = BatchInboxItem{ID: id, OK: false, Error: subErr.Error()}
+		} else if len(subResp.Messages) == 0 {
+			item = BatchInboxItem{ID: id, OK: false, Error: "message not found or already consumed"}
+		} else {
+			msg := subResp.Messages[0]
+			checked := me.State == "READY" && msg.ID == id && msg.To == me.Alias && msg.To != "" && msg.Text != "" && (msg.State == "CLAIMED" || msg.State == "ATTEMPTED")
+			item = BatchInboxItem{
+				ID:               id,
+				OK:               true,
+				RecipientChecked: checked,
+				Message:          &msg,
+			}
+		}
+		out.BatchInbox = append(out.BatchInbox, item)
+		encoded, mErr := json.Marshal(out)
+		if mErr != nil {
+			return Response{}, mErr
+		}
+		if len(encoded) > maxBatchInboxBytes {
+			if i == 0 {
+				out.BatchInbox[0] = BatchInboxItem{
+					ID:    id,
+					OK:    false,
+					Error: "message exceeds 256 KiB batch limit; use inbox(id=...)",
+				}
+			} else {
+				out.BatchInbox = out.BatchInbox[:len(out.BatchInbox)-1]
+			}
+			out.BatchTruncated = true
+			break
+		}
+	}
+	return out, nil
+}
+
+func mailAckBatch(tx *sql.Tx, r Request, me Member, now int64) (Response, error) {
+	ids, err := parseBatchUUIDs(r.BatchIDs, 1, maxBatchAckItems)
+	if err != nil {
+		return Response{}, err
+	}
+	out := Response{
+		Project:       me.Project,
+		Self:          publicMember(me),
+		BatchAck:      make([]BatchAckItem, 0, len(ids)),
+		ContactMember: publicMember(me),
+	}
+	for _, id := range ids {
+		subReq := Request{
+			Op:         "ack",
+			ID:         id,
+			WorkingDir: r.WorkingDir,
+			Worktree:   r.Worktree,
+			GitBranch:  r.GitBranch,
+		}
+		subResp, subErr := mailReceipt(tx, subReq, me, now)
+		if subErr != nil {
+			out.BatchAck = append(out.BatchAck, BatchAckItem{
+				ID:    id,
+				OK:    false,
+				Error: subErr.Error(),
+			})
+			continue
+		}
+		out.BatchAck = append(out.BatchAck, BatchAckItem{
+			ID:          id,
+			OK:          true,
+			State:       subResp.State,
+			Disposition: subResp.Disposition,
+			WorkStage:   subResp.WorkStage,
+			AnomalyKind: subResp.AnomalyKind,
+			WorkNote:    subResp.WorkNote,
+		})
+	}
+	out.UnknownID, out.LatestUnknownID, out.UnknownCount = unknownSummaryTx(tx, me.Project, me.ID)
+	out.AwaitingConsumption = awaitingConsumptionCountTx(tx, me.Project, me.ID)
+	out.UnackedAttemptedCount, out.UnackedAttemptedIDs = unackedAttemptedSummaryTx(tx, me.Project, me.ID, "")
+	return out, nil
 }
 
 func mailCloseUnknown(tx *sql.Tx, r Request, me Member, now int64) (Response, error) {
@@ -1887,6 +2116,120 @@ func mailCloseUnknown(tx *sql.Tx, r Request, me Member, now int64) (Response, er
 		return Response{}, err
 	}
 	return Response{Project: project, ID: r.ID, State: "CLOSED_UNKNOWN"}, nil
+}
+
+// AdminCloseHistoricalUnknown closes UNKNOWN messages older than 24 hours
+// (using unknown_at when recorded, otherwise created_at) as CLOSED_UNKNOWN
+// with an explicit audit mail_events entry. When targetAlias is empty, it
+// closes all eligible non-departed recipients in the project.
+func (s *Store) AdminCloseHistoricalUnknown(project, targetAlias string) (Response, error) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	project = strings.TrimSpace(project)
+	if project == "" {
+		return Response{}, errors.New("project is required")
+	}
+	target := strings.ToLower(strings.TrimPrefix(strings.TrimSpace(targetAlias), "@"))
+	tx, err := s.db.Begin()
+	if err != nil {
+		return Response{}, err
+	}
+	defer tx.Rollback()
+	var exists int
+	if err := tx.QueryRow(`SELECT 1 FROM projects WHERE id=?`, project).Scan(&exists); err != nil {
+		if errors.Is(err, sql.ErrNoRows) {
+			return Response{}, errors.New("project not found")
+		}
+		return Response{}, err
+	}
+	if err := ensureProjectNotRetiredTx(tx, project); err != nil {
+		return Response{}, err
+	}
+	targetID := ""
+	if target != "" {
+		err := tx.QueryRow(`SELECT m.id FROM members m
+			WHERE m.project=? AND lower(m.alias)=? AND m.native NOT LIKE 'retired:%'
+			AND NOT EXISTS (SELECT 1 FROM member_exits d WHERE d.member_id=m.id AND d.state IN ('LEFT','WITHDRAWN'))`, project, target).Scan(&targetID)
+		if err != nil {
+			if errors.Is(err, sql.ErrNoRows) {
+				return Response{}, fmt.Errorf("active member @%s not found in project", target)
+			}
+			return Response{}, err
+		}
+	}
+	now := time.Now().Unix()
+	cutoff := now - anomalyRecentSeconds
+	expires := now + int64(mailRequestTTL.Seconds()) + 300
+	type pendingRow struct {
+		id, senderID, targetID, bodyDigest, deliveryMethod, deliveryFormat, deliveryDigest string
+	}
+	query := `SELECT id,sender_id,target_id,digest,delivery_method,delivery_format,delivery_digest
+		FROM mail_messages
+		WHERE project=? AND state='UNKNOWN' AND consumed_at=0
+		AND ((unknown_at>0 AND unknown_at<?) OR (unknown_at<=0 AND created_at<?))`
+	args := []any{project, cutoff, cutoff}
+	if targetID != "" {
+		query += ` AND target_id=?`
+		args = append(args, targetID)
+	} else {
+		query += ` AND NOT EXISTS (SELECT 1 FROM member_exits d WHERE d.member_id=mail_messages.target_id AND d.state IN ('LEFT','WITHDRAWN'))`
+	}
+	query += ` ORDER BY created_at, seq`
+	rows, err := tx.Query(query, args...)
+	if err != nil {
+		return Response{}, err
+	}
+	var matches []pendingRow
+	for rows.Next() {
+		var row pendingRow
+		if err := rows.Scan(&row.id, &row.senderID, &row.targetID, &row.bodyDigest, &row.deliveryMethod, &row.deliveryFormat, &row.deliveryDigest); err != nil {
+			rows.Close()
+			return Response{}, err
+		}
+		matches = append(matches, row)
+	}
+	if err := rows.Err(); err != nil {
+		rows.Close()
+		return Response{}, err
+	}
+	rows.Close()
+	closed := make([]Message, 0, len(matches))
+	for _, row := range matches {
+		res, err := tx.Exec(`UPDATE mail_messages SET state='CLOSED_UNKNOWN',text='',scope='',acceptance='',claim_until=0,expires_at=?,updated_at=? WHERE id=? AND project=? AND state='UNKNOWN' AND consumed_at=0`, expires, now, row.id, project)
+		if err != nil {
+			return Response{}, err
+		}
+		changed, err := res.RowsAffected()
+		if err != nil {
+			return Response{}, err
+		}
+		if changed != 1 {
+			continue
+		}
+		fromAlias, toAlias := lookupMailAliasesTx(tx, project, row.senderID, row.targetID)
+		if err := recordMailEventTx(tx, MailEvent{
+			MessageID: row.id, Project: project, From: fromAlias, To: toAlias,
+			Event: "CLOSED_UNKNOWN", FromState: "UNKNOWN", ToState: "CLOSED_UNKNOWN",
+			Disposition:    "admin_historical_close",
+			Reason:         "dashboard_admin_close_historical",
+			DeliveryMethod: row.deliveryMethod, DeliveryFormat: row.deliveryFormat,
+			BodyDigest: row.bodyDigest, DeliveryDigest: row.deliveryDigest, At: now,
+		}); err != nil {
+			return Response{}, err
+		}
+		closed = append(closed, Message{
+			ID: row.id, From: fromAlias, To: toAlias, State: "CLOSED_UNKNOWN",
+		})
+	}
+	if err := tx.Commit(); err != nil {
+		return Response{}, err
+	}
+	return Response{
+		Project:  project,
+		State:    "CLOSED_UNKNOWN",
+		Messages: closed,
+		Counts:   map[string]int64{"closed": int64(len(closed))},
+	}, nil
 }
 
 func mailStatus(tx *sql.Tx, r Request, me Member) (Response, error) {
@@ -1934,7 +2277,7 @@ func mailStatus(tx *sql.Tx, r Request, me Member) (Response, error) {
 		}
 		cursor = v
 	}
-	q := `SELECT x.id,x.seq,a.alias,b.alias,x.route,'' AS text,CASE WHEN x.consumed_at>0 THEN 'CONSUMED' ELSE x.state END,x.ref,x.task_id FROM mail_messages x JOIN members a ON a.id=x.sender_id AND a.project=x.project JOIN members b ON b.id=x.target_id AND b.project=x.project WHERE x.project=? AND x.seq>?`
+	q := `SELECT x.id,x.seq,COALESCE(a.alias,CASE WHEN x.sender_id='__dashboard__' THEN 'dashboard' ELSE '' END),b.alias,x.route,'' AS text,CASE WHEN x.consumed_at>0 THEN 'CONSUMED' ELSE x.state END,x.ref,x.task_id FROM mail_messages x LEFT JOIN members a ON a.id=x.sender_id AND a.project=x.project JOIN members b ON b.id=x.target_id AND b.project=x.project WHERE x.project=? AND x.seq>?`
 	args := []any{me.Project, cursor}
 	if me.ID != mainID {
 		q += ` AND (x.sender_id=? OR x.target_id=?)`
@@ -2069,7 +2412,9 @@ func optionalCallMS(callMS int64) *int64 {
 }
 
 func lookupMailAliasesTx(tx *sql.Tx, project, senderID, targetID string) (from, to string) {
-	if senderID != "" {
+	if senderID == SystemDashboardSenderID {
+		from = SystemDashboardSenderAlias
+	} else if senderID != "" {
 		_ = tx.QueryRow(`SELECT alias FROM members WHERE project=? AND id=?`, project, senderID).Scan(&from)
 	}
 	if targetID != "" {

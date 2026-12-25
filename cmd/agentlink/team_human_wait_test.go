@@ -249,7 +249,7 @@ func TestInspectMemberHumanWaitValidationAndCache(t *testing.T) {
 		t.Fatal("teamDashboardInspectHumanWait must be initialized")
 	}
 
-	// Negative cache entry expires after 60s.
+	// Negative cache entry expires after 5m.
 	const native = "123e4567-e89b-42d3-a456-426614175099"
 	if got := inspectMemberHumanWait("claude", native, true, now); got.Waiting {
 		t.Fatalf("expected missing session not waiting, got %+v", got)
@@ -257,12 +257,21 @@ func TestInspectMemberHumanWaitValidationAndCache(t *testing.T) {
 	logPath := filepath.Join(claudeCfg, "projects", "proj-b", native+".jsonl")
 	writeHumanWaitFile(t, logPath, `{"type":"assistant","timestamp":"2026-12-23T12:00:00Z","message":{"stop_reason":"tool_use","content":[{"type":"tool_use","id":"tu-9","name":"AskUserQuestion"}]}}`+"\n", now)
 
-	// Still negative-cached 30s later.
-	if got := inspectMemberHumanWait("claude", native, true, now.Add(30*time.Second)); got.Waiting {
-		t.Fatalf("expected negative cache hit at +30s, got %+v", got)
+	// Still negative-cached 4m later.
+	if got := inspectMemberHumanWait("claude", native, true, now.Add(4*time.Minute)); got.Waiting {
+		t.Fatalf("expected negative cache hit at +4m, got %+v", got)
 	}
-	// Expired after 61s, resolves newly created file.
-	if got := inspectMemberHumanWait("claude", native, true, now.Add(61*time.Second)); !got.Waiting || got.Kind != "ask_user_question" {
-		t.Fatalf("expected cache expiry at +61s to detect ask_user_question, got %+v", got)
+	// Expired after 5m1s, resolves newly created file.
+	if got := inspectMemberHumanWait("claude", native, true, now.Add(5*time.Minute+time.Second)); !got.Waiting || got.Kind != "ask_user_question" {
+		t.Fatalf("expected cache expiry at +5m1s to detect ask_user_question, got %+v", got)
+	}
+
+	// Result cache hits when (size, modTime, claudeAlive) match and invalidates on change or flip.
+	if dead := inspectMemberHumanWait("claude", native, false, now.Add(5*time.Minute+2*time.Second)); dead.Waiting {
+		t.Fatalf("expected claudeAlive=false not waiting, got %+v", dead)
+	}
+	writeHumanWaitFile(t, logPath, `{"type":"assistant","timestamp":"2026-12-23T12:05:00Z","message":{"stop_reason":"end_turn","content":[{"type":"text","text":"done"}]}}`+"\n", now.Add(5*time.Minute+3*time.Second))
+	if cleared := inspectMemberHumanWait("claude", native, true, now.Add(5*time.Minute+4*time.Second)); cleared.Waiting {
+		t.Fatalf("expected updated transcript to invalidate result cache, got %+v", cleared)
 	}
 }

@@ -253,3 +253,15 @@ R7 统一方案在既有 R6.7 单机正式版之上直接扩展同网段/跨办�
   - 额外核验：非中心机 Windows 防火墙 0 弹窗、纯本地项目不可见、同机多项目选择性加入、DHCP/重启后 `machine_id` 不变与自动恢复、10 分钟 Pull 热备、1 步在线 Pull 迁移、覆盖升级保留 `team.db`。
   - 每条记录须含：消息 ID、实际路由（`native`/`center`/`agy_sidecar`）、原生工具证据、实际收件与消费、失败重试及必要人工操作、软件版本及未验证项。
   - 严禁在验收报告或仓库中提交真实 IP、凭据、令牌、私密聊天正文或原生身份文件。
+
+## 8. R6.8 兼容与跨机适配（同步 `master` `f28d0ac`）
+
+R7 单引擎架构与 R6.8（二级控制组、主动瘦身换班、批量收件/签收）完全兼容，无需推翻核心设计；已完成以下 7 项跨机适配：
+
+1. **快照、导入与修订号（18 张表 + 8 列）**：`ProjectSnapshot`、`ExportProjectSnapshotForMachine`、`ImportProjectSnapshot` 与 `ProjectDataRevision` 覆盖 `groups`、`session_handoff_briefs` 及 `projects.{tier_mode,cross_group_policy}`、`members.{group_id,rotated_to_member_id}`、`session_takeover_grants.{mode,expected_main_epoch,expected_lead_epoch}`、`tasks.group_id`，增量字段使用 `omitempty` 保持旧快照向后兼容。
+2. **跨机 `@group:<id>` 解析**：`resolveGroupLeadTargetTx` 同步读取 `machine_id` 与 `machine_name`，防止参与机上的二级组长被中心机误判为同机 `native`。
+3. **`lan_retired=1` 写保护**：`groups.go` 全部写事务与 `AdminGroupNotify`、`session_rotate.go` 的 `AdminSessionRotateAuthorize`/`AdminSessionRotateRevoke` 及 `AdminCloseHistoricalUnknown` 均接入 `ensureProjectNotRetiredTx`；只读操作 `group-list` 与 `mail-inbox-batch` 在退役旧中心仍保持可读。
+4. **远端 RPC 鉴权与唤醒**：`isHostOnlyOp` 统一拦截所有 `admin-*` 前缀操作（含 R6.8 新增 12 个 `admin-group-*` / `admin-project-tier` / `admin-close-historical-unknown` / `admin-session-rotate-*`），禁止经 `/v1/lan/rpc` 调用；`isLanMutatingOp` 与 `handleLocal` 覆盖 R6.8 写操作并调用 `notifyLanIfMutated`，保证 `admin-group-notify` 等通知即时唤醒参与机长轮询。
+5. **离线暂存 `Ref`/`BypassTier` 与远端换班清理**：远端 `send` 预解析与 `lan_outbox`（新增 `bypass_tier` 列）完整透传 `ref` 与 `bypass_tier`；参与机执行 `session-rotate` / `session-takeover` 退役旧成员时清理本机 `presence` 缓存；`mail-inbox-batch` 返回前剥离 `Self`。
+6. **中心/参与机看板边界与远端快照拉取**：`/v1/team/lan` 新增只读 `remote-snapshot` 操作（无需 `admin_secret`，仍受 loopback + empty Origin + `installSecret` 保护），参与机看板通过 `hydrateDiscoveredRemoteProjects` 以 1.5s 超时拉取中心机完整项目快照（含 `tier_mode`、`groups`、成员与 `machine_name`，中心离线时优雅降级为占位卡片）；`buildTeamDashboardControls` 对 `member.MachineID != ""` 跳过本机进程/日志体积/人工等待探测；`handleDashboardClaudeNew` 在参与机查不到本地组时回退查远端快照，支持参与机直接组内「+ 新增 Claude」；`handleDashboardSessionRotateNotifyBrief` 允许对远端 `READY` 成员投递简报提醒；参与机看板隐藏/禁用 `admin-*` 宿主操作并提示回中心机操作，同时保留「复制入组提示」与「+ 新增 Claude」。
+7. **跨机协议版本**：保持 `lan_protocol_version = 1`（`ProjectSnapshot` 新增字段均为 `omitempty` 可选字段）。中心机 `checkOwnerRunning` 仅检查中心本机进程，对远端会话不产生误拦截。

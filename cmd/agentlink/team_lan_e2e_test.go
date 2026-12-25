@@ -1167,3 +1167,118 @@ func TestLanE2EStandbyPullBackupAndOnlineMigration(t *testing.T) {
 		t.Fatalf("expected A lan_retired=1, got cfg=%+v err=%v", cfgA, err)
 	}
 }
+
+func TestLanE2E_R68HostOnlyBlockingAndTwoTierBypass(t *testing.T) {
+	setLanE2EEnv(t)
+	rec := newE2ECodexRecorder(t)
+
+	_, reg := startLoopbackRegServer(t)
+	nodeA := newE2ENode(t, "center-a-r68")
+	nodeB := newE2ENode(t, "peer-b-r68")
+	nodeA.start(t, false)
+	nodeB.start(t, false)
+	init := nodeA.lanCall(t, lanLocalRequest{Op: "team-init", Name: "R68Team", DirectoryURL: reg.URL})
+	if !init.OK {
+		t.Fatalf("team-init failed: %+v", init)
+	}
+	regB := nodeB.lanCall(t, lanLocalRequest{Op: "register", Code: init.TeamCode, Name: "PC-B"})
+	if !regB.OK {
+		t.Fatalf("register B failed: %+v", regB)
+	}
+
+	aMaster := joinAndVerifyCodex(t, nodeA, rec, "create", "R68Proj", "11111111-1111-4111-8111-111111116801", "master", "master")
+	share := nodeA.lanCall(t, lanLocalRequest{Op: "share", Project: aMaster.project})
+	if !share.OK {
+		t.Fatalf("share failed: %+v", share)
+	}
+	if att := nodeB.lanCall(t, lanLocalRequest{Op: "attach", Code: share.JoinCode}); !att.OK {
+		t.Fatalf("attach failed: %+v", att)
+	}
+
+	bLead := joinAndVerifyClaude(t, nodeB, aMaster.project, "22222222-2222-4222-8222-222222226801", "lead-b", "lead")
+	bWorker := joinAndVerifyClaude(t, nodeB, aMaster.project, "22222222-2222-4222-8222-222222226802", "worker-b", "worker")
+
+	// Verify /v1/lan/rpc blocks all R6.8 host-only admin-* ops.
+	for _, op := range []string{
+		"admin-group-create",
+		"admin-project-tier",
+		"admin-group-notify",
+		"admin-session-rotate-authorize",
+		"admin-close-historical-unknown",
+	} {
+		req := team.Request{Op: op, Project: aMaster.project}
+		if _, err := nodeB.callErr(req); err == nil {
+			t.Fatalf("expected host-only op %s to be blocked over /v1/lan/rpc", op)
+		}
+	}
+
+	// Host admin on Center A creates tier-2 group with remote B members & switches to two_tier.
+	adminKeyA := nodeA.adminKey(t)
+	nodeA.call(t, team.Request{
+		Op: "admin-group-create", AdminSecret: adminKeyA, Project: aMaster.project,
+		GroupID: "ops", GroupName: "运维组", Target: "@" + bLead.alias,
+		MemberAliases: bLead.alias + "," + bWorker.alias,
+	})
+	nodeA.call(t, team.Request{
+		Op: "admin-project-tier", AdminSecret: adminKeyA, Project: aMaster.project,
+		TierMode: "two_tier", CrossGroupPolicy: "via_lead",
+	})
+
+	// Center A -> @group:ops delivers to remote bLead on PC-B.
+	msgID, _ := newTeamMessageID()
+	sendReq := aMaster.req("send")
+	sendReq.ID = msgID
+	sendReq.Target = "@group:ops"
+	sendReq.Route = "center"
+	sendReq.MsgType = "task"
+	sendReq.Text = "check cluster"
+	sendResp := nodeA.call(t, sendReq)
+	if sendResp.ID == "" {
+		t.Fatalf("expected sent message ID, got %+v", sendResp)
+	}
+
+	// Claim via remote next, then read via mail-inbox-batch (Self must be stripped on remote handle()).
+	nextReq := bLead.req("next")
+	nodeB.call(t, nextReq)
+	ibReq := bLead.req("mail-inbox-batch")
+	ibReq.BatchIDs = sendResp.ID
+	ibResp := nodeB.call(t, ibReq)
+	if len(ibResp.BatchInbox) != 1 || !ibResp.BatchInbox[0].OK {
+		t.Fatalf("mail-inbox-batch failed: %+v", ibResp)
+	}
+	if ibResp.Self.ID != "" {
+		t.Fatalf("expected Self stripped on remote mail-inbox-batch, got %+v", ibResp.Self)
+	}
+
+	// Remote bLead saves handoff-brief over mTLS.
+	brReq := bLead.req("handoff-brief")
+	brReq.Goal = "remote brief goal"
+	brResp := nodeB.call(t, brReq)
+	if brResp.State != "SAVED" {
+		t.Fatalf("expected SAVED handoff-brief, got %+v", brResp)
+	}
+
+	// Verify OutboxItem BypassTier round-trip.
+	sB, err := team.Open(filepath.Join(nodeB.home, "team.db"))
+	if err != nil {
+		t.Fatalf("open B store: %v", err)
+	}
+	defer sB.Close()
+	outID, _ := newTeamMessageID()
+	staged, err := sB.StageOutbox(team.OutboxItem{
+		RequestID: outID, Project: aMaster.project,
+		SenderPlatform: "claude", SenderNative: bWorker.native, SenderSecret: bWorker.secret,
+		Target: "@master", Text: "urgent bypass", MsgType: "task", BypassTier: true,
+	})
+	if err != nil || !staged.BypassTier {
+		t.Fatalf("StageOutbox BypassTier failed: item=%+v err=%v", staged, err)
+	}
+	// Trigger duplicate with BypassTier=false -> must fail idempotency mismatch.
+	if _, err := sB.StageOutbox(team.OutboxItem{
+		RequestID: outID, Project: aMaster.project,
+		SenderPlatform: "claude", SenderNative: bWorker.native, SenderSecret: bWorker.secret,
+		Target: "@master", Text: "urgent bypass", MsgType: "task", BypassTier: false,
+	}); err == nil {
+		t.Fatalf("expected StageOutbox mismatch error when BypassTier differs")
+	}
+}

@@ -16,7 +16,9 @@ const (
 	humanWaitTailMaxBytes int64 = 256 * 1024
 	humanWaitMaxAge             = 24 * time.Hour
 	humanWaitCacheTTL           = 5 * time.Minute
-	humanWaitNegCacheTTL        = 60 * time.Second
+	humanWaitNegCacheTTL        = 5 * time.Minute
+	logBytesHitCacheTTL         = 60 * time.Second
+	logBytesMissCacheTTL        = 5 * time.Minute
 )
 
 type memberHumanWaitState struct {
@@ -25,22 +27,191 @@ type memberHumanWaitState struct {
 	Since   int64  // Unix seconds (0 if unavailable)
 }
 
-var teamDashboardInspectHumanWait = inspectMemberHumanWait
+var (
+	teamDashboardInspectHumanWait = inspectMemberHumanWait
+	teamDashboardInspectLogBytes  = inspectMemberLogBytes
+	sessionLogBytesCacheMu        sync.Mutex
+	sessionLogBytesCache          = make(map[string]sessionLogBytesCacheEntry)
+)
+
+type sessionLogBytesCacheEntry struct {
+	path      string
+	size      int64
+	expiresAt time.Time
+}
+
+func resetSessionLogBytesCache() {
+	sessionLogBytesCacheMu.Lock()
+	sessionLogBytesCache = make(map[string]sessionLogBytesCacheEntry)
+	sessionLogBytesCacheMu.Unlock()
+}
+
+// inspectMemberLogBytes returns the byte size of a member's local session log
+// using os.Lstat only (rejecting symlinks, zero file content reads). To protect
+// the dashboard's 3s control budget, cold misses on stopped sessions are skipped.
+func inspectMemberLogBytes(platform, native string, isActive bool, now time.Time) (int64, bool) {
+	platform = strings.ToLower(strings.TrimSpace(platform))
+	native = strings.ToLower(strings.TrimSpace(native))
+	if native == "" || (!teamRefPattern.MatchString(native) && !teamTitleUUID.MatchString(native)) {
+		return 0, false
+	}
+	if now.IsZero() {
+		now = time.Now()
+	}
+	cacheKey := platform + "\x00" + native
+	sessionLogBytesCacheMu.Lock()
+	entry, cached := sessionLogBytesCache[cacheKey]
+	sessionLogBytesCacheMu.Unlock()
+	if cached && now.Before(entry.expiresAt) {
+		if entry.path == "" {
+			return 0, false
+		}
+		info, err := os.Lstat(entry.path)
+		if err == nil && info.Mode().IsRegular() && info.Mode()&os.ModeSymlink == 0 {
+			return info.Size(), true
+		}
+	}
+	if !isActive && (!cached || entry.path == "") {
+		return 0, false
+	}
+	var path string
+	switch platform {
+	case "claude":
+		path = resolveClaudeHumanWaitPath(native, now)
+	case "codex":
+		path = resolveCodexHumanWaitPath(native, now)
+	case "antigravity":
+		path = resolveAGYHumanWaitPath(native)
+	default:
+		return 0, false
+	}
+	if path == "" {
+		sessionLogBytesCacheMu.Lock()
+		sessionLogBytesCache[cacheKey] = sessionLogBytesCacheEntry{expiresAt: now.Add(logBytesMissCacheTTL)}
+		sessionLogBytesCacheMu.Unlock()
+		return 0, false
+	}
+	info, err := os.Lstat(path)
+	if err != nil || !info.Mode().IsRegular() || info.Mode()&os.ModeSymlink != 0 {
+		sessionLogBytesCacheMu.Lock()
+		sessionLogBytesCache[cacheKey] = sessionLogBytesCacheEntry{expiresAt: now.Add(logBytesMissCacheTTL)}
+		sessionLogBytesCacheMu.Unlock()
+		return 0, false
+	}
+	size := info.Size()
+	sessionLogBytesCacheMu.Lock()
+	sessionLogBytesCache[cacheKey] = sessionLogBytesCacheEntry{path: path, size: size, expiresAt: now.Add(logBytesHitCacheTTL)}
+	sessionLogBytesCacheMu.Unlock()
+	return size, true
+}
 
 type humanWaitPathCacheEntry struct {
 	path      string
 	expiresAt time.Time
 }
 
+type humanWaitResultCacheEntry struct {
+	size        int64
+	modTimeNano int64
+	claudeAlive bool
+	state       memberHumanWaitState
+}
+
+type codexSessionsIndexCacheEntry struct {
+	sessionsDir string
+	expiresAt   time.Time
+	files       []string
+}
+
 var (
-	humanWaitCacheMu sync.Mutex
-	humanWaitCache   = make(map[string]humanWaitPathCacheEntry)
+	humanWaitCacheMu           sync.Mutex
+	humanWaitCache             = make(map[string]humanWaitPathCacheEntry)
+	humanWaitResultCacheMu     sync.Mutex
+	humanWaitResultCache       = make(map[string]humanWaitResultCacheEntry)
+	codexSessionsIndexCacheMu  sync.Mutex
+	codexSessionsIndexCache    codexSessionsIndexCacheEntry
 )
+
+func resetHumanWaitResultCache() {
+	humanWaitResultCacheMu.Lock()
+	humanWaitResultCache = make(map[string]humanWaitResultCacheEntry)
+	humanWaitResultCacheMu.Unlock()
+}
 
 func resetHumanWaitCache() {
 	humanWaitCacheMu.Lock()
 	humanWaitCache = make(map[string]humanWaitPathCacheEntry)
 	humanWaitCacheMu.Unlock()
+	codexSessionsIndexCacheMu.Lock()
+	codexSessionsIndexCache = codexSessionsIndexCacheEntry{}
+	codexSessionsIndexCacheMu.Unlock()
+	resetHumanWaitResultCache()
+}
+
+func listCodexSessionsBounded(sessionsDir string, now time.Time) []string {
+	codexSessionsIndexCacheMu.Lock()
+	if codexSessionsIndexCache.sessionsDir == sessionsDir && now.Before(codexSessionsIndexCache.expiresAt) {
+		files := codexSessionsIndexCache.files
+		codexSessionsIndexCacheMu.Unlock()
+		return files
+	}
+	codexSessionsIndexCacheMu.Unlock()
+
+	var files []string
+	var walk func(dir string, depth int)
+	walk = func(dir string, depth int) {
+		if depth > 4 {
+			return
+		}
+		entries, err := os.ReadDir(dir)
+		if err != nil {
+			return
+		}
+		for _, entry := range entries {
+			if entry.Type()&os.ModeSymlink != 0 {
+				continue
+			}
+			full := filepath.Join(dir, entry.Name())
+			if entry.IsDir() {
+				walk(full, depth+1)
+				continue
+			}
+			if strings.HasSuffix(strings.ToLower(entry.Name()), ".jsonl") && isRegularNonSymlink(full) {
+				files = append(files, full)
+			}
+		}
+	}
+	walk(sessionsDir, 0)
+
+	codexSessionsIndexCacheMu.Lock()
+	codexSessionsIndexCache = codexSessionsIndexCacheEntry{
+		sessionsDir: sessionsDir,
+		expiresAt:   now.Add(humanWaitCacheTTL),
+		files:       files,
+	}
+	codexSessionsIndexCacheMu.Unlock()
+	return files
+}
+
+func getHumanWaitResultCache(path string, size, modTimeNano int64, claudeAlive bool) (memberHumanWaitState, bool) {
+	humanWaitResultCacheMu.Lock()
+	entry, ok := humanWaitResultCache[path]
+	humanWaitResultCacheMu.Unlock()
+	if !ok || entry.size != size || entry.modTimeNano != modTimeNano || entry.claudeAlive != claudeAlive {
+		return memberHumanWaitState{}, false
+	}
+	return entry.state, true
+}
+
+func setHumanWaitResultCache(path string, size, modTimeNano int64, claudeAlive bool, state memberHumanWaitState) {
+	humanWaitResultCacheMu.Lock()
+	humanWaitResultCache[path] = humanWaitResultCacheEntry{
+		size:        size,
+		modTimeNano: modTimeNano,
+		claudeAlive: claudeAlive,
+		state:       state,
+	}
+	humanWaitResultCacheMu.Unlock()
 }
 
 func getHumanWaitCache(key string, now time.Time) (path string, hit bool) {
@@ -109,39 +280,63 @@ func inspectMemberHumanWait(platform, native string, claudeAlive bool, now time.
 		if path == "" {
 			return memberHumanWaitState{}
 		}
+		info, err := os.Lstat(path)
+		if err != nil || !info.Mode().IsRegular() || info.Mode()&os.ModeSymlink != 0 {
+			return memberHumanWaitState{}
+		}
+		modNano := info.ModTime().UnixNano()
+		if cached, ok := getHumanWaitResultCache(path, info.Size(), modNano, claudeAlive); ok {
+			return cached
+		}
 		lines, modTime, err := readFileTailLines(path, humanWaitTailMaxBytes)
 		if err != nil {
 			return memberHumanWaitState{}
 		}
-		return inspectClaudeHumanWait(lines, modTime, claudeAlive)
+		state := inspectClaudeHumanWait(lines, modTime, claudeAlive)
+		setHumanWaitResultCache(path, info.Size(), modNano, claudeAlive, state)
+		return state
 
 	case "codex":
 		path := resolveCodexHumanWaitPath(native, now)
 		if path == "" {
 			return memberHumanWaitState{}
 		}
-		if info, err := os.Lstat(path); err != nil || !info.Mode().IsRegular() || info.Mode()&os.ModeSymlink != 0 || now.Sub(info.ModTime()) > humanWaitMaxAge {
+		info, err := os.Lstat(path)
+		if err != nil || !info.Mode().IsRegular() || info.Mode()&os.ModeSymlink != 0 || now.Sub(info.ModTime()) > humanWaitMaxAge {
 			return memberHumanWaitState{}
+		}
+		modNano := info.ModTime().UnixNano()
+		if cached, ok := getHumanWaitResultCache(path, info.Size(), modNano, false); ok {
+			return cached
 		}
 		lines, modTime, err := readFileTailLines(path, humanWaitTailMaxBytes)
 		if err != nil {
 			return memberHumanWaitState{}
 		}
-		return inspectCodexHumanWait(lines, modTime, now)
+		state := inspectCodexHumanWait(lines, modTime, now)
+		setHumanWaitResultCache(path, info.Size(), modNano, false, state)
+		return state
 
 	case "antigravity":
 		path := resolveAGYHumanWaitPath(native)
 		if path == "" {
 			return memberHumanWaitState{}
 		}
-		if info, err := os.Lstat(path); err != nil || !info.Mode().IsRegular() || info.Mode()&os.ModeSymlink != 0 || now.Sub(info.ModTime()) > humanWaitMaxAge {
+		info, err := os.Lstat(path)
+		if err != nil || !info.Mode().IsRegular() || info.Mode()&os.ModeSymlink != 0 || now.Sub(info.ModTime()) > humanWaitMaxAge {
 			return memberHumanWaitState{}
+		}
+		modNano := info.ModTime().UnixNano()
+		if cached, ok := getHumanWaitResultCache(path, info.Size(), modNano, false); ok {
+			return cached
 		}
 		lines, modTime, err := readFileTailLines(path, humanWaitTailMaxBytes)
 		if err != nil {
 			return memberHumanWaitState{}
 		}
-		return inspectAGYHumanWait(lines, modTime, now)
+		state := inspectAGYHumanWait(lines, modTime, now)
+		setHumanWaitResultCache(path, info.Size(), modNano, false, state)
+		return state
 
 	default:
 		return memberHumanWaitState{}
@@ -219,9 +414,11 @@ func resolveCodexHumanWaitPath(native string, now time.Time) string {
 			}
 		}
 	}
-	if found := findBoundedFileMatch(sessionsDir, native, ".jsonl", 4); found != "" {
-		setHumanWaitCache(cacheKey, found, now)
-		return found
+	for _, candidate := range listCodexSessionsBounded(sessionsDir, now) {
+		if strings.Contains(strings.ToLower(filepath.Base(candidate)), native) && isRegularNonSymlink(candidate) {
+			setHumanWaitCache(cacheKey, candidate, now)
+			return candidate
+		}
 	}
 	setHumanWaitCache(cacheKey, "", now)
 	return ""

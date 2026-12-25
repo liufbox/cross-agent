@@ -6,9 +6,12 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"net/http"
+	"net/http/httptest"
 	"os"
 	"path/filepath"
 	"strings"
+	"sync"
 	"testing"
 	"time"
 
@@ -737,4 +740,74 @@ func TestTeamMonitorQueuedOver120UsesExactCountAcrossRoutes(t *testing.T) {
 	if found == nil || found.Count != 4 || found.OldestQueuedSeconds != 200 {
 		t.Fatalf("QUEUED_OVER_120S=%+v, want count=4 oldest=200", found)
 	}
+}
+
+func TestProbeTeamServiceAndPresenceSingleHandshake(t *testing.T) {
+	runCase := func(t *testing.T, serverVersion int64, wantErr error, wantOps []string, wantPresOK bool) {
+		t.Helper()
+		home := t.TempDir()
+		secret := "test-install-secret-1234567890"
+		var mu sync.Mutex
+		var ops []string
+		srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			var req team.Request
+			if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
+				http.Error(w, "bad json", http.StatusBadRequest)
+				return
+			}
+			mu.Lock()
+			ops = append(ops, req.Op)
+			mu.Unlock()
+			w.Header().Set("Content-Type", "application/json")
+			switch req.Op {
+			case "handshake":
+				_ = json.NewEncoder(w).Encode(team.Response{
+					State:     "VERIFIED",
+					Version:   serverVersion,
+					Challenge: teamHandshakeServerMAC(secret, req.Challenge),
+				})
+			case "health-probe":
+				_ = json.NewEncoder(w).Encode(team.Response{State: "READY"})
+			case "dashboard-presence":
+				_ = json.NewEncoder(w).Encode(team.Response{
+					State:    "READY",
+					Presence: []team.Presence{{Project: "p1", Alias: "a1", LastChannel: time.Now().Unix()}},
+				})
+			default:
+				http.Error(w, "unexpected op", http.StatusBadRequest)
+			}
+		}))
+		defer srv.Close()
+		addr := strings.TrimPrefix(srv.URL, "http://")
+		if err := writeTeamDiscovery(filepath.Join(home, teamDiscoveryName), teamDiscovery{Address: addr, Secret: secret}); err != nil {
+			t.Fatal(err)
+		}
+		err, pres, presOK := probeTeamMonitorWithPresence(context.Background(), home)
+		if wantErr != nil {
+			if !errors.Is(err, wantErr) {
+				t.Fatalf("err=%v, want %v", err, wantErr)
+			}
+		} else if err != nil {
+			t.Fatalf("unexpected err: %v", err)
+		}
+		if presOK != wantPresOK {
+			t.Fatalf("presOK=%v, want %v", presOK, wantPresOK)
+		}
+		if wantPresOK && len(pres) != 1 {
+			t.Fatalf("presence len=%d, want 1", len(pres))
+		}
+		mu.Lock()
+		gotOps := append([]string(nil), ops...)
+		mu.Unlock()
+		if strings.Join(gotOps, ",") != strings.Join(wantOps, ",") {
+			t.Fatalf("ops=%v, want %v", gotOps, wantOps)
+		}
+	}
+
+	t.Run("compatible_single_handshake", func(t *testing.T) {
+		runCase(t, teamProtocolVersion, nil, []string{"handshake", "health-probe", "dashboard-presence"}, true)
+	})
+	t.Run("incompatible_stops_after_handshake", func(t *testing.T) {
+		runCase(t, teamProtocolVersion-1, errTeamIncompatible, []string{"handshake"}, false)
+	})
 }

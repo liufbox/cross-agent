@@ -305,18 +305,32 @@ func (d *teamDispatch) checkOwnerRunning(project, alias, platform, native string
 		if info.Ambiguous {
 			return true, "claude local process state is ambiguous"
 		}
+		if info.RecordFound && !info.Running && !info.Ambiguous {
+			return false, ""
+		}
+		key := teamPresenceKey{project: project, alias: alias}
 		d.mu.Lock()
-		entry := d.presence[teamPresenceKey{project: project, alias: alias}]
+		entry := d.presence[key]
+		eofAt := d.channelEOF[key]
 		d.mu.Unlock()
-		if entry.LastChannel > 0 && nowUnix >= entry.LastChannel && nowUnix-entry.LastChannel <= int64(teamTakeoverClaudeChanWindow.Seconds()) {
-			return true, fmt.Sprintf("claude channel polled %ds ago", nowUnix-entry.LastChannel)
+		if eofAt > 0 && eofAt >= entry.LastChannel && nowUnix-eofAt >= 1 {
+			return false, ""
+		}
+		window := int64(teamTakeoverClaudeChanWindow.Seconds())
+		if entry.LastChannel > 0 && nowUnix >= entry.LastChannel && nowUnix-entry.LastChannel <= window {
+			age := nowUnix - entry.LastChannel
+			rem := window - age
+			return true, fmt.Sprintf("claude channel polled %ds ago (cooldown %ds remaining)", age, rem)
 		}
 	case "codex":
 		d.mu.Lock()
 		entry := d.presence[teamPresenceKey{project: project, alias: alias}]
 		d.mu.Unlock()
-		if entry.LastContact > 0 && nowUnix >= entry.LastContact && nowUnix-entry.LastContact <= int64(teamTakeoverCodexActiveWindow.Seconds()) {
-			return true, fmt.Sprintf("codex session contacted service %ds ago", nowUnix-entry.LastContact)
+		window := int64(teamTakeoverCodexActiveWindow.Seconds())
+		if entry.LastContact > 0 && nowUnix >= entry.LastContact && nowUnix-entry.LastContact <= window {
+			age := nowUnix - entry.LastContact
+			rem := window - age
+			return true, fmt.Sprintf("codex session contacted service %ds ago (cooldown %ds remaining)", age, rem)
 		}
 	case "antigravity":
 		key := strings.ToLower(native)
@@ -331,8 +345,11 @@ func (d *teamDispatch) checkOwnerRunning(project, alias, platform, native string
 		d.mu.Lock()
 		entry := d.presence[teamPresenceKey{project: project, alias: alias}]
 		d.mu.Unlock()
-		if entry.LastContact > 0 && nowUnix >= entry.LastContact && nowUnix-entry.LastContact <= int64(teamTakeoverCodexActiveWindow.Seconds()) {
-			return true, fmt.Sprintf("antigravity session contacted service %ds ago", nowUnix-entry.LastContact)
+		window := int64(teamTakeoverCodexActiveWindow.Seconds())
+		if entry.LastContact > 0 && nowUnix >= entry.LastContact && nowUnix-entry.LastContact <= window {
+			age := nowUnix - entry.LastContact
+			rem := window - age
+			return true, fmt.Sprintf("antigravity session contacted service %ds ago (cooldown %ds remaining)", age, rem)
 		}
 	}
 	return false, ""

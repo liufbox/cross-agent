@@ -21,7 +21,7 @@ import (
 	"agentlink/internal/team"
 )
 
-const teamUsage = "usage: agentlink team <create|join|verify|whoami|members|find|profile|inbox|pull|busy-notify|status|recover|ack|checkpoint|takeover|consume|close-unknown|send|result|task|protocol|main|leave|remove|departures|events|health|watch|dashboard|claude-choices|serve|channel|agy-presence|agy-event|agy-sidecar|session-name|lan>"
+const teamUsage = "usage: agentlink team <create|join|verify|whoami|members|find|profile|inbox|pull|busy-notify|status|recover|ack|checkpoint|takeover|handoff-brief|session-rotate|consume|close-unknown|send|result|task|group|tier|protocol|main|leave|remove|departures|events|health|watch|dashboard|claude-choices|serve|channel|agy-presence|agy-event|agy-sidecar|session-name|lan>"
 
 const teamHelpExamples = `Examples:
   agentlink team create --project "Orders"
@@ -55,6 +55,8 @@ const teamHelpExamples = `Examples:
   agentlink team task list [--state ...] [--owner '@alias'|unassigned] [--ready]
   agentlink team task show --id T-001
   agentlink team task tracker --target '@alias' (--on|--off)
+  agentlink team group <create|update|delete|disband|list|lead|assign> ...
+  agentlink team tier --mode flat|two_tier [--cross-group via_lead|allow]
   agentlink team result --id <UUID> --state ATTEMPTED|UNKNOWN [--reason MODEL_REFUSAL|RESPONSE_BLOCKED|SESSION_INTERRUPTED|AGENT_CRASHED]
   agentlink team send --target "PM" --text "..."
     Match one exact native session name; use --target-name to match a name beginning with @. Resolve duplicates with the user.
@@ -110,6 +112,12 @@ func (c *command) team(ctx context.Context, args []string) error {
 	if op == "task" {
 		return c.teamTask(ctx, args[1:])
 	}
+	if op == "group" {
+		return c.teamGroup(ctx, args[1:])
+	}
+	if op == "tier" {
+		return c.teamTier(ctx, args[1:])
+	}
 	if op == "dashboard" {
 		return c.teamDashboard(ctx, args[1:])
 	}
@@ -142,6 +150,12 @@ func (c *command) team(ctx context.Context, args []string) error {
 	}
 	if op == "lan" {
 		return c.teamLan(ctx, args[1:])
+	}
+	if op == "handoff-brief" {
+		return c.teamHandoffBrief(ctx, args[1:])
+	}
+	if op == "session-rotate" {
+		return c.teamSessionRotate(ctx, args[1:])
 	}
 	if op == "serve" || op == "channel" {
 		return c.teamService(ctx, op, args[1:])
@@ -228,6 +242,8 @@ func (c *command) teamOperation(ctx context.Context, op string, args []string) e
 	version := fs.Int("version", 0, "expected main role version")
 	confirm := fs.Bool("confirm", false, "explicitly acknowledge one team event (events only)")
 	verifyNow := fs.Bool("verify-now", false, "request an immediate Antigravity validation notification")
+	groupFlag := fs.String("group", "", "optional tier-2 group_id (join only)")
+	bypassTier := fs.Bool("bypass-tier", false, "allow @master to bypass two_tier routing (send only)")
 	if err := fs.Parse(args); err != nil {
 		return err
 	}
@@ -236,6 +252,7 @@ func (c *command) teamOperation(ctx context.Context, op string, args []string) e
 	}
 	fileUsed := false
 	consumeOnlyUsed := false
+	groupUsed := false
 	var sendOnlyUsed, checkpointOnlyUsed, sendOrCheckpointUsed, checkpointOrTakeoverUsed, takeoverOnlyUsed, resultOrTakeoverUsed string
 	fs.Visit(func(f *flag.Flag) {
 		switch f.Name {
@@ -243,7 +260,9 @@ func (c *command) teamOperation(ctx context.Context, op string, args []string) e
 			fileUsed = true
 		case "ids":
 			consumeOnlyUsed = true
-		case "type", "scope", "acceptance", "task":
+		case "group":
+			groupUsed = true
+		case "type", "scope", "acceptance", "task", "bypass-tier":
 			if sendOnlyUsed == "" {
 				sendOnlyUsed = f.Name
 			}
@@ -272,6 +291,9 @@ func (c *command) teamOperation(ctx context.Context, op string, args []string) e
 	if fileUsed && op != "send" {
 		return fmt.Errorf("team %s does not accept --file", op)
 	}
+	if groupUsed && op != "join" {
+		return fmt.Errorf("team %s does not accept --group", op)
+	}
 	if consumeOnlyUsed && op != "consume" {
 		return fmt.Errorf("team %s does not accept --ids", op)
 	}
@@ -297,7 +319,7 @@ func (c *command) teamOperation(ctx context.Context, op string, args []string) e
 		if *verifyNow && strings.TrimSpace(*platformFlag) != "antigravity" && c.getenv("ANTIGRAVITY_CONVERSATION_ID") == "" {
 			return errors.New("--verify-now is only supported for Antigravity")
 		}
-		return c.teamJoin(ctx, op, *platformFlag, *project, *alias, *role, *peer, *verifyNow)
+		return c.teamJoin(ctx, op, *platformFlag, *project, *alias, *role, *peer, *groupFlag, *verifyNow)
 	}
 	if *verifyNow {
 		return fmt.Errorf("team %s does not accept --verify-now", op)
@@ -559,7 +581,7 @@ func (c *command) teamOperation(ctx context.Context, op string, args []string) e
 		if linkedTask == "" {
 			linkedTask = altTask
 		}
-		return c.teamSend(ctx, req, *target, *targetName, body, *id, *ref, *nativeTool, *msgType, *scope, *acceptance, linkedTask)
+		return c.teamSend(ctx, req, *target, *targetName, body, *id, *ref, *nativeTool, *msgType, *scope, *acceptance, linkedTask, *bypassTier)
 	default:
 		return fmt.Errorf("unknown team operation %q", op)
 	}
@@ -766,7 +788,7 @@ func (c *command) teamEvents(ctx context.Context, project, cursor string, limit 
 	return c.teamCallPrint(ctx, req)
 }
 
-func (c *command) teamJoin(ctx context.Context, op, platformFlag, project, alias, role, peer string, verifyNow bool) error {
+func (c *command) teamJoin(ctx context.Context, op, platformFlag, project, alias, role, peer, groupID string, verifyNow bool) error {
 	platform, nativeID, err := c.teamRuntimeIdentity(platformFlag)
 	if err != nil {
 		return err
@@ -811,7 +833,7 @@ func (c *command) teamJoin(ctx context.Context, op, platformFlag, project, alias
 				wireOp = "agy-join-now"
 			}
 		}
-		req := team.Request{Op: wireOp, Project: project, Platform: platform, Native: nativeID, Secret: credential.Secret, Alias: alias, Role: role, Peer: peer}
+		req := team.Request{Op: wireOp, Project: project, Platform: platform, Native: nativeID, Secret: credential.Secret, Alias: alias, Role: role, Peer: peer, GroupID: strings.TrimSpace(groupID)}
 		response, err = teamCallCLI(ctx, home, req)
 		if !errors.Is(err, team.ErrRetiredCredential) || attempt != 0 {
 			if err != nil {
@@ -1129,7 +1151,7 @@ func (c *command) teamRuntimeIdentity(platformFlag string) (string, string, erro
 	}
 }
 
-func (c *command) teamSend(ctx context.Context, req team.Request, target, targetName, body, requestID, ref string, nativeTool bool, msgType, scope, acceptance, taskID string) error {
+func (c *command) teamSend(ctx context.Context, req team.Request, target, targetName, body, requestID, ref string, nativeTool bool, msgType, scope, acceptance, taskID string, bypassTier bool) error {
 	target = strings.TrimSpace(target)
 	targetName = strings.TrimSpace(targetName)
 	taskID = strings.TrimSpace(taskID)
@@ -1209,7 +1231,7 @@ func (c *command) teamSend(ctx context.Context, req team.Request, target, target
 		resolve.Query = originalTargetID
 	}
 	digest := sha256.Sum256([]byte(body))
-	resolve.Ref, resolve.Text, resolve.Route, resolve.TaskID = ref, "", "", taskID
+	resolve.Ref, resolve.Text, resolve.Route, resolve.TaskID, resolve.BypassTier = ref, "", "", taskID, bypassTier
 	resolve.Digest = hex.EncodeToString(digest[:])
 	route, err := teamCallCLI(ctx, home, resolve)
 	if err != nil {
@@ -1266,6 +1288,7 @@ func (c *command) teamSend(ctx context.Context, req team.Request, target, target
 		send.Scope = scope
 		send.Acceptance = acceptance
 		send.TaskID = taskID
+		send.BypassTier = bypassTier
 		response, err := teamCallCLI(ctx, home, send)
 		if err != nil {
 			return fmt.Errorf("request_id %s: %w", requestID, err)
@@ -1864,6 +1887,9 @@ func (c *command) teamCallPrint(ctx context.Context, req team.Request) error {
 		if response.AwaitingConsumption >= 5 {
 			guidance += fmt.Sprintf(" Note: you currently have %d ACKED message(s) awaiting consumption; run `agentlink team recover` and `agentlink team consume --id <ID>` for items already completed or reliably saved.", response.AwaitingConsumption)
 		}
+		if note := formatUnackedAttemptedHint(response.UnackedAttemptedCount, response.UnackedAttemptedIDs, false); note != "" {
+			guidance += " " + note
+		}
 		return printTeamValue(c.stdout, struct {
 			team.Response
 			AckGuidance string `json:"ack_guidance"`
@@ -2083,6 +2109,10 @@ func teamMasterHint(response team.Response) string {
 	}
 	if ts := response.TaskSummary; ts != nil && (ts.Ready > 0 || ts.Blocked > 0 || ts.InReview > 0) {
 		fmt.Fprintf(&b, " 当前任务账本：可开工 %d、阻塞 %d、待验收 %d（team task list）。", ts.Ready, ts.Blocked, ts.InReview)
+	}
+	if response.MasterGroupSummary != "" {
+		b.WriteString(" ")
+		b.WriteString(response.MasterGroupSummary)
 	}
 	return b.String()
 }

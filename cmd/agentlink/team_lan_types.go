@@ -60,8 +60,9 @@ type lanLocalResponse struct {
 	StagedOutbox       []team.OutboxItem       `json:"staged_outbox,omitempty"`
 	StagedOutboxCount  int                     `json:"staged_outbox_count,omitempty"`
 	Warning            string                  `json:"warning,omitempty"`
-	Backups            []team.LanBackupState   `json:"backups,omitempty"`
-	Snapshot           *team.ProjectSnapshot   `json:"snapshot,omitempty"`
+	Backups               []team.LanBackupState `json:"backups,omitempty"`
+	Snapshot              *team.ProjectSnapshot `json:"snapshot,omitempty"`
+	RemoteProjectSnapshot *team.DashboardProject `json:"remote_project_snapshot,omitempty"`
 }
 
 type lanProjectsReply struct {

@@ -12,12 +12,27 @@ import (
 	"runtime"
 	"sort"
 	"strings"
+	"sync"
+	"time"
 )
 
 const (
-	teamWorkspaceFileName     = "local-workspaces.json"
-	teamWorkspaceMaxBytes     = 1 << 20
-	teamClaudeHistoryMaxBytes = 16 << 10
+	teamWorkspaceFileName      = "local-workspaces.json"
+	teamWorkspaceMaxBytes      = 1 << 20
+	teamClaudeHistoryMaxBytes  = 16 << 10
+	teamClaudeHistoryNegTTL    = 5 * time.Minute
+)
+
+type claudeHistoryCwdCacheEntry struct {
+	cwd         string
+	path        string
+	projectsMod int64
+	expiresAt   time.Time
+}
+
+var (
+	claudeHistoryCwdCacheMu sync.Mutex
+	claudeHistoryCwdCache   = make(map[string]claudeHistoryCwdCacheEntry)
 )
 
 var (
@@ -488,12 +503,35 @@ func readClaudeHistorySessionCwd(nativeUUID string) string {
 	if !ok {
 		return ""
 	}
+	var projectsModNano int64
+	if pInfo, err := os.Stat(projectsDir); err == nil {
+		projectsModNano = pInfo.ModTime().UnixNano()
+	}
+	now := time.Now()
+	cacheKey := projectsDir + "\x00" + nativeUUID
+	claudeHistoryCwdCacheMu.Lock()
+	if entry, hit := claudeHistoryCwdCache[cacheKey]; hit {
+		claudeHistoryCwdCacheMu.Unlock()
+		if entry.cwd != "" && entry.path != "" {
+			if info, err := os.Lstat(entry.path); err == nil && info.Mode().IsRegular() && info.Mode()&os.ModeSymlink == 0 {
+				return entry.cwd
+			}
+			claudeHistoryCwdCacheMu.Lock()
+			delete(claudeHistoryCwdCache, cacheKey)
+			claudeHistoryCwdCacheMu.Unlock()
+		} else if entry.projectsMod == projectsModNano && now.Before(entry.expiresAt) {
+			return ""
+		}
+	} else {
+		claudeHistoryCwdCacheMu.Unlock()
+	}
 	projects, ok := readTeamClaudeProjectDirs(projectsDir)
 	if !ok {
 		return ""
 	}
 	target := nativeUUID + ".jsonl"
 	found := ""
+	foundPath := ""
 	for _, project := range projects {
 		if !project.IsDir() || project.Type()&os.ModeSymlink != 0 {
 			continue
@@ -508,10 +546,25 @@ func readClaudeHistorySessionCwd(nativeUUID string) string {
 			continue
 		}
 		if found != "" && !strings.EqualFold(found, cwd) {
+			claudeHistoryCwdCacheMu.Lock()
+			claudeHistoryCwdCache[cacheKey] = claudeHistoryCwdCacheEntry{
+				projectsMod: projectsModNano,
+				expiresAt:   now.Add(teamClaudeHistoryNegTTL),
+			}
+			claudeHistoryCwdCacheMu.Unlock()
 			return ""
 		}
 		found = cwd
+		foundPath = candidate
 	}
+	claudeHistoryCwdCacheMu.Lock()
+	claudeHistoryCwdCache[cacheKey] = claudeHistoryCwdCacheEntry{
+		cwd:         found,
+		path:        foundPath,
+		projectsMod: projectsModNano,
+		expiresAt:   now.Add(teamClaudeHistoryNegTTL),
+	}
+	claudeHistoryCwdCacheMu.Unlock()
 	return found
 }
 
@@ -542,7 +595,10 @@ func readCwdFromJSONLHeader(path string) string {
 }
 
 func resolveClaudeSessionDir(home, projectID, nativeUUID string) (string, string) {
-	cfg := readTeamWorkspaceConfig(home)
+	return resolveClaudeSessionDirWithConfig(home, projectID, nativeUUID, readTeamWorkspaceConfig(home))
+}
+
+func resolveClaudeSessionDirWithConfig(home, projectID, nativeUUID string, cfg teamWorkspaceConfig) (string, string) {
 	projectID = strings.ToLower(strings.TrimSpace(projectID))
 	nativeUUID = strings.ToLower(strings.TrimSpace(nativeUUID))
 	projDir := ""
@@ -590,7 +646,10 @@ func resolveClaudeSessionDir(home, projectID, nativeUUID string) (string, string
 }
 
 func resolveProjectDefaultDir(home, projectID string, claudeNativeIDs []string) (string, string) {
-	cfg := readTeamWorkspaceConfig(home)
+	return resolveProjectDefaultDirWithConfig(home, projectID, claudeNativeIDs, readTeamWorkspaceConfig(home))
+}
+
+func resolveProjectDefaultDirWithConfig(home, projectID string, claudeNativeIDs []string, cfg teamWorkspaceConfig) (string, string) {
 	projectID = strings.ToLower(strings.TrimSpace(projectID))
 	if projectID != "" {
 		if cleaned, ok := cleanOrdinaryLocalDir(cfg.Projects[projectID]); ok {

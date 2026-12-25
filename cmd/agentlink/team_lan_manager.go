@@ -854,13 +854,15 @@ func (m *lanManager) flushOutboxForProject(ctx context.Context, project string) 
 		targetID := strings.TrimSpace(item.TargetID)
 		if targetID == "" {
 			resolved, err := m.ProxyRPC(ctx, project, team.Request{
-				Op:       "resolve",
-				Project:  item.Project,
-				Platform: item.SenderPlatform,
-				Native:   item.SenderNative,
-				Secret:   item.SenderSecret,
-				Target:   item.Target,
-				TaskID:   item.TaskID,
+				Op:         "resolve",
+				Project:    item.Project,
+				Platform:   item.SenderPlatform,
+				Native:     item.SenderNative,
+				Secret:     item.SenderSecret,
+				Target:     item.Target,
+				Ref:        item.Ref,
+				TaskID:     item.TaskID,
+				BypassTier: item.BypassTier,
 			})
 			if err != nil {
 				if isPermanentOutboxError(err) {
@@ -892,6 +894,7 @@ func (m *lanManager) flushOutboxForProject(ctx context.Context, project string) 
 			MsgType:    item.MsgType,
 			Scope:      item.Scope,
 			Acceptance: item.Acceptance,
+			BypassTier: item.BypassTier,
 		})
 		if err != nil {
 			if isPermanentOutboxError(err) {
@@ -1044,10 +1047,18 @@ func (m *lanManager) lookupPeerMachineName(project, machineID string) string {
 
 func isLanMutatingOp(op string) bool {
 	switch op {
-	case "send", "join", "agy-join-now", "verify", "ack", "consume", "leave", "checkpoint":
+	case "send", "join", "agy-join-now", "verify", "ack", "mail-ack-batch", "consume", "leave", "checkpoint",
+		"handoff-brief", "session-rotate", "project-tier",
+		"admin-group-notify", "admin-close-historical-unknown", "admin-project-tier":
 		return true
 	}
 	if strings.HasPrefix(op, "task-") && op != "task-list" && op != "task-show" {
+		return true
+	}
+	if strings.HasPrefix(op, "group-") && op != "group-list" {
+		return true
+	}
+	if strings.HasPrefix(op, "admin-group-") || strings.HasPrefix(op, "admin-session-rotate-") {
 		return true
 	}
 	if strings.HasPrefix(op, "takeover") || strings.HasPrefix(op, "profile") {
@@ -1674,6 +1685,16 @@ func (m *lanManager) HandleLocalOp(ctx context.Context, req lanLocalRequest) lan
 	switch req.Op {
 	case "status":
 		return m.opStatus()
+	case "remote-snapshot":
+		snap, err := m.FetchRemoteSnapshot(ctx, req.Project)
+		if err != nil {
+			return lanLocalResponse{Error: err.Error()}
+		}
+		return lanLocalResponse{
+			OK:                    true,
+			RemoteProjectSnapshot: snap,
+			LanProtocolVersion:    lanProtocolVersion,
+		}
 	case "team-init":
 		return m.opTeamInit(req)
 	case "register":

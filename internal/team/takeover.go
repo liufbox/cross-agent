@@ -61,11 +61,55 @@ CREATE TABLE IF NOT EXISTS session_takeover_grants (
 	authorized_until INTEGER NOT NULL,
 	reason TEXT NOT NULL DEFAULT '',
 	created_at INTEGER NOT NULL,
+	mode TEXT NOT NULL DEFAULT 'takeover',
+	expected_main_epoch INTEGER NOT NULL DEFAULT 0,
+	expected_lead_epoch INTEGER NOT NULL DEFAULT 0,
 	PRIMARY KEY(project, from_member_id)
+);
+CREATE TABLE IF NOT EXISTS session_handoff_briefs (
+	project TEXT NOT NULL,
+	member_id TEXT NOT NULL,
+	goal TEXT NOT NULL DEFAULT '',
+	decisions TEXT NOT NULL DEFAULT '',
+	in_flight TEXT NOT NULL DEFAULT '',
+	pending_human TEXT NOT NULL DEFAULT '',
+	next_steps TEXT NOT NULL DEFAULT '',
+	updated_at INTEGER NOT NULL,
+	PRIMARY KEY(project, member_id)
 );
 CREATE INDEX IF NOT EXISTS mail_work_state_project ON mail_work_state(project,owner_member_id);
 CREATE INDEX IF NOT EXISTS mail_ownership_message ON mail_ownership_history(message_id,id);`)
-	return err
+	if err != nil {
+		return err
+	}
+	for _, col := range []struct {
+		table string
+		name  string
+		ddl   string
+	}{
+		{"members", "rotated_to_member_id", `ALTER TABLE members ADD COLUMN rotated_to_member_id TEXT NOT NULL DEFAULT ''`},
+		{"session_takeover_grants", "mode", `ALTER TABLE session_takeover_grants ADD COLUMN mode TEXT NOT NULL DEFAULT 'takeover'`},
+		{"session_takeover_grants", "expected_main_epoch", `ALTER TABLE session_takeover_grants ADD COLUMN expected_main_epoch INTEGER NOT NULL DEFAULT 0`},
+		{"session_takeover_grants", "expected_lead_epoch", `ALTER TABLE session_takeover_grants ADD COLUMN expected_lead_epoch INTEGER NOT NULL DEFAULT 0`},
+	} {
+		var hasTable bool
+		if err := db.QueryRow(`SELECT EXISTS(SELECT 1 FROM sqlite_master WHERE type='table' AND name=?)`, col.table).Scan(&hasTable); err != nil {
+			return err
+		}
+		if !hasTable {
+			continue
+		}
+		var exists bool
+		if err := db.QueryRow(`SELECT EXISTS(SELECT 1 FROM pragma_table_info('`+col.table+`') WHERE name=?)`, col.name).Scan(&exists); err != nil {
+			return err
+		}
+		if !exists {
+			if _, err := db.Exec(col.ddl); err != nil {
+				return err
+			}
+		}
+	}
+	return nil
 }
 
 // SanitizeWorkText scrubs common credential patterns while preserving newlines
@@ -360,13 +404,13 @@ type takeoverSnapshot struct {
 
 func loadTakeoverSnapshotTx(tx *sql.Tx, project, messageID string) (*takeoverSnapshot, error) {
 	var snap takeoverSnapshot
-	err := tx.QueryRow(`SELECT x.project,p.name,x.sender_id,a.alias,x.target_id,b.alias,b.platform,b.native,
+	err := tx.QueryRow(`SELECT x.project,p.name,x.sender_id,COALESCE(a.alias,CASE WHEN x.sender_id='__dashboard__' THEN 'dashboard' ELSE '' END),x.target_id,b.alias,b.platform,b.native,
 		x.state,x.msg_type,COALESCE(x.text,''),COALESCE(x.scope,''),COALESCE(x.acceptance,''),x.digest,
 		x.delivery_method,x.delivery_format,x.delivery_digest,x.work_stage,x.anomaly_kind,x.unknown_reason,x.work_note,
 		x.claim_until,x.consumed_at,x.task_id
 		FROM mail_messages x
 		JOIN projects p ON p.id=x.project
-		JOIN members a ON a.id=x.sender_id AND a.project=x.project
+		LEFT JOIN members a ON a.id=x.sender_id AND a.project=x.project
 		JOIN members b ON b.id=x.target_id AND b.project=x.project
 		WHERE x.id=? AND x.project=?`, messageID, project).Scan(
 		&snap.Project, &snap.ProjectName, &snap.SenderID, &snap.SenderAlias,
@@ -565,7 +609,7 @@ func mailTakeoverExecute(tx *sql.Tx, r Request, me Member, now int64) (Response,
 	}
 	// Transition ownership atomically while keeping state=ACKED so the message
 	// is NEVER re-queued or re-dispatched.
-	res, err := tx.Exec(`UPDATE mail_messages SET target_id=?,target_address=?,state='ACKED',claim_until=0,
+	res, err := tx.Exec(`UPDATE mail_messages SET target_id=?,target_address=CASE WHEN lower(target_address) LIKE '@group:%' THEN target_address ELSE ? END,state='ACKED',claim_until=0,
 		acked_at=CASE WHEN acked_at>0 THEN acked_at ELSE ? END,
 		agy_read_at=CASE WHEN route='agy_sidecar' AND agy_read_at=0 THEN ? ELSE agy_read_at END,
 		work_stage=CASE WHEN work_stage IN ('','RECEIVED','INTERRUPTED','ESCALATED') THEN 'IN_PROGRESS' ELSE work_stage END,

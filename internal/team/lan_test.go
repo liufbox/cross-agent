@@ -5,6 +5,7 @@ import (
 	"crypto/sha256"
 	"encoding/hex"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"path/filepath"
 	"strings"
@@ -1492,4 +1493,269 @@ func TestLanSecurityAndProtocolRegressions(t *testing.T) {
 			t.Fatalf("expected 0 dispatches when lan_retired=1, got %+v err=%v", disps, err)
 		}
 	})
+}
+
+func TestProjectSnapshotPreservesR68GroupsBriefsAndRotation(t *testing.T) {
+	s1, err := Open(filepath.Join(t.TempDir(), "r68-snap-src.db"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer s1.Close()
+
+	masterNative := uid()
+	pid, master := lanCreateAndVerify(t, s1, "R68Snap", "codex", masterNative, "s-m", "master", "", "")
+	leadNative := uid()
+	lead := lanJoinAndVerify(t, s1, pid, "claude", leadNative, "s-l", "lead", "pc-b", "BoxB")
+	workerNative := uid()
+	worker := lanJoinAndVerify(t, s1, pid, "claude", workerNative, "s-w", "worker", "pc-b", "BoxB")
+
+	if _, err := s1.AdminGroupCreate(Request{
+		Project:       pid,
+		GroupID:       "core",
+		GroupName:     "核心组",
+		GroupKind:     "dev",
+		GroupScope:    "backend",
+		Target:        "@" + lead.Alias,
+		MemberAliases: lead.Alias + "," + worker.Alias,
+	}); err != nil {
+		t.Fatalf("AdminGroupCreate: %v", err)
+	}
+	if _, err := s1.AdminProjectTier(Request{
+		Project:          pid,
+		TierMode:         "two_tier",
+		CrossGroupPolicy: "allow",
+	}); err != nil {
+		t.Fatalf("AdminProjectTier: %v", err)
+	}
+	if _, err := s1.Do(Request{
+		Op: "task-create", Project: pid, Platform: "codex", Native: masterNative, Secret: "s-m",
+		Task: &TaskRequest{ID: "T-680", Title: "Group Task", GroupID: "core", Owner: "@" + worker.Alias},
+	}); err != nil {
+		t.Fatalf("task-create: %v", err)
+	}
+
+	revBeforeBrief, err := s1.ProjectDataRevision(pid)
+	if err != nil {
+		t.Fatalf("ProjectDataRevision before brief: %v", err)
+	}
+	if _, err := s1.Do(Request{
+		Op: "handoff-brief", Project: pid, Platform: "claude", Native: leadNative, Secret: "s-l",
+		Goal: "keep going", Decisions: "locked", InFlight: "T-680", PendingHuman: "none", NextSteps: "ship",
+	}); err != nil {
+		t.Fatalf("handoff-brief: %v", err)
+	}
+	revAfterBrief, err := s1.ProjectDataRevision(pid)
+	if err != nil {
+		t.Fatalf("ProjectDataRevision after brief: %v", err)
+	}
+	if revAfterBrief == revBeforeBrief {
+		t.Fatalf("expected ProjectDataRevision to change after handoff-brief write")
+	}
+
+	if _, err := s1.AdminGroupUpdate(Request{Project: pid, GroupID: "core", GroupName: "核心研发组"}); err != nil {
+		t.Fatalf("AdminGroupUpdate: %v", err)
+	}
+	revAfterGroup, err := s1.ProjectDataRevision(pid)
+	if err != nil {
+		t.Fatalf("ProjectDataRevision after group update: %v", err)
+	}
+	if revAfterGroup == revAfterBrief {
+		t.Fatalf("expected ProjectDataRevision to change after group update")
+	}
+
+	if _, err := s1.AdminSessionRotateAuthorize(pid, lead.Alias, "", "R68_ROTATE_TEST", false); err != nil {
+		t.Fatalf("AdminSessionRotateAuthorize: %v", err)
+	}
+	if _, err := s1.db.Exec(`UPDATE members SET rotated_to_member_id=? WHERE id=?`, worker.ID, master.ID); err != nil {
+		t.Fatalf("seed rotated_to_member_id: %v", err)
+	}
+
+	snap, err := s1.ExportProjectSnapshot(pid, false)
+	if err != nil {
+		t.Fatalf("ExportProjectSnapshot: %v", err)
+	}
+	if snap.Project.TierMode != "two_tier" || snap.Project.CrossGroupPolicy != "allow" {
+		t.Fatalf("unexpected snapshot project tier fields: %+v", snap.Project)
+	}
+	if len(snap.Groups) != 1 || snap.Groups[0].Name != "核心研发组" {
+		t.Fatalf("unexpected snapshot groups: %+v", snap.Groups)
+	}
+	if len(snap.SessionHandoffBriefs) != 1 || snap.SessionHandoffBriefs[0].Goal != "keep going" {
+		t.Fatalf("unexpected snapshot briefs: %+v", snap.SessionHandoffBriefs)
+	}
+
+	s2, err := Open(filepath.Join(t.TempDir(), "r68-snap-dst.db"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer s2.Close()
+	if err := s2.ImportProjectSnapshot(snap, false); err != nil {
+		t.Fatalf("ImportProjectSnapshot: %v", err)
+	}
+	var tierMode, crossPolicy string
+	if err := s2.db.QueryRow(`SELECT tier_mode,cross_group_policy FROM projects WHERE id=?`, pid).Scan(&tierMode, &crossPolicy); err != nil {
+		t.Fatalf("query imported project: %v", err)
+	}
+	if tierMode != "two_tier" || crossPolicy != "allow" {
+		t.Fatalf("imported tier fields mismatch: %q %q", tierMode, crossPolicy)
+	}
+	var gName, gLead string
+	if err := s2.db.QueryRow(`SELECT name,lead_member_id FROM groups WHERE project=? AND group_id='core'`, pid).Scan(&gName, &gLead); err != nil {
+		t.Fatalf("query imported group: %v", err)
+	}
+	if gName != "核心研发组" || gLead != lead.ID {
+		t.Fatalf("imported group mismatch: name=%q lead=%q", gName, gLead)
+	}
+	var briefGoal string
+	if err := s2.db.QueryRow(`SELECT goal FROM session_handoff_briefs WHERE project=? AND member_id=?`, pid, lead.ID).Scan(&briefGoal); err != nil {
+		t.Fatalf("query imported brief: %v", err)
+	}
+	if briefGoal != "keep going" {
+		t.Fatalf("imported brief goal mismatch: %q", briefGoal)
+	}
+	var taskGroup string
+	if err := s2.db.QueryRow(`SELECT group_id FROM tasks WHERE project=? AND task_id='T-680'`, pid).Scan(&taskGroup); err != nil {
+		t.Fatalf("query imported task: %v", err)
+	}
+	if taskGroup != "core" {
+		t.Fatalf("imported task group mismatch: %q", taskGroup)
+	}
+	var grantMode string
+	var expLeadEpoch int64
+	if err := s2.db.QueryRow(`SELECT mode,expected_lead_epoch FROM session_takeover_grants WHERE project=? AND from_member_id=?`, pid, lead.ID).Scan(&grantMode, &expLeadEpoch); err != nil {
+		t.Fatalf("query imported grant: %v", err)
+	}
+	if grantMode != "rotate" || expLeadEpoch != 1 {
+		t.Fatalf("imported grant mismatch: mode=%q expLeadEpoch=%d", grantMode, expLeadEpoch)
+	}
+	var rotatedTo string
+	if err := s2.db.QueryRow(`SELECT rotated_to_member_id FROM members WHERE project=? AND id=?`, pid, master.ID).Scan(&rotatedTo); err != nil {
+		t.Fatalf("query rotated_to_member_id: %v", err)
+	}
+	if rotatedTo != worker.ID {
+		t.Fatalf("imported rotated_to_member_id mismatch: %q", rotatedTo)
+	}
+}
+
+func TestRetiredProjectBlocksR68Writes(t *testing.T) {
+	s, err := Open(filepath.Join(t.TempDir(), "r68-test.db"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer s.Close()
+
+	masterNative := uid()
+	pid, _ := lanCreateAndVerify(t, s, "RetiredR68", "codex", masterNative, "s-m", "master", "", "")
+	workerNative := uid()
+	worker := lanJoinAndVerify(t, s, pid, "claude", workerNative, "s-w", "worker", "", "")
+	if _, err := s.AdminGroupCreate(Request{
+		Project: pid, GroupID: "alpha", GroupName: "Alpha", Target: "@" + worker.Alias,
+	}); err != nil {
+		t.Fatalf("AdminGroupCreate: %v", err)
+	}
+	if _, err := s.ExportProjectSnapshot(pid, true); err != nil {
+		t.Fatalf("retire project: %v", err)
+	}
+
+	checks := []struct {
+		name string
+		err  error
+	}{
+		{"AdminGroupCreate", func() error { _, e := s.AdminGroupCreate(Request{Project: pid, GroupID: "beta", GroupName: "Beta"}); return e }()},
+		{"AdminGroupNotify", func() error { _, e := s.AdminGroupNotify(Request{Project: pid, MemberAliases: worker.Alias, Text: "hi"}); return e }()},
+		{"AdminProjectTier", func() error { _, e := s.AdminProjectTier(Request{Project: pid, TierMode: "two_tier"}); return e }()},
+		{"AdminSessionRotateAuthorize", func() error { _, e := s.AdminSessionRotateAuthorize(pid, worker.Alias, "", "test", false); return e }()},
+		{"AdminSessionRotateRevoke", func() error { _, e := s.AdminSessionRotateRevoke(pid, worker.Alias); return e }()},
+		{"AdminCloseHistoricalUnknown", func() error { _, e := s.AdminCloseHistoricalUnknown(pid, ""); return e }()},
+		{"group-create", func() error {
+			_, e := s.Do(Request{Op: "group-create", Project: pid, Platform: "codex", Native: masterNative, Secret: "s-m", GroupID: "gamma", GroupName: "Gamma"})
+			return e
+		}()},
+		{"handoff-brief", func() error {
+			_, e := s.Do(Request{Op: "handoff-brief", Project: pid, Platform: "claude", Native: workerNative, Secret: "s-w", Goal: "g"})
+			return e
+		}()},
+		{"session-rotate", func() error {
+			_, e := s.Do(Request{Op: "session-rotate", Project: pid, Platform: "claude", Native: workerNative, Secret: "s-w", Target: "@master"})
+			return e
+		}()},
+		{"mail-ack-batch", func() error {
+			_, e := s.Do(Request{Op: "mail-ack-batch", Project: pid, Platform: "claude", Native: workerNative, Secret: "s-w", BatchIDs: "00000000-0000-0000-0000-000000000001"})
+			return e
+		}()},
+	}
+	for _, tc := range checks {
+		if !errors.Is(tc.err, errProjectRetired) {
+			t.Errorf("%s: expected errProjectRetired, got %v", tc.name, tc.err)
+		}
+	}
+
+	if _, err := s.Do(Request{Op: "group-list", Project: pid, Platform: "claude", Native: workerNative, Secret: "s-w"}); err != nil {
+		t.Fatalf("expected read-only group-list on retired project, got %v", err)
+	}
+	if _, err := s.Do(Request{Op: "mail-inbox-batch", Project: pid, Platform: "claude", Native: workerNative, Secret: "s-w", BatchIDs: "00000000-0000-0000-0000-000000000001"}); err != nil {
+		t.Fatalf("expected read-only mail-inbox-batch on retired project, got %v", err)
+	}
+}
+
+func TestCrossMachineGroupLeadRouting(t *testing.T) {
+	s, err := Open(filepath.Join(t.TempDir(), "r68-test.db"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer s.Close()
+
+	centerClaudeNative := uid()
+	pid, _ := lanCreateAndVerify(t, s, "CrossGroup", "claude", centerClaudeNative, "s-cc", "center-claude", "", "")
+	remoteLeadNative := uid()
+	remoteLead := lanJoinAndVerify(t, s, pid, "claude", remoteLeadNative, "s-rl", "remote-lead", "pc-b", "BoxB")
+	remoteMemberNative := uid()
+	remoteMember := lanJoinAndVerify(t, s, pid, "claude", remoteMemberNative, "s-rm", "remote-member", "pc-b", "BoxB")
+
+	if _, err := s.AdminGroupCreate(Request{
+		Project:       pid,
+		GroupID:       "edge",
+		GroupName:     "边缘组",
+		Target:        "@" + remoteLead.Alias,
+		MemberAliases: remoteLead.Alias + "," + remoteMember.Alias,
+	}); err != nil {
+		t.Fatalf("AdminGroupCreate: %v", err)
+	}
+	if _, err := s.AdminProjectTier(Request{Project: pid, TierMode: "two_tier", CrossGroupPolicy: "via_lead"}); err != nil {
+		t.Fatalf("AdminProjectTier: %v", err)
+	}
+
+	// Center Claude -> @group:edge (remote Claude on pc-b) MUST route via center, NOT same_platform_native!
+	res, err := s.Do(Request{
+		Op: "resolve", Project: pid, Platform: "claude", Native: centerClaudeNative, Secret: "s-cc",
+		Target: "@group:edge",
+	})
+	if err != nil {
+		t.Fatalf("resolve @group:edge failed: %v", err)
+	}
+	if res.Route != "center" || res.Target != remoteLead.ID {
+		t.Fatalf("expected center route to remote lead %s, got %+v", remoteLead.ID, res)
+	}
+
+	// Remote ordinary member -> @master without --ref must be blocked by two_tier.
+	_, err = s.Do(Request{
+		Op: "resolve", Project: pid, Platform: "claude", Native: remoteMemberNative, Secret: "s-rm",
+		Target: "@master",
+	})
+	var trErr *TierRouteBlockedError
+	if !errors.As(err, &trErr) {
+		t.Fatalf("expected TierRouteBlockedError for remote member -> @master, got %v", err)
+	}
+
+	// BypassTier allows direct resolution across machines.
+	resBypass, err := s.Do(Request{
+		Op: "resolve", Project: pid, Platform: "claude", Native: centerClaudeNative, Secret: "s-cc",
+		Target: "@" + remoteMember.Alias, BypassTier: true,
+	})
+	if err != nil {
+		t.Fatalf("resolve with BypassTier failed: %v", err)
+	}
+	if resBypass.Route != "center" || resBypass.Target != remoteMember.ID {
+		t.Fatalf("expected center route with BypassTier, got %+v", resBypass)
+	}
 }

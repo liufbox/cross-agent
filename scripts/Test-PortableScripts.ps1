@@ -78,13 +78,15 @@ try {
     foreach ($required in @('2026-12-15T07:35:49Z','@builder','结果待核清','近期 2 / 历史 1 / 时间未知 1','最久等待 900 秒','team recover --state UNKNOWN','team status --id','勿重发')) {
         if ($healthDisplay -notlike "*$required*") { throw "Menu 6 health summary omitted anomaly evidence: $required`n$healthDisplay" }
     }
-    foreach ($scriptFile in @((Join-Path $PSScriptRoot '..\Start-AgentLink.ps1'), (Join-Path $PSScriptRoot 'Build-Portable.ps1'), (Join-Path $PSScriptRoot 'Install-TeamLogon.ps1'), (Join-Path $PSScriptRoot 'Install-TeamMonitor.ps1'), (Join-Path $PSScriptRoot 'Manage-TeamAntigravityHooks.ps1'), (Join-Path $PSScriptRoot 'Manage-TeamAntigravityApp.ps1'), (Join-Path $PSScriptRoot 'Test-TeamAntigravityApp.ps1'), (Join-Path $PSScriptRoot 'Manage-TeamMonitor.ps1'), (Join-Path $PSScriptRoot 'New-TeamAntigravityHooks.ps1'), (Join-Path $PSScriptRoot 'Start-TeamClaude.ps1'))) {
+    foreach ($scriptFile in @((Join-Path $PSScriptRoot '..\Start-AgentLink.ps1'), (Join-Path $PSScriptRoot 'Build-Portable.ps1'), (Join-Path $PSScriptRoot 'Install-TeamLogon.ps1'), (Join-Path $PSScriptRoot 'Install-TeamMonitor.ps1'), (Join-Path $PSScriptRoot 'Test-Install-TeamLogon.ps1'), (Join-Path $PSScriptRoot 'Test-Install-TeamMonitor.ps1'), (Join-Path $PSScriptRoot 'Manage-TeamAntigravityHooks.ps1'), (Join-Path $PSScriptRoot 'Manage-TeamAntigravityApp.ps1'), (Join-Path $PSScriptRoot 'Test-TeamAntigravityApp.ps1'), (Join-Path $PSScriptRoot 'Manage-TeamMonitor.ps1'), (Join-Path $PSScriptRoot 'New-TeamAntigravityHooks.ps1'), (Join-Path $PSScriptRoot 'Start-TeamClaude.ps1'))) {
         $sourceBytes = [System.IO.File]::ReadAllBytes([System.IO.Path]::GetFullPath($scriptFile))
         if ($sourceBytes.Length -lt 3 -or $sourceBytes[0] -ne 0xEF -or $sourceBytes[1] -ne 0xBB -or $sourceBytes[2] -ne 0xBF) { throw "PowerShell source must use UTF-8 BOM for Windows PowerShell 5.1: $scriptFile" }
         $tokens = $null; $parseErrors = $null
         [System.Management.Automation.Language.Parser]::ParseFile([System.IO.Path]::GetFullPath($scriptFile), [ref]$tokens, [ref]$parseErrors) | Out-Null
         if ($parseErrors.Count -gt 0) { throw "PowerShell 5.1 parse error in $scriptFile`: $($parseErrors[0].Message)" }
     }
+    & (Join-Path $PSScriptRoot 'Test-Install-TeamLogon.ps1')
+    & (Join-Path $PSScriptRoot 'Test-Install-TeamMonitor.ps1')
     & (Join-Path $PSScriptRoot 'Test-TeamAntigravityApp.ps1')
     & (Join-Path $PSScriptRoot 'Test-ClaudeLaunchPermissions.ps1')
     $eventPrompt = Get-AgentLinkPrompt -Kind Events -Project ''
@@ -415,7 +417,7 @@ public static class MockClaudeSanitize { public static int Main(string[] args) {
         if ($mergedSettings.env.KEEP_ME -cne '1') { throw 'settings.json merge lost existing env key.' }
         if (@($mergedSettings.permissions.deny) -cnotcontains 'Read(.env)') { throw 'settings.json merge lost permissions.deny.' }
         $allowList = @($mergedSettings.permissions.allow)
-        foreach ($entry in @('Bash(git:*)', 'mcp__agentlink__inbox', 'mcp__agentlink__recover_list', 'mcp__agentlink__ack', 'mcp__agentlink__consume')) {
+        foreach ($entry in @('Bash(git:*)', 'mcp__agentlink__inbox', 'mcp__agentlink__inbox_batch', 'mcp__agentlink__recover_list', 'mcp__agentlink__ack', 'mcp__agentlink__ack_batch', 'mcp__agentlink__consume')) {
             if ($allowList -cnotcontains $entry) { throw "settings.json merge missing allow entry: $entry" }
         }
         if (@($allowList | Where-Object { $_ -ceq 'mcp__agentlink__inbox' }).Count -ne 1) { throw 'settings.json merge duplicated mcp__agentlink__inbox.' }
@@ -425,7 +427,7 @@ public static class MockClaudeSanitize { public static int Main(string[] args) {
         & (Join-Path $PSScriptRoot 'Start-TeamClaude.ps1') -Session $claudeSession -Exe $exe -SessionName 'ok'
         if ($LASTEXITCODE -ne 0) { throw 'Start-TeamClaude.ps1 failed on invalid existing settings.json.' }
         $recoveredSettings = [System.IO.File]::ReadAllText($existingSettingsPath, (New-Object System.Text.UTF8Encoding($false))) | ConvertFrom-Json
-        if (@($recoveredSettings.permissions.allow).Count -ne 4) { throw 'settings.json fallback did not create the 4 required allow entries.' }
+        if (@($recoveredSettings.permissions.allow).Count -ne 6) { throw 'settings.json fallback did not create the 6 required allow entries.' }
     } finally {
         $env:PATH = $oldTestPath
         $env:AGENTLINK_TEST_CAPTURE = $oldTestCapture

@@ -19,6 +19,7 @@ import (
 	"runtime"
 	"strconv"
 	"strings"
+	"sync"
 	"sync/atomic"
 	"time"
 
@@ -262,6 +263,13 @@ func teamDashboardHandler(token, host, home string, lastAccess *atomic.Int64) ht
 	snapshotPath := rootPath + "snapshot"
 	pingPath := rootPath + "ping"
 	apiPrefix := rootPath + "api/"
+	type snapshotCall struct {
+		done     chan struct{}
+		snapshot teamDashboardSnapshot
+		err      error
+	}
+	var snapMu sync.Mutex
+	var inflight *snapshotCall
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		setTeamDashboardHeaders(w)
 		if r.Host != host {
@@ -302,17 +310,42 @@ func teamDashboardHandler(token, host, home string, lastAccess *atomic.Int64) ht
 			_, _ = w.Write(page)
 			return
 		}
-		ctx, cancel := context.WithTimeout(r.Context(), teamDashboardReadTimeout)
-		defer cancel()
-		snapshot, err := readTeamDashboardSnapshot(ctx, home, teamDashboardNow())
-		if err != nil {
+		snapMu.Lock()
+		call := inflight
+		leader := call == nil
+		if leader {
+			call = &snapshotCall{done: make(chan struct{})}
+			inflight = call
+		}
+		snapMu.Unlock()
+		if leader {
+			go func() {
+				ctx, cancel := context.WithTimeout(context.Background(), teamDashboardReadTimeout)
+				defer cancel()
+				snapshot, err := readTeamDashboardSnapshot(ctx, home, teamDashboardNow())
+				call.snapshot = snapshot
+				call.err = err
+				snapMu.Lock()
+				if inflight == call {
+					inflight = nil
+				}
+				snapMu.Unlock()
+				close(call.done)
+			}()
+		}
+		select {
+		case <-call.done:
+		case <-r.Context().Done():
+			return
+		}
+		if call.err != nil {
 			w.Header().Set("Content-Type", "application/json; charset=utf-8")
 			w.WriteHeader(http.StatusServiceUnavailable)
 			_, _ = io.WriteString(w, `{"error":"local dashboard data unavailable"}`)
 			return
 		}
 		w.Header().Set("Content-Type", "application/json; charset=utf-8")
-		if err := json.NewEncoder(w).Encode(snapshot); err != nil {
+		if err := json.NewEncoder(w).Encode(call.snapshot); err != nil {
 			return
 		}
 	})
@@ -338,12 +371,7 @@ func readTeamDashboardSnapshot(ctx context.Context, home string, now time.Time) 
 	probeCh := make(chan probeResult, 1)
 	go func() {
 		var res probeResult
-		probeCtx, cancelProbe := context.WithTimeout(ctx, teamMonitorProbeTimeout)
-		res.serviceErr = teamMonitorProbeService(probeCtx, home)
-		cancelProbe()
-		if res.serviceErr == nil && ctx.Err() == nil {
-			res.presence, res.presOK = teamMonitorReadPresence(ctx, home)
-		}
+		res.serviceErr, res.presence, res.presOK = probeTeamMonitorWithPresence(ctx, home)
 		probeCh <- res
 	}()
 
@@ -378,7 +406,7 @@ func readTeamDashboardSnapshot(ctx context.Context, home string, now time.Time) 
 		cancelLan()
 		if lanErr == nil && lanResp.OK {
 			snapshot.LAN = &lanResp
-			snapshot.Projects = appendDiscoveredRemoteProjects(snapshot.Projects, lanResp.RemoteProjects)
+			snapshot.Projects = hydrateDiscoveredRemoteProjects(ctx, home, snapshot.Projects, lanResp.RemoteProjects)
 			snapshot.RemoteStatus = buildDashboardRemoteStatus(lanResp.RemoteProjects, lanResp.StagedOutbox)
 		}
 	}
@@ -394,7 +422,7 @@ func readTeamDashboardSnapshot(ctx context.Context, home string, now time.Time) 
 	return snapshot, nil
 }
 
-func appendDiscoveredRemoteProjects(projects []team.DashboardProject, remote []team.RemoteProject) []team.DashboardProject {
+func hydrateDiscoveredRemoteProjects(ctx context.Context, home string, projects []team.DashboardProject, remote []team.RemoteProject) []team.DashboardProject {
 	if len(remote) == 0 {
 		return projects
 	}
@@ -412,6 +440,19 @@ func appendDiscoveredRemoteProjects(projects []team.DashboardProject, remote []t
 			continue
 		}
 		seen[key] = struct{}{}
+		snapCtx, cancelSnap := context.WithTimeout(ctx, 1500*time.Millisecond)
+		snapResp, snapErr := teamDashboardLanCall(snapCtx, home, lanLocalRequest{Op: "remote-snapshot", Project: rp.Project})
+		cancelSnap()
+		if snapErr == nil && snapResp.OK && snapResp.RemoteProjectSnapshot != nil {
+			proj := *snapResp.RemoteProjectSnapshot
+			proj.LanRole = "participant"
+			proj.LanEnabled = true
+			if proj.LanEpoch == 0 {
+				proj.LanEpoch = rp.LanEpoch
+			}
+			projects = append(projects, proj)
+			continue
+		}
 		projects = append(projects, team.DashboardProject{
 			Project:    rp.Project,
 			Name:       rp.Name,
@@ -542,6 +583,29 @@ func applyTeamDashboardPresence(projects []team.DashboardProject, presence []tea
 				member.SessionStatus = "ACTIVE"
 			} else {
 				member.SessionStatus = "UNKNOWN"
+			}
+		}
+		if len(projects[i].Groups) > 0 {
+			onlineByGroup := make(map[string]int64, len(projects[i].Groups))
+			for _, member := range projects[i].Members {
+				if member.GroupID == "" {
+					continue
+				}
+				online := false
+				switch member.Platform {
+				case "claude":
+					online = member.SessionStatus == "CHANNEL"
+				case "antigravity":
+					online = member.SessionStatus == "IDLE" || member.SessionStatus == "BUSY" || member.SessionStatus == "DELIVERING"
+				default:
+					online = member.SessionStatus == "ACTIVE"
+				}
+				if online {
+					onlineByGroup[member.GroupID]++
+				}
+			}
+			for j := range projects[i].Groups {
+				projects[i].Groups[j].OnlineCount = onlineByGroup[projects[i].Groups[j].GroupID]
 			}
 		}
 	}

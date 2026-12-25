@@ -169,3 +169,122 @@ func TestTeamDispatchPresenceTracksClaudeWaitSeparatelyAndExpiresByProject(t *te
 		t.Fatalf("presence read changed retained entries: %#v, %v", got, err)
 	}
 }
+
+func TestAGYPresenceDoesNotBlockOnBindingMu(t *testing.T) {
+	home := t.TempDir()
+	s, err := team.Open(filepath.Join(home, "team.db"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer s.Close()
+	d := newTeamDispatch(home, s)
+	created, err := d.handle(context.Background(), team.Request{
+		Op: "agy-create-now", Project: "AGYLockFree", Platform: "antigravity",
+		Native: "11111111-1111-4111-8111-111111111111", Secret: "agy-secret", Alias: "agy-a",
+	})
+	if err != nil {
+		t.Fatalf("agy-create-now: %v", err)
+	}
+	key, err := teamCredentialAt(filepath.Join(home, agySidecarKey))
+	if err != nil {
+		t.Fatal(err)
+	}
+	claim, err := d.agyClaimForSidecar(false, "sidecar-1")
+	if err != nil || claim.ID == "" {
+		t.Fatalf("agyClaimForSidecar: claim=%#v err=%v", claim, err)
+	}
+	// While flight is active and bindingMu is held, agyPresence must return DELIVERING + SIDECAR immediately.
+	d.bindingMu.Lock()
+	delivCh := make(chan team.Response, 1)
+	go func() {
+		var out team.Response
+		d.agyPresence(&out)
+		delivCh <- out
+	}()
+	var delivOut team.Response
+	select {
+	case delivOut = <-delivCh:
+	case <-time.After(100 * time.Millisecond):
+		d.bindingMu.Unlock()
+		t.Fatal("agyPresence blocked on d.bindingMu (DELIVERING)")
+	}
+	d.bindingMu.Unlock()
+	var sawSidecar, sawDelivering bool
+	for _, p := range delivOut.Presence {
+		if p.AGYState == "SIDECAR" && p.LastChannel > 0 {
+			sawSidecar = true
+		}
+		if p.Project == created.Project && p.Alias == "agy-a" && p.AGYState == "DELIVERING" {
+			sawDelivering = true
+		}
+	}
+	if !sawSidecar || !sawDelivering {
+		t.Fatalf("expected SIDECAR and DELIVERING in lock-free snapshot, got %#v", delivOut.Presence)
+	}
+	if _, err := d.handle(context.Background(), team.Request{Op: "agy-check", Secret: key.Secret, SidecarID: "sidecar-1", Native: claim.Peer, ID: claim.ID, Attempt: claim.Attempt}); err != nil {
+		t.Fatalf("agy-check: %v", err)
+	}
+	ms := int64(5)
+	if _, err := d.handle(context.Background(), team.Request{Op: "agy-finish", Secret: key.Secret, SidecarID: "sidecar-1", Native: claim.Peer, ID: claim.ID, Attempt: claim.Attempt, State: "ATTEMPTED", CallMS: &ms}); err != nil {
+		t.Fatalf("agy-finish: %v", err)
+	}
+	inb, err := d.handle(context.Background(), team.Request{
+		Op: "inbox", Project: created.Project, Platform: "antigravity",
+		Native: "11111111-1111-4111-8111-111111111111", Secret: "agy-secret", ID: claim.ID,
+	})
+	if err != nil || inb.Challenge == "" {
+		t.Fatalf("inbox challenge: inb=%#v err=%v", inb, err)
+	}
+	if _, err := d.handle(context.Background(), team.Request{
+		Op: "verify", Project: created.Project, Platform: "antigravity",
+		Native: "11111111-1111-4111-8111-111111111111", Secret: "agy-secret", Challenge: inb.Challenge,
+	}); err != nil {
+		t.Fatalf("verify: %v", err)
+	}
+	if _, err := d.handle(context.Background(), team.Request{
+		Op: "agy-event", Platform: "antigravity",
+		Native: "11111111-1111-4111-8111-111111111111", Secret: "agy-secret",
+		State: "IDLE", EventAt: time.Now().UnixNano(),
+	}); err != nil {
+		t.Fatalf("agy-event IDLE: %v", err)
+	}
+
+	// Hold bindingMu and verify agyPresence completes immediately (<100ms) with IDLE.
+	d.bindingMu.Lock()
+	done := make(chan team.Response, 1)
+	go func() {
+		var out team.Response
+		d.agyPresence(&out)
+		done <- out
+	}()
+	var got team.Response
+	select {
+	case got = <-done:
+	case <-time.After(100 * time.Millisecond):
+		d.bindingMu.Unlock()
+		t.Fatal("agyPresence blocked on d.bindingMu (IDLE)")
+	}
+	d.bindingMu.Unlock()
+
+	var sawIdle bool
+	for _, p := range got.Presence {
+		if p.Project == created.Project && p.Alias == "agy-a" && p.AGYState == "IDLE" {
+			sawIdle = true
+		}
+	}
+	if !sawIdle {
+		t.Fatalf("expected IDLE in lock-free snapshot, got %#v", got.Presence)
+	}
+
+	// Verify cleanupRetiredMemberLocked refreshes the snapshot.
+	d.bindingMu.Lock()
+	d.cleanupRetiredMemberLocked(created.Project, "agy-a", "antigravity", "11111111-1111-4111-8111-111111111111")
+	d.bindingMu.Unlock()
+	var after team.Response
+	d.agyPresence(&after)
+	for _, p := range after.Presence {
+		if p.Project == created.Project && p.Alias == "agy-a" {
+			t.Fatalf("retired AGY member remained in snapshot: %#v", after.Presence)
+		}
+	}
+}

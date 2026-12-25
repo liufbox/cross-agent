@@ -257,6 +257,9 @@ func commitLeftExit(tx *sql.Tx, member Member, version int64, counts map[string]
 	if changed != 1 {
 		return Response{}, errors.New("stale project version")
 	}
+	if _, err := vacateGroupLeadTx(tx, member.Project, member.ID, member.Alias, now, version+1); err != nil {
+		return Response{}, err
+	}
 	if _, err := tx.Exec(`INSERT INTO member_events(project,member_id,kind,alias,at,version) VALUES(?,?,?,?,?,?)`, member.Project, member.ID, eventKind, member.Alias, now, version+1); err != nil {
 		return Response{}, err
 	}
