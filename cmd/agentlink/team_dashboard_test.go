@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"errors"
 	"io"
+	"net"
 	"net/http"
 	"net/http/httptest"
 	"os"
@@ -428,6 +429,95 @@ func TestTeamDashboardReusesExistingInstanceAndCleansUpState(t *testing.T) {
 	}
 	if _, err := os.Stat(statePath); !os.IsNotExist(err) {
 		t.Fatalf("expected %s to be removed on exit, stat err=%v", teamDashboardStateName, err)
+	}
+}
+
+func TestTeamDashboardReusesPreviousEndpointAfterRestart(t *testing.T) {
+	home := t.TempDir()
+	t.Setenv("AGENTLINK_HOME", home)
+	oldRead := teamDashboardRead
+	teamDashboardRead = func(context.Context, string) ([]team.DashboardProject, error) {
+		return []team.DashboardProject{}, nil
+	}
+	t.Cleanup(func() { teamDashboardRead = oldRead })
+
+	startOnce := func() (string, context.CancelFunc, chan error) {
+		t.Helper()
+		stdout := make(chan string, 1)
+		cmd := &command{stdout: dashboardOutputChannel(stdout), stderr: io.Discard}
+		ctx, cancel := context.WithCancel(context.Background())
+		done := make(chan error, 1)
+		go func() { done <- cmd.teamDashboard(ctx, []string{"--no-open"}) }()
+		select {
+		case rawURL := <-stdout:
+			return strings.TrimSpace(rawURL), cancel, done
+		case err := <-done:
+			cancel()
+			t.Fatalf("dashboard exited before printing URL: %v", err)
+		case <-time.After(3 * time.Second):
+			cancel()
+			t.Fatal("dashboard did not print local URL")
+		}
+		return "", nil, nil
+	}
+	stopOnce := func(cancel context.CancelFunc, done chan error) {
+		t.Helper()
+		cancel()
+		select {
+		case err := <-done:
+			if err != nil {
+				t.Fatalf("dashboard exit error: %v", err)
+			}
+		case <-time.After(2 * time.Second):
+			t.Fatal("dashboard did not stop on cancel")
+		}
+	}
+
+	firstURL, cancel1, done1 := startOnce()
+	stopOnce(cancel1, done1)
+	if _, err := os.Stat(filepath.Join(home, teamDashboardStateName)); !os.IsNotExist(err) {
+		t.Fatalf("expected %s removed on exit, err=%v", teamDashboardStateName, err)
+	}
+	if _, err := os.Stat(filepath.Join(home, teamDashboardEndpointName)); err != nil {
+		t.Fatalf("expected %s preserved on exit, err=%v", teamDashboardEndpointName, err)
+	}
+
+	// Second start reuses the exact same port & token so stale browser tabs can reconnect.
+	secondURL, cancel2, done2 := startOnce()
+	if secondURL != firstURL {
+		stopOnce(cancel2, done2)
+		t.Fatalf("restarted dashboard URL=%q, want %q", secondURL, firstURL)
+	}
+	stopOnce(cancel2, done2)
+
+	// Occupying the old port triggers graceful fallback to a fresh port & token.
+	prev, ok := readPreferredDashboardEndpoint(home)
+	if !ok {
+		t.Fatal("expected preferred endpoint to exist")
+	}
+	blocker, err := net.Listen("tcp", prev.Host)
+	if err != nil {
+		t.Fatalf("failed to occupy old port %s: %v", prev.Host, err)
+	}
+	defer blocker.Close()
+
+	thirdURL, cancel3, done3 := startOnce()
+	defer stopOnce(cancel3, done3)
+	if thirdURL == firstURL {
+		t.Fatalf("expected fallback to a new port/token when %s is occupied, got %q", prev.Host, thirdURL)
+	}
+	pingReq, err := http.NewRequest(http.MethodGet, thirdURL+"ping", nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	pingReq.Header.Set("X-AgentLink-Dashboard", "1")
+	resp, err := http.DefaultClient.Do(pingReq)
+	if err != nil {
+		t.Fatalf("fallback ping failed: %v", err)
+	}
+	_ = resp.Body.Close()
+	if resp.StatusCode != http.StatusOK {
+		t.Fatalf("fallback ping status=%d, want 200", resp.StatusCode)
 	}
 }
 
