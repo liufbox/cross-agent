@@ -34,6 +34,7 @@ const (
 	teamDashboardCheckTimeout    = 8 * time.Second
 	teamDashboardPresenceTimeout = 2500 * time.Millisecond
 	teamDashboardStateName       = "dashboard-session.json"
+	teamDashboardEndpointName    = "dashboard-endpoint.json"
 	teamDashboardProbeTimeout    = time.Second
 	teamDashboardLanTimeout      = 2 * time.Second
 )
@@ -51,6 +52,12 @@ type dashboardRemoteProjectStatus struct {
 	LastError         string `json:"last_error,omitempty"`
 	StagedOutboxCount int    `json:"staged_outbox_count,omitempty"`
 	LanEpoch          int64  `json:"lan_epoch,omitempty"`
+}
+
+type teamDashboardEndpoint struct {
+	URL   string `json:"url"`
+	Host  string `json:"host"`
+	Token string `json:"token"`
 }
 
 type teamDashboardSnapshot struct {
@@ -99,20 +106,11 @@ func (c *command) teamDashboard(ctx context.Context, args []string) error {
 		}
 		return nil
 	}
-	listener, err := teamDashboardListen("tcp", "127.0.0.1:0")
+	listener, host, token, err := listenTeamDashboardEndpoint(home)
 	if err != nil {
-		return errors.New("team dashboard cannot listen on loopback")
+		return err
 	}
 	defer listener.Close()
-	_, port, err := net.SplitHostPort(listener.Addr().String())
-	if err != nil {
-		return errors.New("team dashboard received an invalid local address")
-	}
-	token, err := newTeamDashboardToken()
-	if err != nil {
-		return errors.New("team dashboard cannot create a private local route")
-	}
-	host := net.JoinHostPort("127.0.0.1", port)
 	baseURL := "http://" + host + "/" + token + "/"
 	var lastAccess atomic.Int64
 	lastAccess.Store(teamDashboardNow().UnixNano())
@@ -126,6 +124,7 @@ func (c *command) teamDashboard(ctx context.Context, args []string) error {
 	serveErr := make(chan error, 1)
 	go func() { serveErr <- server.Serve(listener) }()
 	writeTeamDashboardState(home, teamDashboardState{PID: os.Getpid(), URL: baseURL, Host: host, Token: token})
+	writeTeamDashboardEndpoint(home, teamDashboardEndpoint{URL: baseURL, Host: host, Token: token})
 	defer removeTeamDashboardStateIfOwner(home, os.Getpid(), token)
 	if *noOpen {
 		_, _ = fmt.Fprintln(c.stdout, baseURL)
@@ -158,27 +157,77 @@ func teamDashboardExpired(now time.Time, lastAccess int64) bool {
 	return now.Sub(time.Unix(0, lastAccess)) >= teamDashboardIdle
 }
 
-func tryReuseRunningDashboard(ctx context.Context, home string) (string, bool) {
-	raw, err := os.ReadFile(filepath.Join(home, teamDashboardStateName))
-	if err != nil {
-		return "", false
+func validateTeamDashboardEndpoint(rawURL, host, token string) bool {
+	if len(token) < 32 || strings.ContainsAny(token, "/ \t\r\n") {
+		return false
 	}
-	var state teamDashboardState
-	if err := json.Unmarshal(raw, &state); err != nil {
-		return "", false
-	}
-	if state.Token == "" || strings.ContainsAny(state.Token, "/ \t\r\n") {
-		return "", false
-	}
-	u, err := url.Parse(state.URL)
+	u, err := url.Parse(rawURL)
 	if err != nil || u.Scheme != "http" || u.Hostname() != "127.0.0.1" {
-		return "", false
+		return false
 	}
 	portNum, err := strconv.Atoi(u.Port())
 	if err != nil || portNum < 1 || portNum > 65535 {
-		return "", false
+		return false
 	}
-	if u.Host != state.Host || u.Path != "/"+state.Token+"/" || u.RawQuery != "" || u.Fragment != "" {
+	return u.Host == host && u.Path == "/"+token+"/" && u.RawQuery == "" && u.Fragment == ""
+}
+
+func validateTeamDashboardState(state teamDashboardState) bool {
+	return validateTeamDashboardEndpoint(state.URL, state.Host, state.Token)
+}
+
+func readTeamDashboardStateFile(path string) (teamDashboardState, bool) {
+	raw, err := os.ReadFile(path)
+	if err != nil {
+		return teamDashboardState{}, false
+	}
+	var state teamDashboardState
+	if err := json.Unmarshal(raw, &state); err != nil {
+		return teamDashboardState{}, false
+	}
+	if !validateTeamDashboardState(state) {
+		return teamDashboardState{}, false
+	}
+	return state, true
+}
+
+func readPreferredDashboardEndpoint(home string) (teamDashboardEndpoint, bool) {
+	if state, ok := readTeamDashboardStateFile(filepath.Join(home, teamDashboardEndpointName)); ok {
+		return teamDashboardEndpoint{URL: state.URL, Host: state.Host, Token: state.Token}, true
+	}
+	// Seamless upgrade: inherit a leftover legacy dashboard-session.json endpoint once.
+	if state, ok := readTeamDashboardStateFile(filepath.Join(home, teamDashboardStateName)); ok {
+		return teamDashboardEndpoint{URL: state.URL, Host: state.Host, Token: state.Token}, true
+	}
+	return teamDashboardEndpoint{}, false
+}
+
+func listenTeamDashboardEndpoint(home string) (net.Listener, string, string, error) {
+	if prev, ok := readPreferredDashboardEndpoint(home); ok {
+		if ln, err := teamDashboardListen("tcp", prev.Host); err == nil {
+			return ln, prev.Host, prev.Token, nil
+		}
+	}
+	listener, err := teamDashboardListen("tcp", "127.0.0.1:0")
+	if err != nil {
+		return nil, "", "", errors.New("team dashboard cannot listen on loopback")
+	}
+	_, port, err := net.SplitHostPort(listener.Addr().String())
+	if err != nil {
+		_ = listener.Close()
+		return nil, "", "", errors.New("team dashboard received an invalid local address")
+	}
+	token, err := newTeamDashboardToken()
+	if err != nil {
+		_ = listener.Close()
+		return nil, "", "", errors.New("team dashboard cannot create a private local route")
+	}
+	return listener, net.JoinHostPort("127.0.0.1", port), token, nil
+}
+
+func tryReuseRunningDashboard(ctx context.Context, home string) (string, bool) {
+	state, ok := readTeamDashboardStateFile(filepath.Join(home, teamDashboardStateName))
+	if !ok {
 		return "", false
 	}
 	probeCtx, cancel := context.WithTimeout(ctx, teamDashboardProbeTimeout)
@@ -209,15 +258,15 @@ func tryReuseRunningDashboard(ctx context.Context, home string) (string, bool) {
 	return state.URL, true
 }
 
-func writeTeamDashboardState(home string, state teamDashboardState) {
+func writeTeamDashboardJSON(home, targetName, tmpPattern string, value any) {
 	if err := os.MkdirAll(home, 0700); err != nil {
 		return
 	}
-	data, err := json.Marshal(state)
+	data, err := json.Marshal(value)
 	if err != nil {
 		return
 	}
-	tmp, err := os.CreateTemp(home, ".dashboard-session-*.tmp")
+	tmp, err := os.CreateTemp(home, tmpPattern)
 	if err != nil {
 		return
 	}
@@ -236,10 +285,18 @@ func writeTeamDashboardState(home string, state teamDashboardState) {
 		return
 	}
 	_ = os.Chmod(tmpPath, 0600)
-	if err := os.Rename(tmpPath, filepath.Join(home, teamDashboardStateName)); err != nil {
+	if err := os.Rename(tmpPath, filepath.Join(home, targetName)); err != nil {
 		return
 	}
 	cleanup = false
+}
+
+func writeTeamDashboardState(home string, state teamDashboardState) {
+	writeTeamDashboardJSON(home, teamDashboardStateName, ".dashboard-session-*.tmp", state)
+}
+
+func writeTeamDashboardEndpoint(home string, endpoint teamDashboardEndpoint) {
+	writeTeamDashboardJSON(home, teamDashboardEndpointName, ".dashboard-endpoint-*.tmp", endpoint)
 }
 
 func removeTeamDashboardStateIfOwner(home string, pid int, token string) {
