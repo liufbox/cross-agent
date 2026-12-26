@@ -367,6 +367,10 @@ func handleTeamDashboardAPI(w http.ResponseWriter, r *http.Request, apiPath, hom
 		handleDashboardSessionRotateAuthorize(w, r, home)
 	case "session-rotate/launch-claude":
 		handleDashboardSessionRotateLaunchClaude(w, r, home)
+	case "session-rotate/local-prompt":
+		handleDashboardSessionRotateLocalPrompt(w, r, home)
+	case "session-rotate/local-launch-claude":
+		handleDashboardSessionRotateLocalLaunchClaude(w, r, home)
 	default:
 		http.NotFound(w, r)
 	}

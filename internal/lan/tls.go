@@ -91,14 +91,23 @@ func PeerMachineID(r *http.Request) (string, []byte, bool) {
 	return sha256Hex(out), out, true
 }
 
+// NewTransport returns a bounded TLS 1.3 mTLS transport pinned to
+// expectedCenterPin suitable for reuse across requests.
+func NewTransport(id *Identity, expectedCenterPin string) *http.Transport {
+	transport := http.DefaultTransport.(*http.Transport).Clone()
+	transport.MaxIdleConns = 8
+	transport.MaxIdleConnsPerHost = 4
+	transport.IdleConnTimeout = 30 * time.Second
+	transport.TLSClientConfig = ClientTLSConfig(id, expectedCenterPin)
+	return transport
+}
+
 // NewHTTPClient returns an HTTP client configured for TLS 1.3 mTLS pinned to
 // expectedCenterPin, with HTTP redirects disabled.
 func NewHTTPClient(id *Identity, expectedCenterPin string, timeout time.Duration) *http.Client {
-	transport := http.DefaultTransport.(*http.Transport).Clone()
-	transport.TLSClientConfig = ClientTLSConfig(id, expectedCenterPin)
 	return &http.Client{
 		Timeout:   timeout,
-		Transport: transport,
+		Transport: NewTransport(id, expectedCenterPin),
 		CheckRedirect: func(*http.Request, []*http.Request) error {
 			return http.ErrUseLastResponse
 		},

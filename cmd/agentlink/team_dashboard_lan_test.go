@@ -273,6 +273,18 @@ func TestTeamDashboardLanAPIEndpoints(t *testing.T) {
 		t.Fatalf("set-directory failed: code=%d req=%+v body=%s", rr.Code, lastReq, rr.Body.String())
 	}
 
+	// Participant-safe local rotation prompt route requires valid project UUID & alias.
+	rr = httptest.NewRecorder()
+	h.ServeHTTP(rr, postDashboardAPI("http://127.0.0.1:43127/tok/api/session-rotate/local-prompt", "127.0.0.1:43127", "http://127.0.0.1:43127", true, map[string]any{
+		"project":       "22222222-2222-4222-8222-222222222222",
+		"alias":         "dev-a",
+		"from_platform": "claude",
+		"group_id":      "ops",
+	}))
+	if rr.Code != http.StatusOK || !strings.Contains(rr.Body.String(), "team session-rotate --from @dev-a") {
+		t.Fatalf("session-rotate/local-prompt failed: code=%d body=%s", rr.Code, rr.Body.String())
+	}
+
 	projID := "22222222-2222-4222-8222-222222222222"
 
 	// share
@@ -427,7 +439,7 @@ func TestDashboardHTMLStaticGuards(t *testing.T) {
 		}
 	}
 
-	for _, want := range []string{"本地项目", "轮换并复制加入码", "中心电脑暂时离线，正在自动重连", "staged_outbox_count", "view-machine-btn", "lan/rename-machine", "lan/set-directory", "按机器"} {
+	for _, want := range []string{"本地项目", "轮换并复制加入码", "中心电脑暂时离线，正在自动重连", "staged_outbox_count", "view-machine-btn", "lan/rename-machine", "lan/set-directory", "按机器", "project-filter-joined", "lan/allowlist", "session-rotate/local-prompt"} {
 		if !strings.Contains(html, want) {
 			t.Fatalf("dashboard.html missing required UX copy %q", want)
 		}

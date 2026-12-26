@@ -44,8 +44,21 @@ type DashboardProject struct {
 	Tasks                []DashboardTask         `json:"tasks,omitempty"`
 	TierMode             string                `json:"tier_mode,omitempty"`
 	CrossGroupPolicy     string                `json:"cross_group_policy,omitempty"`
-	Groups               []DashboardGroup      `json:"groups,omitempty"`
-	GroupSyncNotices     []DashboardSyncNotice `json:"group_sync_notices,omitempty"`
+	Groups               []DashboardGroup           `json:"groups,omitempty"`
+	GroupSyncNotices     []DashboardSyncNotice      `json:"group_sync_notices,omitempty"`
+	PendingRotations     []DashboardPendingRotation `json:"pending_rotations,omitempty"`
+}
+
+// DashboardPendingRotation exposes metadata-only authorized session-rotate slots
+// so participant machines can offer local one-click handoff using their own paths.
+type DashboardPendingRotation struct {
+	FromAlias       string `json:"from_alias"`
+	FromPlatform    string `json:"from_platform,omitempty"`
+	FromMachineName string `json:"from_machine_name,omitempty"`
+	GroupID         string `json:"group_id,omitempty"`
+	IsMaster        bool   `json:"is_master,omitempty"`
+	AuthorizedUntil int64  `json:"authorized_until"`
+	Mode            string `json:"mode,omitempty"`
 }
 
 // DashboardSyncNotice exposes the latest dashboard-initiated group sync
@@ -522,12 +535,16 @@ func ReadDashboardWithNames(ctx context.Context, path string, resolve func([]Das
 	if projectCols["lan_retired"] {
 		lanRetiredCol = "p.lan_retired"
 	}
-	var hasTierMode, hasCrossGroupPolicy, hasMemberGroupID, hasGroupsTable, hasBriefsTable bool
+	var hasTierMode, hasCrossGroupPolicy, hasMemberGroupID, hasGroupsTable, hasBriefsTable, hasTakeoverGrantsTable, hasGrantMode bool
 	_ = db.QueryRowContext(bg, "SELECT EXISTS(SELECT 1 FROM pragma_table_info('projects') WHERE name='tier_mode')").Scan(&hasTierMode)
 	_ = db.QueryRowContext(bg, "SELECT EXISTS(SELECT 1 FROM pragma_table_info('projects') WHERE name='cross_group_policy')").Scan(&hasCrossGroupPolicy)
 	_ = db.QueryRowContext(bg, "SELECT EXISTS(SELECT 1 FROM pragma_table_info('members') WHERE name='group_id')").Scan(&hasMemberGroupID)
 	_ = db.QueryRowContext(bg, "SELECT EXISTS(SELECT 1 FROM sqlite_master WHERE type='table' AND name='groups')").Scan(&hasGroupsTable)
 	_ = db.QueryRowContext(bg, "SELECT EXISTS(SELECT 1 FROM sqlite_master WHERE type='table' AND name='session_handoff_briefs')").Scan(&hasBriefsTable)
+	_ = db.QueryRowContext(bg, "SELECT EXISTS(SELECT 1 FROM sqlite_master WHERE type='table' AND name='session_takeover_grants')").Scan(&hasTakeoverGrantsTable)
+	if hasTakeoverGrantsTable {
+		_ = db.QueryRowContext(bg, "SELECT EXISTS(SELECT 1 FROM pragma_table_info('session_takeover_grants') WHERE name='mode')").Scan(&hasGrantMode)
+	}
 	tierModeCol := "'flat'"
 	if hasTierMode {
 		tierModeCol = "p.tier_mode"
@@ -690,6 +707,39 @@ ORDER BY p.id`)
 		}
 		if notices, nErr := dashboardSyncNotices(ctx, db, p.Project, now-3600); nErr == nil && len(notices) > 0 {
 			p.GroupSyncNotices = notices
+		}
+		if hasTakeoverGrantsTable && hasGrantMode {
+			gRows, gErr := db.QueryContext(bg, `
+SELECT m.alias, m.platform, COALESCE(m.machine_id,''), COALESCE(m.machine_name,''), COALESCE(m.group_id,''), (m.id=pr.main_id), g.authorized_until, g.mode
+FROM session_takeover_grants g
+JOIN members m ON m.id=g.from_member_id AND m.project=g.project
+JOIN projects pr ON pr.id=g.project
+WHERE g.project=? AND g.mode='rotate' AND g.authorized_until>=? AND m.native NOT LIKE 'retired:%'
+ORDER BY g.authorized_until ASC`, p.Project, now)
+			if gErr == nil {
+				for gRows.Next() {
+					var pr DashboardPendingRotation
+					var mid, mname string
+					var isMain bool
+					if sErr := gRows.Scan(&pr.FromAlias, &pr.FromPlatform, &mid, &mname, &pr.GroupID, &isMain, &pr.AuthorizedUntil, &pr.Mode); sErr == nil {
+						pr.IsMaster = isMain
+						if mid == "" {
+							pr.FromMachineName = localMachineName
+						} else {
+							normID := normalizeMachineID(mid)
+							if nm := machineNames[normID]; nm != "" {
+								pr.FromMachineName = nm
+							} else if pm := peerNames[p.Project]; pm != nil && pm[normID] != "" {
+								pr.FromMachineName = pm[normID]
+							} else {
+								pr.FromMachineName = mname
+							}
+						}
+						p.PendingRotations = append(p.PendingRotations, pr)
+					}
+				}
+				_ = gRows.Close()
+			}
 		}
 		if hasTasksTable {
 			tasks, err := dashboardTasks(ctx, db, p.Project, exitSource, hasTaskGroupID)

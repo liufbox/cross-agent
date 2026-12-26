@@ -64,6 +64,13 @@ type Client struct {
 	now        func() time.Time
 }
 
+// ValidateBaseURL checks that baseURL is a valid directory service URL without
+// allocating an HTTP transport.
+func ValidateBaseURL(baseURL string) error {
+	_, err := normalizeBaseURL(baseURL)
+	return err
+}
+
 // NewClient constructs a strict directory client targeting baseURL.
 // Redirects are disabled and responses are capped at MaxResponseBytes.
 func NewClient(baseURL string, timeout time.Duration) (*Client, error) {
@@ -75,6 +82,9 @@ func NewClient(baseURL string, timeout time.Duration) (*Client, error) {
 		timeout = DefaultTimeout
 	}
 	transport := http.DefaultTransport.(*http.Transport).Clone()
+	transport.MaxIdleConns = 4
+	transport.MaxIdleConnsPerHost = 2
+	transport.IdleConnTimeout = 30 * time.Second
 	hc := &http.Client{
 		Timeout:   timeout,
 		Transport: transport,
@@ -87,6 +97,13 @@ func NewClient(baseURL string, timeout time.Duration) (*Client, error) {
 		httpClient: hc,
 		now:        time.Now,
 	}, nil
+}
+
+// Close releases idle HTTP connections held by the client's transport.
+func (c *Client) Close() {
+	if c != nil && c.httpClient != nil {
+		c.httpClient.CloseIdleConnections()
+	}
 }
 
 // Publish sends a signed announcement to POST /v1/publish.

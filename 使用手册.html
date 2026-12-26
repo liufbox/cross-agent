@@ -250,8 +250,8 @@ blockquote,.note{margin:12px 0;padding:13px 17px;background:#eaf5f2;border-left:
 </ul>
 <h3>3. 中心机一键共享与自动发现</h3>
 <table><thead><tr><th>角色</th><th>你要做什么</th><th>端口与防火墙</th><th>说明</th></tr></thead><tbody>
-<tr><th>中心机（共享项目方）</th><td>在看板点击「共享给团队」或执行 <code>team lan share --project 项目UUID</code>。可选执行 <code>team lan allowlist --project 项目UUID --machines id1,id2</code> 设置白名单（<code>--all</code> 恢复全团队可见）。</td><td>仅中心机开放 <code>TCP 46172</code></td><td>取消共享用 <code>team lan unshare --project 项目UUID</code>。只有该项目的权威账本留在本机 <code>team.db</code>。</td></tr>
-<tr><th>参与机（发现与接入）</th><td>已注册后自动发现共享项目，直接出现在看板和菜单 <kbd>2</kbd> 列表中。</td><td><b>0 入站端口 / 0 防火墙弹窗</b></td><td>通过出站 mTLS 长轮询领取待投递指针，不维护分叉业务副本。</td></tr>
+<tr><th>中心机（共享项目方）</th><td>在看板点击「共享给团队」或执行 <code>team lan share --project 项目UUID</code>。在看板「跨机协作与中心服务器设置」弹窗的<b>可见机器范围（白名单）</b>勾选允许访问的机器（或执行 <code>team lan allowlist --project 项目UUID --machines id1,id2</code>，<code>--all</code> 恢复全团队可见）。</td><td>仅中心机开放 <code>TCP 46172</code></td><td>取消共享用 <code>team lan unshare --project 项目UUID</code>。只有该项目的权威账本留在本机 <code>team.db</code>。</td></tr>
+<tr><th>参与机（发现与接入）</th><td>已注册后自动发现共享项目，左侧项目卡片直接标出<b>本机</b> / <b>中心</b> / <b>参与</b> / <b>未加入</b>角标，并支持切换<b>全部项目</b> / <b>本机已参与</b>筛选。</td><td><b>0 入站端口 / 0 防火墙弹窗</b></td><td>通过出站 mTLS 长轮询（带 <code>known_ids</code> 去重退避与连接池复用）领取待投递指针，不维护分叉业务副本。</td></tr>
 <tr><th>无目录服务兜底</th><td>中心机生成一次性 <code>agl1:</code> 加入码；参与机在菜单 <kbd>18</kbd> 或执行 <code>team lan attach --code-stdin</code>（或 <code>--file</code>）接入。</td><td>非中心机保持 0 入站端口</td><td>接入成功后自动复制菜单 <kbd>2</kbd> 通用加入提示。</td></tr>
 </tbody></table>
 <h3>4. 三端统一按需加入</h3>
@@ -265,7 +265,8 @@ blockquote,.note{margin:12px 0;padding:13px 17px;background:#eaf5f2;border-left:
 <li>跨机项目原样继承 <code>team task</code> 任务账本与独立验收（禁止负责人自验）、<code>main_epoch</code> 主控代次与防失忆 <code>master_hint</code>、<code>checkpoint</code> 状态保留与跨机 <code>takeover</code>。</li>
 <li>完整支持 R6.8 二级控制组（<code>groups</code>、<code>@group:&lt;id&gt;</code>、<code>two_tier</code> 路由与 <code>--bypass-tier</code>）、主动瘦身换班（<code>handoff-brief</code> 与 <code>session-rotate</code>）以及批量收件/签收（<code>inbox_batch</code> / <code>ack_batch</code>）。分组变更、模式切换、瘦身换班授权与历史 UNKNOWN 批量结清等 <code>admin-*</code> 操作仅限中心机本机执行（参与机看板会隐藏或提示回中心机操作，但仍可使用「复制入组提示」和组内「+ 新增 Claude」）。</li>
 <li>中心离线时，参与机自动将可幂等写操作写入本地 <code>lan_outbox</code>（含 <code>ref</code> 与 <code>bypass_tier</code>）并返回 <code>STAGED_OFFLINE</code> 与 <code>request_id</code>；恢复连通后按原编号自动幂等补交，不丢失、不阻塞纯本地项目。投递结果不明仍遵守 <code>UNKNOWN</code> 规则，不自动重发、不换路。</li>
-<li>主控交接代次（<code>main_epoch</code>）与中心迁移代次（<code>lan_epoch</code>）相互独立、均单调递增。</li>
+<li><b>跨机会话职责交接（3 层分层交接）</b>：在中心机授权「瘦身换班」后，参与机看板会自动出现<b>待接班</b>提示条与<b>本机复制接班提示</b> / <b>本机新开 Claude 接班</b>按钮（自动使用接班机本机路径，无需手工改路径）。交接通过中心机事务原子过户身份、分组、任务与未结消息，并附带 ≤ 8 KiB 结构化 <code>handoff_brief</code>（代码与长文档走 Git 分支与相对路径引用，严禁跨机传旧会话大日志；跨机故障接管会自动剥离旧机本机绝对路径并附兜底简报）。</li>
+<li><b>在线 1 步迁移</b>：中心迁移（A → B）会自动把新中心 B 的原有成员归一为本机成员（保留本机进程探测与原生路由），并自动将旧中心 A 补录为活跃对端（若启用白名单且 A 有存活成员则自动保留访问权限），A 上原会话无感连回新中心。</li>
 </ul>
 <h3>6. 简化容灾、迁移与升级</h3>
 <table><thead><tr><th>场景</th><th>操作入口</th><th>行为与保护</th></tr></thead><tbody>

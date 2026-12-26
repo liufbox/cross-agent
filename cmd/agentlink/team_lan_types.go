@@ -81,9 +81,10 @@ type lanAttachReply struct {
 }
 
 type lanPollDispatchRequest struct {
-	Project     string `json:"project"`
-	TimeoutMS   int    `json:"timeout_ms,omitempty"`
-	MachineName string `json:"machine_name,omitempty"`
+	Project     string   `json:"project"`
+	TimeoutMS   int      `json:"timeout_ms,omitempty"`
+	MachineName string   `json:"machine_name,omitempty"`
+	KnownIDs    []string `json:"known_ids,omitempty"`
 }
 
 type lanPollDispatchReply struct {

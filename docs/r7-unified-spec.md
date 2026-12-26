@@ -271,3 +271,13 @@ R7 单引擎架构与 R6.8（二级控制组、主动瘦身换班、批量收件
 - **本机显示名与跨机同步**：新增本机表 `lan_local_profile`（不纳入 18 表项目快照），注册前后均可通过看板 `lan/rename-machine` 或 CLI `team lan rename --name` 改名；保存时同步更新 `lan_team_config`、本机成员与 `lan_machines`，若已配置 `directory_url` 则立即重新签名注册，并向已连接远端中心发送短超时 `poll-dispatch` 携名刷新（无目录服务 `agl1:` 场景亦即时生效）。`handleLANSnapshot` 仅在线路 JSON 副本中回填中心机 `machine_id` / `machine_name`，不在本机 `ReadDashboard` 中给本机成员写 `machine_id`，以保护宿主侧本地进程探测。
 - **中心注册服务器设置**：看板右上角弹窗升级为「跨机协作与中心服务器设置」，未注册状态可在「创建新团队并设置中心注册服务器」填写 `directory_url` 与本机名称；已注册状态新增 `lan/set-directory` / `team lan set-directory --directory-url` 就地修改或清空中心注册服务器地址并生成更新后的 `agt1:` 团队码。
 - **三视图与全局机器标识**：会话目录支持 `按二级组（树形）`、`按机器` 与 `按 Agent` 三视图（按项目记忆偏好）。`按二级组（树形）`、`按机器`、`按 Agent` 与详情面板均显示机器名称徽章（区分本机绿色、远端蓝色）并支持按机器名/短 ID 搜索。
+
+## 10. 中心迁移归属修复、跨机分层交接、多项目 UI 与长轮询防泄漏修复
+
+- **模块 A（中心迁移归属与旧中心回连）**：`ProjectSnapshot` 新增可选 `center_machine_id` / `center_machine_name` / `center_public_key`；`ImportProjectSnapshotForMachine` 在激活新中心时将新中心自身成员归一为 `machine_id=""`（并清理对应旧 `lan_session_bindings`），同时将旧中心自动补录为 `ACTIVE` `lan_peers`（不复活已吊销机器；若启用白名单且旧中心有存活成员则自动保留访问权限）。`RetiredMemberProject` 让旧中心存活会话在发现更高 `lan_epoch` 后透明路由至新中心。
+- **模块 B（跨机会话职责交接）**：采用「事务过户 + ≤ 8 KiB 结构化 `handoff_brief` + Git 分支/相对路径引用」，不跨机传输大日志或本机绝对路径。`SessionRotateBundle` / `SessionTakeoverBundle` 新增 `cross_machine`、`previous_machine_name`、`new_machine_name`；跨机 `session-takeover` 附带 `handoff_brief` 并剥离旧机 `working_dir` / `worktree` / `memory_paths` / `previous_session_log`。`DashboardProject` 附带只读 `pending_rotations`，参与机看板提供 `session-rotate/local-prompt` 与 `session-rotate/local-launch-claude`（使用本机 `agentlink.exe` 路径与目录）。
+- **模块 C（多项目角色角标、筛选与白名单 UI）**：左侧项目列表显示 `本机` / `中心` / `参与` / `未加入` 角标并提供 `全部项目` / `本机已参与` 筛选；`opStatus` 在 `SharedProjects` 中回传 `allowlist`，中心机 `#lan-modal` 提供「可见机器范围（白名单）」勾选界面。
+- **泄漏修复（根因闭环）**：
+  1. `lanPollDispatchRequest` 新增 `known_ids`，`handleLANPollDispatch` 仅在存在未见新消息时立即返回，否则正常长轮询等待 `wakeCh`/超时；`runRemotePump` 同时保留同集快返退避（`1s -> 2s -> 5s -> 15s`）防御旧中心。
+  2. `lan.NewTransport` 限流连接池并在 `lanManager` 内按 `(centerPin, machineID)` 缓存复用（上限 64，`Stop()` 时统一 `CloseIdleConnections`）；`directory.NewClient` 限流连接池并提供 `Close()`（全部调用点 `defer client.Close()`，纯校验改用 `directory.ValidateBaseURL`）。
+  3. `UpdateLanPeerMachineName` 与 `UpdateRemoteProjectStatus` 在稳态轮询下抑制冗余 SQLite 写事务。

@@ -313,7 +313,16 @@ func (d *teamDispatch) remoteProjectForRequest(ctx context.Context, r team.Reque
 	}
 	if r.Platform != "" && r.Native != "" {
 		proj, ok, err := d.remoteBinding(r.Platform, r.Native)
-		if err != nil || !ok {
+		if err != nil {
+			return team.RemoteProject{}, false, nil
+		}
+		if !ok {
+			if retiredProj, found, rErr := d.s.RetiredMemberProject(r.Platform, r.Native); rErr == nil && found {
+				proj = retiredProj
+				ok = true
+			}
+		}
+		if !ok {
 			return team.RemoteProject{}, false, nil
 		}
 		rp, err := d.s.GetRemoteProject(proj)
@@ -1123,12 +1132,20 @@ func (d *teamDispatch) handleLocal(ctx context.Context, r team.Request) (resp te
 					d.cleanupRetiredMemberLocked(response.Project, st.PreviousOwnerAlias, st.PreviousOwnerPlatform, takeoverFromNative)
 				}
 				unlockBinding()
-				if st.WorkingDir == "" && st.Worktree == "" {
-					if dir, _ := resolveProjectDefaultDir(d.home, response.Project, nil); dir != "" {
-						st.WorkingDir = dir
+				if st.CrossMachine {
+					// Cross-machine takeover must not expose or probe host-local filesystem/log paths.
+					st.WorkingDir = ""
+					st.Worktree = ""
+					st.MemoryPaths = nil
+					st.PreviousSessionLog = ""
+				} else {
+					if st.WorkingDir == "" && st.Worktree == "" {
+						if dir, _ := resolveProjectDefaultDir(d.home, response.Project, nil); dir != "" {
+							st.WorkingDir = dir
+						}
 					}
+					st.MemoryPaths, st.PreviousSessionLog = discoverCrossAgentContext(d.home, st.WorkingDir, st.Worktree, st.PreviousOwnerPlatform, takeoverFromNative)
 				}
-				st.MemoryPaths, st.PreviousSessionLog = discoverCrossAgentContext(d.home, st.WorkingDir, st.Worktree, st.PreviousOwnerPlatform, takeoverFromNative)
 			}
 			if r.Op == "session-rotate" && response.SessionRotate != nil {
 				sr := response.SessionRotate

@@ -16,17 +16,18 @@ var errProjectRetired = errors.New("project has been retired after center migrat
 
 // LanProjectConfig captures a project's LAN sharing configuration on its center.
 type LanProjectConfig struct {
-	Project      string `json:"project"`
-	Name         string `json:"name"`
-	MainID       string `json:"main_id"`
-	Version      int64  `json:"version"`
-	MainEpoch    int64  `json:"main_epoch"`
-	Enabled      bool   `json:"enabled"`
-	Epoch        int64  `json:"epoch"`
-	Locator      string `json:"locator"`
-	TokenHash    string `json:"token_hash,omitempty"`
-	TokenVersion int64  `json:"token_version"`
-	Retired      bool   `json:"retired"`
+	Project      string   `json:"project"`
+	Name         string   `json:"name"`
+	MainID       string   `json:"main_id"`
+	Version      int64    `json:"version"`
+	MainEpoch    int64    `json:"main_epoch"`
+	Enabled      bool     `json:"enabled"`
+	Epoch        int64    `json:"epoch"`
+	Locator      string   `json:"locator"`
+	TokenHash    string   `json:"token_hash,omitempty"`
+	TokenVersion int64    `json:"token_version"`
+	Retired      bool     `json:"retired"`
+	Allowlist    []string `json:"allowlist,omitempty"`
 }
 
 // LanPeer represents a remote machine authorized to attach to a LAN-shared project.
@@ -118,6 +119,9 @@ type ProjectSnapshot struct {
 	Allowlist             []string                        `json:"allowlist,omitempty"`
 	Groups                []SnapshotGroup                 `json:"groups,omitempty"`
 	SessionHandoffBriefs  []SnapshotHandoffBrief          `json:"session_handoff_briefs,omitempty"`
+	CenterMachineID       string                          `json:"center_machine_id,omitempty"`
+	CenterMachineName     string                          `json:"center_machine_name,omitempty"`
+	CenterPublicKey       []byte                          `json:"center_public_key,omitempty"`
 }
 
 // LanTeamConfig stores the local machine's team LAN enrollment settings (row id=1).
@@ -1501,6 +1505,8 @@ func (s *Store) ExportProjectSnapshotForMachine(project string, retire bool, cen
 		Tasks:                 make([]SnapshotTask, 0),
 		TaskEvents:            make([]SnapshotTaskEvent, 0),
 		LanPeers:              make([]SnapshotLanPeer, 0),
+		CenterMachineID:       centerMachineID,
+		CenterMachineName:     centerMachineName,
 	}
 
 	// 2. members
@@ -1845,6 +1851,14 @@ func (s *Store) ExportProjectSnapshotForMachine(project string, retire bool, cen
 // When activateCenter is true, it sets lan_enabled=1, lan_retired=0, and
 // lan_epoch=snap.LanEpoch+1.
 func (s *Store) ImportProjectSnapshot(snap ProjectSnapshot, activateCenter bool) error {
+	return s.ImportProjectSnapshotForMachine(snap, activateCenter, "", "")
+}
+
+// ImportProjectSnapshotForMachine imports a single-project snapshot and, when
+// activating a migrated center on localMachineID, normalizes that machine's
+// own members back to local (machine_id="") and enrolls the retiring old center
+// as an ACTIVE peer so surviving sessions can seamlessly reconnect.
+func (s *Store) ImportProjectSnapshotForMachine(snap ProjectSnapshot, activateCenter bool, localMachineID, localMachineName string) error {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	if snap.Version != 1 {
@@ -1853,6 +1867,8 @@ func (s *Store) ImportProjectSnapshot(snap ProjectSnapshot, activateCenter bool)
 	if strings.TrimSpace(snap.ProjectID) == "" || snap.Project.ID != snap.ProjectID {
 		return errors.New("invalid snapshot project identifier")
 	}
+	localID := normalizeMachineID(localMachineID)
+	localName := normalizeMachineName(localMachineName)
 	baseEpoch := snap.LanEpoch
 	if baseEpoch <= 0 {
 		baseEpoch = snap.Project.LanEpoch
@@ -1922,8 +1938,18 @@ func (s *Store) ImportProjectSnapshot(snap ProjectSnapshot, activateCenter bool)
 				return err
 			}
 		}
+		memberMachineID := normalizeMachineID(r.MachineID)
+		memberMachineName := r.MachineName
+		if activateCenter && localID != "" && memberMachineID == localID {
+			memberMachineID = ""
+			if localName != "" {
+				memberMachineName = localName
+			}
+		} else {
+			memberMachineID = r.MachineID
+		}
 		if _, err := tx.Exec(`INSERT INTO members(id,project,platform,native,alias,role,peer,secret,state,role_updated_at,task_tracker,machine_id,machine_name,group_id,rotated_to_member_id) VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)`,
-			r.ID, r.Project, r.Platform, r.Native, r.Alias, r.Role, r.Peer, r.Secret, r.State, r.RoleUpdatedAt, r.TaskTracker, r.MachineID, r.MachineName, r.GroupID, r.RotatedToMemberID,
+			r.ID, r.Project, r.Platform, r.Native, r.Alias, r.Role, r.Peer, r.Secret, r.State, r.RoleUpdatedAt, r.TaskTracker, memberMachineID, memberMachineName, r.GroupID, r.RotatedToMemberID,
 		); err != nil {
 			return err
 		}
@@ -2132,7 +2158,79 @@ func (s *Store) ImportProjectSnapshot(snap ProjectSnapshot, activateCenter bool)
 		}
 	}
 
+	// Ensure the retiring old center remains authorized to reconnect as an ACTIVE peer
+	// on the newly activated center (never reviving an explicitly REVOKED machine).
+	if activateCenter {
+		oldCenterID := normalizeMachineID(snap.CenterMachineID)
+		if oldCenterID != "" && oldCenterID != localID {
+			now := time.Now().Unix()
+			oldCenterName := normalizeMachineName(snap.CenterMachineName)
+			pubCopy := make([]byte, len(snap.CenterPublicKey))
+			copy(pubCopy, snap.CenterPublicKey)
+			if _, err := tx.Exec(`
+INSERT INTO lan_peers(project,machine_id,machine_name,public_key,state,attached_at,last_seen_at)
+VALUES(?,?,?,?,'ACTIVE',?,?)
+ON CONFLICT(project,machine_id) DO UPDATE SET
+	machine_name=CASE WHEN excluded.machine_name<>'' THEN excluded.machine_name ELSE lan_peers.machine_name END,
+	public_key=CASE WHEN length(excluded.public_key)>0 THEN excluded.public_key ELSE lan_peers.public_key END,
+	last_seen_at=excluded.last_seen_at
+WHERE lan_peers.state<>'REVOKED'`,
+				snap.ProjectID, oldCenterID, oldCenterName, pubCopy, now, now,
+			); err != nil {
+				return err
+			}
+			if _, err := tx.Exec(`
+INSERT INTO lan_machines(machine_id,machine_name,public_key,ip,port,state,last_seen_at,updated_at,issued_ms)
+VALUES(?,?,?,'',0,'ACTIVE',?,?,0)
+ON CONFLICT(machine_id) DO UPDATE SET
+	machine_name=CASE WHEN lan_machines.machine_name='' AND excluded.machine_name<>'' THEN excluded.machine_name ELSE lan_machines.machine_name END,
+	public_key=CASE WHEN length(lan_machines.public_key)=0 AND length(excluded.public_key)>0 THEN excluded.public_key ELSE lan_machines.public_key END`,
+				oldCenterID, oldCenterName, pubCopy, now, now,
+			); err != nil {
+				return err
+			}
+			if len(seenAllowlist) > 0 {
+				oldHasMember := false
+				for _, m := range snap.Members {
+					if normalizeMachineID(m.MachineID) == oldCenterID && !strings.HasPrefix(m.Native, "retired:") {
+						oldHasMember = true
+						break
+					}
+				}
+				if oldHasMember {
+					if _, dup := seenAllowlist[oldCenterID]; !dup {
+						if _, err := tx.Exec(`INSERT OR IGNORE INTO lan_project_allowlist(project,machine_id) VALUES(?,?)`, snap.ProjectID, oldCenterID); err != nil {
+							return err
+						}
+					}
+				}
+			}
+		}
+	}
+
 	return tx.Commit()
+}
+
+// RetiredMemberProject reports whether (platform, native) belongs to a retired
+// (migrated-out) local project so requests from surviving old-center sessions
+// can route transparently to the new center once discovered.
+func (s *Store) RetiredMemberProject(platform, native string) (string, bool, error) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	platform = strings.ToLower(strings.TrimSpace(platform))
+	native = strings.TrimSpace(native)
+	if platform == "" || native == "" {
+		return "", false, nil
+	}
+	var proj string
+	err := s.db.QueryRow(`SELECT m.project FROM members m JOIN projects p ON p.id=m.project WHERE m.platform=? AND m.native=? AND p.lan_retired=1 LIMIT 1`, platform, native).Scan(&proj)
+	if errors.Is(err, sql.ErrNoRows) {
+		return "", false, nil
+	}
+	if err != nil {
+		return "", false, err
+	}
+	return proj, true, nil
 }
 
 // SaveLanTeamConfig upserts row id=1 in lan_team_config.
@@ -2284,7 +2382,8 @@ func (s *Store) UpdateLanTeamDirectoryURL(directoryURL string) (LanTeamConfig, e
 }
 
 // UpdateLanPeerMachineName propagates a peer's updated human-readable machine name
-// into lan_peers, members, and lan_machines.
+// into lan_peers, members, and lan_machines while avoiding redundant SQLite writes
+// during steady-state polling.
 func (s *Store) UpdateLanPeerMachineName(project, machineID, machineName string) error {
 	s.mu.Lock()
 	defer s.mu.Unlock()
@@ -2295,27 +2394,36 @@ func (s *Store) UpdateLanPeerMachineName(project, machineID, machineName string)
 		return nil
 	}
 	now := time.Now().Unix()
+	if project != "" {
+		var curName string
+		var curSeen int64
+		if err := s.db.QueryRow(`SELECT machine_name, last_seen_at FROM lan_peers WHERE project=? AND lower(machine_id)=?`, project, machineID).Scan(&curName, &curSeen); err == nil {
+			if curName == machineName && now-curSeen < 60 {
+				return nil
+			}
+		}
+	}
 	tx, err := s.db.Begin()
 	if err != nil {
 		return err
 	}
 	defer tx.Rollback()
 	if project != "" {
-		if _, err := tx.Exec(`UPDATE lan_peers SET machine_name=?, last_seen_at=? WHERE project=? AND lower(machine_id)=?`, machineName, now, project, machineID); err != nil {
+		if _, err := tx.Exec(`UPDATE lan_peers SET machine_name=?, last_seen_at=? WHERE project=? AND lower(machine_id)=? AND (machine_name<>? OR last_seen_at<?)`, machineName, now, project, machineID, machineName, now-59); err != nil {
 			return err
 		}
-		if _, err := tx.Exec(`UPDATE members SET machine_name=? WHERE project=? AND lower(machine_id)=?`, machineName, project, machineID); err != nil {
+		if _, err := tx.Exec(`UPDATE members SET machine_name=? WHERE project=? AND lower(machine_id)=? AND machine_name<>?`, machineName, project, machineID, machineName); err != nil {
 			return err
 		}
 	} else {
-		if _, err := tx.Exec(`UPDATE lan_peers SET machine_name=?, last_seen_at=? WHERE lower(machine_id)=?`, machineName, now, machineID); err != nil {
+		if _, err := tx.Exec(`UPDATE lan_peers SET machine_name=?, last_seen_at=? WHERE lower(machine_id)=? AND (machine_name<>? OR last_seen_at<?)`, machineName, now, machineID, machineName, now-59); err != nil {
 			return err
 		}
-		if _, err := tx.Exec(`UPDATE members SET machine_name=? WHERE lower(machine_id)=?`, machineName, machineID); err != nil {
+		if _, err := tx.Exec(`UPDATE members SET machine_name=? WHERE lower(machine_id)=? AND machine_name<>?`, machineName, machineID, machineName); err != nil {
 			return err
 		}
 	}
-	if _, err := tx.Exec(`UPDATE lan_machines SET machine_name=?, updated_at=? WHERE lower(machine_id)=?`, machineName, now, machineID); err != nil {
+	if _, err := tx.Exec(`UPDATE lan_machines SET machine_name=?, updated_at=? WHERE lower(machine_id)=? AND machine_name<>?`, machineName, now, machineID, machineName); err != nil {
 		return err
 	}
 	return tx.Commit()

@@ -230,6 +230,7 @@ Write-Output ("ok={0} team={1} machine_id={2} saved_to={3}" -f $init.ok, $init.t
   & $exe team lan backup --project <UUID> --status
   # 关闭：--off
   ```
+- **跨机会话交接**：不要跨机传输旧会话大日志或绝对路径。在中心机授权「瘦身换班」后，接班机应使用本机 `agentlink.exe` 执行 `team join` + `team session-rotate --from @<old>`，并依据返回的 `handoff_brief` 与 Git 分支引用接续工作。
 - **在线 1 步迁移（需中心机本机桌面弹窗人工点确认）**：
   ```powershell
   & $exe team lan migrate --project <UUID>

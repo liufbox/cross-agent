@@ -1851,3 +1851,170 @@ func TestLanLocalMachineNameDirectoryAndDashboardProjection(t *testing.T) {
 		t.Fatalf("missing expected members: sawLocal=%v sawRemote=%v members=%+v", sawLocal, sawRemote, dp.Members)
 	}
 }
+
+func TestImportProjectSnapshotForMachineAndRetiredLookup(t *testing.T) {
+	srcPath := filepath.Join(t.TempDir(), "src.db")
+	dstPath := filepath.Join(t.TempDir(), "dst.db")
+	src, err := Open(srcPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer src.Close()
+	dst, err := Open(dstPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer dst.Close()
+
+	const centerAID = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
+	const peerBID = "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb"
+
+	aNative := uid()
+	pid, _ := lanCreateAndVerify(t, src, "MigProj", "claude", aNative, "s-a", "master", "", "")
+	if _, err := src.EnableLanSharing(pid, "loc-mig", lanHashToken("tok")); err != nil {
+		t.Fatal(err)
+	}
+	if _, _, err := src.AttachLanPeer(pid, peerBID, "PC-B", []byte{2, 2}, lanHashToken("tok")); err != nil {
+		t.Fatal(err)
+	}
+	if err := src.SetProjectAllowlist(pid, []string{peerBID}); err != nil {
+		t.Fatal(err)
+	}
+	bNative := uid()
+	lanJoinAndVerify(t, src, pid, "claude", bNative, "s-b", "b-dev", peerBID, "PC-B")
+
+	snap, err := src.ExportProjectSnapshotForMachine(pid, true, centerAID, "Host-A")
+	if err != nil {
+		t.Fatalf("export: %v", err)
+	}
+	snap.CenterPublicKey = []byte{1, 1, 1}
+
+	// Old center A's local member must resolve via RetiredMemberProject.
+	retProj, found, err := src.RetiredMemberProject("claude", aNative)
+	if err != nil || !found || retProj != pid {
+		t.Fatalf("RetiredMemberProject = (%q, %v, %v), want (%q, true, nil)", retProj, found, err, pid)
+	}
+
+	// Import onto new center B: B's own member becomes local (machine_id=""), A is enrolled as ACTIVE peer & kept in allowlist.
+	if err := dst.ImportProjectSnapshotForMachine(snap, true, peerBID, "Host-B-New"); err != nil {
+		t.Fatalf("import: %v", err)
+	}
+	members, err := ReadDashboard(context.Background(), dstPath)
+	if err != nil || len(members) != 1 {
+		t.Fatalf("ReadDashboard dst = %+v err=%v", members, err)
+	}
+	var bLocal, aRemote bool
+	for _, m := range members[0].Members {
+		if m.Alias == "b-dev" {
+			bLocal = true
+			if m.MachineID != "" {
+				t.Fatalf("expected new-center member b-dev MachineID == \"\", got %q", m.MachineID)
+			}
+		}
+		if m.Alias == "creator" || m.Main {
+			aRemote = true
+			if m.MachineID != centerAID {
+				t.Fatalf("expected old-center member MachineID == %q, got %q", centerAID, m.MachineID)
+			}
+		}
+	}
+	if !bLocal || !aRemote {
+		t.Fatalf("missing expected members after migration: bLocal=%v aRemote=%v", bLocal, aRemote)
+	}
+	ok, err := dst.CanMachineAccessProject(pid, centerAID)
+	if err != nil || !ok {
+		t.Fatalf("expected retiring center A to keep access on B (even with allowlist), got ok=%v err=%v", ok, err)
+	}
+}
+
+func TestCrossMachineTakeoverAndPendingRotations(t *testing.T) {
+	dbPath := filepath.Join(t.TempDir(), "xrot.db")
+	s, err := Open(dbPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer s.Close()
+
+	const machA = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
+	const machB = "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb"
+
+	pid, _ := lanCreateAndVerify(t, s, "CrossRot", "claude", uid(), "s-m", "master", machA, "Host-A")
+	aNat := uid()
+	lanJoinAndVerify(t, s, pid, "claude", aNat, "s-a", "dev-a", machA, "Host-A")
+	bNat := uid()
+	lanJoinAndVerify(t, s, pid, "claude", bNat, "s-b", "dev-b", machB, "Host-B")
+
+	// Authorize rotate for dev-a -> ReadDashboard exposes PendingRotations.
+	if _, err := s.AdminSessionRotateAuthorize(pid, "@dev-a", "", "test", false); err != nil {
+		t.Fatalf("AdminSessionRotateAuthorize: %v", err)
+	}
+	dp, err := ReadDashboard(context.Background(), dbPath)
+	if err != nil || len(dp) != 1 || len(dp[0].PendingRotations) != 1 {
+		t.Fatalf("expected 1 PendingRotation, got %+v err=%v", dp, err)
+	}
+	if dp[0].PendingRotations[0].FromAlias != "dev-a" || dp[0].PendingRotations[0].FromMachineName != "Host-A" {
+		t.Fatalf("unexpected PendingRotation: %+v", dp[0].PendingRotations[0])
+	}
+
+	// Cross-machine session-rotate sets CrossMachine=true and attaches handoff brief.
+	rotResp, err := s.Do(Request{
+		Op: "session-rotate", Project: pid, Platform: "claude", Native: bNat, Secret: "s-b", Target: "@dev-a",
+	})
+	if err != nil || rotResp.SessionRotate == nil {
+		t.Fatalf("session-rotate failed: resp=%+v err=%v", rotResp, err)
+	}
+	if !rotResp.SessionRotate.CrossMachine || rotResp.SessionRotate.HandoffBrief == nil {
+		t.Fatalf("expected CrossMachine=true and HandoffBrief, got %+v", rotResp.SessionRotate)
+	}
+	if rotResp.SessionRotate.PreviousMachineName != "Host-A" || rotResp.SessionRotate.NewMachineName != "Host-B" {
+		t.Fatalf("unexpected machine names: %+v", rotResp.SessionRotate)
+	}
+
+	// Cross-machine crash takeover strips local paths and attaches HandoffBrief.
+	cNat := uid()
+	lanJoinAndVerify(t, s, pid, "claude", cNat, "s-c", "dev-c", machA, "Host-A")
+	if _, err := s.AdminSessionTakeoverAuthorize(pid, "@dev-b", "crash"); err != nil {
+		t.Fatalf("AdminSessionTakeoverAuthorize: %v", err)
+	}
+	tkResp, err := s.Do(Request{
+		Op: "session-takeover", Project: pid, Platform: "claude", Native: cNat, Secret: "s-c", Target: "@dev-b",
+		WorkingDir: `C:\should\be\stripped`, Worktree: `C:\wt\strip`, GitBranch: "feat/keep-branch",
+	})
+	if err != nil || tkResp.SessionTakeover == nil {
+		t.Fatalf("session-takeover failed: resp=%+v err=%v", tkResp, err)
+	}
+	st := tkResp.SessionTakeover
+	if !st.CrossMachine || st.WorkingDir != "" || st.Worktree != "" || st.GitBranch != "feat/keep-branch" || st.HandoffBrief == nil {
+		t.Fatalf("unexpected cross-machine takeover bundle: %+v", st)
+	}
+}
+
+func TestUpdateLanPeerMachineNameSkipsRedundantWrite(t *testing.T) {
+	s, err := Open(filepath.Join(t.TempDir(), "peer.db"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer s.Close()
+	const peerID = "cccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccc"
+	pid, _ := lanCreateAndVerify(t, s, "NoChurn", "claude", uid(), "s-1", "creator", "", "")
+	if _, err := s.EnableLanSharing(pid, "loc", lanHashToken("tok")); err != nil {
+		t.Fatal(err)
+	}
+	if _, _, err := s.AttachLanPeer(pid, peerID, "StablePC", []byte{1}, lanHashToken("tok")); err != nil {
+		t.Fatal(err)
+	}
+	var before int64
+	if err := s.db.QueryRow(`SELECT last_seen_at FROM lan_peers WHERE project=? AND machine_id=?`, pid, peerID).Scan(&before); err != nil {
+		t.Fatal(err)
+	}
+	if err := s.UpdateLanPeerMachineName(pid, peerID, "StablePC"); err != nil {
+		t.Fatal(err)
+	}
+	var after int64
+	if err := s.db.QueryRow(`SELECT last_seen_at FROM lan_peers WHERE project=? AND machine_id=?`, pid, peerID).Scan(&after); err != nil {
+		t.Fatal(err)
+	}
+	if after != before {
+		t.Fatalf("expected steady-state UpdateLanPeerMachineName to skip write (before=%d after=%d)", before, after)
+	}
+}

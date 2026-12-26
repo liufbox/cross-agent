@@ -1366,3 +1366,144 @@ func TestLanE2E_RenamePropagationAndSetDirectory(t *testing.T) {
 		t.Fatalf("unexpected warning from reachable loopback registry: %q", setDir.Warning)
 	}
 }
+
+func TestLanE2E_QueuedRemoteMessageNoSpinLoopOrTransportLeak(t *testing.T) {
+	setLanE2EEnv(t)
+	rec := newE2ECodexRecorder(t)
+
+	nodeA := newE2ENode(t, "spin-a")
+	nodeB := newE2ENode(t, "spin-b")
+	nodeA.start(t, false)
+	nodeB.start(t, false)
+
+	aMaster := joinAndVerifyCodex(t, nodeA, rec, "create", "SpinProj", "11111111-1111-4111-8111-111111118801", "master", "master")
+	share := nodeA.lanCall(t, lanLocalRequest{Op: "share", Project: aMaster.project})
+	if !share.OK || share.JoinCode == "" {
+		t.Fatalf("share failed: %+v", share)
+	}
+	if att := nodeB.lanCall(t, lanLocalRequest{Op: "attach", Code: share.JoinCode}); !att.OK {
+		t.Fatalf("attach failed: %+v", att)
+	}
+	bWorker := joinAndVerifyClaude(t, nodeB, aMaster.project, "22222222-2222-4222-8222-222222228801", "offline-b", "dev")
+
+	// Send a message to the offline remote Claude member so it remains QUEUED.
+	_ = sendResolved(t, aMaster, bWorker, "stays queued while offline", "center")
+
+	// Wait for nodeB pump to observe the queued message once, then verify direct
+	// poll-dispatch with KnownIDs blocks (does NOT spin-loop immediately).
+	time.Sleep(400 * time.Millisecond)
+
+	sB, err := team.Open(filepath.Join(nodeB.home, "team.db"))
+	if err != nil {
+		t.Fatalf("open B store: %v", err)
+	}
+	defer sB.Close()
+	rp, err := sB.GetRemoteProject(aMaster.project)
+	if err != nil {
+		t.Fatalf("GetRemoteProject: %v", err)
+	}
+	lmB := newLanManager(nodeB.home, sB, lanManagerCallbacks{})
+	defer lmB.Stop()
+	idB, err := lmB.ensureIdentity()
+	if err != nil {
+		t.Fatalf("ensureIdentity: %v", err)
+	}
+
+	var firstReply lanPollDispatchReply
+	if err := lmB.callRemoteWithRetry(context.Background(), idB, rp, "/v1/lan/poll-dispatch", lanPollDispatchRequest{
+		Project:   aMaster.project,
+		TimeoutMS: 1200,
+	}, 4*time.Second, &firstReply); err != nil {
+		t.Fatalf("first poll-dispatch: %v", err)
+	}
+	if len(firstReply.Pending) != 1 {
+		t.Fatalf("expected 1 queued pending item, got %+v", firstReply.Pending)
+	}
+
+	start := time.Now()
+	var secondReply lanPollDispatchReply
+	if err := lmB.callRemoteWithRetry(context.Background(), idB, rp, "/v1/lan/poll-dispatch", lanPollDispatchRequest{
+		Project:   aMaster.project,
+		TimeoutMS: 1200,
+		KnownIDs:  []string{firstReply.Pending[0].MessageID},
+	}, 4*time.Second, &secondReply); err != nil {
+		t.Fatalf("second poll-dispatch: %v", err)
+	}
+	if elapsed := time.Since(start); elapsed < 900*time.Millisecond {
+		t.Fatalf("expected poll-dispatch with matching KnownIDs to wait ~1.2s (no spin-loop), returned in %v", elapsed)
+	}
+
+	// Verify transport cache reuses a single *http.Transport across repeated calls.
+	lmB.transportMu.Lock()
+	trCount := len(lmB.transports)
+	lmB.transportMu.Unlock()
+	if trCount != 1 {
+		t.Fatalf("expected exactly 1 cached transport on lmB, got %d", trCount)
+	}
+}
+
+func TestLanE2E_CenterMigrationNormalizesLocalMembersAndAllowlist(t *testing.T) {
+	setLanE2EEnv(t)
+	rec := newE2ECodexRecorder(t)
+
+	oldConfirm := teamConfirmLanMigrate
+	teamConfirmLanMigrate = func(projectName, targetMachineName, targetMachineID string) error {
+		return nil
+	}
+	t.Cleanup(func() { teamConfirmLanMigrate = oldConfirm })
+
+	nodeA := newE2ENode(t, "miga-a")
+	nodeB := newE2ENode(t, "miga-b")
+	nodeA.start(t, false)
+	nodeB.start(t, false)
+
+	aMaster := joinAndVerifyCodex(t, nodeA, rec, "create", "MigA", "11111111-1111-4111-8111-111111119901", "master", "master")
+	share := nodeA.lanCall(t, lanLocalRequest{Op: "share", Project: aMaster.project})
+	if !share.OK {
+		t.Fatalf("share failed: %+v", share)
+	}
+	if att := nodeB.lanCall(t, lanLocalRequest{Op: "attach", Code: share.JoinCode}); !att.OK {
+		t.Fatalf("attach failed: %+v", att)
+	}
+	stA := nodeA.lanStatus(t)
+	stB := nodeB.lanStatus(t)
+	if al := nodeA.lanCall(t, lanLocalRequest{Op: "allowlist", Project: aMaster.project, Machines: []string{stB.MachineID}}); !al.OK {
+		t.Fatalf("allowlist failed: %+v", al)
+	}
+	// opStatus must return the configured allowlist for UI checkboxes.
+	foundAL := false
+	for _, sp := range nodeA.lanStatus(t).SharedProjects {
+		if sp.Project == aMaster.project && len(sp.Allowlist) == 1 && sp.Allowlist[0] == stB.MachineID {
+			foundAL = true
+		}
+	}
+	if !foundAL {
+		t.Fatalf("expected SharedProjects allowlist in status response, got %+v", nodeA.lanStatus(t).SharedProjects)
+	}
+
+	bDev := joinAndVerifyClaude(t, nodeB, aMaster.project, "22222222-2222-4222-8222-222222229901", "b-dev", "dev")
+	if mig := nodeB.lanCall(t, lanLocalRequest{Op: "migrate", Project: aMaster.project}); !mig.OK {
+		t.Fatalf("migrate failed: %+v", mig)
+	}
+
+	// On new Center B, b-dev MUST now be normalized as a local member (machine_id="").
+	projectsB, err := team.ReadDashboard(context.Background(), filepath.Join(nodeB.home, "team.db"))
+	if err != nil || len(projectsB) != 1 {
+		t.Fatalf("ReadDashboard B: %+v err=%v", projectsB, err)
+	}
+	for _, m := range projectsB[0].Members {
+		if m.Alias == bDev.alias && m.MachineID != "" {
+			t.Fatalf("expected migrated local member %s MachineID == \"\", got %q", bDev.alias, m.MachineID)
+		}
+	}
+	// Retiring Center A must remain authorized on new Center B despite allowlist.
+	sB, err := team.Open(filepath.Join(nodeB.home, "team.db"))
+	if err != nil {
+		t.Fatalf("open B store: %v", err)
+	}
+	defer sB.Close()
+	ok, err := sB.CanMachineAccessProject(aMaster.project, stA.MachineID)
+	if err != nil || !ok {
+		t.Fatalf("expected old Center A allowed on new Center B after migration, got ok=%v err=%v", ok, err)
+	}
+}

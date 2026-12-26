@@ -486,6 +486,7 @@ type SessionRotateBundle struct {
 	PreviousOwnerAlias     string                `json:"previous_owner_alias"`
 	PreviousOwnerPlatform  string                `json:"previous_owner_platform,omitempty"`
 	PreviousOwnerRole      string                `json:"previous_owner_role,omitempty"`
+	PreviousMachineName    string                `json:"previous_machine_name,omitempty"`
 	PreviousOwnerWasMaster bool                  `json:"previous_owner_was_master,omitempty"`
 	PreviousOwnerWasLead   bool                  `json:"previous_owner_was_lead,omitempty"`
 	PreviousGroupID        string                `json:"previous_group_id,omitempty"`
@@ -493,6 +494,8 @@ type SessionRotateBundle struct {
 	NewOwnerAlias          string                `json:"new_owner_alias"`
 	NewOwnerPlatform       string                `json:"new_owner_platform,omitempty"`
 	NewOwnerRole           string                `json:"new_owner_role,omitempty"`
+	NewMachineName         string                `json:"new_machine_name,omitempty"`
+	CrossMachine           bool                  `json:"cross_machine,omitempty"`
 	AdoptedRole            bool                  `json:"adopted_role,omitempty"`
 	InheritedGroupID       string                `json:"inherited_group_id,omitempty"`
 	InheritedTaskTracker   bool                  `json:"inherited_task_tracker,omitempty"`
@@ -516,11 +519,15 @@ type SessionTakeoverBundle struct {
 	PreviousOwnerAlias     string                `json:"previous_owner_alias"`
 	PreviousOwnerPlatform  string                `json:"previous_owner_platform,omitempty"`
 	PreviousOwnerRole      string                `json:"previous_owner_role,omitempty"`
+	PreviousMachineName    string                `json:"previous_machine_name,omitempty"`
 	PreviousOwnerWasMaster bool                  `json:"previous_owner_was_master,omitempty"`
 	PreviousOwnerRetired   bool                  `json:"previous_owner_retired,omitempty"`
 	NewOwnerAlias          string                `json:"new_owner_alias"`
 	NewOwnerPlatform       string                `json:"new_owner_platform,omitempty"`
 	NewOwnerRole           string                `json:"new_owner_role,omitempty"`
+	NewMachineName         string                `json:"new_machine_name,omitempty"`
+	CrossMachine           bool                  `json:"cross_machine,omitempty"`
+	HandoffBrief           *HandoffBrief         `json:"handoff_brief,omitempty"`
 	AdoptedRole            bool                  `json:"adopted_role,omitempty"`
 	AuthorizedBy           string                `json:"authorized_by"`
 	MasterAlias            string                `json:"master_alias,omitempty"`
