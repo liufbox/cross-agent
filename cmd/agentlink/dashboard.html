@@ -3087,14 +3087,16 @@
       }
       panel.append(statusCard);
 
-      let renameInput=null;
+      const renameSec=el('section','lan-section');
+      renameSec.append(el('h4','','本机显示名'));
       if(cluster){
-        const renameSec=el('section','lan-section');
-        renameSec.append(el('h4','','本机显示名称（全团队展示用）'));
-        renameSec.append(el('p','detection-note','机器注册前后均可修改。保存后会更新本机看板，并同步到中心注册服务器与已连接的对端电脑。'));
-        const renameRow=el('div','lan-inline-row');
-        renameInput=el('input');renameInput.type='text';renameInput.id='lan-rename-input';renameInput.maxLength=64;renameInput.value=lan?.machine_name||lan?.team_config?.machine_name||'';renameInput.placeholder='例如：研发主机-A / 办公台式机';
-        const renameBtn=el('button','ctrl-btn primary','保存机器名称');renameBtn.type='button';renameBtn.disabled=unavailable;
+        renameSec.append(el('p','detection-note','用于全团队识别本机；修改后会同步到中心注册服务器与已连接的对端电脑。'));
+      }
+      const renameRow=el('div','lan-inline-row');
+      const renameInput=el('input');renameInput.type='text';renameInput.id='lan-rename-input';renameInput.maxLength=64;renameInput.value=lan?.machine_name||lan?.team_config?.machine_name||'';renameInput.placeholder='例如：研发主机-A / 办公台式机';
+      renameRow.append(renameInput);
+      if(cluster){
+        const renameBtn=el('button','ctrl-btn primary','保存名称');renameBtn.type='button';renameBtn.disabled=unavailable;
         const submitRename=async()=>{
           const nextName=renameInput.value.trim();
           if(!nextName){showCtrlToast('请输入机器名称。','warn');return}
@@ -3107,10 +3109,12 @@
         };
         renameBtn.addEventListener('click',submitRename);
         renameInput.addEventListener('keydown',ev=>{if(ev.key==='Enter'&&!ev.isComposing&&!renameBtn.disabled){ev.preventDefault();submitRename()}});
-        renameRow.append(renameInput,renameBtn);
+        renameRow.append(renameBtn);
         renameSec.append(renameRow);
-        panel.append(renameSec);
+      }else{
+        renameSec.append(renameRow,el('p','detection-note','加入或创建团队时自动使用此名称。'));
       }
+      panel.append(renameSec);
 
       if(registered){
         const dirSec=el('section','lan-section');
@@ -3377,9 +3381,6 @@
       }else{
         const regSec=el('section','lan-section');
         regSec.append(el('h4','','加入已有团队（粘贴 agt1: 团队码）'));
-        const nameField=el('label','ctrl-field','本机显示名（可选）');
-        const nameInput=el('input');nameInput.type='text';nameInput.placeholder='例如：办公台式机';
-        nameField.append(nameInput);
         const codeField=el('label','ctrl-field','团队码（agt1:...）');
         const codeInput=el('textarea','lan-textarea');codeInput.placeholder='粘贴 agt1: 开头的团队码';
         codeField.append(codeInput);
@@ -3389,7 +3390,7 @@
           const code=codeInput.value.trim();
           if(!code){showCtrlToast('请先粘贴 agt1: 团队码。','warn');return}
           regBtn.disabled=true;
-          const {data}=await postControlAPI('lan/register',{code,name:nameInput.value.trim()});
+          const {data}=await postControlAPI('lan/register',{code,name:renameInput.value.trim()});
           codeInput.value='';
           if(!data.ok){regBtn.disabled=false;showCtrlToast(data.error||'加入团队失败。','err');return}
           if(data.warning){showCtrlToast(data.warning,'warn')}else{showCtrlToast('已注册加入团队。','ok')}
@@ -3399,14 +3400,14 @@
         const pkgBtn=el('button','ctrl-btn','从便携包注册');pkgBtn.type='button';pkgBtn.disabled=unavailable;
         pkgBtn.addEventListener('click',async()=>{
           pkgBtn.disabled=true;
-          const {data}=await postControlAPI('lan/register',{from_package:true,name:nameInput.value.trim()});
+          const {data}=await postControlAPI('lan/register',{from_package:true,name:renameInput.value.trim()});
           if(!data.ok){pkgBtn.disabled=false;showCtrlToast(data.error||'从便携包注册失败（请确认同目录存在 lan-team.txt）。','err');return}
           if(data.warning){showCtrlToast(data.warning,'warn')}else{showCtrlToast('已从便携包完成注册。','ok')}
           await refresh();
           renderLanModal(true);
         });
         regActions.append(regBtn,pkgBtn);
-        regSec.append(nameField,codeField,regActions);
+        regSec.append(codeField,regActions);
         panel.append(regSec);
 
         const initSec=el('section','lan-section');
@@ -3419,21 +3420,13 @@
         const dirInput=el('input');dirInput.type='text';dirInput.id='lan-dir-input';dirInput.placeholder='例如：http://192.168.1.10:18670 或留空仅直连';
         dirField.append(dirInput);
         initGrid.append(tNameField,dirField);
-        let initMachineInput=null;
-        if(!cluster){
-          const mField=el('label','ctrl-field','本机显示名（可选）');
-          initMachineInput=el('input');initMachineInput.type='text';initMachineInput.id='lan-rename-input';initMachineInput.maxLength=64;initMachineInput.value=lan?.machine_name||lan?.team_config?.machine_name||'';initMachineInput.placeholder='例如：研发主机-A / 办公台式机';
-          mField.append(initMachineInput);
-          initGrid.append(mField);
-        }
         const initActions=el('div','ctrl-actions');
         const initBtn=el('button','ctrl-btn primary','创建团队并注册');initBtn.type='button';initBtn.disabled=unavailable;
         initBtn.addEventListener('click',async()=>{
           const name=tNameInput.value.trim();
           if(!name){showCtrlToast('请输入团队名称。','warn');return}
           initBtn.disabled=true;
-          const mNameVal=(initMachineInput?initMachineInput.value:(renameInput?renameInput.value:(lan?.machine_name||''))).trim();
-          const {data}=await postControlAPI('lan/team-init',{name,directory_url:dirInput.value.trim(),machine_name:mNameVal});
+          const {data}=await postControlAPI('lan/team-init',{name,directory_url:dirInput.value.trim(),machine_name:renameInput.value.trim()});
           if(!data.ok){initBtn.disabled=false;showCtrlToast(data.error||'创建团队失败。','err');return}
           if(data.team_code){
             state.lanCodeBox={title:'团队码（agt1: · 请妥善保管）',text:data.team_code,note:'将其发给团队内其他机器，在「加入团队」粘贴或保存为便携包同目录的 lan-team.txt。'};
@@ -3628,13 +3621,13 @@
     $('#task-state-filter')?.addEventListener('change',e=>{state.taskStateFilter=e.target.value;renderTasks(activeProject())});
     $('#task-owner-filter')?.addEventListener('change',e=>{state.taskOwnerFilter=e.target.value;renderTasks(activeProject())});
     $('#detail-backdrop')?.addEventListener('click',()=>{state.detailDrawerOpen=false;syncDetailDrawer()});
-    $('#ctrl-modal')?.addEventListener('click',e=>{if(e.target===$('#ctrl-modal'))closeCtrlModal()});
     $('#lan-btn')?.addEventListener('click',openLanModal);
-    $('#lan-modal')?.addEventListener('click',e=>{if(e.target===$('#lan-modal'))closeLanModal()});
     window.addEventListener('resize',syncDetailDrawer);
     document.addEventListener('keydown',e=>{
       if(e.key==='Escape'){
-        if(state.lanModalOpen){e.preventDefault();closeLanModal()}
+        const tag=String(document.activeElement?.tagName||'').toUpperCase();
+        if(tag==='INPUT'||tag==='TEXTAREA'||tag==='SELECT')return;
+        if(state.lanModalOpen){if(state.lanCodeBox)return;e.preventDefault();closeLanModal()}
         else if(state.ctrlPanel){e.preventDefault();closeCtrlModal()}
         else if(state.detailDrawerOpen){e.preventDefault();state.detailDrawerOpen=false;syncDetailDrawer()}
       }
