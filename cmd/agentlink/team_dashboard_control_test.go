@@ -222,21 +222,34 @@ func TestTeamDashboardMemberRemoveRequiresNativeConfirmation(t *testing.T) {
 	dash := teamDashboardHandler("tok", "127.0.0.1:43127", home, &last)
 
 	// Preview succeeds.
+	claudeDir := filepath.Join(home, "claude-sessions", "22222222-2222-4222-8222-222222222222")
+	if err := os.MkdirAll(claudeDir, 0700); err != nil {
+		t.Fatal(err)
+	}
+	if err := saveTeamClaudeTitle(home, "22222222-2222-4222-8222-222222222222", "业务2"); err != nil {
+		t.Fatal(err)
+	}
 	pr := httptest.NewRecorder()
 	dash.ServeHTTP(pr, postDashboardAPI("http://127.0.0.1:43127/tok/api/member/remove-preview", "127.0.0.1:43127", "http://127.0.0.1:43127", true, map[string]any{
 		"project": cResp.Project,
 		"alias":   "old",
 	}))
 	var preview struct {
-		OK      bool  `json:"ok"`
-		Version int64 `json:"version"`
+		OK          bool   `json:"ok"`
+		Version     int64  `json:"version"`
+		SessionName string `json:"session_name"`
 	}
 	if err := json.Unmarshal(pr.Body.Bytes(), &preview); err != nil || !preview.OK {
 		t.Fatalf("preview failed: %s", pr.Body.String())
 	}
+	if preview.SessionName != "业务2" {
+		t.Fatalf("expected preview session_name=业务2, got %q (body=%s)", preview.SessionName, pr.Body.String())
+	}
 
-	// Cancel in native dialog aborts removal.
-	teamDashboardConfirmAdminRemove = func(string, string, string, int64, int64, int64, bool) error {
+	// Cancel in native dialog aborts removal and receives human-readable target name.
+	var gotConfirmTarget string
+	teamDashboardConfirmAdminRemove = func(_ string, target string, _ string, _ int64, _ int64, _ int64, _ bool) error {
+		gotConfirmTarget = target
 		return errors.New("cancelled")
 	}
 	rr := httptest.NewRecorder()
@@ -247,6 +260,9 @@ func TestTeamDashboardMemberRemoveRequiresNativeConfirmation(t *testing.T) {
 	}))
 	if !strings.Contains(rr.Body.String(), `"cancelled":true`) {
 		t.Fatalf("expected cancelled response, got %s", rr.Body.String())
+	}
+	if gotConfirmTarget != "业务2 (@old)" {
+		t.Fatalf("expected confirm target '业务2 (@old)', got %q", gotConfirmTarget)
 	}
 
 	// Confirm in native dialog executes removal.
@@ -888,7 +904,7 @@ func TestTeamDashboardControlsHumanWaitAndUIContract(t *testing.T) {
 	if got := strings.Count(src, "sessionNameDisplay(m)"); got != 3 {
 		t.Fatalf("dashboard.html sessionNameDisplay(m) count = %d, want 3", got)
 	}
-	for _, want := range []string{"awaiting_human", "等待人工确认", ".human-wait-badge"} {
+	for _, want := range []string{"awaiting_human", "等待人工确认", ".human-wait-badge", "function memberRefLabel(", "移出成员 ${rmLabel}", "释放 ${memberRefLabel(p,tl.alias)}", "memberRefLabel(p,t.owner_alias)", "memberRefLabel(p,x.m)"} {
 		if !strings.Contains(src, want) {
 			t.Errorf("dashboard.html missing %q", want)
 		}

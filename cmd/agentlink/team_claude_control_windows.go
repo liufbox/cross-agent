@@ -153,17 +153,18 @@ func applyDetachedHiddenSysProcAttr(cmd *exec.Cmd) {
 }
 
 func confirmTeamAdminRemove(projectName, alias, memberID string, version int64, incoming, outgoing int64, isPending bool) error {
+	display := formatConfirmMemberTarget(alias)
 	title := "AgentLink 成员移出确认"
 	actionText := "确认移出该成员？"
 	msg := fmt.Sprintf(
-		"项目：%s\n成员：@%s\n成员 UUID：%s\n名册版本：%d\n未结来信：%d · 未结发信：%d\n\n后果：旧身份立即失效，不能再收件；全部历史消息和交接元数据完整保留，不删信、不重发、不伪造确认。该老会话日后可重新加入。\n\n%s",
-		projectName, alias, memberID, version, incoming, outgoing, actionText,
+		"项目：%s\n成员：%s\n成员 UUID：%s\n名册版本：%d\n未结来信：%d · 未结发信：%d\n\n后果：旧身份立即失效，不能再收件；全部历史消息和交接元数据完整保留，不删信、不重发、不伪造确认。该老会话日后可重新加入。\n\n%s",
+		projectName, display, memberID, version, incoming, outgoing, actionText,
 	)
 	if isPending {
 		title = "AgentLink 撤回待验证成员"
 		msg = fmt.Sprintf(
-			"项目：%s\n待验证成员：@%s\n成员 UUID：%s\n名册版本：%d\n\n后果：撤回该待验证登记，不删除任何消息。\n\n确认撤回？",
-			projectName, alias, memberID, version,
+			"项目：%s\n待验证成员：%s\n成员 UUID：%s\n名册版本：%d\n\n后果：撤回该待验证登记，不删除任何消息。\n\n确认撤回？",
+			projectName, display, memberID, version,
 		)
 	}
 	return confirmTeamDesktop(title, msg, "admin member removal")
