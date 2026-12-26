@@ -157,7 +157,7 @@ blockquote,.note{margin:12px 0;padding:13px 17px;background:#eaf5f2;border-left:
 <h3>自由分组、树形看板与二级控制（R6.8 阶段 1）</h3>
 <p>项目支持按模块、阶段或任意自定义维度创建二级组（每人最多属于 1 个组，未分组直属 <code>@master</code>）。现有老项目默认保持<b>扁平自由</b>（<code>tier_mode=flat</code>），升级后行为完全不变。启动器菜单 <kbd>2</kbd> 统一加入提示保持不变。</p>
 <ul>
-<li><b>看板双视图切换框</b>：会话目录工具栏提供<b>按二级组（树形）</b>与<b>按 Agent</b>两个独立切换框（按项目自动记住偏好）。有分组或开启二级控制时默认树形展示：置顶总控 <code>@master</code> → <code>直属总控</code> 与各二级组 → 组长置顶高亮与组员。</li>
+<li><b>看板三视图切换框</b>：会话目录工具栏提供<b>按二级组（树形）</b>、<b>按机器</b>与<b>按 Agent</b>三个独立切换框（按项目自动记住偏好）。有分组或开启二级控制时默认树形展示（置顶总控 <code>@master</code> → <code>直属总控</code> 与各二级组 → 组长置顶高亮与组员）；未分组且多机跨机项目默认按机器展示。所有视图（含树形与详情抽屉）的每个会话均展示所在机器显示名徽章（本机绿色、远端蓝色），支持按机器名/短 ID 搜索。</li>
 <li><b>动态建组、编组与无损解散</b>：点快捷栏<b>+ 新建二级组</b>只需填<b>组名</b>（可快速筛人勾选现有成员并点右侧<b>设为组长</b>，自动勾入且显示在线绿点；自定义 <code>group_id</code>/标签/范围折进「更多选项」）。成员行右侧可直接通过内联下拉调组（调离现任组长会弹一次确认后自动卸任）。组头提供<b>+ 新增 Claude</b>、<b>复制入组提示</b>（Codex / AGY / 手动 Claude 通用）与<b>⋯ 组管理</b>（分<b>成员编组</b>、<b>更换组长</b>、<b>改名与解散</b>三标签页）。解散非空小组时，全员（含原组长）立刻恢复直连 <code>@master</code>，任务收归顶层，历史与在途消息全部保留，不关闭或退役任何会话。</li>
 <li><b>分组变更自动推送并显示同步状态</b>：每次在看板建组、调组、换组长、解散或切换协作模式后，本机服务会<b>自动通过现有通道向在线的总控与相关组长推送一条系统只读通知</b>（无需复制粘贴提示词、无需切换窗口、无需重启会话）。顶部引导条直接显示<b>✓ 已同步</b> / <b>⏳ 推送中…</b> / <b>⚠ 未在线</b> 状态，提供<b>重新推送</b>按钮（仅在目标会话未在线时才出现<b>复制备用提示</b>）。树形视图的<b>总控层</b>组头也保留<b>一键同步通知</b>按钮供随时重推。</li>
 <li><b>二级控制与逃生口</b>：点击快捷栏右侧<b>协作模式：自由直连</b> / <b>协作模式：按组汇报（二级控制）</b>可切换模式（跨组策略默认<b>经组长</b> <code>via_lead</code>），<b>⚙ 项目设置</b>统一管理项目目录与 Claude 默认启动参数。严格二级控制下，已入组组员禁直连 <code>@master</code>、跨组默认经组长；<code>@master</code> 穿透组员需显式加 <code>--bypass-tier</code>；所有合法 <code>--ref</code> 单次回复及发件组/目标组任一方无可用 <code>READY</code> 组长时自动放行逃生口。</li>
@@ -242,7 +242,8 @@ blockquote,.note{margin:12px 0;padding:13px 17px;background:#eaf5f2;border-left:
 </ul>
 <h3>2. 机器级一次性注册（与项目无关）</h3>
 <ul>
-<li>每台电脑只需注册 <b>1 次</b>：在菜单 <kbd>18</kbd> 或经 stdin 执行 <code>team lan register --code-stdin</code> 粘贴一次性 <code>agt1:</code> 团队码；若使用含 <code>lan-team.txt</code> 的团队便携包，也须由用户显式确认后执行 <code>team lan register --from-package</code>（绝不静默自动注册）。</li>
+<li>每台电脑只需注册 <b>1 次</b>：可在看板右上角<b>「局域网 / 中心设置」</b>弹窗直接配置中心注册服务器（<code>directory_url</code>）、创建团队或粘贴 <code>agt1:</code> 团队码；也可在菜单 <kbd>18</kbd> 或经 stdin 执行 <code>team lan register --code-stdin</code>。若使用含 <code>lan-team.txt</code> 的团队便携包，也须由用户显式确认后执行 <code>team lan register --from-package</code>（绝不静默自动注册）。</li>
+<li><b>自定义机器显示名与中心服务器地址</b>：机器注册前后均可在看板「跨机协作与中心服务器设置」弹窗（或「按机器」视图的<b>修改本机名称</b>按钮、CLI <code>team lan rename --name "显示名"</code>）随时修改本机展示名称；保存后会立即更新本机看板，并同步到中心注册服务器与已连接的对端电脑，所有视图均以该人工名称标识会话所在机器。已注册机器如需变更或清空中心注册服务器地址，可在同一弹窗的<b>中心注册服务器（Directory URL）</b>栏保存并重新注册（或执行 <code>team lan set-directory --directory-url "URL"</code>），成功后会自动生成含新地址的 <code>agt1:</code> 团队码。</li>
 <li>设备默认显示名取 OS 主机名/用户名，无需填写建档表单。首次启用自动生成持久密钥对 <code>machine-id.{key,pem}</code>，其 SPKI SHA-256 即为 <code>machine_id</code>。重启、DHCP 换 IP 或覆盖升级后自动重签重注册且 <code>machine_id</code> 不变。</li>
 <li>公网 Linux 注册服务（<code>TCP 18670</code>，<code>cmd/agentlink-registry</code>）仅保存签名的 <code>MachineAnnouncement</code> 用于地址发现与机器注册，不保存项目名、任务、消息或凭据；业务消息、任务与控制请求全部在办公网内网经 mTLS 直连传输，不出内网。</li>
 <li><b>安全边界</b>　团队码 <code>agt1:</code>、<code>lan-team.txt</code> 与兜底加入码 <code>agl1:</code> 严禁作为命令行参数传递，也不得粘贴给大模型或写入共享文档。</li>
@@ -274,7 +275,7 @@ blockquote,.note{margin:12px 0;padding:13px 17px;background:#eaf5f2;border-left:
 <tr><th>中心健康但主控失联</th><td>在中心机本机执行 <code>team main</code></td><td>受本机 <code>main-admin.key</code> 与 Windows 弹窗确认保护，将主控重授给其他已验证的 <code>READY</code> 成员。</td></tr>
 <tr><th>协议检查与升级</th><td>替换程序前核对包内 <code>SHA256SUMS.txt</code> 并备份数据目录</td><td>跨机协议为 <code>lan_protocol_version = 1</code>（与单机协议 3 独立），不兼容时拒绝写入并提示升级。采用受控手工覆盖升级，<b>保留 <code>team.db</code> 与 <code>machine-id.{key,pem}</code></b>，无需重新入网。</td></tr>
 </tbody></table>
-<p>常用排查命令：<code>team lan status [--project 项目UUID]</code> 查看本机注册状态、共享项目、<code>lan_outbox</code> 暂存计数与热备状态；退出团队或吊销失联设备可使用 <code>team lan unregister</code> 与 <code>team lan revoke-machine --machine machine_id</code>。</p>
+<p>常用排查命令：<code>team lan status [--project 项目UUID]</code> 查看本机注册状态、共享项目、<code>lan_outbox</code> 暂存计数与热备状态；修改本机显示名用 <code>team lan rename --name "名称"</code>；变更或清空中心注册服务器用 <code>team lan set-directory --directory-url "URL"</code>；退出团队或吊销失联设备可使用 <code>team lan unregister</code> 与 <code>team lan revoke-machine --machine machine_id</code>。</p>
 <p>若在其他电脑上由 AI 助手辅助部署与接入，可直接让 AI 阅读便携包根目录的 <code>AI使用说明.md</code>（含面向 AI 的非交互命令与安全红线；仍遵守不在对话框粘贴 <code>agt1:</code> / <code>agl1:</code> 明文的约定）。</p>
 </section></article></main>
 <script>

@@ -323,6 +323,10 @@ func handleTeamDashboardAPI(w http.ResponseWriter, r *http.Request, apiPath, hom
 		handleDashboardLanUnregister(w, r, home)
 	case "lan/team-init":
 		handleDashboardLanTeamInit(w, r, home)
+	case "lan/rename-machine":
+		handleDashboardLanRenameMachine(w, r, home)
+	case "lan/set-directory":
+		handleDashboardLanSetDirectory(w, r, home)
 	case "lan/share":
 		handleDashboardLanShare(w, r, home)
 	case "lan/unshare":
@@ -1682,6 +1686,7 @@ func handleDashboardLanTeamInit(w http.ResponseWriter, r *http.Request, home str
 	var req struct {
 		Name         string `json:"name,omitempty"`
 		DirectoryURL string `json:"directory_url,omitempty"`
+		MachineName  string `json:"machine_name,omitempty"`
 	}
 	if !decodeDashboardJSON(w, r, &req) {
 		return
@@ -1689,6 +1694,47 @@ func handleDashboardLanTeamInit(w http.ResponseWriter, r *http.Request, home str
 	resp, ok := callDashboardLanOp(w, r, home, lanLocalRequest{
 		Op:           "team-init",
 		Name:         strings.TrimSpace(req.Name),
+		DirectoryURL: strings.TrimSpace(req.DirectoryURL),
+		MachineName:  strings.TrimSpace(req.MachineName),
+	})
+	if !ok {
+		return
+	}
+	writeDashboardJSON(w, http.StatusOK, resp)
+}
+
+func handleDashboardLanRenameMachine(w http.ResponseWriter, r *http.Request, home string) {
+	var req struct {
+		Name string `json:"name,omitempty"`
+	}
+	if !decodeDashboardJSON(w, r, &req) {
+		return
+	}
+	name := strings.TrimSpace(req.Name)
+	if name == "" {
+		writeDashboardJSON(w, http.StatusBadRequest, map[string]any{"ok": false, "error": "机器名称不能为空。"})
+		return
+	}
+	resp, ok := callDashboardLanOp(w, r, home, lanLocalRequest{
+		Op:          "rename-machine",
+		Name:        name,
+		MachineName: name,
+	})
+	if !ok {
+		return
+	}
+	writeDashboardJSON(w, http.StatusOK, resp)
+}
+
+func handleDashboardLanSetDirectory(w http.ResponseWriter, r *http.Request, home string) {
+	var req struct {
+		DirectoryURL string `json:"directory_url,omitempty"`
+	}
+	if !decodeDashboardJSON(w, r, &req) {
+		return
+	}
+	resp, ok := callDashboardLanOp(w, r, home, lanLocalRequest{
+		Op:           "set-directory",
 		DirectoryURL: strings.TrimSpace(req.DirectoryURL),
 	})
 	if !ok {

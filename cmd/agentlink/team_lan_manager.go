@@ -160,8 +160,8 @@ func (m *lanManager) now() time.Time {
 }
 
 func (m *lanManager) defaultMachineName() string {
-	if cfg, ok, err := m.store.GetLanTeamConfig(); err == nil && ok {
-		if cleaned := sanitizeLanMachineName(cfg.MachineName); cleaned != "" {
+	if name, err := m.store.GetLocalMachineName(); err == nil {
+		if cleaned := sanitizeLanMachineName(name); cleaned != "" {
 			return cleaned
 		}
 	}
@@ -794,7 +794,7 @@ func (m *lanManager) runRemotePump(ctx context.Context, project string) {
 			continue
 		}
 
-		req := lanPollDispatchRequest{Project: project, TimeoutMS: lanDefaultPollMS}
+		req := lanPollDispatchRequest{Project: project, TimeoutMS: lanDefaultPollMS, MachineName: m.defaultMachineName()}
 		var reply lanPollDispatchReply
 		err = m.callRemoteWithRetry(ctx, id, rp, "/v1/lan/poll-dispatch", req, lanPollHTTPTimeout, &reply)
 		if err != nil {
@@ -1011,10 +1011,13 @@ func (m *lanManager) handleLANRPC(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	req.MachineID = peerID
-	if name := m.lookupPeerMachineName(req.Project, peerID); name != "" {
+	if clean := sanitizeLanMachineName(req.MachineName); clean != "" {
+		req.MachineName = clean
+		_ = m.store.UpdateLanPeerMachineName(req.Project, peerID, clean)
+	} else if name := m.lookupPeerMachineName(req.Project, peerID); name != "" {
 		req.MachineName = name
 	} else {
-		req.MachineName = sanitizeLanMachineName(req.MachineName)
+		req.MachineName = ""
 	}
 	if m.cb.localHandle == nil {
 		writeLANJSON(w, http.StatusNotImplemented, map[string]any{"error": "local RPC handler unavailable"})
@@ -1083,6 +1086,9 @@ func (m *lanManager) handleLANPollDispatch(w http.ResponseWriter, r *http.Reques
 		writeLANJSON(w, http.StatusForbidden, map[string]any{"error": "machine is not authorized for this project"})
 		return
 	}
+	if clean := sanitizeLanMachineName(req.MachineName); clean != "" {
+		_ = m.store.UpdateLanPeerMachineName(req.Project, peerID, clean)
+	}
 	timeoutMS := req.TimeoutMS
 	if timeoutMS <= 0 {
 		timeoutMS = lanDefaultPollMS
@@ -1140,12 +1146,34 @@ func (m *lanManager) handleLANSnapshot(w http.ResponseWriter, r *http.Request) {
 		writeLANJSON(w, http.StatusNotImplemented, map[string]any{"error": "snapshot reader unavailable"})
 		return
 	}
+	if clean := sanitizeLanMachineName(req.MachineName); clean != "" {
+		_ = m.store.UpdateLanPeerMachineName(req.Project, peerID, clean)
+	}
 	snap, err := m.cb.readLocalSnapshot(r.Context(), req.Project)
 	if err != nil {
 		writeLANJSON(w, http.StatusBadRequest, map[string]any{"error": err.Error()})
 		return
 	}
-	writeLANJSON(w, http.StatusOK, snap)
+	centerID := ""
+	if id := m.peekIdentity(); id != nil {
+		centerID = id.MachineID
+	}
+	centerName := m.defaultMachineName()
+	snapCopy := *snap
+	snapCopy.CenterMachineID = centerID
+	snapCopy.CenterMachineName = centerName
+	if len(snapCopy.Members) > 0 {
+		membersCopy := make([]team.DashboardMember, len(snapCopy.Members))
+		copy(membersCopy, snapCopy.Members)
+		for i := range membersCopy {
+			if membersCopy[i].MachineID == "" {
+				membersCopy[i].MachineID = centerID
+				membersCopy[i].MachineName = centerName
+			}
+		}
+		snapCopy.Members = membersCopy
+	}
+	writeLANJSON(w, http.StatusOK, &snapCopy)
 }
 
 func (m *lanManager) exportSnapshotWithBackfill(project string, retire bool) (team.ProjectSnapshot, error) {
@@ -1347,7 +1375,7 @@ func (m *lanManager) FetchRemoteSnapshot(ctx context.Context, project string) (*
 		return nil, err
 	}
 	var snap team.DashboardProject
-	if err := m.callRemoteWithRetry(ctx, id, rp, "/v1/lan/snapshot", lanSnapshotRequest{Project: rp.Project}, lanRPCTimeout, &snap); err != nil {
+	if err := m.callRemoteWithRetry(ctx, id, rp, "/v1/lan/snapshot", lanSnapshotRequest{Project: rp.Project, MachineName: m.defaultMachineName()}, lanRPCTimeout, &snap); err != nil {
 		return nil, err
 	}
 	return &snap, nil
@@ -1366,6 +1394,7 @@ func (m *lanManager) ProxyRPC(ctx context.Context, project string, req team.Requ
 		return team.Response{}, err
 	}
 	req.Project = rp.Project
+	req.MachineName = m.defaultMachineName()
 	var resp team.Response
 	if err := m.callRemoteWithRetry(ctx, id, rp, "/v1/lan/rpc", req, lanRPCTimeout, &resp); err != nil {
 		return team.Response{}, err
@@ -1696,7 +1725,11 @@ func (m *lanManager) HandleLocalOp(ctx context.Context, req lanLocalRequest) lan
 			LanProtocolVersion:    lanProtocolVersion,
 		}
 	case "team-init":
-		return m.opTeamInit(req)
+		return m.opTeamInit(ctx, req)
+	case "rename-machine":
+		return m.opRenameMachine(ctx, req)
+	case "set-directory":
+		return m.opSetDirectory(ctx, req)
 	case "register":
 		return m.opRegister(ctx, req)
 	case "unregister":
@@ -1771,10 +1804,16 @@ func (m *lanManager) opStatus() lanLocalResponse {
 	return resp
 }
 
-func (m *lanManager) opTeamInit(req lanLocalRequest) lanLocalResponse {
+func (m *lanManager) opTeamInit(ctx context.Context, req lanLocalRequest) lanLocalResponse {
 	teamName := strings.TrimSpace(req.Name)
 	if teamName == "" {
 		teamName = "AgentLink Team"
+	}
+	dirURL := strings.TrimSpace(req.DirectoryURL)
+	if dirURL != "" {
+		if _, err := directory.NewClient(dirURL, lanDirTimeout); err != nil {
+			return lanLocalResponse{Error: "中心注册服务器地址格式无效：" + err.Error()}
+		}
 	}
 	secret, err := lan.GenerateTeamSecret()
 	if err != nil {
@@ -1784,7 +1823,7 @@ func (m *lanManager) opTeamInit(req lanLocalRequest) lanLocalResponse {
 		Version:      lan.TeamCodeVersion,
 		TeamName:     teamName,
 		TeamSecret:   secret,
-		DirectoryURL: strings.TrimSpace(req.DirectoryURL),
+		DirectoryURL: dirURL,
 	})
 	if err != nil {
 		return lanLocalResponse{Error: err.Error()}
@@ -1794,12 +1833,17 @@ func (m *lanManager) opTeamInit(req lanLocalRequest) lanLocalResponse {
 		return lanLocalResponse{Error: err.Error()}
 	}
 	teamKey := directory.TeamKeyFor(secret)
-	machineName := m.defaultMachineName()
+	machineName := sanitizeLanMachineName(req.MachineName)
+	if machineName == "" {
+		machineName = m.defaultMachineName()
+	} else {
+		_, _ = m.store.SaveLocalMachineName(machineName, id.MachineID)
+	}
 	cfg := team.LanTeamConfig{
 		TeamName:     teamName,
 		TeamKey:      teamKey,
 		TeamSecret:   secret,
-		DirectoryURL: strings.TrimSpace(req.DirectoryURL),
+		DirectoryURL: dirURL,
 		MachineName:  machineName,
 		LanPort:      m.listenPort(),
 	}
@@ -1809,18 +1853,154 @@ func (m *lanManager) opTeamInit(req lanLocalRequest) lanLocalResponse {
 	if err := m.store.SaveLanTeamConfig(cfg); err != nil {
 		return lanLocalResponse{Error: err.Error()}
 	}
+	var warning string
+	if dirURL != "" {
+		if err := m.registerAndDiscover(ctx, cfg); err != nil {
+			warning = "已创建团队并保存中心注册服务器地址，但暂无法连接注册服务器，后台将自动重试。"
+		} else if refreshed, ok, err := m.store.GetLanTeamConfig(); err == nil && ok {
+			cfg = refreshed
+		}
+	}
 	m.wakeSync()
 	redacted := cfg
 	redacted.TeamSecret = ""
-	return lanLocalResponse{
+	resp := lanLocalResponse{
 		OK:                 true,
 		Registered:         true,
+		Warning:            warning,
 		MachineID:          id.MachineID,
 		MachineName:        machineName,
 		TeamCode:           code,
 		TeamConfig:         &redacted,
 		LanProtocolVersion: lanProtocolVersion,
 	}
+	if machines, err := m.store.ListLanMachines(); err == nil {
+		resp.TeamMachines = machines
+	}
+	return resp
+}
+
+func (m *lanManager) notifyRemoteCentersMachineName(ctx context.Context, machineName string) {
+	id := m.peekIdentity()
+	if id == nil {
+		return
+	}
+	remotes, err := m.store.ListRemoteProjects()
+	if err != nil || len(remotes) == 0 {
+		return
+	}
+	for _, rp := range remotes {
+		pCtx, cancel := context.WithTimeout(ctx, 2*time.Second)
+		var reply lanPollDispatchReply
+		_ = m.callRemoteWithRetry(pCtx, id, rp, "/v1/lan/poll-dispatch", lanPollDispatchRequest{
+			Project:     rp.Project,
+			TimeoutMS:   1,
+			MachineName: machineName,
+		}, 2*time.Second, &reply)
+		cancel()
+	}
+}
+
+func (m *lanManager) opRenameMachine(ctx context.Context, req lanLocalRequest) lanLocalResponse {
+	raw := req.MachineName
+	if strings.TrimSpace(raw) == "" {
+		raw = req.Name
+	}
+	clean := sanitizeLanMachineName(raw)
+	if clean == "" {
+		return lanLocalResponse{Error: "机器名称不能为空（且不能仅含控制字符）。"}
+	}
+	localID := ""
+	if id := m.peekIdentity(); id != nil {
+		localID = id.MachineID
+	}
+	saved, err := m.store.SaveLocalMachineName(clean, localID)
+	if err != nil {
+		return lanLocalResponse{Error: err.Error()}
+	}
+	cfg, registered, _ := m.store.GetLanTeamConfig()
+	var warning string
+	if registered && cfg.DirectoryURL != "" {
+		if err := m.registerAndDiscover(ctx, cfg); err != nil {
+			warning = "已保存本机名称，但暂无法同步到注册服务器，后台将自动重试。"
+		} else if refreshed, ok, err := m.store.GetLanTeamConfig(); err == nil && ok {
+			cfg = refreshed
+		}
+	}
+	m.notifyRemoteCentersMachineName(ctx, saved)
+	m.wakeSync()
+	resp := lanLocalResponse{
+		OK:                 true,
+		Registered:         registered,
+		Warning:            warning,
+		MachineID:          localID,
+		MachineName:        saved,
+		LanProtocolVersion: lanProtocolVersion,
+	}
+	if registered {
+		redacted := cfg
+		redacted.TeamSecret = ""
+		resp.TeamConfig = &redacted
+	}
+	if machines, err := m.store.ListLanMachines(); err == nil {
+		resp.TeamMachines = machines
+	}
+	return resp
+}
+
+func (m *lanManager) opSetDirectory(ctx context.Context, req lanLocalRequest) lanLocalResponse {
+	_, ok, err := m.store.GetLanTeamConfig()
+	if err != nil {
+		return lanLocalResponse{Error: err.Error()}
+	}
+	if !ok {
+		return lanLocalResponse{Error: "本机尚未加入或创建团队，请先创建团队或粘贴 agt1: 团队码注册。"}
+	}
+	dirURL := strings.TrimSpace(req.DirectoryURL)
+	if dirURL != "" {
+		if _, err := directory.NewClient(dirURL, lanDirTimeout); err != nil {
+			return lanLocalResponse{Error: "中心注册服务器地址格式无效：" + err.Error()}
+		}
+	}
+	updated, err := m.store.UpdateLanTeamDirectoryURL(dirURL)
+	if err != nil {
+		return lanLocalResponse{Error: err.Error()}
+	}
+	code, _ := lan.EncodeTeamCode(lan.TeamCode{
+		Version:      lan.TeamCodeVersion,
+		TeamName:     updated.TeamName,
+		TeamSecret:   updated.TeamSecret,
+		DirectoryURL: updated.DirectoryURL,
+	})
+	var warning string
+	if dirURL != "" {
+		if err := m.registerAndDiscover(ctx, updated); err != nil {
+			warning = "已保存中心注册服务器地址，但暂无法连接注册服务器，后台将自动重试。"
+		} else if refreshed, ok, err := m.store.GetLanTeamConfig(); err == nil && ok {
+			updated = refreshed
+		}
+	}
+	m.wakeSync()
+	localID := ""
+	if id := m.peekIdentity(); id != nil {
+		localID = id.MachineID
+	}
+	redacted := updated
+	redacted.TeamSecret = ""
+	resp := lanLocalResponse{
+		OK:                 true,
+		Registered:         true,
+		Warning:            warning,
+		MachineID:          localID,
+		MachineName:        m.defaultMachineName(),
+		TeamCode:           code,
+		TeamConfig:         &redacted,
+		LanProtocolVersion: lanProtocolVersion,
+	}
+	if machines, err := m.store.ListLanMachines(); err == nil {
+		resp.TeamMachines = machines
+	}
+	return resp
 }
 
 func (m *lanManager) opRegister(ctx context.Context, req lanLocalRequest) lanLocalResponse {

@@ -112,11 +112,15 @@ Write-Output ("ok={0} team={1} machine_id={2} saved_to={3}" -f $init.ok, $init.t
 
 > 安全提醒：上面只输出 `ok`、`team`、`machine_id` 和保存路径，**绝不要把 `$init.team_code` 打印到对话中**。
 
-### 2. 本机一次性注册
+### 2. 本机一次性注册与日常维护
 
 ```powershell
 & $exe team lan register --file $codeFile
 # 如需自定义显示名，加上 --name "<本机显示名>"
+# 注册前后随时修改本机展示名称（自动同步到注册服务器与已连接中心机）：
+& $exe team lan rename --name "<新显示名>"
+# 变更或清空中心注册服务器地址（成功后会返回新的 agt1: 团队码）：
+& $exe team lan set-directory --directory-url "http://<新地址>:18670"
 ```
 
 预期：`ok: true`、`registered: true`、`team_config.last_ip` 为本机局域网 IPv4（非 `127.0.0.1`）。

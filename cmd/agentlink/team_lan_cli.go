@@ -27,8 +27,10 @@ const teamLanUsage = `usage: agentlink team lan <subcommand> [flags]
 
 Subcommands:
   status         [--project <UUID>]
-  team-init      --name "<Team>" [--directory <url>]
+  team-init      --name "<Team>" [--directory <url>] [--machine-name "<MachineName>"]
   register       (--code-stdin | --file <path> | --from-package) [--name "<MachineName>"]
+  rename         --name "<MachineName>"
+  set-directory  --directory-url "<url>"
   unregister
   share          --project <UUID> [--rotate-token]
   unshare        --project <UUID> [--force]
@@ -54,6 +56,8 @@ func isTeamLanAdminOp(op string) bool {
 	switch op {
 	case "team-init",
 		"register",
+		"rename-machine",
+		"set-directory",
 		"unregister",
 		"share",
 		"unshare",
@@ -239,6 +243,7 @@ func (c *command) teamLan(ctx context.Context, args []string) error {
 		fs := newTeamLanFlagSet(sub, errOut)
 		name := fs.String("name", "", "team display name")
 		dirURL := fs.String("directory", "", "optional directory service URL")
+		machineName := fs.String("machine-name", "", "optional display name for this machine")
 		if err := parseTeamLanFlags(fs, rest); err != nil {
 			return err
 		}
@@ -249,6 +254,43 @@ func (c *command) teamLan(ctx context.Context, args []string) error {
 		req = lanLocalRequest{
 			Op:           "team-init",
 			Name:         teamName,
+			DirectoryURL: strings.TrimSpace(*dirURL),
+			MachineName:  strings.TrimSpace(*machineName),
+		}
+
+	case "rename":
+		fs := newTeamLanFlagSet(sub, errOut)
+		machineName := fs.String("name", "", "new display name for this machine")
+		if err := parseTeamLanFlags(fs, rest); err != nil {
+			return err
+		}
+		clean := strings.TrimSpace(*machineName)
+		if clean == "" {
+			return errors.New("team lan rename requires --name")
+		}
+		req = lanLocalRequest{
+			Op:          "rename-machine",
+			Name:        clean,
+			MachineName: clean,
+		}
+
+	case "set-directory":
+		fs := newTeamLanFlagSet(sub, errOut)
+		dirURL := fs.String("directory-url", "", "center registry server URL (empty string clears it)")
+		if err := parseTeamLanFlags(fs, rest); err != nil {
+			return err
+		}
+		dirSet := false
+		fs.Visit(func(f *flag.Flag) {
+			if f.Name == "directory-url" {
+				dirSet = true
+			}
+		})
+		if !dirSet {
+			return errors.New("team lan set-directory requires --directory-url")
+		}
+		req = lanLocalRequest{
+			Op:           "set-directory",
 			DirectoryURL: strings.TrimSpace(*dirURL),
 		}
 

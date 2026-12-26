@@ -265,3 +265,9 @@ R7 单引擎架构与 R6.8（二级控制组、主动瘦身换班、批量收件
 5. **离线暂存 `Ref`/`BypassTier` 与远端换班清理**：远端 `send` 预解析与 `lan_outbox`（新增 `bypass_tier` 列）完整透传 `ref` 与 `bypass_tier`；参与机执行 `session-rotate` / `session-takeover` 退役旧成员时清理本机 `presence` 缓存；`mail-inbox-batch` 返回前剥离 `Self`。
 6. **中心/参与机看板边界与远端快照拉取**：`/v1/team/lan` 新增只读 `remote-snapshot` 操作（无需 `admin_secret`，仍受 loopback + empty Origin + `installSecret` 保护），参与机看板通过 `hydrateDiscoveredRemoteProjects` 以 1.5s 超时拉取中心机完整项目快照（含 `tier_mode`、`groups`、成员与 `machine_name`，中心离线时优雅降级为占位卡片）；`buildTeamDashboardControls` 对 `member.MachineID != ""` 跳过本机进程/日志体积/人工等待探测；`handleDashboardClaudeNew` 在参与机查不到本地组时回退查远端快照，支持参与机直接组内「+ 新增 Claude」；`handleDashboardSessionRotateNotifyBrief` 允许对远端 `READY` 成员投递简报提醒；参与机看板隐藏/禁用 `admin-*` 宿主操作并提示回中心机操作，同时保留「复制入组提示」与「+ 新增 Claude」。
 7. **跨机协议版本**：保持 `lan_protocol_version = 1`（`ProjectSnapshot` 新增字段均为 `omitempty` 可选字段）。中心机 `checkOwnerRunning` 仅检查中心本机进程，对远端会话不产生误拦截。
+
+## 9. 看板中心服务器设置、机器显示名与按机器视图
+
+- **本机显示名与跨机同步**：新增本机表 `lan_local_profile`（不纳入 18 表项目快照），注册前后均可通过看板 `lan/rename-machine` 或 CLI `team lan rename --name` 改名；保存时同步更新 `lan_team_config`、本机成员与 `lan_machines`，若已配置 `directory_url` 则立即重新签名注册，并向已连接远端中心发送短超时 `poll-dispatch` 携名刷新（无目录服务 `agl1:` 场景亦即时生效）。`handleLANSnapshot` 仅在线路 JSON 副本中回填中心机 `machine_id` / `machine_name`，不在本机 `ReadDashboard` 中给本机成员写 `machine_id`，以保护宿主侧本地进程探测。
+- **中心注册服务器设置**：看板右上角弹窗升级为「跨机协作与中心服务器设置」，未注册状态可在「创建新团队并设置中心注册服务器」填写 `directory_url` 与本机名称；已注册状态新增 `lan/set-directory` / `team lan set-directory --directory-url` 就地修改或清空中心注册服务器地址并生成更新后的 `agt1:` 团队码。
+- **三视图与全局机器标识**：会话目录支持 `按二级组（树形）`、`按机器` 与 `按 Agent` 三视图（按项目记忆偏好）。`按二级组（树形）`、`按机器`、`按 Agent` 与详情面板均显示机器名称徽章（区分本机绿色、远端蓝色）并支持按机器名/短 ID 搜索。

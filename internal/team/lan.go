@@ -577,6 +577,11 @@ CREATE TABLE IF NOT EXISTS lan_team_config (
 	registered_at INTEGER NOT NULL DEFAULT 0,
 	last_ip TEXT NOT NULL DEFAULT ''
 );
+CREATE TABLE IF NOT EXISTS lan_local_profile (
+	id INTEGER PRIMARY KEY CHECK(id=1),
+	machine_name TEXT NOT NULL DEFAULT '',
+	updated_at INTEGER NOT NULL DEFAULT 0
+);
 CREATE TABLE IF NOT EXISTS lan_machines (
 	machine_id TEXT PRIMARY KEY,
 	machine_name TEXT NOT NULL DEFAULT '',
@@ -861,6 +866,11 @@ ON CONFLICT(project,machine_id) DO UPDATE SET
 		project, machineID, machineName, keyCopy, now, now,
 	); err != nil {
 		return LanPeer{}, LanProjectConfig{}, err
+	}
+	if machineName != "" {
+		if _, err := tx.Exec(`UPDATE members SET machine_name=? WHERE project=? AND lower(machine_id)=?`, machineName, project, machineID); err != nil {
+			return LanPeer{}, LanProjectConfig{}, err
+		}
 	}
 	var peer LanPeer
 	if err := tx.QueryRow(`SELECT project,machine_id,machine_name,public_key,state,attached_at,last_seen_at FROM lan_peers WHERE project=? AND machine_id=?`, project, machineID).
@@ -2141,7 +2151,12 @@ func (s *Store) SaveLanTeamConfig(cfg LanTeamConfig) error {
 	if cfg.LanPort <= 0 {
 		cfg.LanPort = 46172
 	}
-	_, err := s.db.Exec(`
+	tx, err := s.db.Begin()
+	if err != nil {
+		return err
+	}
+	defer tx.Rollback()
+	if _, err := tx.Exec(`
 INSERT INTO lan_team_config(id,team_name,team_key,team_secret,directory_url,machine_name,lan_port,registered_at,last_ip)
 VALUES(1,?,?,?,?,?,?,?,?)
 ON CONFLICT(id) DO UPDATE SET
@@ -2154,8 +2169,156 @@ ON CONFLICT(id) DO UPDATE SET
 	registered_at=excluded.registered_at,
 	last_ip=excluded.last_ip`,
 		cfg.TeamName, cfg.TeamKey, cfg.TeamSecret, cfg.DirectoryURL, cfg.MachineName, cfg.LanPort, cfg.RegisteredAt, cfg.LastIP,
-	)
-	return err
+	); err != nil {
+		return err
+	}
+	if cfg.MachineName != "" {
+		now := time.Now().Unix()
+		if _, err := tx.Exec(`
+INSERT INTO lan_local_profile(id,machine_name,updated_at)
+VALUES(1,?,?)
+ON CONFLICT(id) DO UPDATE SET
+	machine_name=excluded.machine_name,
+	updated_at=excluded.updated_at`, cfg.MachineName, now); err != nil {
+			return err
+		}
+	}
+	return tx.Commit()
+}
+
+// GetLocalMachineName returns the operator-configured local machine display name,
+// checking lan_local_profile first and falling back to lan_team_config.
+func (s *Store) GetLocalMachineName() (string, error) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	var name string
+	err := s.db.QueryRow(`SELECT machine_name FROM lan_local_profile WHERE id=1`).Scan(&name)
+	if err == nil {
+		if cleaned := normalizeMachineName(name); cleaned != "" {
+			return cleaned, nil
+		}
+	} else if !errors.Is(err, sql.ErrNoRows) {
+		return "", err
+	}
+	err = s.db.QueryRow(`SELECT machine_name FROM lan_team_config WHERE id=1`).Scan(&name)
+	if errors.Is(err, sql.ErrNoRows) {
+		return "", nil
+	}
+	if err != nil {
+		return "", err
+	}
+	return normalizeMachineName(name), nil
+}
+
+// SaveLocalMachineName persists a customized human-readable display name for this
+// machine across lan_local_profile, lan_team_config, local members, and lan_machines.
+func (s *Store) SaveLocalMachineName(name, localMachineID string) (string, error) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	cleaned := normalizeMachineName(name)
+	if cleaned == "" {
+		return "", errors.New("machine_name is required")
+	}
+	localID := normalizeMachineID(localMachineID)
+	now := time.Now().Unix()
+	tx, err := s.db.Begin()
+	if err != nil {
+		return "", err
+	}
+	defer tx.Rollback()
+	if _, err := tx.Exec(`
+INSERT INTO lan_local_profile(id,machine_name,updated_at)
+VALUES(1,?,?)
+ON CONFLICT(id) DO UPDATE SET
+	machine_name=excluded.machine_name,
+	updated_at=excluded.updated_at`, cleaned, now); err != nil {
+		return "", err
+	}
+	if _, err := tx.Exec(`UPDATE lan_team_config SET machine_name=? WHERE id=1`, cleaned); err != nil {
+		return "", err
+	}
+	if _, err := tx.Exec(`UPDATE members SET machine_name=? WHERE machine_id='' OR (?<>'' AND lower(machine_id)=?)`, cleaned, localID, localID); err != nil {
+		return "", err
+	}
+	if localID != "" {
+		if _, err := tx.Exec(`UPDATE lan_machines SET machine_name=?, updated_at=? WHERE lower(machine_id)=?`, cleaned, now, localID); err != nil {
+			return "", err
+		}
+	}
+	if err := tx.Commit(); err != nil {
+		return "", err
+	}
+	return cleaned, nil
+}
+
+// UpdateLanTeamDirectoryURL updates directory_url on row id=1 and returns the updated config.
+func (s *Store) UpdateLanTeamDirectoryURL(directoryURL string) (LanTeamConfig, error) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	directoryURL = strings.TrimSpace(directoryURL)
+	tx, err := s.db.Begin()
+	if err != nil {
+		return LanTeamConfig{}, err
+	}
+	defer tx.Rollback()
+	res, err := tx.Exec(`UPDATE lan_team_config SET directory_url=? WHERE id=1`, directoryURL)
+	if err != nil {
+		return LanTeamConfig{}, err
+	}
+	n, err := res.RowsAffected()
+	if err != nil {
+		return LanTeamConfig{}, err
+	}
+	if n == 0 {
+		return LanTeamConfig{}, errors.New("LAN team config not found")
+	}
+	var cfg LanTeamConfig
+	if err := tx.QueryRow(`SELECT team_name,team_key,team_secret,directory_url,machine_name,lan_port,registered_at,last_ip FROM lan_team_config WHERE id=1`).
+		Scan(&cfg.TeamName, &cfg.TeamKey, &cfg.TeamSecret, &cfg.DirectoryURL, &cfg.MachineName, &cfg.LanPort, &cfg.RegisteredAt, &cfg.LastIP); err != nil {
+		return LanTeamConfig{}, err
+	}
+	if err := tx.Commit(); err != nil {
+		return LanTeamConfig{}, err
+	}
+	return cfg, nil
+}
+
+// UpdateLanPeerMachineName propagates a peer's updated human-readable machine name
+// into lan_peers, members, and lan_machines.
+func (s *Store) UpdateLanPeerMachineName(project, machineID, machineName string) error {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	project = strings.TrimSpace(project)
+	machineID = normalizeMachineID(machineID)
+	machineName = normalizeMachineName(machineName)
+	if machineID == "" || machineName == "" {
+		return nil
+	}
+	now := time.Now().Unix()
+	tx, err := s.db.Begin()
+	if err != nil {
+		return err
+	}
+	defer tx.Rollback()
+	if project != "" {
+		if _, err := tx.Exec(`UPDATE lan_peers SET machine_name=?, last_seen_at=? WHERE project=? AND lower(machine_id)=?`, machineName, now, project, machineID); err != nil {
+			return err
+		}
+		if _, err := tx.Exec(`UPDATE members SET machine_name=? WHERE project=? AND lower(machine_id)=?`, machineName, project, machineID); err != nil {
+			return err
+		}
+	} else {
+		if _, err := tx.Exec(`UPDATE lan_peers SET machine_name=?, last_seen_at=? WHERE lower(machine_id)=?`, machineName, now, machineID); err != nil {
+			return err
+		}
+		if _, err := tx.Exec(`UPDATE members SET machine_name=? WHERE lower(machine_id)=?`, machineName, machineID); err != nil {
+			return err
+		}
+	}
+	if _, err := tx.Exec(`UPDATE lan_machines SET machine_name=?, updated_at=? WHERE lower(machine_id)=?`, machineName, now, machineID); err != nil {
+		return err
+	}
+	return tx.Commit()
 }
 
 // GetLanTeamConfig reads row id=1 from lan_team_config.
@@ -2296,6 +2459,14 @@ WHERE machine_id=?`,
 		m.MachineID,
 	); err != nil {
 		return err
+	}
+	if m.MachineName != "" {
+		if _, err := tx.Exec(`UPDATE lan_peers SET machine_name=? WHERE lower(machine_id)=?`, m.MachineName, m.MachineID); err != nil {
+			return err
+		}
+		if _, err := tx.Exec(`UPDATE members SET machine_name=? WHERE lower(machine_id)=?`, m.MachineName, m.MachineID); err != nil {
+			return err
+		}
 	}
 	return tx.Commit()
 }

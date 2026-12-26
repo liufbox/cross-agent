@@ -1759,3 +1759,95 @@ func TestCrossMachineGroupLeadRouting(t *testing.T) {
 		t.Fatalf("expected center route with BypassTier, got %+v", resBypass)
 	}
 }
+
+func TestLanLocalMachineNameDirectoryAndDashboardProjection(t *testing.T) {
+	dbPath := filepath.Join(t.TempDir(), "team.db")
+	s, err := Open(dbPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer s.Close()
+
+	// Rename works before team registration (pure-local mode).
+	saved, err := s.SaveLocalMachineName("  研发主机-A  ", "")
+	if err != nil || saved != "研发主机-A" {
+		t.Fatalf("SaveLocalMachineName pre-register = %q, err=%v", saved, err)
+	}
+	gotName, err := s.GetLocalMachineName()
+	if err != nil || gotName != "研发主机-A" {
+		t.Fatalf("GetLocalMachineName = %q, err=%v", gotName, err)
+	}
+
+	// Create local member and remote peer member.
+	pid, _ := lanCreateAndVerify(t, s, "NameProj", "claude", uid(), "s-local", "creator", "", "")
+	if _, err := s.EnableLanSharing(pid, "loc-name", lanHashToken("tok")); err != nil {
+		t.Fatal(err)
+	}
+	const peerID = "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb"
+	if _, _, err := s.AttachLanPeer(pid, peerID, "old-peer-name", []byte{1}, lanHashToken("tok")); err != nil {
+		t.Fatal(err)
+	}
+	lanJoinAndVerify(t, s, pid, "claude", uid(), "s-remote", "peer-dev", peerID, "old-peer-name")
+
+	// Register team config and update directory URL.
+	if err := s.SaveLanTeamConfig(LanTeamConfig{
+		TeamName:     "DevTeam",
+		TeamKey:      strings.Repeat("a", 64),
+		TeamSecret:   "sec-123",
+		DirectoryURL: "http://127.0.0.1:18670",
+		MachineName:  "研发主机-A",
+		LanPort:      46172,
+	}); err != nil {
+		t.Fatal(err)
+	}
+	updated, err := s.UpdateLanTeamDirectoryURL("http://192.168.10.20:18670")
+	if err != nil || updated.DirectoryURL != "http://192.168.10.20:18670" {
+		t.Fatalf("UpdateLanTeamDirectoryURL = %+v err=%v", updated, err)
+	}
+	// Rename again after registration -> updates local profile, team config, and local members.
+	if _, err := s.SaveLocalMachineName("中心主控机", ""); err != nil {
+		t.Fatal(err)
+	}
+	cfg, ok, err := s.GetLanTeamConfig()
+	if err != nil || !ok || cfg.MachineName != "中心主控机" {
+		t.Fatalf("expected updated team config machine name, got %+v ok=%v err=%v", cfg, ok, err)
+	}
+
+	// Peer rename propagates into lan_peers, lan_machines, and members.
+	if err := s.UpsertLanMachine(LanMachine{MachineID: peerID, MachineName: "old-peer-name", State: "ACTIVE", IP: "10.0.0.2", Port: 46172}); err != nil {
+		t.Fatal(err)
+	}
+	if err := s.UpdateLanPeerMachineName(pid, peerID, "运维节点-B"); err != nil {
+		t.Fatal(err)
+	}
+
+	projects, err := ReadDashboard(context.Background(), dbPath)
+	if err != nil || len(projects) != 1 {
+		t.Fatalf("ReadDashboard = %+v err=%v", projects, err)
+	}
+	dp := projects[0]
+	if dp.CenterMachineName != "中心主控机" {
+		t.Fatalf("CenterMachineName = %q, want 中心主控机", dp.CenterMachineName)
+	}
+	var sawLocal, sawRemote bool
+	for _, m := range dp.Members {
+		switch m.Alias {
+		case "creator":
+			sawLocal = true
+			if m.MachineID != "" {
+				t.Fatalf("local member MachineID must stay empty for host process probes, got %q", m.MachineID)
+			}
+			if m.MachineName != "中心主控机" {
+				t.Fatalf("local member MachineName = %q, want 中心主控机", m.MachineName)
+			}
+		case "peer-dev":
+			sawRemote = true
+			if m.MachineName != "运维节点-B" {
+				t.Fatalf("remote member MachineName = %q, want 运维节点-B", m.MachineName)
+			}
+		}
+	}
+	if !sawLocal || !sawRemote {
+		t.Fatalf("missing expected members: sawLocal=%v sawRemote=%v members=%+v", sawLocal, sawRemote, dp.Members)
+	}
+}

@@ -241,9 +241,36 @@ func TestTeamDashboardLanAPIEndpoints(t *testing.T) {
 	h.ServeHTTP(rr, postDashboardAPI("http://127.0.0.1:43127/tok/api/lan/team-init", "127.0.0.1:43127", "http://127.0.0.1:43127", true, map[string]any{
 		"name":          "CoreTeam",
 		"directory_url": "https://dir.example",
+		"machine_name":  "主机A",
 	}))
-	if rr.Code != http.StatusOK || lastReq.Op != "team-init" || lastReq.Name != "CoreTeam" || lastReq.DirectoryURL != "https://dir.example" {
+	if rr.Code != http.StatusOK || lastReq.Op != "team-init" || lastReq.Name != "CoreTeam" || lastReq.DirectoryURL != "https://dir.example" || lastReq.MachineName != "主机A" {
 		t.Fatalf("team-init failed: code=%d req=%+v body=%s", rr.Code, lastReq, rr.Body.String())
+	}
+
+	// rename-machine rejects bad origin and empty name, forwards valid name.
+	rr = httptest.NewRecorder()
+	h.ServeHTTP(rr, postDashboardAPI("http://127.0.0.1:43127/tok/api/lan/rename-machine", "127.0.0.1:43127", "http://evil.example", true, map[string]any{"name": "新名字"}))
+	if rr.Code != http.StatusForbidden {
+		t.Fatalf("rename-machine bad origin code=%d, want 403", rr.Code)
+	}
+	rr = httptest.NewRecorder()
+	h.ServeHTTP(rr, postDashboardAPI("http://127.0.0.1:43127/tok/api/lan/rename-machine", "127.0.0.1:43127", "http://127.0.0.1:43127", true, map[string]any{"name": "   "}))
+	if rr.Code != http.StatusBadRequest {
+		t.Fatalf("rename-machine empty name code=%d, want 400", rr.Code)
+	}
+	mockResp = lanLocalResponse{OK: true, Registered: true, MachineName: "研发主机-A"}
+	rr = httptest.NewRecorder()
+	h.ServeHTTP(rr, postDashboardAPI("http://127.0.0.1:43127/tok/api/lan/rename-machine", "127.0.0.1:43127", "http://127.0.0.1:43127", true, map[string]any{"name": "研发主机-A"}))
+	if rr.Code != http.StatusOK || lastReq.Op != "rename-machine" || lastReq.MachineName != "研发主机-A" {
+		t.Fatalf("rename-machine failed: code=%d req=%+v body=%s", rr.Code, lastReq, rr.Body.String())
+	}
+
+	// set-directory forwards URL (including empty clear).
+	mockResp = lanLocalResponse{OK: true, Registered: true, TeamCode: "agt1:updated"}
+	rr = httptest.NewRecorder()
+	h.ServeHTTP(rr, postDashboardAPI("http://127.0.0.1:43127/tok/api/lan/set-directory", "127.0.0.1:43127", "http://127.0.0.1:43127", true, map[string]any{"directory_url": "http://192.168.1.10:18670"}))
+	if rr.Code != http.StatusOK || lastReq.Op != "set-directory" || lastReq.DirectoryURL != "http://192.168.1.10:18670" {
+		t.Fatalf("set-directory failed: code=%d req=%+v body=%s", rr.Code, lastReq, rr.Body.String())
 	}
 
 	projID := "22222222-2222-4222-8222-222222222222"
@@ -400,7 +427,7 @@ func TestDashboardHTMLStaticGuards(t *testing.T) {
 		}
 	}
 
-	for _, want := range []string{"本地项目", "轮换并复制加入码", "中心电脑暂时离线，正在自动重连", "staged_outbox_count"} {
+	for _, want := range []string{"本地项目", "轮换并复制加入码", "中心电脑暂时离线，正在自动重连", "staged_outbox_count", "view-machine-btn", "lan/rename-machine", "lan/set-directory", "按机器"} {
 		if !strings.Contains(html, want) {
 			t.Fatalf("dashboard.html missing required UX copy %q", want)
 		}

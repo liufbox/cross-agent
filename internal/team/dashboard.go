@@ -6,6 +6,7 @@ import (
 	"database/sql"
 	"encoding/hex"
 	"errors"
+	"os"
 	"strings"
 	"time"
 )
@@ -37,6 +38,8 @@ type DashboardProject struct {
 	LanRole              string                  `json:"lan_role,omitempty"`
 	LanRetired           bool                    `json:"lan_retired,omitempty"`
 	LanPeerCount         int64                   `json:"lan_peer_count,omitempty"`
+	CenterMachineID      string                  `json:"center_machine_id,omitempty"`
+	CenterMachineName    string                  `json:"center_machine_name,omitempty"`
 	Communications       DashboardCommunications `json:"communications"`
 	Tasks                []DashboardTask         `json:"tasks,omitempty"`
 	TierMode             string                `json:"tier_mode,omitempty"`
@@ -426,12 +429,68 @@ func ReadDashboardWithNames(ctx context.Context, path string, resolve func([]Das
 	if err := ctx.Err(); err != nil {
 		return nil, err
 	}
-	var hasLanPeersTable bool
+	var hasLanPeersTable, hasLanMachinesTable, hasLanTeamConfigTable, hasLanLocalProfileTable bool
 	if err := db.QueryRowContext(bg, `SELECT EXISTS(SELECT 1 FROM sqlite_master WHERE type='table' AND name='lan_peers')`).Scan(&hasLanPeersTable); err != nil {
 		return nil, err
 	}
+	_ = db.QueryRowContext(bg, `SELECT EXISTS(SELECT 1 FROM sqlite_master WHERE type='table' AND name='lan_machines')`).Scan(&hasLanMachinesTable)
+	_ = db.QueryRowContext(bg, `SELECT EXISTS(SELECT 1 FROM sqlite_master WHERE type='table' AND name='lan_team_config')`).Scan(&hasLanTeamConfigTable)
+	_ = db.QueryRowContext(bg, `SELECT EXISTS(SELECT 1 FROM sqlite_master WHERE type='table' AND name='lan_local_profile')`).Scan(&hasLanLocalProfileTable)
 	if err := ctx.Err(); err != nil {
 		return nil, err
+	}
+	localMachineName := ""
+	if hasLanLocalProfileTable {
+		var nm string
+		if err := db.QueryRowContext(bg, `SELECT machine_name FROM lan_local_profile WHERE id=1`).Scan(&nm); err == nil {
+			localMachineName = normalizeMachineName(nm)
+		}
+	}
+	if localMachineName == "" && hasLanTeamConfigTable {
+		var nm string
+		if err := db.QueryRowContext(bg, `SELECT machine_name FROM lan_team_config WHERE id=1`).Scan(&nm); err == nil {
+			localMachineName = normalizeMachineName(nm)
+		}
+	}
+	if localMachineName == "" {
+		if host, err := os.Hostname(); err == nil {
+			localMachineName = normalizeMachineName(host)
+		}
+	}
+	machineNames := make(map[string]string)
+	if hasLanMachinesTable {
+		if mRows, err := db.QueryContext(bg, `SELECT machine_id,machine_name FROM lan_machines WHERE machine_name<>''`); err == nil {
+			for mRows.Next() {
+				var mid, mname string
+				if sErr := mRows.Scan(&mid, &mname); sErr == nil {
+					if normID := normalizeMachineID(mid); normID != "" {
+						if normName := normalizeMachineName(mname); normName != "" {
+							machineNames[normID] = normName
+						}
+					}
+				}
+			}
+			_ = mRows.Close()
+		}
+	}
+	peerNames := make(map[string]map[string]string)
+	if hasLanPeersTable {
+		if pRows, err := db.QueryContext(bg, `SELECT project,machine_id,machine_name FROM lan_peers WHERE machine_name<>''`); err == nil {
+			for pRows.Next() {
+				var projID, mid, mname string
+				if sErr := pRows.Scan(&projID, &mid, &mname); sErr == nil {
+					normID := normalizeMachineID(mid)
+					normName := normalizeMachineName(mname)
+					if normID != "" && normName != "" {
+						if peerNames[projID] == nil {
+							peerNames[projID] = make(map[string]string)
+						}
+						peerNames[projID][normID] = normName
+					}
+				}
+			}
+			_ = pRows.Close()
+		}
 	}
 	memberCols, err := dashboardTableColumnsTx(ctx, db, "members")
 	if err != nil {
@@ -586,6 +645,21 @@ ORDER BY p.id`)
 			return nil, err
 		}
 		p.Members = members
+		p.CenterMachineName = localMachineName
+		for mi := range p.Members {
+			if p.Members[mi].MachineID == "" {
+				// Keep MachineID empty for local/center members so host-side
+				// dashboard controls continue running local process probes.
+				p.Members[mi].MachineName = localMachineName
+				continue
+			}
+			normID := normalizeMachineID(p.Members[mi].MachineID)
+			if nm := machineNames[normID]; nm != "" {
+				p.Members[mi].MachineName = nm
+			} else if pm := peerNames[p.Project]; pm != nil && pm[normID] != "" {
+				p.Members[mi].MachineName = pm[normID]
+			}
+		}
 		if hasBriefsTable && len(p.Members) > 0 {
 			bRows, bErr := db.QueryContext(bg, `SELECT member_id,updated_at FROM session_handoff_briefs WHERE project=?`, p.Project)
 			if bErr == nil {

@@ -463,7 +463,23 @@ func readTeamDashboardSnapshot(ctx context.Context, home string, now time.Time) 
 		cancelLan()
 		if lanErr == nil && lanResp.OK {
 			snapshot.LAN = &lanResp
-			snapshot.Projects = hydrateDiscoveredRemoteProjects(ctx, home, snapshot.Projects, lanResp.RemoteProjects)
+			for i := range snapshot.Projects {
+				if snapshot.Projects[i].LanRole == "participant" {
+					continue
+				}
+				if snapshot.Projects[i].CenterMachineID == "" && lanResp.MachineID != "" {
+					snapshot.Projects[i].CenterMachineID = lanResp.MachineID
+				}
+				if snapshot.Projects[i].CenterMachineName == "" && lanResp.MachineName != "" {
+					snapshot.Projects[i].CenterMachineName = lanResp.MachineName
+				}
+				for j := range snapshot.Projects[i].Members {
+					if snapshot.Projects[i].Members[j].MachineID == "" && snapshot.Projects[i].Members[j].MachineName == "" {
+						snapshot.Projects[i].Members[j].MachineName = snapshot.Projects[i].CenterMachineName
+					}
+				}
+			}
+			snapshot.Projects = hydrateDiscoveredRemoteProjects(ctx, home, snapshot.Projects, lanResp.RemoteProjects, lanResp.TeamMachines)
 			snapshot.RemoteStatus = buildDashboardRemoteStatus(lanResp.RemoteProjects, lanResp.StagedOutbox)
 		}
 	}
@@ -479,9 +495,15 @@ func readTeamDashboardSnapshot(ctx context.Context, home string, now time.Time) 
 	return snapshot, nil
 }
 
-func hydrateDiscoveredRemoteProjects(ctx context.Context, home string, projects []team.DashboardProject, remote []team.RemoteProject) []team.DashboardProject {
+func hydrateDiscoveredRemoteProjects(ctx context.Context, home string, projects []team.DashboardProject, remote []team.RemoteProject, machines []team.LanMachine) []team.DashboardProject {
 	if len(remote) == 0 {
 		return projects
+	}
+	machineNames := make(map[string]string, len(machines))
+	for _, m := range machines {
+		if id := strings.ToLower(strings.TrimSpace(m.MachineID)); id != "" && strings.TrimSpace(m.MachineName) != "" {
+			machineNames[id] = strings.TrimSpace(m.MachineName)
+		}
 	}
 	seen := make(map[string]struct{}, len(projects))
 	for _, p := range projects {
@@ -507,15 +529,24 @@ func hydrateDiscoveredRemoteProjects(ctx context.Context, home string, projects 
 			if proj.LanEpoch == 0 {
 				proj.LanEpoch = rp.LanEpoch
 			}
+			if proj.CenterMachineID == "" {
+				proj.CenterMachineID = rp.CenterPin
+			}
+			if proj.CenterMachineName == "" {
+				proj.CenterMachineName = machineNames[strings.ToLower(strings.TrimSpace(proj.CenterMachineID))]
+			}
 			projects = append(projects, proj)
 			continue
 		}
+		centerID := strings.TrimSpace(rp.CenterPin)
 		projects = append(projects, team.DashboardProject{
-			Project:    rp.Project,
-			Name:       rp.Name,
-			LanEnabled: true,
-			LanEpoch:   rp.LanEpoch,
-			LanRole:    "participant",
+			Project:           rp.Project,
+			Name:              rp.Name,
+			LanEnabled:        true,
+			LanEpoch:          rp.LanEpoch,
+			LanRole:           "participant",
+			CenterMachineID:   centerID,
+			CenterMachineName: machineNames[strings.ToLower(centerID)],
 		})
 	}
 	return projects

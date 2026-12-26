@@ -28,6 +28,7 @@ type lanLocalRequest struct {
 	Code         string                `json:"code,omitempty"`
 	DirectoryURL string                `json:"directory_url,omitempty"`
 	MachineID    string                `json:"machine_id,omitempty"`
+	MachineName  string                `json:"machine_name,omitempty"`
 	FilePath     string                `json:"file_path,omitempty"`
 	AdminSecret  string                `json:"admin_secret,omitempty"`
 	Machines     []string              `json:"machines,omitempty"`
@@ -80,8 +81,9 @@ type lanAttachReply struct {
 }
 
 type lanPollDispatchRequest struct {
-	Project   string `json:"project"`
-	TimeoutMS int    `json:"timeout_ms,omitempty"`
+	Project     string `json:"project"`
+	TimeoutMS   int    `json:"timeout_ms,omitempty"`
+	MachineName string `json:"machine_name,omitempty"`
 }
 
 type lanPollDispatchReply struct {
@@ -91,7 +93,8 @@ type lanPollDispatchReply struct {
 }
 
 type lanSnapshotRequest struct {
-	Project string `json:"project"`
+	Project     string `json:"project"`
+	MachineName string `json:"machine_name,omitempty"`
 }
 
 type lanBackupPullRequest struct {

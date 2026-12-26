@@ -1282,3 +1282,87 @@ func TestLanE2E_R68HostOnlyBlockingAndTwoTierBypass(t *testing.T) {
 		t.Fatalf("expected StageOutbox mismatch error when BypassTier differs")
 	}
 }
+
+func TestLanE2E_RenamePropagationAndSetDirectory(t *testing.T) {
+	setLanE2EEnv(t)
+	rec := newE2ECodexRecorder(t)
+
+	_, reg := startLoopbackRegServer(t)
+	nodeA := newE2ENode(t, "rename-a")
+	nodeB := newE2ENode(t, "rename-b")
+	nodeA.start(t, false)
+	nodeB.start(t, false)
+
+	// Start in agl1:-only mode (no directory server yet) to verify direct peer rename propagation.
+	aMaster := joinAndVerifyCodex(t, nodeA, rec, "create", "RenameProj", "11111111-1111-4111-8111-111111117701", "master", "master")
+	share := nodeA.lanCall(t, lanLocalRequest{Op: "share", Project: aMaster.project})
+	if !share.OK || share.JoinCode == "" {
+		t.Fatalf("share failed: %+v", share)
+	}
+	if att := nodeB.lanCall(t, lanLocalRequest{Op: "attach", Code: share.JoinCode}); !att.OK {
+		t.Fatalf("attach failed: %+v", att)
+	}
+	_ = joinAndVerifyClaude(t, nodeB, aMaster.project, "22222222-2222-4222-8222-222222227701", "worker-b", "dev")
+
+	// Rename Center A -> Participant B remote snapshot sees new center name and stamped center member name.
+	if renA := nodeA.lanCall(t, lanLocalRequest{Op: "rename-machine", Name: "研发主机-A"}); !renA.OK || renA.MachineName != "研发主机-A" {
+		t.Fatalf("rename A failed: %+v", renA)
+	}
+	snapB := nodeB.lanCall(t, lanLocalRequest{Op: "remote-snapshot", Project: aMaster.project})
+	if !snapB.OK || snapB.RemoteProjectSnapshot == nil {
+		t.Fatalf("remote-snapshot B failed: %+v", snapB)
+	}
+	if snapB.RemoteProjectSnapshot.CenterMachineName != "研发主机-A" {
+		t.Fatalf("B CenterMachineName = %q, want 研发主机-A", snapB.RemoteProjectSnapshot.CenterMachineName)
+	}
+	var centerMemberSeen bool
+	for _, m := range snapB.RemoteProjectSnapshot.Members {
+		if m.Alias == aMaster.alias {
+			centerMemberSeen = true
+			if m.MachineName != "研发主机-A" {
+				t.Fatalf("B sees center member MachineName=%q, want 研发主机-A", m.MachineName)
+			}
+		}
+	}
+	if !centerMemberSeen {
+		t.Fatalf("center member missing from B remote snapshot: %+v", snapB.RemoteProjectSnapshot.Members)
+	}
+
+	// Rename Participant B -> Center A reflects new peer name even without a directory server.
+	if renB := nodeB.lanCall(t, lanLocalRequest{Op: "rename-machine", Name: "运维机-B"}); !renB.OK || renB.MachineName != "运维机-B" {
+		t.Fatalf("rename B failed: %+v", renB)
+	}
+	waitUntil(t, 5*time.Second, "Center A sees renamed peer 运维机-B", func() bool {
+		projects, err := team.ReadDashboard(context.Background(), filepath.Join(nodeA.home, "team.db"))
+		if err != nil {
+			return false
+		}
+		for _, p := range projects {
+			if p.Project != aMaster.project {
+				continue
+			}
+			for _, m := range p.Members {
+				if m.Alias == "worker-b" && m.MachineName == "运维机-B" {
+					return true
+				}
+			}
+		}
+		return false
+	})
+
+	// team-init without directory, then set-directory updates config and returns refreshed agt1: team code.
+	init := nodeA.lanCall(t, lanLocalRequest{Op: "team-init", Name: "SetDirTeam", MachineName: "研发主机-A"})
+	if !init.OK {
+		t.Fatalf("team-init failed: %+v", init)
+	}
+	setDir := nodeA.lanCall(t, lanLocalRequest{Op: "set-directory", DirectoryURL: reg.URL})
+	if !setDir.OK || setDir.TeamConfig == nil || setDir.TeamConfig.DirectoryURL != reg.URL {
+		t.Fatalf("set-directory failed: %+v", setDir)
+	}
+	if !strings.HasPrefix(setDir.TeamCode, "agt1:") {
+		t.Fatalf("expected refreshed agt1: team_code, got %q", setDir.TeamCode)
+	}
+	if setDir.Warning != "" {
+		t.Fatalf("unexpected warning from reachable loopback registry: %q", setDir.Warning)
+	}
+}
