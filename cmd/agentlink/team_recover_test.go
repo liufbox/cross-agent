@@ -495,8 +495,8 @@ func TestTeamVerifyRunsSafeRecoverySupplement(t *testing.T) {
 		t.Fatalf("verify recovery calls = %#v", calls)
 	}
 	output := c.stdout.(*strings.Builder).String()
-	if strings.Contains(output, "private-challenge") || strings.Contains(output, "private-peer") || strings.Contains(output, "private body") || strings.Contains(output, "must not carry over") {
-		t.Fatalf("recovery supplement leaked private or unrelated data: %s", output)
+	if strings.Contains(output, "private-challenge") || strings.Contains(output, "private-peer") || strings.Contains(output, "private body") || strings.Contains(output, "must not carry over") || strings.Contains(output, `"role_hint"`) || strings.Contains(output, "team profile") {
+		t.Fatalf("recovery supplement leaked private, unrelated, or imperative hint data: %s", output)
 	}
 	if !strings.Contains(output, messageID) || !strings.Contains(output, "UNKNOWN") || !strings.Contains(output, "body_available") || !strings.Contains(output, "inbox --id "+messageID) {
 		t.Fatalf("recovery supplement omitted safe message guidance: %s", output)

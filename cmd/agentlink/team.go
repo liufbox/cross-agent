@@ -2063,7 +2063,7 @@ func teamRecoveryGuidance(route, state string, bodyAvailable *bool, id, recipien
 
 func roleHintOperation(op string) bool {
 	switch op {
-	case "whoami", "members", "verify", "inbox", "status":
+	case "whoami", "members", "inbox", "status":
 		return true
 	default:
 		return false
@@ -2120,11 +2120,10 @@ func teamRoleSyncHint(response team.Response) string {
 		project = response.Project
 	}
 	alias := strings.TrimPrefix(response.Self.Alias, "@")
-	hint := "职责同步：接受新任务，或职责、工作范围发生变化时，请本会话在下一次协作操作前更新自己职责并再次 team whoami 核对；任务暂未变化时保留现值。旧职责空白但能从用户明确分工和当前上下文确定时，请补登记，否则保留空白。重连不会覆盖分工。若状态为 PENDING，先完成验证，不要提交职责。"
 	if project == "" || alias == "" || !teamProfileAliasPattern.MatchString(alias) || !uuidPattern.MatchString(project) {
-		return hint + " 请先用新版 team whoami 核实项目 UUID、个人地址与 role_source；信息缺失或不符时停止。"
+		return "职责变更时可先用 team whoami 核实项目与地址后，再通过 team profile --self-only 更新。"
 	}
-	return hint + fmt.Sprintf(" 已核实后使用原安装 AgentLink 可执行文件执行 team profile --self-only --project %s --alias %s --role \"<职责>\"，随后再次 team whoami 读回确认。", strings.ToLower(project), alias)
+	return fmt.Sprintf("职责变更时可用 team profile --self-only --project %s --alias %s --role \"<职责>\" 更新，未变保留现值。", strings.ToLower(project), alias)
 }
 
 func pendingRoleHint(platform string, hasRecovery bool) string {
