@@ -5,6 +5,7 @@ import (
 	"errors"
 	"path/filepath"
 	"strings"
+	"time"
 
 	"agentlink/internal/team"
 )
@@ -60,6 +61,14 @@ func localTeamNamedMembers(ctx context.Context, home string, roster team.Respons
 	if err != nil {
 		return nil, err
 	}
+	result := resolveDirectoryMemberNames(home, identities)
+	if _, err := team.ReadVerifiedDirectoryNames(ctx, dbPath, roster); err != nil {
+		return nil, err
+	}
+	return result, nil
+}
+
+func resolveDirectoryMemberNames(home string, identities []team.DirectoryNameMember) []teamNamedMember {
 	wantedCodex := make(map[string]struct{})
 	wantedClaude := make(map[string]struct{})
 	for _, item := range identities {
@@ -103,10 +112,187 @@ func localTeamNamedMembers(ctx context.Context, home string, roster team.Respons
 		}
 		result = append(result, named)
 	}
-	if _, err := team.ReadVerifiedDirectoryNames(ctx, dbPath, roster); err != nil {
-		return nil, err
+	return result
+}
+
+type teamProjectNameLookup struct {
+	byAlias map[string]string
+	byID    map[string]string
+}
+
+func (l teamProjectNameLookup) alias(a string) string {
+	key := strings.ToLower(strings.TrimPrefix(strings.TrimSpace(a), "@"))
+	if key == "" || key == "master" || strings.HasPrefix(key, "group:") {
+		return ""
 	}
-	return result, nil
+	return l.byAlias[key]
+}
+
+func (l teamProjectNameLookup) id(memberID string) string {
+	key := strings.ToLower(strings.TrimSpace(memberID))
+	if key == "" {
+		return ""
+	}
+	return l.byID[key]
+}
+
+func (l teamProjectNameLookup) target(memberID, targetAddr string) string {
+	if name := l.id(memberID); name != "" {
+		return name
+	}
+	return l.alias(targetAddr)
+}
+
+var resolveProjectNameLookupCLI = resolveProjectNameLookup
+
+func resolveProjectNameLookup(ctx context.Context, home, projectID string, wantedAliases, wantedIDs []string) teamProjectNameLookup {
+	if strings.TrimSpace(home) == "" || !filepath.IsAbs(home) || !teamTitleUUID.MatchString(projectID) {
+		return teamProjectNameLookup{}
+	}
+	lookupCtx, cancel := context.WithTimeout(ctx, 1500*time.Millisecond)
+	defer cancel()
+	identities, err := team.ReadProjectDirectoryNames(lookupCtx, filepath.Join(home, "team.db"), projectID)
+	if err != nil || len(identities) == 0 {
+		return teamProjectNameLookup{}
+	}
+	filtered := identities
+	if len(wantedAliases) > 0 || len(wantedIDs) > 0 {
+		aliasSet := make(map[string]struct{}, len(wantedAliases))
+		for _, a := range wantedAliases {
+			key := strings.ToLower(strings.TrimPrefix(strings.TrimSpace(a), "@"))
+			if key != "" && key != "master" && !strings.HasPrefix(key, "group:") {
+				aliasSet[key] = struct{}{}
+			}
+		}
+		idSet := make(map[string]struct{}, len(wantedIDs))
+		for _, id := range wantedIDs {
+			key := strings.ToLower(strings.TrimSpace(id))
+			if key != "" {
+				idSet[key] = struct{}{}
+			}
+		}
+		if len(aliasSet) == 0 && len(idSet) == 0 {
+			return teamProjectNameLookup{}
+		}
+		filtered = make([]team.DirectoryNameMember, 0, len(aliasSet)+len(idSet))
+		for _, item := range identities {
+			if _, ok := idSet[strings.ToLower(item.Member.ID)]; ok {
+				filtered = append(filtered, item)
+				continue
+			}
+			if _, ok := aliasSet[strings.ToLower(item.Member.Alias)]; ok {
+				filtered = append(filtered, item)
+			}
+		}
+		if len(filtered) == 0 {
+			return teamProjectNameLookup{}
+		}
+	}
+	named := resolveDirectoryMemberNames(home, filtered)
+	lookup := teamProjectNameLookup{
+		byAlias: make(map[string]string, len(named)),
+		byID:    make(map[string]string, len(named)),
+	}
+	for _, m := range named {
+		if m.SessionName == "" {
+			continue
+		}
+		if m.Alias != "" {
+			lookup.byAlias[strings.ToLower(m.Alias)] = m.SessionName
+		}
+		if m.ID != "" {
+			lookup.byID[strings.ToLower(m.ID)] = m.SessionName
+		}
+	}
+	return lookup
+}
+
+func enrichTeamResponseSessionNames(ctx context.Context, home string, response *team.Response, targetID, targetAddr string) {
+	if response == nil || strings.EqualFold(response.State, "PENDING") || strings.EqualFold(response.Self.State, "PENDING") {
+		return
+	}
+	projectID := strings.TrimSpace(response.Project)
+	if projectID == "" {
+		projectID = strings.TrimSpace(response.Self.Project)
+	}
+	if !teamTitleUUID.MatchString(projectID) {
+		return
+	}
+	var wantedAliases, wantedIDs []string
+	addAlias := func(a string) {
+		trimmed := strings.TrimPrefix(strings.TrimSpace(a), "@")
+		if trimmed != "" && !strings.EqualFold(trimmed, "master") && !strings.HasPrefix(strings.ToLower(trimmed), "group:") {
+			wantedAliases = append(wantedAliases, trimmed)
+		}
+	}
+	addID := func(id string) {
+		if trimmed := strings.TrimSpace(id); trimmed != "" {
+			wantedIDs = append(wantedIDs, trimmed)
+		}
+	}
+	addAlias(response.Self.Alias)
+	addID(response.Self.ID)
+	addAlias(response.MasterAlias)
+	addAlias(targetAddr)
+	addID(targetID)
+	for i := range response.Messages {
+		addAlias(response.Messages[i].From)
+		addAlias(response.Messages[i].To)
+	}
+	for i := range response.BatchInbox {
+		if response.BatchInbox[i].Message != nil {
+			addAlias(response.BatchInbox[i].Message.From)
+			addAlias(response.BatchInbox[i].Message.To)
+		}
+	}
+	if len(wantedAliases) == 0 && len(wantedIDs) == 0 {
+		return
+	}
+	lookup := resolveProjectNameLookupCLI(ctx, home, projectID, wantedAliases, wantedIDs)
+	if len(lookup.byAlias) == 0 && len(lookup.byID) == 0 {
+		return
+	}
+	if name := lookup.target(response.Self.ID, response.Self.Alias); name != "" {
+		response.SelfSessionName = name
+	}
+	if targetID != "" || targetAddr != "" {
+		if name := lookup.target(targetID, targetAddr); name != "" {
+			response.TargetSessionName = name
+		}
+	}
+	if response.MasterAlias != "" {
+		if name := lookup.alias(response.MasterAlias); name != "" {
+			response.MasterSessionName = name
+		}
+	}
+	for i := range response.Messages {
+		if name := lookup.alias(response.Messages[i].From); name != "" {
+			response.Messages[i].FromSessionName = name
+		}
+		if name := lookup.alias(response.Messages[i].To); name != "" {
+			response.Messages[i].ToSessionName = name
+		}
+	}
+	for i := range response.BatchInbox {
+		if msg := response.BatchInbox[i].Message; msg != nil {
+			if name := lookup.alias(msg.From); name != "" {
+				msg.FromSessionName = name
+			}
+			if name := lookup.alias(msg.To); name != "" {
+				msg.ToSessionName = name
+			}
+		}
+	}
+}
+
+func cleanNoticeSessionName(value string) string {
+	clean := cleanTeamSessionName(value)
+	clean = strings.TrimSpace(strings.NewReplacer("\r", " ", "\n", " ", "\x00", "").Replace(clean))
+	runes := []rune(clean)
+	if len(runes) > 64 {
+		clean = strings.TrimSpace(string(runes[:64]))
+	}
+	return clean
 }
 
 func exactTeamSessionName(raw string) string {

@@ -47,6 +47,17 @@ func formatHeaderAddress(alias string) string {
 	return "@" + alias
 }
 
+func formatHeaderAddressWithName(alias, sessionName string) string {
+	base := formatHeaderAddress(alias)
+	if base == "unknown" {
+		return base
+	}
+	if name := cleanNoticeSessionName(sessionName); name != "" {
+		return base + "（" + name + "）"
+	}
+	return base
+}
+
 // formatStructuredTeamMessage renders a cross-agent message using the clean
 // structured envelope. Protocol rules live in `agentlink team protocol` and
 // the local Agent Skill rather than being repeated inside every delivery.
@@ -78,8 +89,8 @@ func formatStructuredTeamMessage(projectName, projectID string, msg team.Message
 	if tid := cleanHeaderField(msg.TaskID); tid != "" {
 		b.WriteString("Task: " + tid + "\n")
 	}
-	b.WriteString("From: " + formatHeaderAddress(msg.From) + "\n")
-	b.WriteString("To: " + formatHeaderAddress(msg.To) + "\n")
+	b.WriteString("From: " + formatHeaderAddressWithName(msg.From, msg.FromSessionName) + "\n")
+	b.WriteString("To: " + formatHeaderAddressWithName(msg.To, msg.ToSessionName) + "\n")
 	b.WriteString("Type: " + msgType + "\n")
 	b.WriteString("Status: " + status + "\n\n")
 	b.WriteString("[Task]\n")
@@ -100,6 +111,10 @@ func formatStructuredTeamMessage(projectName, projectID string, msg team.Message
 // (Codex, Claude Code, Antigravity) use pointer_v1 and fetch task content
 // locally via `team inbox --id <UUID>`.
 func formatCodexPointerNotice(agentlinkExe, projectName, messageID, fromAlias, msgType string) string {
+	return formatCodexPointerNoticeWithSenderName(agentlinkExe, projectName, messageID, fromAlias, "", msgType)
+}
+
+func formatCodexPointerNoticeWithSenderName(agentlinkExe, projectName, messageID, fromAlias, fromSessionName, msgType string) string {
 	project := cleanHeaderField(projectName)
 	if project == "" {
 		project = "当前项目"
@@ -108,7 +123,7 @@ func formatCodexPointerNotice(agentlinkExe, projectName, messageID, fromAlias, m
 	if !team.ValidMailType(t) || t == "" {
 		t = "task"
 	}
-	from := formatHeaderAddress(fromAlias)
+	from := formatHeaderAddressWithName(fromAlias, fromSessionName)
 	id := cleanHeaderField(messageID)
 	cmd := "agentlink team inbox --id " + id
 	if exe := strings.TrimSpace(agentlinkExe); exe != "" {
@@ -192,6 +207,7 @@ func teamProtocolText() string {
 6. 发送规范（推荐结构化字段）
    - agentlink team send --target '@alias' --type task|update|review|notification --text "<原文>" [--task T-001] [--scope "<范围与授权边界>"] [--acceptance "<验收条件>"] [--ref <UUID>]
    - 保留原始技术术语、提交哈希、文件路径与验收要求；不删改、不替换关键词、不改变原始授权范围。
+   - 人工可读标识：向用户汇报或跨会话正文提及成员时，若 CLI/MCP 返回了 session_name（如 from_session_name / to_session_name / target_session_name），请优先写作「原始会话名（@member-xx）」（如「规格（@member-11）」），方便人工识别；实际 CLI --target 仍优先使用 @member-xx 或唯一精确名称，避免重名误投。
 
 7. 项目任务账本（R6.7，可选）
    - 6 个业务状态：TODO、IN_PROGRESS、BLOCKED、IN_REVIEW、DONE、CANCELLED；ready 由前置依赖动态计算，不落冗余状态。

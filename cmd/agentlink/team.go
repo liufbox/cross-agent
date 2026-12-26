@@ -1237,6 +1237,7 @@ func (c *command) teamSend(ctx context.Context, req team.Request, target, target
 		return errors.New("team resolve did not preserve the selected project and native-name target")
 	}
 	if strings.EqualFold(route.State, "REPLAY") {
+		enrichTeamResponseSessionNames(ctx, home, &route, route.Target, target)
 		return printTeamResponse(c.stdout, route)
 	}
 	if route.Target == "" || (route.Route != "center" && route.Route != "native" && route.Route != "agy_sidecar") {
@@ -1289,6 +1290,7 @@ func (c *command) teamSend(ctx context.Context, req team.Request, target, target
 		if response.MainEpoch > 0 && response.MasterHint == "" {
 			response.MasterHint = teamMasterHint(response)
 		}
+		enrichTeamResponseSessionNames(ctx, home, &response, route.Target, target)
 		return printTeamResponse(c.stdout, response)
 	}
 	if route.Peer == "" {
@@ -1580,6 +1582,7 @@ func (c *command) teamRecover(ctx context.Context, fs *flag.FlagSet, cursor *str
 			}
 		}
 	}
+	enrichTeamResponseSessionNames(ctx, home, &response, "", "")
 	return printTeamRecovery(c.stdout, response)
 }
 
@@ -1618,9 +1621,11 @@ func printTeamRecovery(w io.Writer, response team.Response) error {
 		return errors.New("invalid pending recovery ID")
 	}
 	type recoveryMessage struct {
-		ID             string `json:"id"`
-		From           string `json:"from"`
-		To             string `json:"to"`
+		ID              string `json:"id"`
+		From            string `json:"from"`
+		FromSessionName string `json:"from_session_name,omitempty"`
+		To              string `json:"to"`
+		ToSessionName   string `json:"to_session_name,omitempty"`
 		Route          string `json:"route"`
 		State          string `json:"state"`
 		DeliveryMethod string `json:"delivery_method,omitempty"`
@@ -1649,7 +1654,7 @@ func printTeamRecovery(w io.Writer, response team.Response) error {
 			return errors.New("team recover returned an invalid message")
 		}
 		method := safeTeamDeliveryMethod(message.DeliveryMethod)
-		entry := recoveryMessage{ID: message.ID, From: message.From, To: message.To, Route: message.Route, State: message.State, DeliveryMethod: method, MsgType: message.MsgType, TaskID: message.TaskID, WorkStage: message.WorkStage, AnomalyKind: message.AnomalyKind, WorkNote: team.SanitizeAuditNote(message.WorkNote), BodyAvailable: message.BodyAvailable, CreatedAt: message.CreatedAt, UpdatedAt: message.UpdatedAt, ClaimUntil: message.ClaimUntil, AckedAt: message.AckedAt, UnknownAt: message.UnknownAt}
+		entry := recoveryMessage{ID: message.ID, From: message.From, FromSessionName: message.FromSessionName, To: message.To, ToSessionName: message.ToSessionName, Route: message.Route, State: message.State, DeliveryMethod: method, MsgType: message.MsgType, TaskID: message.TaskID, WorkStage: message.WorkStage, AnomalyKind: message.AnomalyKind, WorkNote: team.SanitizeAuditNote(message.WorkNote), BodyAvailable: message.BodyAvailable, CreatedAt: message.CreatedAt, UpdatedAt: message.UpdatedAt, ClaimUntil: message.ClaimUntil, AckedAt: message.AckedAt, UnknownAt: message.UnknownAt}
 		if message.UnknownReason != "" {
 			entry.UnknownReason = safeTeamReason(message.UnknownReason)
 		}
@@ -1706,6 +1711,7 @@ func (c *command) teamDiagnosticCallPrint(ctx context.Context, req team.Request)
 	if req.Op == "status-id" && (len(response.Messages) != 1 || response.Messages[0].ID != req.ID) {
 		return errors.New("team message status query returned an invalid result")
 	}
+	enrichTeamResponseSessionNames(ctx, home, &response, "", "")
 	clean := struct {
 		Project  string         `json:"project,omitempty"`
 		Cursor   string         `json:"cursor,omitempty"`
@@ -1737,7 +1743,7 @@ func (c *command) teamDiagnosticCallPrint(ctx context.Context, req team.Request)
 			})
 		}
 		clean.Messages = append(clean.Messages, team.Message{
-			ID: message.ID, Seq: message.Seq, From: message.From, To: message.To, Route: message.Route, State: message.State, TaskID: message.TaskID,
+			ID: message.ID, Seq: message.Seq, From: message.From, FromSessionName: message.FromSessionName, To: message.To, ToSessionName: message.ToSessionName, Route: message.Route, State: message.State, TaskID: message.TaskID,
 			MsgType: message.MsgType, BodyDigest: message.BodyDigest, DeliveryDigest: message.DeliveryDigest, DeliveryFormat: message.DeliveryFormat,
 			WorkStage: message.WorkStage, AnomalyKind: message.AnomalyKind, WorkNote: team.SanitizeAuditNote(message.WorkNote),
 			CreatedAt: message.CreatedAt, UpdatedAt: message.UpdatedAt, ClaimUntil: message.ClaimUntil,
@@ -1844,6 +1850,9 @@ func (c *command) teamCallPrint(ctx context.Context, req team.Request) error {
 	pending := strings.EqualFold(response.State, "PENDING") || strings.EqualFold(response.Self.State, "PENDING")
 	if !pending && response.MasterHint == "" {
 		response.MasterHint = teamMasterHint(response)
+	}
+	if !pending {
+		enrichTeamResponseSessionNames(ctx, home, &response, "", "")
 	}
 	if req.Op == "ack" {
 		if response.ID != req.ID {

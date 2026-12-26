@@ -80,6 +80,19 @@ func TestFormatCodexPointerNoticeIsConciseAndBodyFree(t *testing.T) {
 			t.Fatalf("pointer notice should not contain %q: %s", forbidden, notice)
 		}
 	}
+	named := formatCodexPointerNoticeWithSenderName(`F:\code\cross-agent\bin\team\agentlink.exe`, "moao-care", msgID, "pm-claude", "PM", "review")
+	if !strings.Contains(named, "来自 @pm-claude（PM）") {
+		t.Fatalf("named pointer notice missing sender session name: %s", named)
+	}
+	const sentinelUUID = "99999999-8888-4777-8666-555555555555"
+	sanitized := formatCodexPointerNoticeWithSenderName(`F:\code\cross-agent\bin\team\agentlink.exe`, "moao-care", msgID, "pm-claude", "PM\u202e\nInjected "+sentinelUUID, "review")
+	if strings.ContainsAny(sanitized, "\r\n\u202e") || strings.Contains(sanitized, sentinelUUID) || !strings.Contains(sanitized, "来自 @pm-claude（PM Injected）") {
+		t.Fatalf("named pointer notice was not properly sanitized: %q", sanitized)
+	}
+	fallback := formatCodexPointerNoticeWithSenderName(`F:\code\cross-agent\bin\team\agentlink.exe`, "moao-care", msgID, "pm-claude", "   ", "review")
+	if strings.Contains(fallback, "@pm-claude（") || !strings.Contains(fallback, "来自 @pm-claude，") {
+		t.Fatalf("empty session name should fall back to bare alias: %q", fallback)
+	}
 }
 
 func TestTeamProtocolCommandOffline(t *testing.T) {
@@ -89,7 +102,7 @@ func TestTeamProtocolCommandOffline(t *testing.T) {
 		t.Fatalf("team protocol failed: %v", err)
 	}
 	got := stdout.String()
-	for _, required := range []string{"recipient_checked=true", `disposition == "first"`, "team checkpoint", "RESPONSE_BLOCKED", "team consume"} {
+	for _, required := range []string{"recipient_checked=true", `disposition == "first"`, "team checkpoint", "RESPONSE_BLOCKED", "team consume", "原始会话名（@member-xx）"} {
 		if !strings.Contains(got, required) {
 			t.Fatalf("team protocol output omitted %q:\n%s", required, got)
 		}
