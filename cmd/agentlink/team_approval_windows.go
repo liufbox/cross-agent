@@ -30,7 +30,8 @@ func confirmTeamTakeover(project, messageID, fromOwner, toOwner, worktree, branc
 }
 
 func confirmTeamMainRotate(projectName, fromAlias string, mainEpoch int64, ttlMinutes int, unsettledCount int) error {
-	message := fmt.Sprintf("总控主动瘦身换班确认\n\n项目：%s\n原主控：@%s（当前主控代次 %d）\n待过户未结消息：%d 条\n授权有效期：%d 分钟（单次生效）\n\n后果：签发后仅在接班新会话执行 session-rotate 时原子切换 main_id、递增主控代次，并将原主控 @%s 永久退役为 LEFT (SESSION_ROTATION)。新会话故意不读取百兆旧日志，只继承精简交接简报、分组结构、未结任务与未结消息。\n\n确认批准签发总控瘦身换班授权？", projectName, fromAlias, mainEpoch, unsettledCount, ttlMinutes, fromAlias)
+	display := formatConfirmMemberTarget(fromAlias)
+	message := fmt.Sprintf("总控主动瘦身换班确认\n\n项目：%s\n原主控：%s（当前主控代次 %d）\n待过户未结消息：%d 条\n授权有效期：%d 分钟（单次生效）\n\n后果：签发后仅在接班新会话执行 session-rotate 时原子切换 main_id、递增主控代次，并将原主控 %s 永久退役为 LEFT (SESSION_ROTATION)。新会话故意不读取百兆旧日志，只继承精简交接简报、分组结构、未结任务与未结消息。\n\n确认批准签发总控瘦身换班授权？", projectName, display, mainEpoch, unsettledCount, ttlMinutes, display)
 	return confirmTeamDesktop("AgentLink 总控瘦身换班授权", message, "main session rotate")
 }
 

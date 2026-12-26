@@ -326,8 +326,10 @@ func dashboardRotatePrecheck(w http.ResponseWriter, r *http.Request, home, proje
 		preDir = cleaned
 	}
 	if pv.FromIsMaster {
+		fromName := resolveProjectNameLookupCLI(r.Context(), home, project, []string{pv.FromAlias}, nil).alias(pv.FromAlias)
+		fromLabel := formatConfirmMemberTargetWithName(pv.FromAlias, fromName)
 		clearDashboardWriteDeadline(w)
-		confirmErr := teamDashboardConfirmMainRotate(pv.ProjectName, pv.FromAlias, pv.FromMainEpoch, 10, pv.UnsettledCount)
+		confirmErr := teamDashboardConfirmMainRotate(pv.ProjectName, fromLabel, pv.FromMainEpoch, 10, pv.UnsettledCount)
 		restoreDashboardWriteDeadline(w)
 		if confirmErr != nil {
 			writeDashboardJSON(w, http.StatusOK, map[string]any{"ok": false, "code": "CANCELLED", "error": "已取消总控瘦身换班确认。"})

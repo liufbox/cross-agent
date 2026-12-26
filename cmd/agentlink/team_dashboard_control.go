@@ -1011,17 +1011,19 @@ func handleDashboardMemberRemovePreview(w http.ResponseWriter, r *http.Request, 
 		writeDashboardJSON(w, http.StatusBadRequest, map[string]any{"ok": false, "error": err.Error()})
 		return
 	}
+	sessionName := resolveProjectNameLookupCLI(ctx, home, req.Project, []string{resp.Self.Alias}, []string{native.ID}).target(native.ID, resp.Self.Alias)
 	writeDashboardJSON(w, http.StatusOK, map[string]any{
-		"ok":       true,
-		"project":  resp.Project,
-		"version":  resp.Version,
-		"state":    resp.State,
-		"alias":    resp.Self.Alias,
-		"platform": resp.Self.Platform,
-		"role":     resp.Self.Role,
-		"pending":  resp.Self.State == "PENDING",
-		"counts":   resp.Counts,
-		"hint":     resp.RoleHint,
+		"ok":           true,
+		"project":      resp.Project,
+		"version":      resp.Version,
+		"state":        resp.State,
+		"alias":        resp.Self.Alias,
+		"session_name": sessionName,
+		"platform":     resp.Self.Platform,
+		"role":         resp.Self.Role,
+		"pending":      resp.Self.State == "PENDING",
+		"counts":       resp.Counts,
+		"hint":         resp.RoleHint,
 	})
 }
 
@@ -1072,11 +1074,13 @@ func handleDashboardMemberRemove(w http.ResponseWriter, r *http.Request, home st
 		return
 	}
 	projName := lookupProjectName(preCtx, filepath.Join(home, "team.db"), req.Project)
+	sessionName := resolveProjectNameLookupCLI(preCtx, home, req.Project, []string{preview.Self.Alias}, []string{native.ID}).target(native.ID, preview.Self.Alias)
+	confirmTarget := formatConfirmMemberTargetWithName(preview.Self.Alias, sessionName)
 	cancelPre()
 	clearDashboardWriteDeadline(w)
 	confirmErr := teamDashboardConfirmAdminRemove(
 		projName,
-		preview.Self.Alias,
+		confirmTarget,
 		preview.Target,
 		preview.Version,
 		preview.Counts["incoming"],
@@ -1225,24 +1229,26 @@ func prepareDashboardSessionTakeover(ctx context.Context, home, project, alias s
 		return nil, "", "", nil, "UNSUPPORTED_SERVICE", "当前本机 Team 服务版本尚不支持整会话接管，请先升级重启服务。"
 	}
 	if !pv.CanTakeover {
+		fromName := resolveProjectNameLookupCLI(ctx, home, project, []string{pv.FromAlias}, nil).alias(pv.FromAlias)
+		fromLabel := formatConfirmMemberTargetWithName(pv.FromAlias, fromName)
 		if pv.BlockReason == "ACTIVE_DELIVERY_LEASE" && releaseAttemptedLease && pv.CanReleaseAttemptedLease {
 			// User explicitly confirmed the predecessor has stopped; proceed to authorize with lease release.
 		} else if pv.BlockReason == "ACTIVE_DELIVERY_LEASE" {
 			var msg string
 			if pv.CanReleaseAttemptedLease {
-				msg = fmt.Sprintf("原会话 @%s 有 %d 条已投递待签收的在途租约（剩余约 %s），原会话可能仍在处理刚送达的消息。请稍候，或在确认原会话已完全停止后释放租约并接管。", pv.FromAlias, pv.ActiveAttemptedLeaseCount, formatTakeoverLeaseRemaining(pv.ActiveLeaseRemainingSeconds))
+				msg = fmt.Sprintf("原会话 %s 有 %d 条已投递待签收的在途租约（剩余约 %s），原会话可能仍在处理刚送达的消息。请稍候，或在确认原会话已完全停止后释放租约并接管。", fromLabel, pv.ActiveAttemptedLeaseCount, formatTakeoverLeaseRemaining(pv.ActiveLeaseRemainingSeconds))
 			} else {
 				count := pv.ActiveClaimedLeaseCount
 				if count <= 0 {
 					count = pv.ActiveLeaseCount
 				}
-				msg = fmt.Sprintf("原会话 @%s 正在执行投递调用（%d 条领取租约，剩余约 %s），请稍后重试。", pv.FromAlias, count, formatTakeoverLeaseRemaining(pv.ActiveLeaseRemainingSeconds))
+				msg = fmt.Sprintf("原会话 %s 正在执行投递调用（%d 条领取租约，剩余约 %s），请稍后重试。", fromLabel, count, formatTakeoverLeaseRemaining(pv.ActiveLeaseRemainingSeconds))
 			}
 			return nil, "", "", pv, "ACTIVE_DELIVERY_LEASE", msg
 		} else {
-			msg := fmt.Sprintf("暂不能接管 @%s（%s）。", pv.FromAlias, pv.BlockReason)
+			msg := fmt.Sprintf("暂不能接管 %s（%s）。", fromLabel, pv.BlockReason)
 			if strings.HasPrefix(pv.BlockReason, "OWNER_STILL_RUNNING") {
-				msg = fmt.Sprintf("原会话 @%s 仍在运行（%s），请先关闭/退出原会话后再点接管。", pv.FromAlias, strings.TrimSpace(strings.TrimPrefix(pv.BlockReason, "OWNER_STILL_RUNNING:")))
+				msg = fmt.Sprintf("原会话 %s 仍在运行（%s），请先关闭/退出原会话后再点接管。", fromLabel, strings.TrimSpace(strings.TrimPrefix(pv.BlockReason, "OWNER_STILL_RUNNING:")))
 			}
 			return nil, "", "", nil, pv.BlockReason, msg
 		}

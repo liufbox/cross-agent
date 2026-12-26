@@ -295,6 +295,25 @@ func cleanNoticeSessionName(value string) string {
 	return clean
 }
 
+func formatConfirmMemberTarget(alias string) string {
+	trimmed := strings.TrimSpace(alias)
+	if trimmed == "" || strings.Contains(trimmed, "@") {
+		return trimmed
+	}
+	return "@" + trimmed
+}
+
+func formatConfirmMemberTargetWithName(alias, sessionName string) string {
+	trimmed := strings.TrimPrefix(strings.TrimSpace(alias), "@")
+	if trimmed == "" {
+		return ""
+	}
+	if name := cleanNoticeSessionName(sessionName); name != "" {
+		return name + " (@" + trimmed + ")"
+	}
+	return "@" + trimmed
+}
+
 func exactTeamSessionName(raw string) string {
 	trimmed := strings.TrimSpace(raw)
 	cleaned := cleanTeamSessionName(raw)
