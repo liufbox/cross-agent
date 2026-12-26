@@ -22,12 +22,18 @@ func (s *Store) PullAGY(r Request) (Response, error) {
 	if r.Op != "pull" && !conditional {
 		return Response{}, errors.New("invalid AGY pull operation")
 	}
-	allowed := Request{Op: r.Op, Platform: r.Platform, Native: r.Native, Secret: r.Secret}
+	allowed := Request{
+		Op: r.Op, Platform: r.Platform, Native: r.Native, Secret: r.Secret,
+		MachineID: r.MachineID, MachineName: r.MachineName,
+	}
 	if conditional {
 		if !uuidNative.MatchString(r.ID) {
 			return Response{}, errors.New("AGY conditional pull requires a message UUID")
 		}
 		allowed.ID = r.ID
+		if r.MachineID != "" {
+			allowed.Project = r.Project
+		}
 	} else {
 		allowed.Project = r.Project
 	}
@@ -71,6 +77,9 @@ func (s *Store) PullAGY(r Request) (Response, error) {
 		!secretMatches(digest, r.Secret) || state != "READY" || strings.HasPrefix(native, "retired:") ||
 		exitState != "" {
 		return Response{}, errors.New("AGY member is not active, bound, or authenticated")
+	}
+	if err := ensureProjectNotRetiredTx(tx, project); err != nil {
+		return Response{}, err
 	}
 	if !conditional {
 		if err := mailHousekeeping(tx, now); err != nil {
@@ -479,6 +488,9 @@ func (s *Store) ClaimAGY(memberID, attempt string) (string, error) {
 	if memberState != "READY" || strings.HasPrefix(native, "retired:") || (exitState != "" && exitState != "HANDOFF") {
 		return "", errors.New("AGY member is not active or is exited")
 	}
+	if err := ensureProjectNotRetiredTx(tx, project); err != nil {
+		return "", err
+	}
 	if err := mailHousekeeping(tx, now); err != nil {
 		return "", err
 	}
@@ -587,6 +599,9 @@ func (s *Store) FinishAGY(memberID, id, attempt, state string, callMS int64) err
 	}
 	if memberState != "READY" || strings.HasPrefix(native, "retired:") || (exitState != "" && exitState != "HANDOFF") {
 		return errors.New("AGY member is not active or is exited")
+	}
+	if err := ensureProjectNotRetiredTx(tx, project); err != nil {
+		return err
 	}
 	if err := mailHousekeeping(tx, now); err != nil {
 		return err

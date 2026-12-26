@@ -21,7 +21,7 @@ import (
 	"agentlink/internal/team"
 )
 
-const teamUsage = "usage: agentlink team <create|join|verify|whoami|members|find|profile|inbox|pull|busy-notify|status|recover|ack|checkpoint|takeover|handoff-brief|session-rotate|consume|close-unknown|send|result|task|group|tier|protocol|main|leave|remove|departures|events|health|watch|dashboard|claude-choices|serve|channel|agy-presence|agy-event|agy-sidecar|session-name>"
+const teamUsage = "usage: agentlink team <create|join|verify|whoami|members|find|profile|inbox|pull|busy-notify|status|recover|ack|checkpoint|takeover|handoff-brief|session-rotate|consume|close-unknown|send|result|task|group|tier|protocol|main|leave|remove|departures|events|health|watch|dashboard|claude-choices|serve|channel|agy-presence|agy-event|agy-sidecar|session-name|lan>"
 
 const teamHelpExamples = `Examples:
   agentlink team create --project "Orders"
@@ -68,7 +68,8 @@ const teamHelpExamples = `Examples:
   agentlink team remove --project <UUID> --target '@address' --id <memberUUID> --version N
   agentlink team departures [--project <UUID>] [--id <memberUUID>] [--cursor N] [--limit N]
   agentlink team events [--project <UUID>] [--cursor <event-number>] [--limit N]
-  agentlink team events --confirm --id <event-number>`
+  agentlink team events --confirm --id <event-number>
+  agentlink team lan status`
 
 var teamCallCLI = teamCall
 var teamHomeCLI = teamHome
@@ -146,6 +147,9 @@ func (c *command) team(ctx context.Context, args []string) error {
 	}
 	if op == "claude-title" {
 		return c.teamClaudeTitle(args[1:])
+	}
+	if op == "lan" {
+		return c.teamLan(ctx, args[1:])
 	}
 	if op == "handoff-brief" {
 		return c.teamHandoffBrief(ctx, args[1:])
@@ -1240,17 +1244,22 @@ func (c *command) teamSend(ctx context.Context, req team.Request, target, target
 		enrichTeamResponseSessionNames(ctx, home, &route, route.Target, target)
 		return printTeamResponse(c.stdout, route)
 	}
-	if route.Target == "" || (route.Route != "center" && route.Route != "native" && route.Route != "agy_sidecar") {
-		return errors.New("team resolve returned an invalid target or route")
-	}
-	if route.Route == "native" {
-		if route.Peer != "" {
-			return fmt.Errorf("same-machine same-agent communication must use native messaging directly (target=%s) instead of agentlink team send", route.Peer)
+	offlineStage := strings.EqualFold(route.State, "OFFLINE_STAGE")
+	if !offlineStage {
+		if route.Target == "" || (route.Route != "center" && route.Route != "native" && route.Route != "agy_sidecar") {
+			return errors.New("team resolve returned an invalid target or route")
 		}
-		return errors.New("same-machine same-agent communication must use native messaging directly instead of agentlink team send")
-	}
-	if route.Route == "native" && !route.NativeBody {
-		return fmt.Errorf("request_id %s: native message bodies require a newer Team service; upgrade the service and retry only after checking this request ID", requestID)
+		if route.Route == "native" {
+			if route.Peer != "" {
+				return fmt.Errorf("same-machine same-agent communication must use native messaging directly (target=%s) instead of agentlink team send", route.Peer)
+			}
+			return errors.New("same-machine same-agent communication must use native messaging directly instead of agentlink team send")
+		}
+		if route.Route == "native" && !route.NativeBody {
+			return fmt.Errorf("request_id %s: native message bodies require a newer Team service; upgrade the service and retry only after checking this request ID", requestID)
+		}
+	} else {
+		route.Route = "center"
 	}
 	queueExe := ""
 	if route.Route == "native" && req.Platform == "codex" && !nativeTool {
@@ -1284,6 +1293,9 @@ func (c *command) teamSend(ctx context.Context, req team.Request, target, target
 		response, err := teamCallCLI(ctx, home, send)
 		if err != nil {
 			return fmt.Errorf("request_id %s: %w", requestID, err)
+		}
+		if response.State == "STAGED_OFFLINE" {
+			return printTeamResponse(c.stdout, response)
 		}
 		sanitizeTeamUnknownSummary(&response)
 		appendTeamSendUnknownWarning(&response)

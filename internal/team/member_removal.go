@@ -35,6 +35,9 @@ func (s *Store) remove(r Request, me Member) (Response, error) {
 	if err != nil {
 		return Response{}, err
 	}
+	if err := ensureProjectNotRetiredTx(tx, me.Project); err != nil {
+		return Response{}, err
+	}
 	var target Member
 	err = tx.QueryRow(`SELECT id,project,platform,native,alias,role,peer,state,role_updated_at FROM members WHERE project=? AND alias=?`, me.Project, alias).
 		Scan(&target.ID, &target.Project, &target.Platform, &target.Native, &target.Alias, &target.Role, &target.Peer, &target.State, &target.RoleUpdatedAt)
@@ -110,6 +113,9 @@ func (s *Store) AdminRemove(project, memberID string, expectedVersion int64, pre
 		return Response{}, errors.New("project not found")
 	}
 	if err != nil {
+		return Response{}, err
+	}
+	if err := ensureProjectNotRetiredTx(tx, project); err != nil {
 		return Response{}, err
 	}
 	var target Member

@@ -33,11 +33,11 @@ func loadSessionTakeoverPreviewTx(tx *sql.Tx, project, rawFromAlias, callerID st
 	}
 	var from Member
 	var exitState string
-	err := tx.QueryRow(`SELECT m.id,m.project,m.platform,m.native,m.alias,m.role,m.state,m.group_id,m.task_tracker,COALESCE(e.state,'')
+	err := tx.QueryRow(`SELECT m.id,m.project,m.platform,m.native,m.alias,m.role,m.state,m.group_id,m.task_tracker,COALESCE(m.machine_id,''),COALESCE(m.machine_name,''),COALESCE(e.state,'')
 		FROM members m LEFT JOIN member_exits e ON e.member_id=m.id
 		WHERE m.project=? AND m.alias=? AND m.native NOT LIKE 'retired:%'
 		AND COALESCE(e.state,'') NOT IN ('LEFT','WITHDRAWN')`,
-		project, fromAlias).Scan(&from.ID, &from.Project, &from.Platform, &from.Native, &from.Alias, &from.Role, &from.State, &from.GroupID, &from.TaskTracker, &exitState)
+		project, fromAlias).Scan(&from.ID, &from.Project, &from.Platform, &from.Native, &from.Alias, &from.Role, &from.State, &from.GroupID, &from.TaskTracker, &from.MachineID, &from.MachineName, &exitState)
 	if errors.Is(err, sql.ErrNoRows) {
 		return nil, Member{}, false, fmt.Errorf("member @%s not found or already retired in project", fromAlias)
 	}
@@ -311,6 +311,9 @@ func (s *Store) AdminSessionTakeoverAuthorizeWithOptions(project, fromAlias, rea
 		return Response{}, err
 	}
 	defer tx.Rollback()
+	if err := ensureProjectNotRetiredTx(tx, project); err != nil {
+		return Response{}, err
+	}
 	now := time.Now().Unix()
 	_ = mailHousekeeping(tx, now)
 	pv, from, _, err := loadSessionTakeoverPreviewTx(tx, project, fromAlias, "", now)
@@ -474,27 +477,51 @@ func mailSessionTakeoverExecute(tx *sql.Tx, r Request, me Member, now int64) (Re
 	reqWT := cleanSingleLineField(r.Worktree, 512)
 	reqBR := cleanSingleLineField(r.GitBranch, 256)
 
+	crossMachine := normalizeMachineID(from.MachineID) != normalizeMachineID(me.MachineID)
+	prevMachineName := strings.TrimSpace(from.MachineName)
+	newMachineName := strings.TrimSpace(me.MachineName)
+	if crossMachine {
+		if prevMachineName == "" {
+			prevMachineName = "旧机器"
+		}
+		if newMachineName == "" {
+			newMachineName = "新机器"
+		}
+	}
+
 	bundle := &SessionTakeoverBundle{
 		Project:                me.Project,
 		ProjectName:            pv.ProjectName,
 		PreviousOwnerAlias:     from.Alias,
 		PreviousOwnerPlatform:  from.Platform,
 		PreviousOwnerRole:      from.Role,
+		PreviousMachineName:    prevMachineName,
 		PreviousOwnerWasMaster: fromIsMaster,
 		NewOwnerAlias:          me.Alias,
 		NewOwnerPlatform:       me.Platform,
 		NewOwnerRole:           me.Role,
+		NewMachineName:         newMachineName,
+		CrossMachine:           crossMachine,
 		AuthorizedBy:           authorizedBy,
 		MasterAlias:            pv.MasterAlias,
 		WorkingDir:             pv.WorkingDir,
 		Worktree:               pv.Worktree,
 		GitBranch:              pv.GitBranch,
 	}
-	if bundle.WorkingDir == "" {
-		bundle.WorkingDir = reqWD
-	}
-	if bundle.Worktree == "" {
-		bundle.Worktree = reqWT
+	if crossMachine {
+		// Cross-machine takeover cannot read host-local paths/logs; clear them and attach a compact brief.
+		bundle.WorkingDir = ""
+		bundle.Worktree = ""
+		if brief, bErr := loadOrSynthesizeHandoffBriefTx(tx, me.Project, from, now); bErr == nil {
+			bundle.HandoffBrief = brief
+		}
+	} else {
+		if bundle.WorkingDir == "" {
+			bundle.WorkingDir = reqWD
+		}
+		if bundle.Worktree == "" {
+			bundle.Worktree = reqWT
+		}
 	}
 	if bundle.GitBranch == "" {
 		bundle.GitBranch = reqBR
@@ -702,6 +729,9 @@ func mailSessionTakeoverExecute(tx *sql.Tx, r Request, me Member, now int64) (Re
 	}
 	if bundle.SkippedCount > 0 {
 		warnings = append(warnings, fmt.Sprintf("%d UNKNOWN message(s) without preserved body were left untouched on @%s.", bundle.SkippedCount, from.Alias))
+	}
+	if bundle.CrossMachine {
+		warnings = append(warnings, fmt.Sprintf("本次为跨机交接（%s → %s），旧机本地日志不可访问；请以 handoff_brief、任务账本、未结消息及 Git 分支现场为准。", bundle.PreviousMachineName, bundle.NewMachineName))
 	}
 	bundle.Warning = strings.Join(warnings, " ")
 

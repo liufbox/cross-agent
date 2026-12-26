@@ -292,6 +292,7 @@ type agyFlight struct {
 	eventAt          int64
 	deadline         time.Time
 	control, started bool
+	remote           bool
 	fast             bool
 	fastDeadline     time.Time
 }
@@ -392,6 +393,12 @@ func (d *teamDispatch) agyVerified(native string, m team.Member) {
 	}
 }
 func (d *teamDispatch) agyActivity(ctx context.Context, r team.Request) (team.Response, error) {
+	if rp, isRemote, err := d.remoteProjectForRequest(ctx, r); err == nil && isRemote {
+		if d.lan == nil {
+			return team.Response{}, errors.New("LAN manager is not initialized")
+		}
+		return d.agyActivityRemote(ctx, rp.Project, r)
+	}
 	d.bindingMu.Lock()
 	defer d.bindingMu.Unlock()
 	defer d.syncAGYPresenceLocked()
@@ -532,12 +539,15 @@ func (d *teamDispatch) agyClaimWithHints(allowHints bool) (team.Response, error)
 
 func (d *teamDispatch) agyClaimForSidecar(allowHints bool, sidecarID string) (team.Response, error) {
 	d.bindingMu.Lock()
-	defer d.bindingMu.Unlock()
 	defer d.syncAGYPresenceLocked()
 	now := time.Now()
 	d.agyPoll = now
 	var firstErr error
 	for native, e := range d.agy {
+		isRemote := d.isRemoteMemberLocally("antigravity", native)
+		if isRemote && (d.lan == nil || e.member.State != "PENDING" || !e.challengeDue) {
+			continue
+		}
 		if e.flight != nil {
 			if now.Before(e.flight.deadline) {
 				continue
@@ -574,9 +584,46 @@ func (d *teamDispatch) agyClaimForSidecar(allowHints bool, sidecarID string) (te
 		}
 		token, err := randomToken()
 		if err != nil {
+			d.bindingMu.Unlock()
 			return team.Response{}, err
 		}
 		f := &agyFlight{attempt: token, sidecarID: sidecarID, control: e.challengeDue, eventAt: e.eventAt, deadline: now.Add(120 * time.Second), fast: fast, fastDeadline: e.verifyNowUntil}
+		if f.control && isRemote {
+			f.remote = true
+			proj, memberID := e.member.Project, e.member.ID
+			e.flight = f
+			e.challengeDue = false
+			if fast {
+				e.verifyNowUntil = time.Time{}
+			}
+			d.bindingMu.Unlock()
+			ctx, cancel := context.WithTimeout(context.Background(), lanRPCTimeout)
+			pointer, beginErr := d.lan.BeginRemoteAGYChallenge(ctx, proj, memberID)
+			cancel()
+			d.bindingMu.Lock()
+			if beginErr != nil || pointer == "" {
+				if e.flight == f {
+					e.flight = nil
+					if e.member.State == "PENDING" {
+						e.challengeDue = true
+					}
+				}
+				if beginErr == nil {
+					beginErr = errors.New("center returned empty Antigravity challenge pointer")
+				}
+				d.bindingMu.Unlock()
+				return team.Response{}, beginErr
+			}
+			if e.flight != f {
+				continue
+			}
+			f.id = pointer
+			if e.busyPullID == f.id {
+				e.busyPullID = ""
+			}
+			d.bindingMu.Unlock()
+			return team.Response{State: "CLAIMED", ID: f.id, Attempt: token, Peer: native}, nil
+		}
 		if f.control {
 			f.id, err = d.s.BeginAGYChallenge(e.member.ID)
 		} else {
@@ -600,12 +647,17 @@ func (d *teamDispatch) agyClaimForSidecar(allowHints bool, sidecarID string) (te
 		if fast {
 			e.verifyNowUntil = time.Time{}
 		}
+		d.bindingMu.Unlock()
 		return team.Response{State: "CLAIMED", ID: f.id, Attempt: token, Peer: native}, nil
 	}
+	defer d.bindingMu.Unlock()
 	if !allowHints {
 		return team.Response{}, firstErr
 	}
 	for native, e := range d.agy {
+		if d.isRemoteMemberLocally("antigravity", native) {
+			continue
+		}
 		if e.hint != nil {
 			if !e.hint.started && now.Before(e.hint.deadline) {
 				continue
@@ -707,6 +759,9 @@ func (d *teamDispatch) agyClaimForSidecar(allowHints bool, sidecarID string) (te
 	if readyErr == nil {
 		for _, m := range readyMembers {
 			native := strings.ToLower(m.Native)
+			if d.isRemoteMemberLocally("antigravity", native) {
+				continue
+			}
 			e := d.agy[native]
 			if e != nil && e.member.ID != m.ID {
 				continue
@@ -799,6 +854,12 @@ func (d *teamDispatch) agyTransport(ctx context.Context, r team.Request) (team.R
 	d.bindingMu.Lock()
 	defer d.bindingMu.Unlock()
 	defer d.syncAGYPresenceLocked()
+	if r.Native != "" && d.isRemoteMemberLocally("antigravity", r.Native) {
+		e := d.agy[r.Native]
+		if e == nil || e.flight == nil || !e.flight.control || !e.flight.remote {
+			return team.Response{}, errors.New("remote Antigravity sidecar claim RPC is not supported; use team pull")
+		}
+	}
 	if r.Op != "agy-finish" {
 		if fenceErr := d.checkAGYSidecarLocked(r, time.Now()); fenceErr != nil {
 			return team.Response{}, fenceErr
@@ -823,7 +884,13 @@ func (d *teamDispatch) agyTransport(ctx context.Context, r team.Request) (team.R
 		if hintAcquired {
 			hintGuard.close()
 		}
-		current, err := d.s.AGYGrantCurrent(e.member.ID, r.Native, f.id, f.attempt, f.control)
+		var current bool
+		var err error
+		if f.control && f.remote {
+			current = e.member.State == "PENDING"
+		} else {
+			current, err = d.s.AGYGrantCurrent(e.member.ID, r.Native, f.id, f.attempt, f.control)
+		}
 		if err != nil {
 			return team.Response{}, err
 		}
@@ -843,8 +910,10 @@ func (d *teamDispatch) agyTransport(ctx context.Context, r team.Request) (team.R
 		ordinaryInvalid := !f.fast && (e.eventAt != f.eventAt || !e.idle(time.Now()))
 		if !hintAcquired || busyInvalid || ordinaryInvalid || time.Until(f.deadline) <= 66*time.Second {
 			if f.control {
-				if err := d.s.CancelAGYChallenge(e.member.ID, r.Native, f.id); err != nil {
-					return team.Response{}, err
+				if !f.remote {
+					if err := d.s.CancelAGYChallenge(e.member.ID, r.Native, f.id); err != nil {
+						return team.Response{}, err
+					}
 				}
 				e.challengeDue = e.member.State == "PENDING"
 			} else if err := d.s.FinishAGY(e.member.ID, f.id, f.attempt, "QUEUED", 0); err != nil {
@@ -863,7 +932,13 @@ func (d *teamDispatch) agyTransport(ctx context.Context, r team.Request) (team.R
 		if f.started {
 			return team.Response{}, errors.New("started Sidecar attempt cannot be released")
 		}
-		current, err := d.s.AGYGrantCurrent(e.member.ID, r.Native, f.id, f.attempt, f.control)
+		var current bool
+		var err error
+		if f.control && f.remote {
+			current = e.member.State == "PENDING"
+		} else {
+			current, err = d.s.AGYGrantCurrent(e.member.ID, r.Native, f.id, f.attempt, f.control)
+		}
 		if err != nil {
 			return team.Response{}, err
 		}
@@ -876,8 +951,10 @@ func (d *teamDispatch) agyTransport(ctx context.Context, r team.Request) (team.R
 			return team.Response{}, errors.New("Sidecar release is no longer current")
 		}
 		if f.control {
-			if err := d.s.CancelAGYChallenge(e.member.ID, r.Native, f.id); err != nil {
-				return team.Response{}, err
+			if !f.remote {
+				if err := d.s.CancelAGYChallenge(e.member.ID, r.Native, f.id); err != nil {
+					return team.Response{}, err
+				}
 			}
 			e.challengeDue = e.member.State == "PENDING"
 		} else if err := d.s.FinishAGY(e.member.ID, f.id, f.attempt, "QUEUED", 0); err != nil {
@@ -935,6 +1012,9 @@ func (d *teamDispatch) agyTransport(ctx context.Context, r team.Request) (team.R
 }
 
 func (d *teamDispatch) agyHintCheck(ctx context.Context, r team.Request) (team.Response, error) {
+	if r.Native != "" && d.isRemoteMemberLocally("antigravity", r.Native) {
+		return team.Response{State: "CANCELLED"}, nil
+	}
 	d.bindingMu.Lock()
 	defer d.bindingMu.Unlock()
 	now := time.Now()

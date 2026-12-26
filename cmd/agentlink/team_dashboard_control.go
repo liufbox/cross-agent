@@ -15,10 +15,14 @@ import (
 	"strings"
 	"time"
 
+	"agentlink/internal/lan"
 	"agentlink/internal/team"
 )
 
-const teamDashboardAPIMaxBytes = 64 << 10
+const (
+	teamDashboardAPIMaxBytes   = 64 << 10
+	teamDashboardLanAPITimeout = 7 * time.Second
+)
 
 var teamDashboardRemoveTimeout = teamDashboardCheckTimeout
 
@@ -203,6 +207,11 @@ func buildTeamDashboardControls(ctx context.Context, home string, snap teamDashb
 			mc := teamDashboardMemberControl{
 				CanAdminRemove: !member.Main && (member.State == "READY" || member.State == "PENDING" || member.Handoff),
 			}
+			if member.MachineID != "" {
+				// Remote member lives on another machine; skip local filesystem/process probes.
+				controls.Members[dashboardControlMemberKey(proj.Project, member.Alias)] = mc
+				continue
+			}
 			if strings.EqualFold(member.Platform, "claude") {
 				if native, ok := nativeByID[member.ID]; ok {
 					credPath, credErr := teamCredentialPath(home, "claude", native.Native)
@@ -308,6 +317,30 @@ func handleTeamDashboardAPI(w http.ResponseWriter, r *http.Request, apiPath, hom
 		handleDashboardTakeoverPrepare(w, r, home)
 	case "takeover/launch-claude":
 		handleDashboardTakeoverLaunchClaude(w, r, home)
+	case "lan/register":
+		handleDashboardLanRegister(w, r, home)
+	case "lan/unregister":
+		handleDashboardLanUnregister(w, r, home)
+	case "lan/team-init":
+		handleDashboardLanTeamInit(w, r, home)
+	case "lan/rename-machine":
+		handleDashboardLanRenameMachine(w, r, home)
+	case "lan/set-directory":
+		handleDashboardLanSetDirectory(w, r, home)
+	case "lan/share":
+		handleDashboardLanShare(w, r, home)
+	case "lan/unshare":
+		handleDashboardLanUnshare(w, r, home)
+	case "lan/allowlist":
+		handleDashboardLanAllowlist(w, r, home)
+	case "lan/attach":
+		handleDashboardLanAttach(w, r, home)
+	case "lan/detach":
+		handleDashboardLanDetach(w, r, home)
+	case "lan/backup":
+		handleDashboardLanBackup(w, r, home)
+	case "lan/migrate":
+		handleDashboardLanMigrate(w, r, home)
 	case "group/create":
 		handleDashboardGroupCreate(w, r, home)
 	case "group/update":
@@ -334,6 +367,10 @@ func handleTeamDashboardAPI(w http.ResponseWriter, r *http.Request, apiPath, hom
 		handleDashboardSessionRotateAuthorize(w, r, home)
 	case "session-rotate/launch-claude":
 		handleDashboardSessionRotateLaunchClaude(w, r, home)
+	case "session-rotate/local-prompt":
+		handleDashboardSessionRotateLocalPrompt(w, r, home)
+	case "session-rotate/local-launch-claude":
+		handleDashboardSessionRotateLocalLaunchClaude(w, r, home)
 	default:
 		http.NotFound(w, r)
 	}
@@ -593,10 +630,29 @@ func handleDashboardClaudeNew(w http.ResponseWriter, r *http.Request, home strin
 			return
 		}
 		if !ok {
-			writeDashboardJSON(w, http.StatusBadRequest, map[string]any{"ok": false, "code": "group_not_found", "error": fmt.Sprintf("目标二级组 @group:%s 不存在或已解散。", groupID)})
-			return
+			remoteFound := false
+			if snap, sErr := readTeamDashboardSnapshot(ctx, home, teamDashboardNow()); sErr == nil {
+				for _, p := range snap.Projects {
+					if !strings.EqualFold(p.Project, req.Project) {
+						continue
+					}
+					for _, g := range p.Groups {
+						if strings.EqualFold(g.GroupID, groupID) {
+							groupName = g.Name
+							remoteFound = true
+							break
+						}
+					}
+					break
+				}
+			}
+			if !remoteFound {
+				writeDashboardJSON(w, http.StatusBadRequest, map[string]any{"ok": false, "code": "group_not_found", "error": fmt.Sprintf("目标二级组 @group:%s 不存在或已解散。", groupID)})
+				return
+			}
+		} else {
+			groupName = gn
 		}
-		groupName = gn
 	}
 	nativeByID, _ := readTeamDashboardNativeMembers(ctx, filepath.Join(home, "team.db"))
 	var claudeIDs []string
@@ -1471,13 +1527,17 @@ func handleDashboardGroupNotifySync(w http.ResponseWriter, r *http.Request, home
 	for _, alias := range ordered {
 		m := memberByAlias[strings.ToLower(alias)]
 		online := false
-		switch strings.ToLower(m.Platform) {
-		case "claude":
-			online = snap.PresenceOK && m.SessionStatus == "CHANNEL"
-		case "antigravity":
-			online = snap.PresenceOK && (m.SessionStatus == "IDLE" || m.SessionStatus == "BUSY" || m.SessionStatus == "DELIVERING")
-		case "codex":
+		if m.MachineID != "" {
 			online = m.State == "READY" && !m.Handoff
+		} else {
+			switch strings.ToLower(m.Platform) {
+			case "claude":
+				online = snap.PresenceOK && m.SessionStatus == "CHANNEL"
+			case "antigravity":
+				online = snap.PresenceOK && (m.SessionStatus == "IDLE" || m.SessionStatus == "BUSY" || m.SessionStatus == "DELIVERING")
+			case "codex":
+				online = m.State == "READY" && !m.Handoff
+			}
 		}
 		if online {
 			onlineAliases = append(onlineAliases, alias)
@@ -1550,4 +1610,339 @@ func handleDashboardCloseHistoricalUnknown(w http.ResponseWriter, r *http.Reques
 		"closed": len(ids),
 		"ids":    ids,
 	})
+}
+
+func validDashboardLanProjectID(project string) bool {
+	p := strings.TrimSpace(project)
+	if p == "" || len(p) > 128 {
+		return false
+	}
+	if strings.ContainsAny(p, "/\\\r\n\x00") || strings.Contains(p, "..") {
+		return false
+	}
+	return true
+}
+
+func callDashboardLanOpWithTimeout(w http.ResponseWriter, r *http.Request, home string, req lanLocalRequest, timeout time.Duration) (lanLocalResponse, bool) {
+	if timeout <= 0 {
+		timeout = teamDashboardLanAPITimeout
+	}
+	ctx, cancel := context.WithTimeout(r.Context(), timeout)
+	defer cancel()
+	resp, err := teamDashboardLanCall(ctx, home, req)
+	if err != nil {
+		writeDashboardJSON(w, http.StatusBadRequest, map[string]any{"ok": false, "error": teamLanFriendlyError(err)})
+		return lanLocalResponse{}, false
+	}
+	if !resp.OK {
+		rawErr := strings.TrimSpace(resp.Error)
+		if rawErr == "" {
+			resp.Error = "局域网操作失败，请稍后重试。"
+		} else {
+			resp.Error = teamLanFriendlyError(errors.New(rawErr))
+		}
+		writeDashboardJSON(w, http.StatusOK, resp)
+		return resp, false
+	}
+	return resp, true
+}
+
+func callDashboardLanOp(w http.ResponseWriter, r *http.Request, home string, req lanLocalRequest) (lanLocalResponse, bool) {
+	return callDashboardLanOpWithTimeout(w, r, home, req, teamDashboardLanAPITimeout)
+}
+
+func handleDashboardLanRegister(w http.ResponseWriter, r *http.Request, home string) {
+	var req struct {
+		Code        string `json:"code,omitempty"`
+		FilePath    string `json:"file_path,omitempty"`
+		FromPackage bool   `json:"from_package,omitempty"`
+		Name        string `json:"name,omitempty"`
+	}
+	if !decodeDashboardJSON(w, r, &req) {
+		return
+	}
+	code := strings.TrimSpace(req.Code)
+	filePath := strings.TrimSpace(req.FilePath)
+	if code == "" && filePath == "" && !req.FromPackage {
+		writeDashboardJSON(w, http.StatusBadRequest, map[string]any{"ok": false, "error": "invalid_request"})
+		return
+	}
+	resp, ok := callDashboardLanOp(w, r, home, lanLocalRequest{
+		Op:          "register",
+		Code:        code,
+		FilePath:    filePath,
+		FromPackage: req.FromPackage,
+		Name:        strings.TrimSpace(req.Name),
+	})
+	if !ok {
+		return
+	}
+	writeDashboardJSON(w, http.StatusOK, resp)
+}
+
+func handleDashboardLanUnregister(w http.ResponseWriter, r *http.Request, home string) {
+	var req struct {
+		Force bool `json:"force"`
+	}
+	if !decodeDashboardJSON(w, r, &req) {
+		return
+	}
+	resp, ok := callDashboardLanOp(w, r, home, lanLocalRequest{Op: "unregister", Force: req.Force})
+	if !ok {
+		return
+	}
+	writeDashboardJSON(w, http.StatusOK, resp)
+}
+
+func handleDashboardLanTeamInit(w http.ResponseWriter, r *http.Request, home string) {
+	var req struct {
+		Name         string `json:"name,omitempty"`
+		DirectoryURL string `json:"directory_url,omitempty"`
+		MachineName  string `json:"machine_name,omitempty"`
+	}
+	if !decodeDashboardJSON(w, r, &req) {
+		return
+	}
+	resp, ok := callDashboardLanOp(w, r, home, lanLocalRequest{
+		Op:           "team-init",
+		Name:         strings.TrimSpace(req.Name),
+		DirectoryURL: strings.TrimSpace(req.DirectoryURL),
+		MachineName:  strings.TrimSpace(req.MachineName),
+	})
+	if !ok {
+		return
+	}
+	writeDashboardJSON(w, http.StatusOK, resp)
+}
+
+func handleDashboardLanRenameMachine(w http.ResponseWriter, r *http.Request, home string) {
+	var req struct {
+		Name string `json:"name,omitempty"`
+	}
+	if !decodeDashboardJSON(w, r, &req) {
+		return
+	}
+	name := strings.TrimSpace(req.Name)
+	if name == "" {
+		writeDashboardJSON(w, http.StatusBadRequest, map[string]any{"ok": false, "error": "机器名称不能为空。"})
+		return
+	}
+	resp, ok := callDashboardLanOp(w, r, home, lanLocalRequest{
+		Op:          "rename-machine",
+		Name:        name,
+		MachineName: name,
+	})
+	if !ok {
+		return
+	}
+	writeDashboardJSON(w, http.StatusOK, resp)
+}
+
+func handleDashboardLanSetDirectory(w http.ResponseWriter, r *http.Request, home string) {
+	var req struct {
+		DirectoryURL string `json:"directory_url,omitempty"`
+	}
+	if !decodeDashboardJSON(w, r, &req) {
+		return
+	}
+	resp, ok := callDashboardLanOp(w, r, home, lanLocalRequest{
+		Op:           "set-directory",
+		DirectoryURL: strings.TrimSpace(req.DirectoryURL),
+	})
+	if !ok {
+		return
+	}
+	writeDashboardJSON(w, http.StatusOK, resp)
+}
+
+func handleDashboardLanShare(w http.ResponseWriter, r *http.Request, home string) {
+	var req struct {
+		Project     string `json:"project"`
+		RotateToken bool   `json:"rotate_token,omitempty"`
+	}
+	if !decodeDashboardJSON(w, r, &req) {
+		return
+	}
+	if !validDashboardLanProjectID(req.Project) {
+		writeDashboardJSON(w, http.StatusBadRequest, map[string]any{"ok": false, "error": "invalid_project"})
+		return
+	}
+	resp, ok := callDashboardLanOp(w, r, home, lanLocalRequest{
+		Op:          "share",
+		Project:     strings.TrimSpace(req.Project),
+		RotateToken: req.RotateToken,
+	})
+	if !ok {
+		return
+	}
+	writeDashboardJSON(w, http.StatusOK, resp)
+}
+
+func handleDashboardLanUnshare(w http.ResponseWriter, r *http.Request, home string) {
+	var req struct {
+		Project string `json:"project"`
+		Force   bool   `json:"force,omitempty"`
+	}
+	if !decodeDashboardJSON(w, r, &req) {
+		return
+	}
+	if !validDashboardLanProjectID(req.Project) {
+		writeDashboardJSON(w, http.StatusBadRequest, map[string]any{"ok": false, "error": "invalid_project"})
+		return
+	}
+	resp, ok := callDashboardLanOp(w, r, home, lanLocalRequest{
+		Op:      "unshare",
+		Project: strings.TrimSpace(req.Project),
+		Force:   req.Force,
+	})
+	if !ok {
+		return
+	}
+	writeDashboardJSON(w, http.StatusOK, resp)
+}
+
+func handleDashboardLanAllowlist(w http.ResponseWriter, r *http.Request, home string) {
+	var req struct {
+		Project  string   `json:"project"`
+		Machines []string `json:"machines"`
+	}
+	if !decodeDashboardJSON(w, r, &req) {
+		return
+	}
+	if !validDashboardLanProjectID(req.Project) {
+		writeDashboardJSON(w, http.StatusBadRequest, map[string]any{"ok": false, "error": "invalid_project"})
+		return
+	}
+	machines := req.Machines
+	if machines == nil {
+		machines = []string{}
+	}
+	resp, ok := callDashboardLanOp(w, r, home, lanLocalRequest{
+		Op:       "allowlist",
+		Project:  strings.TrimSpace(req.Project),
+		Machines: machines,
+	})
+	if !ok {
+		return
+	}
+	writeDashboardJSON(w, http.StatusOK, resp)
+}
+
+func handleDashboardLanAttach(w http.ResponseWriter, r *http.Request, home string) {
+	var req struct {
+		Code     string `json:"code,omitempty"`
+		FilePath string `json:"file_path,omitempty"`
+	}
+	if !decodeDashboardJSON(w, r, &req) {
+		return
+	}
+	code := strings.TrimSpace(req.Code)
+	filePath := strings.TrimSpace(req.FilePath)
+	if code == "" && filePath == "" {
+		writeDashboardJSON(w, http.StatusBadRequest, map[string]any{"ok": false, "error": "invalid_request"})
+		return
+	}
+	if code == "" && filePath != "" {
+		loaded, err := readTeamLanCodeFile(filePath)
+		if err != nil {
+			writeDashboardJSON(w, http.StatusBadRequest, map[string]any{"ok": false, "error": teamLanFriendlyError(err)})
+			return
+		}
+		code = loaded
+	}
+	resp, ok := callDashboardLanOp(w, r, home, lanLocalRequest{
+		Op:       "attach",
+		Code:     code,
+		FilePath: filePath,
+	})
+	if !ok {
+		return
+	}
+	type dashboardLanAttachResponse struct {
+		lanLocalResponse
+		Project    string `json:"project,omitempty"`
+		JoinPrompt string `json:"join_prompt,omitempty"`
+	}
+	out := dashboardLanAttachResponse{lanLocalResponse: resp}
+	projectID := ""
+	if jc, err := lan.DecodeJoinCode(code); err == nil {
+		projectID = strings.TrimSpace(jc.ProjectID)
+	}
+	if projectID == "" && len(resp.RemoteProjects) > 0 {
+		projectID = strings.TrimSpace(resp.RemoteProjects[len(resp.RemoteProjects)-1].Project)
+	}
+	if projectID != "" {
+		out.Project = projectID
+		out.JoinPrompt = buildDashboardJoinPrompt(teamDashboardExePath(), projectID, "")
+	}
+	writeDashboardJSON(w, http.StatusOK, out)
+}
+
+func handleDashboardLanDetach(w http.ResponseWriter, r *http.Request, home string) {
+	var req struct {
+		Project string `json:"project"`
+	}
+	if !decodeDashboardJSON(w, r, &req) {
+		return
+	}
+	if !validDashboardLanProjectID(req.Project) {
+		writeDashboardJSON(w, http.StatusBadRequest, map[string]any{"ok": false, "error": "invalid_project"})
+		return
+	}
+	resp, ok := callDashboardLanOp(w, r, home, lanLocalRequest{
+		Op:      "detach",
+		Project: strings.TrimSpace(req.Project),
+	})
+	if !ok {
+		return
+	}
+	writeDashboardJSON(w, http.StatusOK, resp)
+}
+
+func handleDashboardLanBackup(w http.ResponseWriter, r *http.Request, home string) {
+	var req struct {
+		Project   string `json:"project"`
+		BackupOn  bool   `json:"backup_on,omitempty"`
+		BackupNow bool   `json:"backup_now,omitempty"`
+	}
+	if !decodeDashboardJSON(w, r, &req) {
+		return
+	}
+	if !validDashboardLanProjectID(req.Project) {
+		writeDashboardJSON(w, http.StatusBadRequest, map[string]any{"ok": false, "error": "invalid_project"})
+		return
+	}
+	resp, ok := callDashboardLanOp(w, r, home, lanLocalRequest{
+		Op:        "backup",
+		Project:   strings.TrimSpace(req.Project),
+		BackupOn:  req.BackupOn,
+		BackupNow: req.BackupNow,
+	})
+	if !ok {
+		return
+	}
+	writeDashboardJSON(w, http.StatusOK, resp)
+}
+
+func handleDashboardLanMigrate(w http.ResponseWriter, r *http.Request, home string) {
+	var req struct {
+		Project string `json:"project"`
+	}
+	if !decodeDashboardJSON(w, r, &req) {
+		return
+	}
+	if !validDashboardLanProjectID(req.Project) {
+		writeDashboardJSON(w, http.StatusBadRequest, map[string]any{"ok": false, "error": "invalid_project"})
+		return
+	}
+	clearDashboardWriteDeadline(w)
+	resp, ok := callDashboardLanOpWithTimeout(w, r, home, lanLocalRequest{
+		Op:      "migrate",
+		Project: strings.TrimSpace(req.Project),
+	}, lanMigrateTimeout)
+	restoreDashboardWriteDeadline(w)
+	if !ok {
+		return
+	}
+	writeDashboardJSON(w, http.StatusOK, resp)
 }

@@ -54,12 +54,16 @@ try {
         if ($match.Groups['heading'].Value -ne $match.Groups['id'].Value) { throw "User manual menu item $menuID has a mismatched heading." }
         $manualItems[$menuID] = [System.Net.WebUtility]::HtmlDecode($match.Groups['label'].Value).Trim()
     }
-    foreach ($menuID in 0..17) {
+    foreach ($menuID in 0..18) {
         if (-not $menuItems.ContainsKey($menuID)) { throw "Launcher menu is missing item $menuID." }
         if (-not $manualItems.ContainsKey($menuID)) { throw "User manual is missing menu row $menuID." }
         if ($menuItems[$menuID] -cne $manualItems[$menuID]) { throw "Menu item $menuID differs: launcher='$($menuItems[$menuID])'; manual='$($manualItems[$menuID])'." }
     }
-    if ($menuItems.Count -ne 18 -or $manualItems.Count -ne 18) { throw 'Launcher and user manual must each contain exactly menu items 0 through 17.' }
+    if ($menuItems.Count -ne 19 -or $manualItems.Count -ne 19) { throw 'Launcher and user manual must each contain exactly menu items 0 through 18.' }
+    if ($menuItems[18] -notlike '局域网跨机协作*') { throw "Launcher menu item 18 must be LAN collaboration; actual='$($menuItems[18])'." }
+    if ($launcherSource -notlike '*function Start-AgentLinkLanMenu*') { throw 'Launcher is missing Start-AgentLinkLanMenu.' }
+    if ($launcherSource -notlike '*function Format-AgentLinkLanError*') { throw 'Launcher is missing Format-AgentLinkLanError.' }
+    if ($manualHtml -notlike '*id="lan-plan"*') { throw 'User manual is missing id="lan-plan" section.' }
     $healthFixture = [pscustomobject]@{
         checked_at_utc = '2026-12-15T07:35:49Z'
         projects = @([pscustomobject]@{
@@ -195,8 +199,10 @@ try {
     if (-not $blockedCompatibility) { throw 'An explicitly incompatible service was not blocked.' }
     Assert-AgentLinkCompatible ([pscustomobject]@{}) -AllowUnavailable
     $script:PortableReadQueue = @()
+    $script:PortableReturnNull = $false
     function Read-Host {
         param([string]$Prompt)
+        if ($script:PortableReturnNull) { return $null }
         if ($script:PortableReadQueue.Count -gt 0) {
             $value = $script:PortableReadQueue[0]
             if ($script:PortableReadQueue.Count -eq 1) { $script:PortableReadQueue = @() }
@@ -207,6 +213,40 @@ try {
     }
     $selected = Select-AgentLinkProject @([pscustomobject]@{ Name = '中文项目'; Project = '11111111-2222-4333-8444-555555555555' })
     if ($selected.Project -ne '11111111-2222-4333-8444-555555555555') { throw 'Numbered project selection returned the wrong project.' }
+    $script:PortableReadQueue = @('', 'abc', '99', '1')
+    $selectedRetry = Select-AgentLinkProject @([pscustomobject]@{ Name = '中文项目'; Project = '11111111-2222-4333-8444-555555555555' })
+    if ($selectedRetry.Project -ne '11111111-2222-4333-8444-555555555555') { throw 'Select-AgentLinkProject did not re-prompt cleanly after empty/invalid inputs.' }
+    $script:PortableReadQueue = @('0')
+    if ($null -ne (Select-AgentLinkProject @([pscustomobject]@{ Name = '中文项目'; Project = '11111111-2222-4333-8444-555555555555' }))) { throw 'Select-AgentLinkProject did not cancel on 0.' }
+    $script:PortableReadQueue = @('q')
+    if ($null -ne (Select-AgentLinkProject @([pscustomobject]@{ Name = '中文项目'; Project = '11111111-2222-4333-8444-555555555555' }))) { throw 'Select-AgentLinkProject did not cancel on q.' }
+    $errDial = Format-AgentLinkLanError 'dial tcp 10.0.0.5:46172: connectex: connection refused'
+    if ($errDial -notlike '*拒绝连接*' -and $errDial -notlike '*46172*') { throw "Format-AgentLinkLanError did not translate connection refused: $errDial" }
+    $errCode = Format-AgentLinkLanError 'invalid agt1:SECRETTOKEN123456 payload'
+    if ($errCode -like '*SECRETTOKEN123456*' -or $errCode -notlike '*团队码*') { throw "Format-AgentLinkLanError leaked token or failed to translate agt1: error: $errCode" }
+    $errRetired = Format-AgentLinkLanError 'project center retired'
+    if ($errRetired -notlike '*停止写入*') { throw "Format-AgentLinkLanError did not translate retired: $errRetired" }
+    $errProto = Format-AgentLinkLanError 'HTTP 426 Upgrade Required'
+    if ($errProto -notlike '*426*') { throw "Format-AgentLinkLanError did not translate 426: $errProto" }
+    $errRfc = Format-AgentLinkLanError 'no RFC 1918 address found'
+    if ($errRfc -notlike '*私网 IPv4*') { throw "Format-AgentLinkLanError did not translate no RFC 1918: $errRfc" }
+    $lanStatusOutput = (& { Show-AgentLinkLanStatus ([pscustomobject]@{ registered = $false; staged_outbox_count = 3; shared_projects = @(); remote_projects = @(); backups = @() }) } 6>&1 | Out-String)
+    if ($lanStatusOutput -notlike '*staged_outbox_count*' -or $lanStatusOutput -notlike '*3*' -or $lanStatusOutput -notlike '*纯本机模式（未注册远程服务器）*') { throw "Show-AgentLinkLanStatus missing expected fields: $lanStatusOutput" }
+    # Regression: Go omitempty omits empty arrays -> PS 5.1 @($null) must not throw or count as 1.
+    $lanPureOmitted = (& { Show-AgentLinkLanStatus ([pscustomobject]@{ registered = $false }) } 6>&1 | Out-String)
+    if ($lanPureOmitted -notlike '*本机已共享项目：0 个*' -or $lanPureOmitted -notlike '*已发现/挂载远端项目：0 个*') { throw "Show-AgentLinkLanStatus omitted arrays wrong: $lanPureOmitted" }
+    $lanParticipantOmitted = (& { Show-AgentLinkLanStatus ([pscustomobject]@{ registered = $true; team_config = [pscustomobject]@{ team_name = 'T'; directory_url = '' }; remote_projects = @([pscustomobject]@{ project = '11111111-2222-4333-8444-555555555555'; name = 'RemoteProj'; state = 'DISCOVERED' }) }) } 6>&1 | Out-String)
+    if ($lanParticipantOmitted -notlike '*本机已共享项目：0 个*' -or $lanParticipantOmitted -notlike '*已发现/挂载远端项目：1 个*') { throw "Show-AgentLinkLanStatus participant omitted wrong: $lanParticipantOmitted" }
+    $lanCenterOmitted = (& { Show-AgentLinkLanStatus ([pscustomobject]@{ registered = $true; team_config = [pscustomobject]@{ team_name = 'T'; directory_url = '' }; shared_projects = @([pscustomobject]@{ project = '11111111-2222-4333-8444-555555555555'; name = 'CenterProj'; epoch = 1 }) }) } 6>&1 | Out-String)
+    if ($lanCenterOmitted -notlike '*本机已共享项目：1 个*' -or $lanCenterOmitted -notlike '*已发现/挂载远端项目：0 个*') { throw "Show-AgentLinkLanStatus center omitted wrong: $lanCenterOmitted" }
+    if ((Clean-AgentLinkPastedCode "  `"<agt1:abc`r`ndef>`"  ") -cne 'agt1:abcdef') { throw 'Clean-AgentLinkPastedCode failed dirty input.' }
+    $script:PortableReturnNull = $true
+    try {
+        if ($null -ne (Select-AgentLinkProject @([pscustomobject]@{ Name = '中文项目'; Project = '11111111-2222-4333-8444-555555555555' }))) { throw 'Select-AgentLinkProject did not return null on EOF.' }
+        Start-AgentLinkLanMenu
+    } finally {
+        $script:PortableReturnNull = $false
+    }
 
     $choiceFixture = [pscustomobject]@{ project = '11111111-2222-4333-8444-555555555555'; name = '测试项目'; alias = 'member'; title = 'Claude 标题'; state = 'READY'; member = 'member-id'; session_key = ('a' * 64) }
     $script:PortableClaudeChoices = @($choiceFixture)

@@ -344,6 +344,9 @@ func (s *Store) AdminSessionRotateAuthorize(project, fromAlias, toAlias, reason 
 		return Response{}, err
 	}
 	defer tx.Rollback()
+	if err := ensureProjectNotRetiredTx(tx, project); err != nil {
+		return Response{}, err
+	}
 	now := time.Now().Unix()
 	_ = mailHousekeeping(tx, now)
 	pv, from, fromIsMaster, err := loadSessionTakeoverPreviewTx(tx, project, fromAlias, "", now)
@@ -451,6 +454,9 @@ func (s *Store) AdminSessionRotateRevoke(project, fromAlias string) (Response, e
 		return Response{}, err
 	}
 	defer tx.Rollback()
+	if err := ensureProjectNotRetiredTx(tx, project); err != nil {
+		return Response{}, err
+	}
 	var fromID string
 	if err := tx.QueryRow(`SELECT id FROM members WHERE project=? AND alias=?`, project, cleanAlias).Scan(&fromID); err != nil {
 		if errors.Is(err, sql.ErrNoRows) {
@@ -600,18 +606,33 @@ func mailSessionRotateExecute(tx *sql.Tx, r Request, me Member, now int64) (Resp
 	}
 	rows.Close()
 
+	crossMachine := normalizeMachineID(from.MachineID) != normalizeMachineID(me.MachineID)
+	prevMachineName := strings.TrimSpace(from.MachineName)
+	newMachineName := strings.TrimSpace(me.MachineName)
+	if crossMachine {
+		if prevMachineName == "" {
+			prevMachineName = "旧机器"
+		}
+		if newMachineName == "" {
+			newMachineName = "新机器"
+		}
+	}
+
 	bundle := &SessionRotateBundle{
 		Project:                me.Project,
 		ProjectName:            pv.ProjectName,
 		PreviousOwnerAlias:     from.Alias,
 		PreviousOwnerPlatform:  from.Platform,
 		PreviousOwnerRole:      from.Role,
+		PreviousMachineName:    prevMachineName,
 		PreviousOwnerWasMaster: fromIsMaster,
 		PreviousOwnerWasLead:   pv.FromIsLead,
 		PreviousGroupID:        from.GroupID,
 		NewOwnerAlias:          me.Alias,
 		NewOwnerPlatform:       me.Platform,
 		NewOwnerRole:           me.Role,
+		NewMachineName:         newMachineName,
+		CrossMachine:           crossMachine,
 		InheritedGroupID:       from.GroupID,
 		AuthorizedBy:           authorizedBy,
 		MasterAlias:            pv.MasterAlias,
@@ -619,6 +640,9 @@ func mailSessionRotateExecute(tx *sql.Tx, r Request, me Member, now int64) (Resp
 	}
 
 	var warnings []string
+	if crossMachine {
+		warnings = append(warnings, fmt.Sprintf("本次为跨机交接（%s → %s），旧机本地日志不可访问；请以 handoff_brief、任务账本、未结消息及 Git 分支现场为准。", prevMachineName, newMachineName))
+	}
 	for _, row := range pending {
 		if row.state == "UNKNOWN" && row.text == "" {
 			bundle.SkippedCount++

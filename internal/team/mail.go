@@ -757,7 +757,8 @@ func (s *Store) mailResolve(r Request, me Member) (Response, error) {
 	if err := checkTwoTierRoute(s.db, me.Project, me, target, hasValidRef, r.BypassTier); err != nil {
 		return Response{}, err
 	}
-	if strings.EqualFold(target.Platform, me.Platform) {
+	sameMachine := strings.EqualFold(me.MachineID, target.MachineID)
+	if sameMachine && strings.EqualFold(target.Platform, me.Platform) {
 		targetNative := ""
 		if strings.EqualFold(me.Platform, "antigravity") {
 			_ = s.db.QueryRow(`SELECT native FROM members WHERE project=? AND id=?`, me.Project, target.ID).Scan(&targetNative)
@@ -948,7 +949,8 @@ func mailSend(tx *sql.Tx, r Request, me Member, now int64) (Response, error) {
 	if err := checkTwoTierRoute(tx, me.Project, me, target, hasValidRef, r.BypassTier); err != nil {
 		return Response{}, err
 	}
-	if strings.EqualFold(target.Platform, me.Platform) {
+	sameMachine := strings.EqualFold(me.MachineID, target.MachineID)
+	if sameMachine && strings.EqualFold(target.Platform, me.Platform) {
 		targetNative := ""
 		if strings.EqualFold(me.Platform, "antigravity") {
 			_ = tx.QueryRow(`SELECT native FROM members WHERE project=? AND id=?`, me.Project, target.ID).Scan(&targetNative)
@@ -1263,7 +1265,7 @@ func mailTarget(tx *sql.Tx, project, address string) (Member, error) {
 		if mainID == "" {
 			return Member{}, errors.New("target not found or not READY: project has no master")
 		}
-		err := tx.QueryRow(`SELECT id,project,platform,alias,role,peer,state,group_id FROM members WHERE project=? AND id=? AND state='READY' AND native NOT LIKE 'retired:%' AND NOT EXISTS (SELECT 1 FROM member_exits x WHERE x.member_id=members.id AND x.state='HANDOFF')`, project, mainID).Scan(&target.ID, &target.Project, &target.Platform, &target.Alias, &target.Role, &target.Peer, &target.State, &target.GroupID)
+		err := tx.QueryRow(`SELECT id,project,platform,alias,role,peer,state,group_id,machine_id,machine_name FROM members WHERE project=? AND id=? AND state='READY' AND native NOT LIKE 'retired:%' AND NOT EXISTS (SELECT 1 FROM member_exits x WHERE x.member_id=members.id AND x.state='HANDOFF')`, project, mainID).Scan(&target.ID, &target.Project, &target.Platform, &target.Alias, &target.Role, &target.Peer, &target.State, &target.GroupID, &target.MachineID, &target.MachineName)
 		if err != nil {
 			return Member{}, fmt.Errorf("target not found or not READY: %w", err)
 		}
@@ -1273,7 +1275,7 @@ func mailTarget(tx *sql.Tx, project, address string) (Member, error) {
 	if !strings.HasPrefix(address, "@") || len(address) == 1 {
 		return Member{}, errors.New("target must be @master or a member address")
 	}
-	err := tx.QueryRow(`SELECT id,project,platform,alias,role,peer,state,group_id FROM members WHERE project=? AND alias=? AND state='READY' AND native NOT LIKE 'retired:%' AND NOT EXISTS (SELECT 1 FROM member_exits x WHERE x.member_id=members.id AND x.state='HANDOFF')`, project, strings.TrimPrefix(address, "@")).Scan(&target.ID, &target.Project, &target.Platform, &target.Alias, &target.Role, &target.Peer, &target.State, &target.GroupID)
+	err := tx.QueryRow(`SELECT id,project,platform,alias,role,peer,state,group_id,machine_id,machine_name FROM members WHERE project=? AND alias=? AND state='READY' AND native NOT LIKE 'retired:%' AND NOT EXISTS (SELECT 1 FROM member_exits x WHERE x.member_id=members.id AND x.state='HANDOFF')`, project, strings.TrimPrefix(address, "@")).Scan(&target.ID, &target.Project, &target.Platform, &target.Alias, &target.Role, &target.Peer, &target.State, &target.GroupID, &target.MachineID, &target.MachineName)
 	if err != nil {
 		return Member{}, fmt.Errorf("target not found or not READY: %w", err)
 	}
@@ -2138,6 +2140,9 @@ func (s *Store) AdminCloseHistoricalUnknown(project, targetAlias string) (Respon
 		if errors.Is(err, sql.ErrNoRows) {
 			return Response{}, errors.New("project not found")
 		}
+		return Response{}, err
+	}
+	if err := ensureProjectNotRetiredTx(tx, project); err != nil {
 		return Response{}, err
 	}
 	targetID := ""

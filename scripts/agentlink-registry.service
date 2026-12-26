@@ -1,0 +1,22 @@
+[Unit]
+Description=AgentLink LAN Team Registry Service (optional)
+After=network-online.target
+Wants=network-online.target
+StartLimitIntervalSec=120
+StartLimitBurst=5
+
+[Service]
+Type=simple
+User=agentlink-registry
+Group=agentlink-registry
+StateDirectory=agentlink-registry
+ExecStart=/usr/local/bin/agentlink-registry --listen 0.0.0.0:18670 --db /var/lib/agentlink-registry/registry.sqlite
+Restart=on-failure
+RestartSec=4
+NoNewPrivileges=true
+ProtectSystem=strict
+ReadWritePaths=/var/lib/agentlink-registry
+PrivateTmp=true
+
+[Install]
+WantedBy=multi-user.target

@@ -400,8 +400,8 @@ func resolveGroupLeadTargetTx(q sqlRowQueryer, project, groupID string) (Member,
 		return Member{}, groupErr("group_lead_unavailable", groupID, name, FormatGroupLeadUnavailableMessage(groupID, name))
 	}
 	var m Member
-	err = q.QueryRow(`SELECT id,project,platform,alias,role,peer,state,group_id FROM members WHERE project=? AND id=? AND state='READY' AND native NOT LIKE 'retired:%' AND NOT EXISTS (SELECT 1 FROM member_exits x WHERE x.member_id=members.id AND x.state IN ('HANDOFF','LEFT','WITHDRAWN'))`, project, leadID).
-		Scan(&m.ID, &m.Project, &m.Platform, &m.Alias, &m.Role, &m.Peer, &m.State, &m.GroupID)
+	err = q.QueryRow(`SELECT id,project,platform,alias,role,peer,state,group_id,machine_id,machine_name FROM members WHERE project=? AND id=? AND state='READY' AND native NOT LIKE 'retired:%' AND NOT EXISTS (SELECT 1 FROM member_exits x WHERE x.member_id=members.id AND x.state IN ('HANDOFF','LEFT','WITHDRAWN'))`, project, leadID).
+		Scan(&m.ID, &m.Project, &m.Platform, &m.Alias, &m.Role, &m.Peer, &m.State, &m.GroupID, &m.MachineID, &m.MachineName)
 	if errors.Is(err, sql.ErrNoRows) {
 		return Member{}, groupErr("group_lead_unavailable", groupID, name, FormatGroupLeadUnavailableMessage(groupID, name))
 	}
@@ -885,6 +885,9 @@ func (s *Store) groupCreateTx(project, actorID string, r Request, self Member) (
 		}
 		return Response{}, err
 	}
+	if err := ensureProjectNotRetiredTx(tx, project); err != nil {
+		return Response{}, err
+	}
 	if gid == "" {
 		gid, err = generateGroupIDTx(tx, project, name)
 		if err != nil {
@@ -981,6 +984,9 @@ func (s *Store) groupUpdateTx(project string, r Request, self Member) (Response,
 		}
 		return Response{}, err
 	}
+	if err := ensureProjectNotRetiredTx(tx, project); err != nil {
+		return Response{}, err
+	}
 	var curName, curKind, curScope string
 	if err := tx.QueryRow(`SELECT name,kind,scope FROM groups WHERE project=? AND group_id=?`, project, gid).Scan(&curName, &curKind, &curScope); err != nil {
 		if errors.Is(err, sql.ErrNoRows) {
@@ -1049,6 +1055,9 @@ func (s *Store) groupDeleteTx(project, rawGID string, self Member) (Response, er
 		}
 		return Response{}, err
 	}
+	if err := ensureProjectNotRetiredTx(tx, project); err != nil {
+		return Response{}, err
+	}
 	var name string
 	if err := tx.QueryRow(`SELECT name FROM groups WHERE project=? AND group_id=?`, project, gid).Scan(&name); err != nil {
 		if errors.Is(err, sql.ErrNoRows) {
@@ -1109,6 +1118,9 @@ func (s *Store) groupDisbandTx(project, actorID, rawGID string, self Member) (Re
 		if errors.Is(err, sql.ErrNoRows) {
 			return Response{}, errors.New("project not found")
 		}
+		return Response{}, err
+	}
+	if err := ensureProjectNotRetiredTx(tx, project); err != nil {
 		return Response{}, err
 	}
 	var name, leadID string
@@ -1218,6 +1230,9 @@ func (s *Store) groupSetLeadTx(project, actorID string, r Request, self Member) 
 		if errors.Is(err, sql.ErrNoRows) {
 			return Response{}, errors.New("project not found")
 		}
+		return Response{}, err
+	}
+	if err := ensureProjectNotRetiredTx(tx, project); err != nil {
 		return Response{}, err
 	}
 	var name, curLeadID string
@@ -1363,6 +1378,9 @@ func (s *Store) groupAssignTx(project, actorID string, r Request, self Member) (
 		}
 		return Response{}, err
 	}
+	if err := ensureProjectNotRetiredTx(tx, project); err != nil {
+		return Response{}, err
+	}
 	if targetGID != "" {
 		var exists bool
 		if err := tx.QueryRow(`SELECT EXISTS(SELECT 1 FROM groups WHERE project=? AND group_id=?)`, project, targetGID).Scan(&exists); err != nil {
@@ -1441,6 +1459,9 @@ func (s *Store) projectTierTx(project string, r Request, self Member) (Response,
 		}
 		return Response{}, err
 	}
+	if err := ensureProjectNotRetiredTx(tx, project); err != nil {
+		return Response{}, err
+	}
 	if policy == "" {
 		policy = curPolicy
 	}
@@ -1501,6 +1522,9 @@ func (s *Store) AdminGroupNotify(r Request) (Response, error) {
 	}
 	if !exists {
 		return Response{}, errors.New("project not found")
+	}
+	if err := ensureProjectNotRetiredTx(tx, project); err != nil {
+		return Response{}, err
 	}
 	sum := sha256.Sum256([]byte(text))
 	digest := hex.EncodeToString(sum[:])

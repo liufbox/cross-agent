@@ -36,6 +36,7 @@ const (
 	teamDashboardStateName       = "dashboard-session.json"
 	teamDashboardEndpointName    = "dashboard-endpoint.json"
 	teamDashboardProbeTimeout    = time.Second
+	teamDashboardLanTimeout      = 2 * time.Second
 )
 
 type teamDashboardState struct {
@@ -45,6 +46,14 @@ type teamDashboardState struct {
 	Token string `json:"token"`
 }
 
+type dashboardRemoteProjectStatus struct {
+	Online            bool   `json:"online"`
+	LastConnectedAt   int64  `json:"last_connected_at,omitempty"`
+	LastError         string `json:"last_error,omitempty"`
+	StagedOutboxCount int    `json:"staged_outbox_count,omitempty"`
+	LanEpoch          int64  `json:"lan_epoch,omitempty"`
+}
+
 type teamDashboardEndpoint struct {
 	URL   string `json:"url"`
 	Host  string `json:"host"`
@@ -52,14 +61,16 @@ type teamDashboardEndpoint struct {
 }
 
 type teamDashboardSnapshot struct {
-	Now           int64                   `json:"now"`
-	ServiceOK     bool                    `json:"service_ok"`
-	PresenceOK    bool                    `json:"presence_ok"`
-	WatchOK       bool                    `json:"watch_ok"`
-	DiskFreeBytes int64                   `json:"disk_free_bytes"`
-	Issues        []string                `json:"issues"`
-	Projects      []team.DashboardProject `json:"projects"`
-	Controls      *teamDashboardControls  `json:"controls,omitempty"`
+	Now           int64                                   `json:"now"`
+	ServiceOK     bool                                    `json:"service_ok"`
+	PresenceOK    bool                                    `json:"presence_ok"`
+	WatchOK       bool                                    `json:"watch_ok"`
+	DiskFreeBytes int64                                   `json:"disk_free_bytes"`
+	Issues        []string                                `json:"issues"`
+	Projects      []team.DashboardProject                 `json:"projects"`
+	LAN           *lanLocalResponse                       `json:"lan,omitempty"`
+	RemoteStatus  map[string]dashboardRemoteProjectStatus `json:"remote_status,omitempty"`
+	Controls      *teamDashboardControls                  `json:"controls,omitempty"`
 }
 
 var (
@@ -68,6 +79,7 @@ var (
 	teamDashboardListen      = net.Listen
 	teamDashboardNow         = time.Now
 	teamDashboardReadTimeout = teamDashboardCheckTimeout
+	teamDashboardLanCall     = teamLanCall
 )
 
 func (c *command) teamDashboard(ctx context.Context, args []string) error {
@@ -446,6 +458,30 @@ func readTeamDashboardSnapshot(ctx context.Context, home string, now time.Time) 
 	var presence []team.Presence
 	if snapshot.ServiceOK {
 		presence, snapshot.PresenceOK = probeRes.presence, probeRes.presOK
+		lanCtx, cancelLan := context.WithTimeout(ctx, teamDashboardLanTimeout)
+		lanResp, lanErr := teamDashboardLanCall(lanCtx, home, lanLocalRequest{Op: "status"})
+		cancelLan()
+		if lanErr == nil && lanResp.OK {
+			snapshot.LAN = &lanResp
+			for i := range snapshot.Projects {
+				if snapshot.Projects[i].LanRole == "participant" {
+					continue
+				}
+				if snapshot.Projects[i].CenterMachineID == "" && lanResp.MachineID != "" {
+					snapshot.Projects[i].CenterMachineID = lanResp.MachineID
+				}
+				if snapshot.Projects[i].CenterMachineName == "" && lanResp.MachineName != "" {
+					snapshot.Projects[i].CenterMachineName = lanResp.MachineName
+				}
+				for j := range snapshot.Projects[i].Members {
+					if snapshot.Projects[i].Members[j].MachineID == "" && snapshot.Projects[i].Members[j].MachineName == "" {
+						snapshot.Projects[i].Members[j].MachineName = snapshot.Projects[i].CenterMachineName
+					}
+				}
+			}
+			snapshot.Projects = hydrateDiscoveredRemoteProjects(ctx, home, snapshot.Projects, lanResp.RemoteProjects, lanResp.TeamMachines)
+			snapshot.RemoteStatus = buildDashboardRemoteStatus(lanResp.RemoteProjects, lanResp.StagedOutbox)
+		}
 	}
 	snapshot.Now = teamDashboardNow().Unix()
 	applyTeamDashboardPresence(snapshot.Projects, presence, snapshot.Now)
@@ -457,6 +493,102 @@ func readTeamDashboardSnapshot(ctx context.Context, home string, now time.Time) 
 	snapshot.Controls = buildTeamDashboardControls(ctrlCtx, home, snapshot)
 	cancelCtrl()
 	return snapshot, nil
+}
+
+func hydrateDiscoveredRemoteProjects(ctx context.Context, home string, projects []team.DashboardProject, remote []team.RemoteProject, machines []team.LanMachine) []team.DashboardProject {
+	if len(remote) == 0 {
+		return projects
+	}
+	machineNames := make(map[string]string, len(machines))
+	for _, m := range machines {
+		if id := strings.ToLower(strings.TrimSpace(m.MachineID)); id != "" && strings.TrimSpace(m.MachineName) != "" {
+			machineNames[id] = strings.TrimSpace(m.MachineName)
+		}
+	}
+	seen := make(map[string]struct{}, len(projects))
+	for _, p := range projects {
+		seen[strings.ToLower(strings.TrimSpace(p.Project))] = struct{}{}
+	}
+	for _, rp := range remote {
+		id := strings.TrimSpace(rp.Project)
+		if id == "" {
+			continue
+		}
+		key := strings.ToLower(id)
+		if _, exists := seen[key]; exists {
+			continue
+		}
+		seen[key] = struct{}{}
+		snapCtx, cancelSnap := context.WithTimeout(ctx, 1500*time.Millisecond)
+		snapResp, snapErr := teamDashboardLanCall(snapCtx, home, lanLocalRequest{Op: "remote-snapshot", Project: rp.Project})
+		cancelSnap()
+		if snapErr == nil && snapResp.OK && snapResp.RemoteProjectSnapshot != nil {
+			proj := *snapResp.RemoteProjectSnapshot
+			proj.LanRole = "participant"
+			proj.LanEnabled = true
+			if proj.LanEpoch == 0 {
+				proj.LanEpoch = rp.LanEpoch
+			}
+			if proj.CenterMachineID == "" {
+				proj.CenterMachineID = rp.CenterPin
+			}
+			if proj.CenterMachineName == "" {
+				proj.CenterMachineName = machineNames[strings.ToLower(strings.TrimSpace(proj.CenterMachineID))]
+			}
+			projects = append(projects, proj)
+			continue
+		}
+		centerID := strings.TrimSpace(rp.CenterPin)
+		projects = append(projects, team.DashboardProject{
+			Project:           rp.Project,
+			Name:              rp.Name,
+			LanEnabled:        true,
+			LanEpoch:          rp.LanEpoch,
+			LanRole:           "participant",
+			CenterMachineID:   centerID,
+			CenterMachineName: machineNames[strings.ToLower(centerID)],
+		})
+	}
+	return projects
+}
+
+func buildDashboardRemoteStatus(remote []team.RemoteProject, staged []team.OutboxItem) map[string]dashboardRemoteProjectStatus {
+	if len(remote) == 0 {
+		return nil
+	}
+	stagedCounts := make(map[string]int, len(staged))
+	for _, item := range staged {
+		if !strings.EqualFold(strings.TrimSpace(item.State), "STAGED") {
+			continue
+		}
+		key := strings.ToLower(strings.TrimSpace(item.Project))
+		if key != "" {
+			stagedCounts[key]++
+		}
+	}
+	out := make(map[string]dashboardRemoteProjectStatus, len(remote))
+	for _, rp := range remote {
+		id := strings.TrimSpace(rp.Project)
+		if id == "" {
+			continue
+		}
+		rawErr := strings.TrimSpace(rp.LastError)
+		friendlyErr := ""
+		if rawErr != "" {
+			friendlyErr = teamLanFriendlyError(errors.New(rawErr))
+		}
+		out[id] = dashboardRemoteProjectStatus{
+			Online:            rp.LastConnectedAt > 0 && rawErr == "",
+			LastConnectedAt:   rp.LastConnectedAt,
+			LastError:         friendlyErr,
+			StagedOutboxCount: stagedCounts[strings.ToLower(id)],
+			LanEpoch:          rp.LanEpoch,
+		}
+	}
+	if len(out) == 0 {
+		return nil
+	}
+	return out
 }
 
 func readTeamDashboardPresence(ctx context.Context, home string) ([]team.Presence, bool) {

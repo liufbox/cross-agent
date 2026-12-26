@@ -6,6 +6,7 @@ import (
 	"database/sql"
 	"encoding/hex"
 	"errors"
+	"os"
 	"strings"
 	"time"
 )
@@ -32,12 +33,32 @@ type DashboardProject struct {
 	PendingEvents        int64                   `json:"pending_events"`
 	Events               []MemberEvent           `json:"events,omitempty"`
 	HasDepartures        bool                    `json:"has_departures"`
+	LanEnabled           bool                    `json:"lan_enabled,omitempty"`
+	LanEpoch             int64                   `json:"lan_epoch,omitempty"`
+	LanRole              string                  `json:"lan_role,omitempty"`
+	LanRetired           bool                    `json:"lan_retired,omitempty"`
+	LanPeerCount         int64                   `json:"lan_peer_count,omitempty"`
+	CenterMachineID      string                  `json:"center_machine_id,omitempty"`
+	CenterMachineName    string                  `json:"center_machine_name,omitempty"`
 	Communications       DashboardCommunications `json:"communications"`
 	Tasks                []DashboardTask         `json:"tasks,omitempty"`
 	TierMode             string                `json:"tier_mode,omitempty"`
 	CrossGroupPolicy     string                `json:"cross_group_policy,omitempty"`
-	Groups               []DashboardGroup      `json:"groups,omitempty"`
-	GroupSyncNotices     []DashboardSyncNotice `json:"group_sync_notices,omitempty"`
+	Groups               []DashboardGroup           `json:"groups,omitempty"`
+	GroupSyncNotices     []DashboardSyncNotice      `json:"group_sync_notices,omitempty"`
+	PendingRotations     []DashboardPendingRotation `json:"pending_rotations,omitempty"`
+}
+
+// DashboardPendingRotation exposes metadata-only authorized session-rotate slots
+// so participant machines can offer local one-click handoff using their own paths.
+type DashboardPendingRotation struct {
+	FromAlias       string `json:"from_alias"`
+	FromPlatform    string `json:"from_platform,omitempty"`
+	FromMachineName string `json:"from_machine_name,omitempty"`
+	GroupID         string `json:"group_id,omitempty"`
+	IsMaster        bool   `json:"is_master,omitempty"`
+	AuthorizedUntil int64  `json:"authorized_until"`
+	Mode            string `json:"mode,omitempty"`
 }
 
 // DashboardSyncNotice exposes the latest dashboard-initiated group sync
@@ -197,6 +218,8 @@ type DashboardMember struct {
 	ID                               string           `json:"-"`
 	Alias                            string           `json:"alias"`
 	Platform                         string           `json:"platform"`
+	MachineID                        string           `json:"machine_id,omitempty"`
+	MachineName                      string           `json:"machine_name,omitempty"`
 	SessionName                      string           `json:"session_name,omitempty"`
 	NameSource                       string           `json:"name_source,omitempty"`
 	Role                             string           `json:"role"`
@@ -419,27 +442,109 @@ func ReadDashboardWithNames(ctx context.Context, path string, resolve func([]Das
 	if err := ctx.Err(); err != nil {
 		return nil, err
 	}
-	var hasTaskTracker bool
-	if err := db.QueryRowContext(bg, `SELECT EXISTS(SELECT 1 FROM pragma_table_info('members') WHERE name='task_tracker')`).Scan(&hasTaskTracker); err != nil {
+	var hasLanPeersTable, hasLanMachinesTable, hasLanTeamConfigTable, hasLanLocalProfileTable bool
+	if err := db.QueryRowContext(bg, `SELECT EXISTS(SELECT 1 FROM sqlite_master WHERE type='table' AND name='lan_peers')`).Scan(&hasLanPeersTable); err != nil {
 		return nil, err
 	}
+	_ = db.QueryRowContext(bg, `SELECT EXISTS(SELECT 1 FROM sqlite_master WHERE type='table' AND name='lan_machines')`).Scan(&hasLanMachinesTable)
+	_ = db.QueryRowContext(bg, `SELECT EXISTS(SELECT 1 FROM sqlite_master WHERE type='table' AND name='lan_team_config')`).Scan(&hasLanTeamConfigTable)
+	_ = db.QueryRowContext(bg, `SELECT EXISTS(SELECT 1 FROM sqlite_master WHERE type='table' AND name='lan_local_profile')`).Scan(&hasLanLocalProfileTable)
 	if err := ctx.Err(); err != nil {
 		return nil, err
 	}
-	var hasMainEpoch bool
-	if err := db.QueryRowContext(bg, "SELECT EXISTS(SELECT 1 FROM pragma_table_info('projects') WHERE name='main_epoch')").Scan(&hasMainEpoch); err != nil {
+	localMachineName := ""
+	if hasLanLocalProfileTable {
+		var nm string
+		if err := db.QueryRowContext(bg, `SELECT machine_name FROM lan_local_profile WHERE id=1`).Scan(&nm); err == nil {
+			localMachineName = normalizeMachineName(nm)
+		}
+	}
+	if localMachineName == "" && hasLanTeamConfigTable {
+		var nm string
+		if err := db.QueryRowContext(bg, `SELECT machine_name FROM lan_team_config WHERE id=1`).Scan(&nm); err == nil {
+			localMachineName = normalizeMachineName(nm)
+		}
+	}
+	if localMachineName == "" {
+		if host, err := os.Hostname(); err == nil {
+			localMachineName = normalizeMachineName(host)
+		}
+	}
+	machineNames := make(map[string]string)
+	if hasLanMachinesTable {
+		if mRows, err := db.QueryContext(bg, `SELECT machine_id,machine_name FROM lan_machines WHERE machine_name<>''`); err == nil {
+			for mRows.Next() {
+				var mid, mname string
+				if sErr := mRows.Scan(&mid, &mname); sErr == nil {
+					if normID := normalizeMachineID(mid); normID != "" {
+						if normName := normalizeMachineName(mname); normName != "" {
+							machineNames[normID] = normName
+						}
+					}
+				}
+			}
+			_ = mRows.Close()
+		}
+	}
+	peerNames := make(map[string]map[string]string)
+	if hasLanPeersTable {
+		if pRows, err := db.QueryContext(bg, `SELECT project,machine_id,machine_name FROM lan_peers WHERE machine_name<>''`); err == nil {
+			for pRows.Next() {
+				var projID, mid, mname string
+				if sErr := pRows.Scan(&projID, &mid, &mname); sErr == nil {
+					normID := normalizeMachineID(mid)
+					normName := normalizeMachineName(mname)
+					if normID != "" && normName != "" {
+						if peerNames[projID] == nil {
+							peerNames[projID] = make(map[string]string)
+						}
+						peerNames[projID][normID] = normName
+					}
+				}
+			}
+			_ = pRows.Close()
+		}
+	}
+	memberCols, err := dashboardTableColumnsTx(ctx, db, "members")
+	if err != nil {
+		return nil, err
+	}
+	hasTaskTracker := memberCols["task_tracker"]
+	hasMemberMachineID := memberCols["machine_id"]
+	hasMemberMachineName := memberCols["machine_name"]
+	if err := ctx.Err(); err != nil {
+		return nil, err
+	}
+	projectCols, err := dashboardTableColumnsTx(ctx, db, "projects")
+	if err != nil {
 		return nil, err
 	}
 	mainEpochCol := "0"
-	if hasMainEpoch {
+	if projectCols["main_epoch"] {
 		mainEpochCol = "p.main_epoch"
 	}
-	var hasTierMode, hasCrossGroupPolicy, hasMemberGroupID, hasGroupsTable, hasBriefsTable bool
+	lanEnabledCol := "0"
+	if projectCols["lan_enabled"] {
+		lanEnabledCol = "p.lan_enabled"
+	}
+	lanEpochCol := "0"
+	if projectCols["lan_epoch"] {
+		lanEpochCol = "p.lan_epoch"
+	}
+	lanRetiredCol := "0"
+	if projectCols["lan_retired"] {
+		lanRetiredCol = "p.lan_retired"
+	}
+	var hasTierMode, hasCrossGroupPolicy, hasMemberGroupID, hasGroupsTable, hasBriefsTable, hasTakeoverGrantsTable, hasGrantMode bool
 	_ = db.QueryRowContext(bg, "SELECT EXISTS(SELECT 1 FROM pragma_table_info('projects') WHERE name='tier_mode')").Scan(&hasTierMode)
 	_ = db.QueryRowContext(bg, "SELECT EXISTS(SELECT 1 FROM pragma_table_info('projects') WHERE name='cross_group_policy')").Scan(&hasCrossGroupPolicy)
 	_ = db.QueryRowContext(bg, "SELECT EXISTS(SELECT 1 FROM pragma_table_info('members') WHERE name='group_id')").Scan(&hasMemberGroupID)
 	_ = db.QueryRowContext(bg, "SELECT EXISTS(SELECT 1 FROM sqlite_master WHERE type='table' AND name='groups')").Scan(&hasGroupsTable)
 	_ = db.QueryRowContext(bg, "SELECT EXISTS(SELECT 1 FROM sqlite_master WHERE type='table' AND name='session_handoff_briefs')").Scan(&hasBriefsTable)
+	_ = db.QueryRowContext(bg, "SELECT EXISTS(SELECT 1 FROM sqlite_master WHERE type='table' AND name='session_takeover_grants')").Scan(&hasTakeoverGrantsTable)
+	if hasTakeoverGrantsTable {
+		_ = db.QueryRowContext(bg, "SELECT EXISTS(SELECT 1 FROM pragma_table_info('session_takeover_grants') WHERE name='mode')").Scan(&hasGrantMode)
+	}
 	tierModeCol := "'flat'"
 	if hasTierMode {
 		tierModeCol = "p.tier_mode"
@@ -452,7 +557,7 @@ func ReadDashboardWithNames(ctx context.Context, path string, resolve func([]Das
 		return nil, err
 	}
 	rows, err := db.QueryContext(bg, `
-SELECT p.id,p.name,p.version,`+mainEpochCol+`,`+tierModeCol+`,`+crossPolicyCol+`,
+SELECT p.id,p.name,p.version,`+mainEpochCol+`,`+lanEnabledCol+`,`+lanEpochCol+`,`+lanRetiredCol+`,`+tierModeCol+`,`+crossPolicyCol+`,
        COALESCE(s.sent,0),COALESCE(s.consumed,0),COALESCE(s.center,0),COALESCE(s.native,0),`+sidecar+`,p.main_id
 FROM projects p LEFT JOIN mail_stats s ON s.project=p.id
 ORDER BY p.id`)
@@ -467,9 +572,17 @@ ORDER BY p.id`)
 		}
 		var p DashboardProject
 		var mainID string
-		if err := rows.Scan(&p.Project, &p.Name, &p.Version, &p.MainEpoch, &p.TierMode, &p.CrossGroupPolicy, &p.Sent, &p.Consumed, &p.Center, &p.Native, &p.AGYSidecar, &mainID); err != nil {
+		var lanEnabled, lanRetired int
+		if err := rows.Scan(&p.Project, &p.Name, &p.Version, &p.MainEpoch, &lanEnabled, &p.LanEpoch, &lanRetired, &p.TierMode, &p.CrossGroupPolicy, &p.Sent, &p.Consumed, &p.Center, &p.Native, &p.AGYSidecar, &mainID); err != nil {
 			rows.Close()
 			return nil, err
+		}
+		p.LanEnabled = lanEnabled != 0
+		p.LanRetired = lanRetired != 0
+		if p.LanEnabled || p.LanRetired {
+			p.LanRole = "center"
+		} else {
+			p.LanRole = "local"
 		}
 		if p.TierMode == "" {
 			p.TierMode = "flat"
@@ -539,11 +652,31 @@ ORDER BY p.id`)
 			}
 		}
 		p.AnomalyDetailLimited = anomalyCount > 256
-		members, err := dashboardMembers(ctx, db, p.Project, exitSource, roleUpdatedAt, now-120, now, activity, targetList, ackedAtAvailable, ackTimeoutColsAvailable, hasTaskTracker, hasMemberGroupID, anomaliesByMember)
+		if hasLanPeersTable {
+			if err := db.QueryRowContext(bg, `SELECT COUNT(*) FROM lan_peers WHERE project=? AND state='ACTIVE'`, p.Project).Scan(&p.LanPeerCount); err != nil {
+				return nil, err
+			}
+		}
+		members, err := dashboardMembersWithOptions(ctx, db, p.Project, exitSource, roleUpdatedAt, now-120, now, activity, targetList, ackedAtAvailable, ackTimeoutColsAvailable, hasTaskTracker, hasMemberGroupID, hasMemberMachineID, hasMemberMachineName, anomaliesByMember)
 		if err != nil {
 			return nil, err
 		}
 		p.Members = members
+		p.CenterMachineName = localMachineName
+		for mi := range p.Members {
+			if p.Members[mi].MachineID == "" {
+				// Keep MachineID empty for local/center members so host-side
+				// dashboard controls continue running local process probes.
+				p.Members[mi].MachineName = localMachineName
+				continue
+			}
+			normID := normalizeMachineID(p.Members[mi].MachineID)
+			if nm := machineNames[normID]; nm != "" {
+				p.Members[mi].MachineName = nm
+			} else if pm := peerNames[p.Project]; pm != nil && pm[normID] != "" {
+				p.Members[mi].MachineName = pm[normID]
+			}
+		}
 		if hasBriefsTable && len(p.Members) > 0 {
 			bRows, bErr := db.QueryContext(bg, `SELECT member_id,updated_at FROM session_handoff_briefs WHERE project=?`, p.Project)
 			if bErr == nil {
@@ -574,6 +707,39 @@ ORDER BY p.id`)
 		}
 		if notices, nErr := dashboardSyncNotices(ctx, db, p.Project, now-3600); nErr == nil && len(notices) > 0 {
 			p.GroupSyncNotices = notices
+		}
+		if hasTakeoverGrantsTable && hasGrantMode {
+			gRows, gErr := db.QueryContext(bg, `
+SELECT m.alias, m.platform, COALESCE(m.machine_id,''), COALESCE(m.machine_name,''), COALESCE(m.group_id,''), (m.id=pr.main_id), g.authorized_until, g.mode
+FROM session_takeover_grants g
+JOIN members m ON m.id=g.from_member_id AND m.project=g.project
+JOIN projects pr ON pr.id=g.project
+WHERE g.project=? AND g.mode='rotate' AND g.authorized_until>=? AND m.native NOT LIKE 'retired:%'
+ORDER BY g.authorized_until ASC`, p.Project, now)
+			if gErr == nil {
+				for gRows.Next() {
+					var pr DashboardPendingRotation
+					var mid, mname string
+					var isMain bool
+					if sErr := gRows.Scan(&pr.FromAlias, &pr.FromPlatform, &mid, &mname, &pr.GroupID, &isMain, &pr.AuthorizedUntil, &pr.Mode); sErr == nil {
+						pr.IsMaster = isMain
+						if mid == "" {
+							pr.FromMachineName = localMachineName
+						} else {
+							normID := normalizeMachineID(mid)
+							if nm := machineNames[normID]; nm != "" {
+								pr.FromMachineName = nm
+							} else if pm := peerNames[p.Project]; pm != nil && pm[normID] != "" {
+								pr.FromMachineName = pm[normID]
+							} else {
+								pr.FromMachineName = mname
+							}
+						}
+						p.PendingRotations = append(p.PendingRotations, pr)
+					}
+				}
+				_ = gRows.Close()
+			}
 		}
 		if hasTasksTable {
 			tasks, err := dashboardTasks(ctx, db, p.Project, exitSource, hasTaskGroupID)
@@ -624,6 +790,34 @@ ORDER BY p.id`)
 		}
 	}
 	return projects, nil
+}
+
+func dashboardTableColumnsTx(ctx context.Context, db *sql.Tx, table string) (map[string]bool, error) {
+	if err := ctx.Err(); err != nil {
+		return nil, err
+	}
+	columns := map[string]bool{}
+	rows, err := db.QueryContext(context.Background(), `PRAGMA table_info(`+table+`)`)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	for rows.Next() {
+		if err := ctx.Err(); err != nil {
+			return nil, err
+		}
+		var cid, notnull, pk int
+		var name, columnType string
+		var defaultValue any
+		if err := rows.Scan(&cid, &name, &columnType, &notnull, &defaultValue, &pk); err != nil {
+			return nil, err
+		}
+		columns[name] = true
+	}
+	if err := rows.Err(); err != nil {
+		return nil, err
+	}
+	return columns, nil
 }
 
 func dashboardMailColumns(ctx context.Context, db *sql.DB) (map[string]bool, error) {
@@ -1032,6 +1226,14 @@ func dashboardGroups(ctx context.Context, db *sql.Tx, project string, members []
 }
 
 func dashboardMembers(ctx context.Context, db *sql.Tx, project, exitSource, roleUpdatedAt string, stalledCutoff, now int64, activity map[dashboardMemberKey]int64, targets *[]DashboardNameTarget, ackedAtAvailable, ackTimeoutColsAvailable, taskTrackerAvailable, groupIDAvailable bool, anomaliesByMember map[string][]AnomalySummary) ([]DashboardMember, error) {
+	return dashboardMembersWithOptions(ctx, db, project, exitSource, roleUpdatedAt, stalledCutoff, now, activity, targets, ackedAtAvailable, ackTimeoutColsAvailable, taskTrackerAvailable, groupIDAvailable, false, false, anomaliesByMember)
+}
+
+func dashboardMembersWithMachine(ctx context.Context, db *sql.Tx, project, exitSource, roleUpdatedAt string, stalledCutoff, now int64, activity map[dashboardMemberKey]int64, targets *[]DashboardNameTarget, ackedAtAvailable, ackTimeoutColsAvailable, taskTrackerAvailable, machineIDAvailable, machineNameAvailable bool, anomaliesByMember map[string][]AnomalySummary) ([]DashboardMember, error) {
+	return dashboardMembersWithOptions(ctx, db, project, exitSource, roleUpdatedAt, stalledCutoff, now, activity, targets, ackedAtAvailable, ackTimeoutColsAvailable, taskTrackerAvailable, false, machineIDAvailable, machineNameAvailable, anomaliesByMember)
+}
+
+func dashboardMembersWithOptions(ctx context.Context, db *sql.Tx, project, exitSource, roleUpdatedAt string, stalledCutoff, now int64, activity map[dashboardMemberKey]int64, targets *[]DashboardNameTarget, ackedAtAvailable, ackTimeoutColsAvailable, taskTrackerAvailable, groupIDAvailable, machineIDAvailable, machineNameAvailable bool, anomaliesByMember map[string][]AnomalySummary) ([]DashboardMember, error) {
 	if err := ctx.Err(); err != nil {
 		return nil, err
 	}
@@ -1083,8 +1285,16 @@ func dashboardMembers(ctx context.Context, db *sql.Tx, project, exitSource, role
 	if groupIDAvailable {
 		groupIDExpr = "m.group_id"
 	}
+	machineIDExpr := "''"
+	if machineIDAvailable {
+		machineIDExpr = "m.machine_id"
+	}
+	machineNameExpr := "''"
+	if machineNameAvailable {
+		machineNameExpr = "m.machine_name"
+	}
 	rows, err := db.QueryContext(context.Background(), `
-SELECT m.id,m.alias,m.platform,m.role,`+roleUpdatedAt+`,m.state,(m.id=p.main_id),`+taskTrackerExpr+`,`+groupIDExpr+`,(x.state IS NOT NULL),m.native,m.peer,
+SELECT m.id,m.alias,m.platform,`+machineIDExpr+`,`+machineNameExpr+`,m.role,`+roleUpdatedAt+`,m.state,(m.id=p.main_id),`+taskTrackerExpr+`,`+groupIDExpr+`,(x.state IS NOT NULL),m.native,m.peer,
        COALESCE(st.sent,0),COALESCE(st.consumed,0),COALESCE(st.center,0),COALESCE(st.native,0),
        COALESCE(a.pending,0),COALESCE(a.unknown,0),COALESCE(a.queued,0),COALESCE(a.stalled,0),COALESCE(a.unconfirmed,0),
        COALESCE(a.awaiting_consumption,0),a.oldest_awaiting_ack,COALESCE(a.awaiting_age_unknown,0),a.oldest_unacked_created_at,COALESCE(a.recent_ack_timeouts,0)
@@ -1113,7 +1323,7 @@ ORDER BY m.alias,m.id`,
 		var main bool
 		var oldestAwaiting, oldestUnacked sql.NullInt64
 		var awaitingAgeUnknown int64
-		if err := rows.Scan(&memberID, &m.Alias, &m.Platform, &rawRole, &m.RoleUpdatedAt, &m.State, &main, &m.TaskTracker, &m.GroupID, &m.Handoff, &native, &peer,
+		if err := rows.Scan(&memberID, &m.Alias, &m.Platform, &m.MachineID, &m.MachineName, &rawRole, &m.RoleUpdatedAt, &m.State, &main, &m.TaskTracker, &m.GroupID, &m.Handoff, &native, &peer,
 			&m.Sent, &m.Consumed, &m.Center, &m.Native, &m.Pending, &m.Unknown, &m.Queued, &m.Stalled, &m.Unconfirmed,
 			&m.AwaitingConsumption, &oldestAwaiting, &awaitingAgeUnknown, &oldestUnacked, &m.RecentAckTimeouts); err != nil {
 			return nil, err

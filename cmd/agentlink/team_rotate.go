@@ -90,7 +90,7 @@ func (c *command) teamSessionRotate(ctx context.Context, args []string) error {
 
 func buildDashboardHandoffBriefPrompt(exePath, project, alias string) string {
 	return fmt.Sprintf(
-		"用户准备对你执行「主动瘦身换班」（新会话故意不读旧日志，请精简落盘交接简报）。请使用 & '%s' 执行 team handoff-brief --goal '...' --decisions '...' --in-flight '...' --pending-human '...' --next-steps '...'（合计 <= 8 KiB，只写当前项目 %s / @%s 的关键上下文、已定决策、在途项和下一步，勿贴日志原文）。请务必顺带列出：① 核心台账/进度 .md 文件路径（如 ledger-*.md、PROGRESS.md、REPORT.md）；② 尚未推送远端或标记 parked 的本地 git 分支 / .worktrees 路径（提醒继任者勿误删）；③ 原生持续调度清单（如 Claude 的 /loop 周期与指令、Codex 的 goal 目标与退出条件、Antigravity 的 /schedule cron 与 /goal）：如有请写入 --next-steps，并在退出前先取消旧的常驻定时任务（如 IsDaemon=true 的 cron）以防双跑；若无则写「无」。落盘成功并回复「简报已存盘」后，请等待用户退出本会话。",
+		"用户准备对你执行「主动瘦身换班」（新会话故意不读旧日志，请精简落盘交接简报）。请使用 & '%s' 执行 team handoff-brief --goal '...' --decisions '...' --in-flight '...' --pending-human '...' --next-steps '...'（合计 <= 8 KiB，只写当前项目 %s / @%s 的关键上下文、已定决策、在途项和下一步，勿贴日志原文）。请务必顺带列出：① 核心台账/进度 .md 文件路径（如 ledger-*.md、PROGRESS.md、REPORT.md）；② 尚未推送远端或标记 parked 的本地 git 分支 / .worktrees 路径（提醒继任者勿误删）；③ 原生持续调度清单（如 Claude 的 /loop 周期与指令、Codex 的 goal 目标与退出条件、Antigravity 的 /schedule cron 与 /goal）：如有请写入 --next-steps，并在退出前先取消旧的常驻定时任务（如 IsDaemon=true 的 cron）以防双跑；若无则写「无」；④ 若准备跨机器交接，请先将未提交改动提交并推送到约定 Git 分支，在简报中写明分支名、commit 与仓库内关键文档相对路径（严禁传大日志或本机绝对路径）。落盘成功并回复「简报已存盘」后，请等待用户退出本会话。",
 		exePath, project, alias,
 	)
 }
@@ -221,13 +221,17 @@ func handleDashboardSessionRotateNotifyBrief(w http.ResponseWriter, r *http.Requ
 		return
 	}
 	online := false
-	switch strings.ToLower(targetMember.Platform) {
-	case "claude":
-		online = snap.PresenceOK && targetMember.SessionStatus == "CHANNEL"
-	case "antigravity":
-		online = snap.PresenceOK && (targetMember.SessionStatus == "IDLE" || targetMember.SessionStatus == "BUSY" || targetMember.SessionStatus == "DELIVERING")
-	case "codex":
+	if targetMember.MachineID != "" {
 		online = targetMember.State == "READY" && !targetMember.Handoff
+	} else {
+		switch strings.ToLower(targetMember.Platform) {
+		case "claude":
+			online = snap.PresenceOK && targetMember.SessionStatus == "CHANNEL"
+		case "antigravity":
+			online = snap.PresenceOK && (targetMember.SessionStatus == "IDLE" || targetMember.SessionStatus == "BUSY" || targetMember.SessionStatus == "DELIVERING")
+		case "codex":
+			online = targetMember.State == "READY" && !targetMember.Handoff
+		}
 	}
 	if !online {
 		writeDashboardJSON(w, http.StatusOK, map[string]any{"ok": true, "pushed": false, "reason": "member_offline", "fallback_prompt": fallbackPrompt})
@@ -455,5 +459,89 @@ func handleDashboardSessionRotateLaunchClaude(w http.ResponseWriter, r *http.Req
 		"group_id":     pv.FromGroupID,
 		"expires_at":   pv.AuthorizedUntil,
 		"is_master":    pv.FromIsMaster,
+	})
+}
+
+// handleDashboardSessionRotateLocalPrompt generates a rotate handoff prompt
+// using THIS machine's local agentlink.exe path for an already-authorized
+// pending rotation grant on the center (participant-safe, no admin op).
+func handleDashboardSessionRotateLocalPrompt(w http.ResponseWriter, r *http.Request, home string) {
+	var req struct {
+		Project      string `json:"project"`
+		Alias        string `json:"alias"`
+		FromPlatform string `json:"from_platform"`
+		GroupID      string `json:"group_id"`
+		SessionName  string `json:"session_name"`
+	}
+	if !decodeDashboardJSON(w, r, &req) {
+		return
+	}
+	project := strings.ToLower(strings.TrimSpace(req.Project))
+	cleanAlias := strings.TrimPrefix(strings.TrimSpace(req.Alias), "@")
+	if !uuidPattern.MatchString(project) || cleanAlias == "" || strings.ContainsAny(cleanAlias, "\r\n\x00") {
+		writeDashboardJSON(w, http.StatusBadRequest, map[string]any{"ok": false, "error": "invalid_request"})
+		return
+	}
+	fromPlatform := strings.ToLower(strings.TrimSpace(req.FromPlatform))
+	if fromPlatform == "" {
+		fromPlatform = "claude"
+	}
+	exePath := teamDashboardExePath()
+	prompt := buildDashboardDesktopRotatePrompt(exePath, project, cleanAlias, fromPlatform, strings.TrimSpace(req.GroupID), strings.TrimSpace(req.SessionName))
+	writeDashboardJSON(w, http.StatusOK, map[string]any{
+		"ok":         true,
+		"prompt":     prompt,
+		"from_alias": cleanAlias,
+		"group_id":   strings.TrimSpace(req.GroupID),
+	})
+}
+
+// handleDashboardSessionRotateLocalLaunchClaude launches a local Claude window
+// on THIS machine using an already-authorized rotation grant on the center.
+func handleDashboardSessionRotateLocalLaunchClaude(w http.ResponseWriter, r *http.Request, home string) {
+	var req struct {
+		Project     string `json:"project"`
+		Alias       string `json:"alias"`
+		ProjectName string `json:"project_name"`
+		GroupID     string `json:"group_id"`
+		SessionName string `json:"session_name"`
+	}
+	if !decodeDashboardJSON(w, r, &req) {
+		return
+	}
+	project := strings.ToLower(strings.TrimSpace(req.Project))
+	cleanAlias := strings.TrimPrefix(strings.TrimSpace(req.Alias), "@")
+	if !uuidPattern.MatchString(project) || cleanAlias == "" || strings.ContainsAny(cleanAlias, "\r\n\x00") {
+		writeDashboardJSON(w, http.StatusBadRequest, map[string]any{"ok": false, "error": "invalid_request"})
+		return
+	}
+	wsCfg := readTeamWorkspaceConfig(home)
+	dir, _ := resolveProjectDefaultDirWithConfig(home, project, nil, wsCfg)
+	if dir == "" {
+		writeDashboardJSON(w, http.StatusBadRequest, map[string]any{"ok": false, "code": "NO_DEFAULT_DIR", "error": "尚未设置本项目在本机的默认目录，请先设置一次目录后再启动 Claude 接班。"})
+		return
+	}
+	exePath := teamDashboardExePath()
+	projName := strings.TrimSpace(req.ProjectName)
+	if projName == "" {
+		projName = lookupProjectName(r.Context(), filepath.Join(home, "team.db"), project)
+	}
+	extraArgs := effectiveClaudeDefaultArgs(wsCfg, project)
+	display := cleanWindowTitle(req.SessionName)
+	if display == "" || teamClaudeMetadataLaunchName.MatchString(display) {
+		display = cleanWindowTitle("接班 " + cleanAlias)
+	}
+	prompt := buildDashboardClaudeRotatePrompt(exePath, project, cleanAlias, strings.TrimSpace(req.GroupID))
+	if launchErr := teamDashboardLaunchClaude(home, exePath, project, projName, "", dir, display, display, prompt, extraArgs, false); launchErr != nil {
+		writeDashboardJSON(w, http.StatusBadRequest, map[string]any{"ok": false, "code": "LAUNCH_FAILED", "error": launchErr.Error()})
+		return
+	}
+	writeDashboardJSON(w, http.StatusOK, map[string]any{
+		"ok":           true,
+		"dir":          dir,
+		"window_title": formatClaudeWindowTitle(projName, display),
+		"prompt":       prompt,
+		"from_alias":   cleanAlias,
+		"group_id":     strings.TrimSpace(req.GroupID),
 	})
 }

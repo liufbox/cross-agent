@@ -213,7 +213,7 @@ function Copy-AgentLinkPackage {
         }
     }
 
-    $rootFiles = @('Start-AgentLink.ps1', 'Start-AgentLink.cmd', '一键安装.cmd', '安装到开始菜单.cmd', '使用手册.html', 'SHA256SUMS.txt')
+    $rootFiles = @('Start-AgentLink.ps1', 'Start-AgentLink.cmd', '一键安装.cmd', '安装到开始菜单.cmd', '使用手册.html', 'AI使用说明.md', 'SHA256SUMS.txt')
     foreach ($name in $rootFiles) {
         $src = Join-Path $srcFull $name
         if (Test-Path -LiteralPath $src -PathType Leaf) {
