@@ -69,7 +69,26 @@ if (-not (Test-Path -LiteralPath $agentLinkExe -PathType Leaf)) { throw "AgentLi
 $oldHome = [Environment]::GetEnvironmentVariable('AGENTLINK_HOME', 'Process')
 $oldPeer = [Environment]::GetEnvironmentVariable('AGENTLINK_CLAUDE_PEER', 'Process')
 $oldTitleExe = [Environment]::GetEnvironmentVariable('AGENTLINK_CLAUDE_TITLE_EXE', 'Process')
-$claude = Get-Command claude.exe -ErrorAction Stop
+function Resolve-TeamClaudeCommand {
+    param([string]$UserProfileDir = ([Environment]::GetFolderPath('UserProfile')))
+    $cmd = Get-Command claude.exe -ErrorAction SilentlyContinue
+    if ($cmd -and $cmd.Source) { return [string]$cmd.Source }
+    if ($UserProfileDir) {
+        $localExe = Join-Path $UserProfileDir '.local\bin\claude.exe'
+        if (Test-Path -LiteralPath $localExe -PathType Leaf) { return $localExe }
+    }
+    $cmdShim = Get-Command claude.cmd -ErrorAction SilentlyContinue
+    if ($cmdShim -and $cmdShim.Source) { return [string]$cmdShim.Source }
+    if ($env:APPDATA) {
+        $npmShim = Join-Path $env:APPDATA 'npm\claude.cmd'
+        if (Test-Path -LiteralPath $npmShim -PathType Leaf) { return $npmShim }
+    }
+    throw '未找到 Claude Code 可执行文件（claude.exe 或 claude.cmd）。请先安装 Claude Code 并确认其已加入 PATH。'
+}
+
+if ($MyInvocation.InvocationName -eq '.') { return }
+
+$claudeExe = Resolve-TeamClaudeCommand
 if ($Directory) {
     $Directory = Resolve-FullPathFromPwd $Directory
     if (-not (Test-Path -LiteralPath $Directory -PathType Container)) { throw "Claude workspace not found: $Directory" }
@@ -252,7 +271,7 @@ try {
             if (Test-Path -LiteralPath $chcp -PathType Leaf) { $null = & $chcp 65001 2>$null }
         }
     } catch {}
-    & $claude.Source @claudeArgs
+    & $claudeExe @claudeArgs
     $result = $LASTEXITCODE
 } finally {
     if ($Directory) { Pop-Location }

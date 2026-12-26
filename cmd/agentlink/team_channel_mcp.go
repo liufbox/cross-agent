@@ -360,6 +360,7 @@ func runTeamChannelInboxTool(ctx context.Context, home string, identity team.Req
 	} else if response.RoleHint == "" && roleHintOperation("inbox") {
 		response.RoleHint = teamRoleSyncHint(response)
 	}
+	enrichTeamResponseSessionNames(ctx, home, &response, "", "")
 	return marshalToolJSON(response)
 }
 
@@ -414,6 +415,7 @@ func runTeamChannelRecoverListTool(ctx context.Context, home string, identity te
 		}
 	}
 	var buf bytes.Buffer
+	enrichTeamResponseSessionNames(ctx, home, &response, "", "")
 	if err := printTeamRecovery(&buf, response); err != nil {
 		return "", err
 	}
@@ -560,6 +562,7 @@ func runTeamChannelInboxBatchTool(ctx context.Context, home string, identity tea
 	if !strings.EqualFold(response.State, "PENDING") && !strings.EqualFold(response.Self.State, "PENDING") && response.MasterHint == "" {
 		response.MasterHint = teamMasterHint(response)
 	}
+	enrichTeamResponseSessionNames(ctx, home, &response, "", "")
 	res := batchInboxResult{
 		Project:    response.Project,
 		Count:      len(response.BatchInbox),

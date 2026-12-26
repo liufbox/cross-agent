@@ -224,3 +224,83 @@ func TestLocalTeamNamedMembersUsesVerifiedClaudeLaunchNameAndLegacyTitleIsQueryO
 	}
 	t.Fatal("Claude member missing")
 }
+
+func TestEnrichTeamResponseSessionNames(t *testing.T) {
+	t.Setenv("CLAUDE_CONFIG_DIR", t.TempDir())
+	home := t.TempDir()
+	dbPath := filepath.Join(home, "team.db")
+	s, err := team.Open(dbPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer s.Close()
+
+	masterNative := "11111111-2222-4333-8444-111111111111"
+	created, err := s.Do(team.Request{Op: "create", Project: "enrich", Platform: "codex", Native: masterNative, Secret: "master-secret", Alias: "member-29"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	master, err := s.Do(team.Request{Op: "verify", Project: created.Project, Platform: "codex", Native: masterNative, Secret: "master-secret", Challenge: created.Challenge})
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	claudeNative := "22222222-2222-4333-8444-222222222222"
+	joined, err := s.Do(team.Request{Op: "join", Project: created.Project, Platform: "claude", Native: claudeNative, Secret: "claude-secret", Alias: "member-11", Peer: "al-222222222222"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	worker, err := s.Do(team.Request{Op: "verify", Project: created.Project, Platform: "claude", Native: claudeNative, Secret: "claude-secret", Challenge: joined.Challenge})
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	codexHome := t.TempDir()
+	t.Setenv("CODEX_HOME", codexHome)
+	if err := os.WriteFile(filepath.Join(codexHome, "session_index.jsonl"), []byte(`{"id":"`+masterNative+`","thread_name":"PM"}`+"\n"), 0600); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.MkdirAll(filepath.Join(home, "claude-sessions", claudeNative), 0700); err != nil {
+		t.Fatal(err)
+	}
+	if err := saveTeamClaudeTitle(home, claudeNative, "规格"); err != nil {
+		t.Fatal(err)
+	}
+
+	resp := team.Response{
+		Project:     created.Project,
+		State:       "READY",
+		Self:        worker.Self,
+		MasterAlias: "member-29",
+		Messages: []team.Message{
+			{ID: "msg-1", From: "member-29", To: "member-11"},
+		},
+		BatchInbox: []team.BatchInboxItem{
+			{ID: "msg-2", OK: true, Message: &team.Message{ID: "msg-2", From: "member-11", To: "member-29"}},
+		},
+	}
+	enrichTeamResponseSessionNames(context.Background(), home, &resp, master.Self.ID, "@member-29")
+	if resp.SelfSessionName != "规格" || resp.TargetSessionName != "PM" || resp.MasterSessionName != "PM" {
+		t.Fatalf("unexpected response session names: self=%q target=%q master=%q", resp.SelfSessionName, resp.TargetSessionName, resp.MasterSessionName)
+	}
+	if resp.Messages[0].FromSessionName != "PM" || resp.Messages[0].ToSessionName != "规格" {
+		t.Fatalf("unexpected message session names: %+v", resp.Messages[0])
+	}
+	if resp.BatchInbox[0].Message.FromSessionName != "规格" || resp.BatchInbox[0].Message.ToSessionName != "PM" {
+		t.Fatalf("unexpected batch inbox session names: %+v", resp.BatchInbox[0].Message)
+	}
+
+	// PENDING responses must never be enriched.
+	pending := team.Response{Project: created.Project, State: "PENDING", Self: worker.Self, MasterAlias: "member-29"}
+	enrichTeamResponseSessionNames(context.Background(), home, &pending, master.Self.ID, "@member-29")
+	if pending.SelfSessionName != "" || pending.TargetSessionName != "" || pending.MasterSessionName != "" {
+		t.Fatalf("PENDING response leaked session names: %+v", pending)
+	}
+
+	// Missing DB degrades gracefully without error.
+	missing := team.Response{Project: created.Project, State: "READY", Self: worker.Self, MasterAlias: "member-29"}
+	enrichTeamResponseSessionNames(context.Background(), t.TempDir(), &missing, master.Self.ID, "@member-29")
+	if missing.SelfSessionName != "" || missing.TargetSessionName != "" || missing.MasterSessionName != "" {
+		t.Fatalf("missing DB should leave session names empty: %+v", missing)
+	}
+}

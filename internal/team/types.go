@@ -173,6 +173,9 @@ type Response struct {
 	MasterAlias       string           `json:"master_alias,omitempty"`
 	RoleHint          string           `json:"role_hint,omitempty"`
 	Self              Member           `json:"self,omitempty"`
+	SelfSessionName   string           `json:"self_session_name,omitempty"`
+	TargetSessionName string           `json:"target_session_name,omitempty"`
+	MasterSessionName string           `json:"master_session_name,omitempty"`
 	Members           []Member         `json:"members,omitempty"`
 	Messages          []Message        `json:"messages,omitempty"`
 	Counts            map[string]int64 `json:"counts,omitempty"`
@@ -237,7 +240,9 @@ type Message struct {
 	ID                 string `json:"id,omitempty"`
 	Seq                int64  `json:"seq,omitempty"`
 	From               string `json:"from,omitempty"`
+	FromSessionName    string `json:"from_session_name,omitempty"`
 	To                 string `json:"to,omitempty"`
+	ToSessionName      string `json:"to_session_name,omitempty"`
 	Route              string `json:"route,omitempty"`
 	Text               string `json:"text,omitempty"`
 	BodyAvailable      *bool  `json:"body_available,omitempty"`

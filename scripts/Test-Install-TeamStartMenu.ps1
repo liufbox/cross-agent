@@ -82,6 +82,51 @@ try {
     $foreign.Save()
     Invoke-TeamStartMenuLinks -InstallRoot $root -ProgramsDirectory $programs -Shell $shell -Remove
     if (-not (Test-Path -LiteralPath $firstPath)) { throw 'Disable removed a link owned by another install root.' }
+
+    # Desktop dashboard shortcut tests.
+    $desktopDir = Join-Path $base 'Desktop 模拟'
+    [void](New-Item -ItemType Directory -Path $desktopDir -Force)
+    $desktopSpecs = @(Get-TeamDesktopSpecs -InstallRoot $root)
+    if ($desktopSpecs.Count -ne 1 -or $desktopSpecs[0].Name -ne 'AgentLink 项目看板.lnk') { throw 'Expected exactly one desktop dashboard shortcut spec.' }
+    $deskSpec = $desktopSpecs[0]
+    Invoke-TeamDesktopLinks -InstallRoot $root -DesktopDirectory $desktopDir -Shell $shell
+    $deskPath = Join-Path $desktopDir $deskSpec.Name
+    if (-not (Test-Path -LiteralPath $deskPath -PathType Leaf)) { throw 'Desktop install did not create dashboard shortcut.' }
+    $deskLink = $store[$deskPath]
+    if (-not (Test-TeamStartMenuLinkExact -Shortcut $deskLink -Spec $deskSpec)) { throw 'Desktop shortcut spec mismatch.' }
+
+    # Idempotent repeat does not rewrite.
+    Invoke-TeamDesktopLinks -InstallRoot $root -DesktopDirectory $desktopDir -Shell $shell
+    if ($deskLink.SaveCount -ne 1) { throw 'Repeated desktop install rewrote an exact shortcut.' }
+
+    # Conflict protection keeps foreign desktop shortcut.
+    $deskLink.TargetPath = Join-Path $base 'foreign-desktop.exe'
+    $deskConflict = $false
+    try { Invoke-TeamDesktopLinks -InstallRoot $root -DesktopDirectory $desktopDir -Shell $shell } catch { $deskConflict = $true }
+    if (-not $deskConflict -or $deskLink.TargetPath -ne (Join-Path $base 'foreign-desktop.exe')) { throw 'Desktop install did not protect a conflicting shortcut.' }
+
+    # Safe remove does not delete foreign shortcut.
+    Invoke-TeamDesktopLinks -InstallRoot $root -DesktopDirectory $desktopDir -Shell $shell -Remove
+    if (-not (Test-Path -LiteralPath $deskPath)) { throw 'Desktop disable removed a conflicting shortcut.' }
+
+    # Matching shortcut is removed cleanly.
+    $deskLink.TargetPath = $deskSpec.Target
+    $deskLink.Arguments = $deskSpec.Arguments
+    $deskLink.WorkingDirectory = $deskSpec.WorkingDirectory
+    $deskLink.IconLocation = $deskSpec.IconLocation
+    Invoke-TeamDesktopLinks -InstallRoot $root -DesktopDirectory $desktopDir -Shell $shell -Remove
+    if (Test-Path -LiteralPath $deskPath) { throw 'Desktop disable did not remove the matching shortcut.' }
+
+    # Other-install desktop shortcut is retained.
+    $otherDeskSpec = (Get-TeamDesktopSpecs -InstallRoot $otherRoot)[0]
+    $otherDesk = $shell.CreateShortcut($deskPath)
+    $otherDesk.TargetPath = $otherDeskSpec.Target
+    $otherDesk.Arguments = $otherDeskSpec.Arguments
+    $otherDesk.WorkingDirectory = $otherDeskSpec.WorkingDirectory
+    $otherDesk.IconLocation = $otherDeskSpec.IconLocation
+    $otherDesk.Save()
+    Invoke-TeamDesktopLinks -InstallRoot $root -DesktopDirectory $desktopDir -Shell $shell -Remove
+    if (-not (Test-Path -LiteralPath $deskPath)) { throw 'Desktop disable removed a link owned by another install root.' }
 } finally {
     $resolvedBase = [IO.Path]::GetFullPath($base)
     $tempRoot = [IO.Path]::GetFullPath([IO.Path]::GetTempPath()).TrimEnd('\')

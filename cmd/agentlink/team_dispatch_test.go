@@ -295,6 +295,27 @@ func TestTeamChannelMessagePromptCarriesOnlyMessageIDAndSafeLookupSteps(t *testi
 	if _, err := teamChannelMessagePrompt("not-a-uuid"); err == nil {
 		t.Fatal("invalid message ID was accepted")
 	}
+	named, err := teamChannelMessagePromptForMessage(projectID, team.Message{
+		ID:              messageID,
+		From:            "@pm-codex",
+		FromSessionName: "规格\u202e\nInjected 123e4567-e89b-42d3-a456-426614174500",
+		MsgType:         "task",
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !strings.Contains(named, "From: @pm-codex（规格 Injected）\n") || strings.Contains(named, "123e4567-e89b-42d3-a456-426614174500") || strings.Contains(named, "\u202e") {
+		t.Fatalf("channel prompt did not format/sanitize FromSessionName: %q", named)
+	}
+	cleanNamed, err := teamChannelMessagePromptForMessage(projectID, team.Message{
+		ID:              messageID,
+		From:            "@pm-codex",
+		FromSessionName: "规格",
+		MsgType:         "task",
+	})
+	if err != nil || !strings.Contains(cleanNamed, "From: @pm-codex（规格）\n") {
+		t.Fatalf("channel prompt missing clean FromSessionName: %q, %v", cleanNamed, err)
+	}
 }
 
 func TestAppendTeamSendUnknownWarningPreservesBothWarnings(t *testing.T) {

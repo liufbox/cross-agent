@@ -1905,7 +1905,8 @@ func (d *teamDispatch) dispatchCodexWithBackoff(ctx context.Context, nativeID st
 	}
 	msg := response.Messages[0]
 	agentlinkExe, _ := os.Executable()
-	payload := formatCodexPointerNotice(agentlinkExe, response.Name, msg.ID, msg.From, msg.MsgType)
+	senderName := resolveProjectNameLookupCLI(ctx, d.home, response.Project, []string{msg.From}, nil).alias(msg.From)
+	payload := formatCodexPointerNoticeWithSenderName(agentlinkExe, response.Name, msg.ID, msg.From, senderName, msg.MsgType)
 	deliveryDigest := sha256Hex(payload)
 	state := "UNKNOWN"
 	reason := "CODEX_QUEUE_FAILED"
@@ -2189,7 +2190,7 @@ func appxCodexRoot(ctx context.Context) (string, error) {
 	callCtx, cancel := context.WithTimeout(ctx, 25*time.Second)
 	defer cancel()
 	var out boundedOutput
-	cmd := exec.CommandContext(callCtx, "powershell.exe", "-NoProfile", "-NonInteractive", "-Command", command)
+	cmd := exec.CommandContext(callCtx, windowsPowerShellPath(), "-NoProfile", "-NonInteractive", "-Command", command)
 	cmd.WaitDelay = 5 * time.Second
 	cmd.Stdout = &out
 	cmd.Stderr = io.Discard
@@ -2477,7 +2478,11 @@ func teamChannelMessagePromptForMessage(project string, msg team.Message) (strin
 	b.WriteString("ID: " + id + "\n")
 	from := strings.TrimPrefix(strings.TrimSpace(msg.From), "@")
 	if from != "" && teamChannelAliasPattern.MatchString(from) {
-		b.WriteString("From: @" + from + "\n")
+		if sn := cleanNoticeSessionName(msg.FromSessionName); sn != "" {
+			b.WriteString("From: @" + from + "（" + sn + "）\n")
+		} else {
+			b.WriteString("From: @" + from + "\n")
+		}
 	}
 	proj := strings.ToLower(strings.TrimSpace(project))
 	if proj != "" && uuidPattern.MatchString(proj) {
@@ -2687,6 +2692,9 @@ func (c *command) pollTeamChannel(ctx context.Context, home, platform, native st
 		}
 		msg := response.Messages[0]
 		state := "UNKNOWN"
+		if sn := resolveProjectNameLookupCLI(ctx, home, response.Project, []string{msg.From}, nil).alias(msg.From); sn != "" {
+			msg.FromSessionName = sn
+		}
 		prompt, promptErr := teamChannelMessagePromptForMessage(response.Project, msg)
 		var writeErr error
 		var callMS *int64
