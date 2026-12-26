@@ -1408,7 +1408,7 @@ func appxCodexRoot(ctx context.Context) (string, error) {
 	callCtx, cancel := context.WithTimeout(ctx, 25*time.Second)
 	defer cancel()
 	var out boundedOutput
-	cmd := exec.CommandContext(callCtx, "powershell.exe", "-NoProfile", "-NonInteractive", "-Command", command)
+	cmd := exec.CommandContext(callCtx, windowsPowerShellPath(), "-NoProfile", "-NonInteractive", "-Command", command)
 	cmd.WaitDelay = 5 * time.Second
 	cmd.Stdout = &out
 	cmd.Stderr = io.Discard

@@ -1,4 +1,4 @@
-﻿param([switch]$Disable, [switch]$Pin)
+﻿param([switch]$Disable, [switch]$Pin, [switch]$Desktop)
 
 $ErrorActionPreference = 'Stop'
 
@@ -28,6 +28,12 @@ function Get-TeamStartMenuSpecs {
     )
 }
 
+function Get-TeamDesktopSpecs {
+    param([Parameter(Mandatory)][string]$InstallRoot)
+    $specs = @(Get-TeamStartMenuSpecs -InstallRoot $InstallRoot)
+    return @($specs | Where-Object { $_.Name -eq 'AgentLink 项目看板.lnk' })
+}
+
 function Test-TeamStartMenuLink {
     param([Parameter(Mandatory)]$Shortcut, [Parameter(Mandatory)]$Spec)
     try { $target = [System.IO.Path]::GetFullPath([string]$Shortcut.TargetPath) } catch { return $false }
@@ -43,30 +49,30 @@ function Test-TeamStartMenuLinkExact {
         [string]$Shortcut.IconLocation -eq [string]$Spec.IconLocation
 }
 
-function Invoke-TeamStartMenuLinks {
+function Invoke-TeamShortcutSpecs {
     param(
-        [Parameter(Mandatory)][string]$InstallRoot,
-        [Parameter(Mandatory)][string]$ProgramsDirectory,
+        [Parameter(Mandatory)][array]$Specs,
+        [Parameter(Mandatory)][string]$Directory,
         [Parameter(Mandatory)]$Shell,
+        [Parameter(Mandatory)][string]$ConflictLabel,
         [switch]$Remove
     )
 
-    $specs = Get-TeamStartMenuSpecs -InstallRoot $InstallRoot
-    # Check both names before writing either shortcut.
+    # Check all names before writing any shortcut.
     if (-not $Remove) {
-        foreach ($spec in $specs) {
-            $path = Join-Path $ProgramsDirectory $spec.Name
+        foreach ($spec in $Specs) {
+            $path = Join-Path $Directory $spec.Name
             if (Test-Path -LiteralPath $path) {
                 $existing = Get-Item -LiteralPath $path -Force
                 if ($existing.PSIsContainer -or ($existing.Attributes -band [IO.FileAttributes]::ReparsePoint) -or
                     -not (Test-TeamStartMenuLink -Shortcut ($Shell.CreateShortcut($path)) -Spec $spec)) {
-                    throw "开始菜单中存在同名的其他入口，请先核对原安装：$path"
+                    throw "${ConflictLabel}中存在同名的其他入口，请先核对原安装：$path"
                 }
             }
         }
     }
-    foreach ($spec in $specs) {
-        $path = Join-Path $ProgramsDirectory $spec.Name
+    foreach ($spec in $Specs) {
+        $path = Join-Path $Directory $spec.Name
         if (Test-Path -LiteralPath $path) {
             $link = $Shell.CreateShortcut($path)
             if ($Remove) {
@@ -75,7 +81,7 @@ function Invoke-TeamStartMenuLinks {
                 continue
             }
             if (-not (Test-TeamStartMenuLink -Shortcut $link -Spec $spec)) {
-                throw "Start Menu link name is occupied by a different target or arguments: $path"
+                throw "Shortcut link name is occupied by a different target or arguments: $path"
             }
             if (Test-TeamStartMenuLinkExact -Shortcut $link -Spec $spec) { continue }
         } elseif ($Remove) {
@@ -90,6 +96,28 @@ function Invoke-TeamStartMenuLinks {
         $link.IconLocation = $spec.IconLocation
         $link.Save()
     }
+}
+
+function Invoke-TeamStartMenuLinks {
+    param(
+        [Parameter(Mandatory)][string]$InstallRoot,
+        [Parameter(Mandatory)][string]$ProgramsDirectory,
+        [Parameter(Mandatory)]$Shell,
+        [switch]$Remove
+    )
+
+    Invoke-TeamShortcutSpecs -Specs (Get-TeamStartMenuSpecs -InstallRoot $InstallRoot) -Directory $ProgramsDirectory -Shell $Shell -ConflictLabel '开始菜单' -Remove:$Remove
+}
+
+function Invoke-TeamDesktopLinks {
+    param(
+        [Parameter(Mandatory)][string]$InstallRoot,
+        [Parameter(Mandatory)][string]$DesktopDirectory,
+        [Parameter(Mandatory)]$Shell,
+        [switch]$Remove
+    )
+
+    Invoke-TeamShortcutSpecs -Specs @(Get-TeamDesktopSpecs -InstallRoot $InstallRoot) -Directory $DesktopDirectory -Shell $Shell -ConflictLabel '桌面' -Remove:$Remove
 }
 
 function Get-TeamPinAction($Verb) {
@@ -114,7 +142,7 @@ function Request-TeamStartPin($Folder, [string]$Name) {
 }
 
 function Invoke-TeamStartMenuInstallScript {
-    param([switch]$Remove)
+    param([switch]$Remove, [switch]$IncludeDesktop)
     $installRoot = [System.IO.Path]::GetFullPath((Join-Path $PSScriptRoot '..'))
     if (-not $Remove) {
         foreach ($relative in @('Start-AgentLink.cmd','Start-AgentLink.ps1','bin\team\agentlink.exe')) {
@@ -126,19 +154,37 @@ function Invoke-TeamStartMenuInstallScript {
     $programs = [Environment]::GetFolderPath([Environment+SpecialFolder]::Programs)
     if (-not $programs) { throw 'Could not locate the current-user Programs folder.' }
     if (-not (Test-Path -LiteralPath $programs -PathType Container)) {
-        if ($Remove) { return }
-        [void](New-Item -ItemType Directory -Path $programs -Force)
+        if (-not $Remove) {
+            [void](New-Item -ItemType Directory -Path $programs -Force)
+        }
     }
+    $desktopDir = [Environment]::GetFolderPath([Environment+SpecialFolder]::DesktopDirectory)
     $shell = New-Object -ComObject WScript.Shell
     try {
-        Invoke-TeamStartMenuLinks -InstallRoot $installRoot -ProgramsDirectory $programs -Shell $shell -Remove:$Remove
+        if (Test-Path -LiteralPath $programs -PathType Container) {
+            Invoke-TeamStartMenuLinks -InstallRoot $installRoot -ProgramsDirectory $programs -Shell $shell -Remove:$Remove
+        }
+        if ($Remove) {
+            if ($desktopDir -and (Test-Path -LiteralPath $desktopDir -PathType Container)) {
+                Invoke-TeamDesktopLinks -InstallRoot $installRoot -DesktopDirectory $desktopDir -Shell $shell -Remove
+            }
+        } elseif ($IncludeDesktop) {
+            if (-not $desktopDir) { throw 'Could not locate the current-user Desktop folder.' }
+            if (-not (Test-Path -LiteralPath $desktopDir -PathType Container)) {
+                [void](New-Item -ItemType Directory -Path $desktopDir -Force)
+            }
+            Invoke-TeamDesktopLinks -InstallRoot $installRoot -DesktopDirectory $desktopDir -Shell $shell
+        }
     } finally {
         if ($null -ne $shell) { [void][System.Runtime.InteropServices.Marshal]::FinalReleaseComObject($shell) }
     }
-    if ($Remove) { Write-Host '已处理此安装目录对应的开始菜单入口。项目数据和登录项保持不变。'; return }
+    if ($Remove) { Write-Host '已处理此安装目录对应的开始菜单与桌面入口。项目数据和登录项保持不变。'; return }
     Write-Host '已添加到当前用户的开始菜单。搜索 AgentLink 可找到以下两个入口。'
     Write-Host 'AgentLink          打开中文启动菜单'
     Write-Host 'AgentLink 项目看板   直接查看项目与会话状态'
+    if ($IncludeDesktop) {
+        Write-Host '已在桌面创建入口：AgentLink 项目看板'
+    }
     if ($Pin) {
         $desktop = New-Object -ComObject Shell.Application
         try {
@@ -158,4 +204,4 @@ function Invoke-TeamStartMenuInstallScript {
     }
 }
 
-if ($MyInvocation.InvocationName -ne '.') { Invoke-TeamStartMenuInstallScript -Remove:$Disable }
+if ($MyInvocation.InvocationName -ne '.') { Invoke-TeamStartMenuInstallScript -Remove:$Disable -IncludeDesktop:$Desktop }

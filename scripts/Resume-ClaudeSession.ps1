@@ -32,7 +32,20 @@ $mcpPath = Join-Path $project.directory ($Slot + '-mcp.json')
 $mcp = [ordered]@{ mcpServers = [ordered]@{ ('lab' + $number) = [ordered]@{ type = 'stdio'; command = [string]$project.executable; args = @('bridge','--addr',[string]$project.addr,'--adapter-file',$adapterPath) } } }
 $encoding = New-Object System.Text.UTF8Encoding($false)
 [System.IO.File]::WriteAllText($mcpPath, (ConvertTo-Json -InputObject $mcp -Depth 8) + [Environment]::NewLine, $encoding)
-$claude = Get-Command claude.exe -ErrorAction Stop
+function Resolve-TeamClaudeCommand {
+    $cmd = Get-Command claude.exe -ErrorAction SilentlyContinue
+    if ($cmd -and $cmd.Source) { return [string]$cmd.Source }
+    $localExe = Join-Path ([Environment]::GetFolderPath('UserProfile')) '.local\bin\claude.exe'
+    if (Test-Path -LiteralPath $localExe -PathType Leaf) { return $localExe }
+    $cmdShim = Get-Command claude.cmd -ErrorAction SilentlyContinue
+    if ($cmdShim -and $cmdShim.Source) { return [string]$cmdShim.Source }
+    if ($env:APPDATA) {
+        $npmShim = Join-Path $env:APPDATA 'npm\claude.cmd'
+        if (Test-Path -LiteralPath $npmShim -PathType Leaf) { return $npmShim }
+    }
+    throw '未找到 Claude Code 可执行文件（claude.exe 或 claude.cmd）。请先安装 Claude Code 并确认其已加入 PATH。'
+}
+$claudeExe = Resolve-TeamClaudeCommand
 $args = @('--resume',[string]$binding.native_id,'--mcp-config',$mcpPath,'--dangerously-load-development-channels',('server:lab' + $number))
-& $claude.Source @args
+& $claudeExe @args
 exit $LASTEXITCODE
