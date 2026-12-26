@@ -1890,7 +1890,7 @@ func (m *lanManager) HandleLocalOp(ctx context.Context, req lanLocalRequest) lan
 	case "register":
 		return m.opRegister(ctx, req)
 	case "unregister":
-		return m.opUnregister(ctx)
+		return m.opUnregister(ctx, req)
 	case "share":
 		return m.opShare(req)
 	case "unshare":
@@ -2191,7 +2191,11 @@ func (m *lanManager) opRegister(ctx context.Context, req lanLocalRequest) lanLoc
 	if err != nil {
 		return lanLocalResponse{Error: err.Error()}
 	}
-	machineName := sanitizeLanMachineName(req.Name)
+	rawName := strings.TrimSpace(req.MachineName)
+	if rawName == "" {
+		rawName = strings.TrimSpace(req.Name)
+	}
+	machineName := sanitizeLanMachineName(rawName)
 	if machineName == "" {
 		machineName = m.defaultMachineName()
 	}
@@ -2208,6 +2212,9 @@ func (m *lanManager) opRegister(ctx context.Context, req lanLocalRequest) lanLoc
 	}
 	if err := m.store.SaveLanTeamConfig(cfg); err != nil {
 		return lanLocalResponse{Error: err.Error()}
+	}
+	if rawName != "" {
+		_, _ = m.store.SaveLocalMachineName(machineName, id.MachineID)
 	}
 	var warning string
 	if cfg.DirectoryURL != "" {
@@ -2235,7 +2242,31 @@ func (m *lanManager) opRegister(ctx context.Context, req lanLocalRequest) lanLoc
 	return resp
 }
 
-func (m *lanManager) opUnregister(ctx context.Context) lanLocalResponse {
+func (m *lanManager) opUnregister(ctx context.Context, req lanLocalRequest) lanLocalResponse {
+	if !req.Force {
+		if shared, err := m.store.ListLanSharedProjects(); err == nil {
+			activeShared := 0
+			for _, sp := range shared {
+				if sp.Enabled && !sp.Retired {
+					activeShared++
+				}
+			}
+			if activeShared > 0 {
+				return lanLocalResponse{Error: fmt.Sprintf("当前本机仍有 %d 个正在共享的中心项目，请先停止共享后再注销（避免误断队友连接；如确认强制退出可加 --force）。", activeShared)}
+			}
+		}
+		if outbox, err := m.store.ListStagedOutbox(""); err == nil {
+			stagedCount := 0
+			for _, o := range outbox {
+				if strings.EqualFold(o.State, "STAGED") {
+					stagedCount++
+				}
+			}
+			if stagedCount > 0 {
+				return lanLocalResponse{Error: fmt.Sprintf("当前本机仍有 %d 条待补交的跨机暂存消息，请先恢复连接完成补交后再注销（如确认强制退出可加 --force）。", stagedCount)}
+			}
+		}
+	}
 	if cfg, ok, err := m.store.GetLanTeamConfig(); err == nil && ok && cfg.DirectoryURL != "" {
 		if id := m.peekIdentity(); id != nil {
 			if client, err := directory.NewClient(cfg.DirectoryURL, lanDirTimeout); err == nil {

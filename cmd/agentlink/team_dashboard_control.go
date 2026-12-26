@@ -1675,11 +1675,13 @@ func handleDashboardLanRegister(w http.ResponseWriter, r *http.Request, home str
 }
 
 func handleDashboardLanUnregister(w http.ResponseWriter, r *http.Request, home string) {
-	var req struct{}
+	var req struct {
+		Force bool `json:"force"`
+	}
 	if !decodeDashboardJSON(w, r, &req) {
 		return
 	}
-	resp, ok := callDashboardLanOp(w, r, home, lanLocalRequest{Op: "unregister"})
+	resp, ok := callDashboardLanOp(w, r, home, lanLocalRequest{Op: "unregister", Force: req.Force})
 	if !ok {
 		return
 	}

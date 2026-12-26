@@ -31,7 +31,7 @@ Subcommands:
   register       (--code-stdin | --file <path> | --from-package) [--name "<MachineName>"]
   rename         --name "<MachineName>"
   set-directory  --directory-url "<url>"
-  unregister
+  unregister     [--force]
   share          --project <UUID> [--rotate-token]
   unshare        --project <UUID> [--force]
   allowlist      --project <UUID> (--machines id1,id2 | --all)
@@ -339,10 +339,11 @@ func (c *command) teamLan(ctx context.Context, args []string) error {
 
 	case "unregister":
 		fs := newTeamLanFlagSet(sub, errOut)
+		force := fs.Bool("force", false, "force unregister even when shared projects or staged messages exist")
 		if err := parseTeamLanFlags(fs, rest); err != nil {
 			return err
 		}
-		req = lanLocalRequest{Op: "unregister"}
+		req = lanLocalRequest{Op: "unregister", Force: *force}
 
 	case "share":
 		fs := newTeamLanFlagSet(sub, errOut)

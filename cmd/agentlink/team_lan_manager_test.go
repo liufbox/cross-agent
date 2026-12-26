@@ -387,6 +387,39 @@ func TestLanManagerUnregisterReturnsToPureLocal(t *testing.T) {
 	}
 }
 
+func TestLanManagerUnregisterSafetyGuardAndRegisterMachineName(t *testing.T) {
+	fd := newFakeDirServer(t)
+	home := t.TempDir()
+	code := mustEncodeTeamCode(t, fd.URL())
+	ctx := context.Background()
+
+	s, mgr := newTestLanNode(t, home, nil)
+	projID := createTestLocalProject(t, s, "SharedGuard", "master")
+	reg := mgr.HandleLocalOp(ctx, lanLocalRequest{Op: "register", Code: code, MachineName: "协作笔记本-B"})
+	if !reg.OK {
+		t.Fatalf("register failed: %s", reg.Error)
+	}
+	if reg.MachineName != "协作笔记本-B" {
+		t.Fatalf("register MachineName=%q, want 协作笔记本-B", reg.MachineName)
+	}
+	if saved, err := s.GetLocalMachineName(); err != nil || saved != "协作笔记本-B" {
+		t.Fatalf("lan_local_profile=%q err=%v, want 协作笔记本-B", saved, err)
+	}
+	if sh := mgr.HandleLocalOp(ctx, lanLocalRequest{Op: "share", Project: projID}); !sh.OK {
+		t.Fatalf("share failed: %s", sh.Error)
+	}
+	// Blocked without Force while an active shared project exists.
+	blocked := mgr.HandleLocalOp(ctx, lanLocalRequest{Op: "unregister"})
+	if blocked.OK || !strings.Contains(blocked.Error, "共享") {
+		t.Fatalf("expected unregister safety guard error, got: %+v", blocked)
+	}
+	// Allowed with Force=true.
+	forced := mgr.HandleLocalOp(ctx, lanLocalRequest{Op: "unregister", Force: true})
+	if !forced.OK || forced.Registered {
+		t.Fatalf("expected forced unregister to succeed, got: %+v", forced)
+	}
+}
+
 func TestLanManagerAutoDiscoveryAndAllowlist(t *testing.T) {
 	fd := newFakeDirServer(t)
 	code := mustEncodeTeamCode(t, fd.URL())

@@ -227,12 +227,12 @@ func TestTeamDashboardLanAPIEndpoints(t *testing.T) {
 		t.Fatalf("unexpected forwarded register req: %+v", lastReq)
 	}
 
-	// unregister
+	// unregister (with force forwarding)
 	mockResp = lanLocalResponse{OK: true, Registered: false}
 	rr = httptest.NewRecorder()
-	h.ServeHTTP(rr, postDashboardAPI("http://127.0.0.1:43127/tok/api/lan/unregister", "127.0.0.1:43127", "http://127.0.0.1:43127", true, map[string]any{}))
-	if rr.Code != http.StatusOK || lastReq.Op != "unregister" {
-		t.Fatalf("unregister failed: code=%d op=%s body=%s", rr.Code, lastReq.Op, rr.Body.String())
+	h.ServeHTTP(rr, postDashboardAPI("http://127.0.0.1:43127/tok/api/lan/unregister", "127.0.0.1:43127", "http://127.0.0.1:43127", true, map[string]any{"force": true}))
+	if rr.Code != http.StatusOK || lastReq.Op != "unregister" || !lastReq.Force {
+		t.Fatalf("unregister failed: code=%d op=%s force=%v body=%s", rr.Code, lastReq.Op, lastReq.Force, rr.Body.String())
 	}
 
 	// team-init
@@ -439,7 +439,7 @@ func TestDashboardHTMLStaticGuards(t *testing.T) {
 		}
 	}
 
-	for _, want := range []string{"本地项目", "轮换并复制加入码", "中心电脑暂时离线，正在自动重连", "staged_outbox_count", "view-machine-btn", "lan/rename-machine", "lan/set-directory", "按机器", "project-filter-joined", "lan/allowlist", "session-rotate/local-prompt", "isClusterMode", "isProjectMultiMachine", "启用跨机协作"} {
+	for _, want := range []string{"本地项目", "轮换并复制加入码", "中心电脑暂时离线，正在自动重连", "staged_outbox_count", "view-machine-btn", "lan/rename-machine", "lan/set-directory", "按机器", "project-filter-joined", "lan/allowlist", "session-rotate/local-prompt", "hasCrossMachineProjects", "isClusterMode", "isProjectMultiMachine", "启用跨机协作"} {
 		if !strings.Contains(html, want) {
 			t.Fatalf("dashboard.html missing required UX copy %q", want)
 		}
