@@ -281,3 +281,9 @@ R7 单引擎架构与 R6.8（二级控制组、主动瘦身换班、批量收件
   1. `lanPollDispatchRequest` 新增 `known_ids`，`handleLANPollDispatch` 仅在存在未见新消息时立即返回，否则正常长轮询等待 `wakeCh`/超时；`runRemotePump` 同时保留同集快返退避（`1s -> 2s -> 5s -> 15s`）防御旧中心。
   2. `lan.NewTransport` 限流连接池并在 `lanManager` 内按 `(centerPin, machineID)` 缓存复用（上限 64，`Stop()` 时统一 `CloseIdleConnections`）；`directory.NewClient` 限流连接池并提供 `Close()`（全部调用点 `defer client.Close()`，纯校验改用 `directory.ValidateBaseURL`）。
   3. `UpdateLanPeerMachineName` 与 `UpdateRemoteProjectStatus` 在稳态轮询下抑制冗余 SQLite 写事务。
+
+### 10.1 单机模式与集群模式自动切换 UI
+
+- **自动判定（无手动开关）**：`isClusterMode()` 在 `lan.registered`、`shared_projects.length > 0`、`remote_projects.length > 0` 或任意项目具备 `lan_enabled`/`lan_role`（`center`/`participant`）/`lan_retired` 时返回 `true`；否则处于简洁单机模式，退回纯本机后自动恢复。
+- **单机模式精简**：隐藏侧边栏 `全部项目 / 本机已参与` 筛选条与角色角标、标题区角色/代次徽章、视图切换 `按机器` 按钮（缓存自动回退）、成员行机器徽章与搜索框 `/ 机器` 提示、详情抽屉「所在机器」字段；右上角按钮收轻为 `启用跨机协作`，弹窗默认仅呈现「加入已有团队」与「创建跨机团队」，`agl1:` 直连与单项目共享收入折叠区。
+- **集群模式按项目分层**：`isProjectMultiMachine(p)` 仅对跨机项目（或集群模式下包含 ≥2 台机器的项目）显示 `按机器` 视图、机器名徽章与「所在机器」字段；纯本机未共享项目在集群模式下仍保持简洁。

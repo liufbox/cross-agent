@@ -439,7 +439,7 @@ func TestDashboardHTMLStaticGuards(t *testing.T) {
 		}
 	}
 
-	for _, want := range []string{"本地项目", "轮换并复制加入码", "中心电脑暂时离线，正在自动重连", "staged_outbox_count", "view-machine-btn", "lan/rename-machine", "lan/set-directory", "按机器", "project-filter-joined", "lan/allowlist", "session-rotate/local-prompt"} {
+	for _, want := range []string{"本地项目", "轮换并复制加入码", "中心电脑暂时离线，正在自动重连", "staged_outbox_count", "view-machine-btn", "lan/rename-machine", "lan/set-directory", "按机器", "project-filter-joined", "lan/allowlist", "session-rotate/local-prompt", "isClusterMode", "isProjectMultiMachine", "启用跨机协作"} {
 		if !strings.Contains(html, want) {
 			t.Fatalf("dashboard.html missing required UX copy %q", want)
 		}
