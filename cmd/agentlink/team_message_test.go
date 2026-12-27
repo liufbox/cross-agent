@@ -102,7 +102,7 @@ func TestTeamProtocolCommandOffline(t *testing.T) {
 		t.Fatalf("team protocol failed: %v", err)
 	}
 	got := stdout.String()
-	for _, required := range []string{"recipient_checked=true", `disposition == "first"`, "team checkpoint", "RESPONSE_BLOCKED", "team consume", "原始会话名（@member-xx）"} {
+	for _, required := range []string{"recipient_checked=true", `disposition == "first"`, "team checkpoint", "RESPONSE_BLOCKED", "team consume", "原始会话名（@member-xx）", "inbox_batch", "ack_batch", "--bypass-tier", "team group", "team session-rotate", "handoff-brief"} {
 		if !strings.Contains(got, required) {
 			t.Fatalf("team protocol output omitted %q:\n%s", required, got)
 		}

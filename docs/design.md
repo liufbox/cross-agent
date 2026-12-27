@@ -1,5 +1,7 @@
 # 跨 Agent 通讯技术方案（单机正式版目标）
 
+> **阅读导航**：本文为 R6.3–R6.6 单机基础架构记录；后续 R6.7 任务账本、R6.8 二级控制与瘦身换班、R7 跨机协作、跨 Agent 协议及权威操作步骤，请分别参阅 [r6.7-master-tasks.md](r6.7-master-tasks.md)、[r6.8-two-tier-control.md](r6.8-two-tier-control.md)、[r7-unified-spec.md](r7-unified-spec.md)、[protocol.md](protocol.md) 与 [使用手册.html](../使用手册.html)。
+
 [R6.6 技术评审稿](r6.6.md)、[诊断记录](r6.6-diagnosis.md)及[看板与检测技术探索](r6.6-freshness.md)已完成评审，开发范围为 A（含 A1）、B1、D1。
 
 **2026-12-16 · R6.6 Antigravity App 接入候选方案，待实机验收。** 第 4 节新增专用路由，第 5 节定义接入与验收。Antigravity 发给 Antigravity 也经 Team，这是对 [现行规格](spec.md) 中同平台直达要求的明确例外。实现与验收以[可靠性修订](spec.md)为准。当前交付状态仍为“观察，收发待验收”。

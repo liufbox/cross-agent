@@ -22,7 +22,7 @@
 
 菜单 2 为 Codex、Claude Code 和 Antigravity 生成同一条加入提示。已有 Claude 终端可直接粘贴。若要新建 Claude 会话，选菜单 7 → 2，在文件夹对话框选择工作目录，再从另一个 AgentLink 窗口选菜单 2 生成加入提示。新建不要求已有项目。
 
-菜单 7 和 `scripts/Start-TeamClaude.ps1` 在新建、恢复时都会同时带上本会话的 MCP 配置、Channel 参数和 `--allow-dangerously-skip-permissions`。后者提供用 Shift+Tab 切换到跳过权限检查模式的选项，启动器不主动切换。仅在可信且隔离的环境使用，计划模式下部分操作也可能免确认。仍要按提示确认可信 Channel。直接执行 `claude --resume` 并只加权限参数无法加载本脚本的接收通道。运行中的会话需在安全点恢复一次才能应用新参数。启动时若首屏 10–20 秒内短暂提示 `server:agentlink · no MCP server configured with that name`，属 MCP 预热时序，可输入 `/mcp` 确认连接。项目和会话本地工作目录自动持久化到 `<teamHome>\local-workspaces.json`（含 CLI、Hook、`Start-TeamClaude.ps1` 与旧 Claude 会话头元数据回填），并自动规范化到项目根目录（`.worktrees`/`.claude`/`.local` 及 linked git worktree 不会覆盖已记录的有效项目根目录）。看板（菜单 9，24 小时无访问自动退出并支持单实例复用）已支持按 Agent 分组展示、顶部快捷操作栏、居中弹窗管理（新增 Claude / 批量恢复 / 修改目录 / 默认参数 / 移出预览）、免选目录一键恢复/新增 Claude 会话、服务重启一键起服以及离线老会话预览+弹窗确认移出。
+菜单 7 和 `scripts/Start-TeamClaude.ps1` 在新建、恢复时都会同时带上本会话的 MCP 配置、Channel 参数和 `--allow-dangerously-skip-permissions`。后者提供用 Shift+Tab 切换到跳过权限检查模式的选项，启动器不主动切换。仅在可信且隔离的环境使用，计划模式下部分操作也可能免确认。仍要按提示确认可信 Channel。直接执行 `claude --resume` 并只加权限参数无法加载本脚本的接收通道。运行中的会话需在安全点恢复一次才能应用新参数。启动时若首屏 10–20 秒内短暂提示 `server:agentlink · no MCP server configured with that name`，属 MCP 预热时序，可输入 `/mcp` 确认连接。项目和会话本地工作目录自动持久化到 `<teamHome>\local-workspaces.json`（含 CLI、Hook、`Start-TeamClaude.ps1` 与旧 Claude 会话头元数据回填），并自动规范化到项目根目录（`.worktrees`/`.claude`/`.local` 及 linked git worktree 不会覆盖已记录的有效项目根目录）。看板（菜单 9，24 小时无访问自动退出并支持单实例复用）已支持三视图切换（按二级组树形 / 跨机项目按机器 / 按 Agent，纯单机自动隐藏跨机控件）、`dashboard-endpoint.json` 端口持久化与断线重试恢复、顶部快捷操作栏、居中弹窗管理（防误点遮罩关闭；含新增 Claude / 批量恢复 / 修改目录 / 默认参数 / 移出预览）、统一 `原始会话名 (@alias)`、免选目录一键恢复/新增 Claude 会话、服务重启一键起服以及离线老会话预览+弹窗确认移出。
 
 **恢复原会话或处理 PENDING**。不要为了恢复通道另建会话。建议先打开新版菜单，再退出原终端，这样程序有机会找到工作目录。
 
@@ -201,7 +201,7 @@ SF4 请联合并发测试负责人复验两个套件，按同一编号回报实�
 
 **收件与回报**
 
-1. Claude 收到 `<channel source="agentlink">` 结构化收件事件（`ID` / `From` / `Project` / `Type`）时，优先调用 `server:agentlink` MCP 只读工具 `inbox(id="<消息ID>")` 获取正文并核验 `recipient_checked`，查不到对应来信就停止，切勿用其他会话代取。确认来源与职责后调用 `ack(id="<消息ID>")`（仅首次 `first` 开工），完成或可靠保存后调用 `consume(id="<消息ID>")`（或批量 `consume(ids=["<UUID1>", ...])`，单次最多 16 个 UUID）。`UNKNOWN` 状态提醒亦改为引导调用只读 MCP 工具 `recover_list(state="UNKNOWN")` 或 `inbox(id="<队首ID>")`，不改写共享状态。已打开的旧 Claude 终端可通过 `/mcp` 重连或重启会话获得新工具，过渡期仍可使用 CLI `team inbox --id <消息ID>`、`team ack --id <消息ID>`、`team consume --id <消息ID>`（或批量 `--ids <UUID1,UUID2,...>`，单次最多 16 个 UUID）。发回结果可使用 `team send --target '@发件地址' --ref <原消息ID> --text '结果及证据'`。请在原消息仍可关联时回复。
+1. Claude 收到 `<channel source="agentlink">` 结构化收件事件（`ID` / `From` / `Project` / `Type`）时，优先调用 `server:agentlink` MCP 只读工具 `inbox(id="<消息ID>")` 或批量 `inbox_batch(ids=["<UUID1>", ...])`（单次 1–8 个去重 UUID，总返回体上限 256 KiB，超限时设 `truncated=true` 提示改用单条 `inbox(id=...)`）获取正文并核验 `recipient_checked`，查不到对应来信就停止，切勿用其他会话代取。确认来源与职责后调用 `ack(id="<消息ID>")` 或批量 `ack_batch(ids=["<UUID1>", ...])`（单次 1–16 个去重 UUID，仅首次 `first` 开工），完成或可靠保存后调用 `consume(id="<消息ID>")`（或批量 `consume(ids=["<UUID1>", ...])`，单次最多 16 个 UUID）。`ack` / `ack_batch` / `consume` 若检测到本会话仍有未签收的 `ATTEMPTED` 消息，会在回执中附带总数与最多 8 个 UUID 提醒及时签收。`UNKNOWN` 状态提醒亦改为引导调用只读 MCP 工具 `recover_list(state="UNKNOWN")` 或 `inbox(id="<队首ID>")`，不改写共享状态。已打开的旧 Claude 终端可通过 `/mcp` 重连或重启会话获得新工具，过渡期仍可使用 CLI `team inbox --id <消息ID>`、`team ack --id <消息ID>`、`team consume --id <消息ID>`（或批量 `--ids <UUID1,UUID2,...>`，单次最多 16 个 UUID）。发回结果可使用 `team send --target '@发件地址' --ref <原消息ID> --text '结果及证据'`。请在原消息仍可关联时回复。
 2. 工作完成或已保存足以恢复任务的必要信息后，执行 `team consume --id <消息ID>` 或批量 `team consume --ids <UUID1,UUID2,...>`（单次最多 16 个 UUID，MCP `consume` 同样支持 `ids` 数组）。消费清除中心正文。直接消费不会补造首次 ACK 的时间。处理前不要仅凭通知就消费。程序不会替你删除原生客户端的聊天历史。
 3. `team status` 显示本项目的计数及分页元数据。普通成员只看自己相关的明细。使用响应中的 `cursor` 作为下一次 `--cursor`。消息 ID 用于收件和回报，发送请求 ID 用于确认提交，不可混用。
 4. 提交响应丢失时用同一个请求 ID 和原内容重试。收到 `REPLAY` 立即停止。投递超时后先向实际收件方核查，发送方确认无法证实送达且不再追踪时才能用 `team close-unknown --id <消息ID>` 结案。这类记录单列，不算成功消费。
@@ -265,7 +265,7 @@ $exe = (Resolve-Path ./bin/team/agentlink.exe).Path
 
 ## 看板和监控
 
-使用 `team dashboard` 查看本机各项目与成员，`team health` 用于只读检查（`CLAUDE_CHANNEL_SUSPECT` 与服务端实时通道状态对齐；当 `~/.codex` 下 SQLite ≥ 256 MB 时附带可选 `codex_storage` 存储建议，不自动清理），`team watch` 提供独立本机监控。看板默认排除 LEFT、保留 HANDOFF，活跃成员分别显示未结收/发与交接在途阻塞；存在超过 24 小时历史 `UNKNOWN` 旧件时，成员详情提供**复制历史旧件结案提示**按钮（供原发件人或主控先用 `team status --state UNKNOWN` / `--id` 并与收件方核实过时后再逐条执行 `team close-unknown --id`，不自动清理）；成员变更区给出 `team departures` 历史查询引导。已退出目标的旧待收只留在历史跟进，不再显示为当前可投递。登录时启动监控还需要单独安装监控快捷方式。看板还会通过只读尾部检测自动识别停在人工确认或提问提示（`AskUserQuestion` / `ExitPlanMode` / `request_user_input` / `ask_question`，不读取也不展示提示正文）的活跃会话，并在顶部「需要关注」横幅和成员行高亮提示，方便直接切换到对应窗口答复而不会误判为通道卡死。见[安装和故障排查](monitor.md)。
+使用 `team dashboard` 查看本机各项目与成员，`team health` 用于只读检查（`CLAUDE_CHANNEL_SUSPECT` 与服务端实时通道状态对齐；当 `~/.codex` 下 SQLite ≥ 256 MB 时附带可选 `codex_storage` 存储建议，不自动清理），`team watch` 提供独立本机监控。看板默认排除 LEFT、保留 HANDOFF，活跃成员分别显示未结收/发与交接在途阻塞；存在超过 24 小时历史 `UNKNOWN` 旧件时，成员详情提供**复制历史旧件结案提示**按钮（供原发件人或主控先用 `team status --state UNKNOWN` / `--id` 并与收件方核实过时后再逐条执行 `team close-unknown --id`，不自动清理），本机看板同时支持经审计的**一键关闭历史 UNKNOWN**（用于超过 24 小时且原发件人已离组或需批量结清的历史 `UNKNOWN` 项）；成员变更区给出 `team departures` 历史查询引导。已退出目标的旧待收只留在历史跟进，不再显示为当前可投递。登录时启动监控还需要单独安装监控快捷方式。看板还会通过只读尾部检测自动识别停在人工确认或提问提示（`AskUserQuestion` / `ExitPlanMode` / `request_user_input` / `ask_question`，不读取也不展示提示正文）的活跃会话，并在顶部「需要关注」横幅和成员行高亮提示，方便直接切换到对应窗口答复而不会误判为通道卡死。见[安装和故障排查](monitor.md)。
 
 ## R6.7 / R6.8 / R7 进阶协作索引
 

@@ -169,7 +169,8 @@ func teamProtocolText() string {
    - 按 ID 取件（agentlink team inbox --id <ID>）返回 recipient_checked=true 且 ID、项目、本人地址和在途状态吻合时，已完成本次身份和状态核对；证据不全、状态变化或恢复旧件时先执行 agentlink team status --id <ID>。
 
 2. 收件与 ACK
-   - 实际收到本人消息后，同轮执行：agentlink team ack --id <ID>
+   - Claude Code 优先使用 server:agentlink 暴露的 6 个窄接口 MCP 工具：只读 inbox、inbox_batch（1–8 个去重 UUID，总返回体上限 256 KiB，超限时设 truncated=true 提示改用单条 inbox(id=...)）、recover_list；写操作 ack、ack_batch（1–16 个去重 UUID）、consume（支持单条 id 或批量 ids，单次最多 16 个 UUID）。ack / ack_batch / consume 若检测到本会话仍有未签收的 ATTEMPTED 消息，会在回执中附带 unacked_attempted 提醒（总数 + 最多 8 个 UUID）。
+   - 实际收到本人消息后，同轮执行：agentlink team ack --id <ID>（或 MCP ack / ack_batch）
    - ACK 仅表示已接收，不代表任务完成。
    - 仅当 disposition == "first" 时允许启动新工作。
    - disposition == "already_acked"：检查 work_stage 与已有工作记录，仅续做未完成部分，禁止重复产生副作用。
@@ -201,19 +202,25 @@ func teamProtocolText() string {
    - 无法自动恢复时上报主控并保留现场：agentlink team takeover --escalate --id <ID> [--anomaly <KIND>] [--reason "..."]
 
 5. 消费与完成
-   - 仅在任务完成或可靠保存工作现场后，执行：agentlink team consume --id <ID>
+   - 仅在任务完成或可靠保存工作现场后，执行：agentlink team consume --id <ID>（或批量 --ids <UUID1,UUID2,...>，单次最多 16 个 UUID；Claude MCP consume 同样支持 ids 数组）。
    - 消费后正文会被逻辑清空，已消费消息不会再次执行。
 
 6. 发送规范（推荐结构化字段）
-   - agentlink team send --target '@alias' --type task|update|review|notification --text "<原文>" [--task T-001] [--scope "<范围与授权边界>"] [--acceptance "<验收条件>"] [--ref <UUID>]
-   - 保留原始技术术语、提交哈希、文件路径与验收要求；不删改、不替换关键词、不改变原始授权范围。
+   - agentlink team send --target '@alias' --type task|update|review|notification --text "<原文>" [--task T-001] [--scope "<范围与授权边界>"] [--acceptance "<验收条件>"] [--ref <UUID>] [--bypass-tier]
+   - --target 支持个人 @alias、唯一完整名称、@master 或二级组动态地址 @group:<group_id>；保留原始技术术语、提交哈希、文件路径与验收要求；不删改、不替换关键词、不改变原始授权范围。
    - 人工可读标识：向用户汇报或跨会话正文提及成员时，若 CLI/MCP 返回了 session_name（如 from_session_name / to_session_name / target_session_name），请优先写作「原始会话名（@member-xx）」（如「规格（@member-11）」），方便人工识别；实际 CLI --target 仍优先使用 @member-xx 或唯一精确名称，避免重名误投。
 
-7. 项目任务账本（R6.7，可选）
+7. 项目任务账本（R6.7 / R6.8 阶段 3，可选）
    - 6 个业务状态：TODO、IN_PROGRESS、BLOCKED、IN_REVIEW、DONE、CANCELLED；ready 由前置依赖动态计算，不落冗余状态。
-   - 主控或进度助理（tracker）创建与跟进任务：team task create / update / list / show；主控用 team task tracker --target '@alias' --on|--off 授权进度助理。
-   - 独立验收：team task accept --id T-001 --pass|--reject（严格禁止负责人自验，仅指定验收人或无验收人时的主控可验收）。
+   - 主控或进度助理（tracker）创建与跟进任务：team task create / update / list / show [--group <group_id|none>]；主控用 team task tracker --target '@alias' --on|--off 授权进度助理。
+   - 二级组长域内权限：二级组长仅可创建、更新、改派或取消本组任务（创建时强制归属本组，负责人仅限留空或本组成员；独立验收人可选同项目任意 READY 成员且不能与负责人相同）；禁止修改 task.group_id 或操作他组/顶层任务。
+   - 独立验收：team task accept --id T-001 --pass|--reject（严格禁止负责人自验；未指定验收人时，顶层任务仅主控可验收，二级组任务可由主控或该组现任 READY 组长验收）。
    - 消息关联任务：team send --task T-001（仅校验存在并记录关联，不隐式改写任务状态）。
+
+8. 自由分组二级控制与主动瘦身换班（R6.8，可选）
+   - 动态分组与模式（建组/编组/换组长/解散/切换模式仅 @master 或本机看板可操作）：team group create/list/update/lead/assign/delete/disband、team tier --mode flat|two_tier [--cross-group via_lead|allow]；发信支持动态地址 @group:<id>。
+   - 严格二级路由（two_tier）：已入组组员禁直连 @master，跨组默认经组长（via_lead）；@master 穿透组员需显式加 --bypass-tier。所有合法 --ref 单次回复及发件组或目标组任一方无可用 READY 组长时自动放行逃生口。
+   - 主动瘦身换班：team handoff-brief --goal "..."（落盘 ≤ 8 KiB 精简简报，故意不读百兆旧日志）与 team session-rotate --from @<别名> [--no-migrate-tasks]（原子过户职务、分组、未结任务与未结消息并复用原人类显示名）；简报会记录并提醒接班会话按当前平台机制（Claude /loop、Codex goal、Antigravity /schedule 或 /goal）向用户确认后重建周期或长期任务。
 `
 }
 

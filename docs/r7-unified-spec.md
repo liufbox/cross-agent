@@ -1,8 +1,8 @@
 # R7 统一跨机局域网规格（单引擎方案）
 
-> **状态**：规格定稿（Phase A 文档基线）；本文描述的跨机能力（含 Phase B / Phase C）均处于**规划/待实现**阶段，尚未交付并完成对应验收前，**不得**写入用户手册 `使用手册.html` 作为可执行步骤。  
-> **基线**：`master` `543be22`（R6.7 阶段 1–3 已交付精简版，保留 `teamProtocolVersion = 3` 与菜单 2 统一加入流程）。  
-> **上位约束**：[AGENTS.md](../AGENTS.md)、[项目定位与设计取舍](spec.md#项目定位与设计取舍)、[R6.7 主控防失忆、安全交接与轻量任务账本](r6.7-master-tasks.md)。
+> **状态**：已合入 `master`（核心实现、单元测试、双进程模拟、单机/集群自动切换看板 UI 与 PS5.1 脚本验证已交付，并与 [使用手册.html](../使用手册.html#lan-plan) 对齐）。**真实两台物理办公电脑跨机实测、防火墙现场核验与生产注册服务器升级部署**仍列为待现场验证项。  
+> **基线**：`master`（在 R6.7 / R6.8 单机正式版之上直接扩展，保留 `teamProtocolVersion = 3`、`lan_protocol_version = 1` 与菜单 2 统一加入流程）。  
+> **上位约束**：[AGENTS.md](../AGENTS.md)、[项目定位与设计取舍](spec.md#项目定位与设计取舍)、[R6.7 主控防失忆、安全交接与轻量任务账本](r6.7-master-tasks.md)、[R6.8 自由分组二级控制与主动瘦身换会话](r6.8-two-tier-control.md)。
 
 ---
 
@@ -25,8 +25,10 @@ R7 统一方案在既有 R6.7 单机正式版之上直接扩展同网段/跨办�
   - 非中心参与机（含热备机）开放 **0 个入站端口**（`Port = 0`，**0 次 Windows Defender 防火墙弹窗**）。仅承担某个项目中心职责的 PC 开放局域网 mTLS 监听端口 `TCP 46172`。
 - **一份权威账本**：每个跨机项目仅由一台**中心机**（Center）持有该项目唯一的权威状态（仍落盘在既有 `team.db` 中）；参与机（Peer）不维护分叉业务副本，仅保留本机项目、`lan_outbox` 离线暂存队列、可选只读备份快照及设备信任信息。
 - **三端平等支持**：Codex 桌面版、Claude Code CLI、Antigravity App 在中心机与参与机上享受同等成员资格、路由可靠性、任务账本与看板可见性。
-- **原生继承 R6.7 全部能力**（零重新实现、零双套语义）：
-  - `team task` 轻量任务账本（短号、依赖 DAG、独立验收、`task_tracker` 助理权限、非侵入 `unsettled_task_ids` 提示）。
+- **原生继承 R6.7 / R6.8 全部能力**（零重新实现、零双套语义）：
+  - `team task` 轻量任务账本（短号、依赖 DAG、独立验收、`task_tracker` 助理权限、二级组长域内权限、非侵入 `unsettled_task_ids` 提示）。
+  - R6.8 自由分组二级控制（`groups`、`@group:<id>`、`two_tier` 路由与 `--bypass-tier`）与主动瘦身换班（`handoff-brief`、`session-rotate`）。
+  - Claude Code 6 个窄接口 MCP 工具（`inbox`、`inbox_batch`、`recover_list`、`ack`、`ack_batch`、`consume`）。
   - 主控防失忆锚点 `master_hint` 与单调交接代次 `main_epoch`（`team main` 本地授权弹窗）。
   - `checkpoint`、结果登记与跨机 `takeover` / `session-takeover`。
   - 既有投递契约 `pointer_v1` / `structured_v1`（按原 ID 取件、ACK 前不消费、禁止自动重发未知件）。
