@@ -177,7 +177,11 @@ if [[ "$DASH_URL" != http://127.0.0.1:* ]]; then
   exit 1
 fi
 
-curl -fsS "$DASH_URL" | grep -q "AgentLink"
+DASH_HTML="$(curl -fsS "$DASH_URL")"
+if [[ "$DASH_HTML" != *"AgentLink"* ]]; then
+  echo "FAIL: dashboard HTML missing AgentLink title/content" >&2
+  exit 1
+fi
 SNAP_JSON="$(curl -fsS -H "X-AgentLink-Dashboard: 1" "${DASH_URL}snapshot")"
 printf '%s' "$SNAP_JSON" | python3 -c 'import json,sys; d=json.load(sys.stdin); assert "projects" in d, list(d.keys())'
 echo "E2E: dashboard HTML & /snapshot verified"
