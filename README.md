@@ -9,7 +9,11 @@ AgentLink Team 让同一台 Windows 电脑上的多个 Codex 桌面线程、Clau
 | Antigravity → Antigravity | 同机同 Agent 直接使用原生通知（`send_message`），不走 `agentlink team send` |
 | 跨平台（Codex ↔ Claude Code ↔ Antigravity） | 经 AgentLink 本地 SQLite 持久化排队（`center` / `agy_sidecar`），由目标平台原生入口接收 |
 
-[R6.7（阶段 1 已交付）](docs/r6.7-master-tasks.md)（参见[独立审核记录](docs/r6.7-review.md)）：`projects.main_epoch` 单调代次与 `team main` 交接摘要、授权弹窗后果说明、面向现任 `READY` 非退出主控的 `master_hint` 防失忆锚点，以及看板项目 `主控代次` 展示和成员详情**复制设为主控提示**（菜单 2 通用加入提示保持三端统一不变）。阶段 2（轻量 `team task` 任务账本与进度助理）与阶段 3（消息—任务联动）处于**规划中、尚未交付**。
+[R6.7（阶段 1–3 已全部交付）](docs/r6.7-master-tasks.md)（参见[独立审核记录](docs/r6.7-review.md)）：`projects.main_epoch` 单调代次与 `team main` 交接摘要、授权弹窗后果说明、面向现任 `READY` 非退出主控的 `master_hint` 防失忆锚点、看板项目 `主控代次` 展示和成员详情**复制设为主控提示**，以及轻量 `team task` 任务账本、进度助理授权、禁止自验的独立验收与 `--task` 消息—任务联动。
+
+[R6.8（阶段 1–3 已全部交付）](docs/r6.8-two-tier-control.md)（参见[独立审核记录](docs/r6.8-review.md)）：支持自由分组、动态建组/编组/无损解散、`@group:<id>` 动态寻址与严格二级控制（`two_tier` / `--bypass-tier`），看板三视图切换（**按二级组树形** / **按机器** / **按 Agent**）；主动瘦身换班（只读日志体积预警、`handoff-brief`、`session-rotate`、自动复用原人类显示名，并提醒记录与按当前平台机制确认重建 Claude `/loop`、Codex `goal`、Antigravity `/schedule` 或 `/goal`）；以及二级组长域内任务权限与 Claude Code `server:agentlink` 6 个窄接口 MCP 工具（`inbox`、`inbox_batch`、`recover_list`、`ack`、`ack_batch`、`consume`）。
+
+**近期可靠性与体验改进**：本机 CLI/MCP 回包、本机指针通知、看板全部弹窗/移出预览/在途租约释放确认/告警/任务账本与 Windows 确认弹窗统一展示 **`原始会话名 (@alias)`**（不落库、不进中心协议）；看板通过 `dashboard-endpoint.json` 持久化本机端口与令牌，重启后旧页签点「重试连接」即可恢复（带加载与结果反馈）；居中弹窗禁止误点背景遮罩关闭（需点取消/关闭或按 `Esc`）；Codex 指针通知明确消息本身不授予额外权限（`9ef10c7`）且 `team verify` 去掉命令式 `role_hint`（`6ed5ddd`）；只读尾部检测自动识别停在人工确认/提问（`AskUserQuestion` / `ExitPlanMode` / `request_user_input` / `ask_question`）的活跃会话并在看板「需要关注」高亮提示。
 
 **跨 Agent 消息协议与生命周期改进**（[协议文档](docs/protocol.md) / [本地 Skill](skills/agentlink-team-protocol/SKILL.md)）：将通用执行协议下沉至 `agentlink team protocol` 与本地 Skill，Codex（`codex_queue`）、Claude Code（`claude_channel`）和 Antigravity（`agy_sidecar`）统一改为单行指针通知（`pointer_v1`，仅带项目/类型/发件人/UUID 与 `team inbox --id <UUID>`），同时保留结构化信封（`structured_v1`）渲染与业务原文/技术语义原样保留；新增 `RESPONSE_BLOCKED` 识别（含 OpenAI「可信访问 / 网络安全请求」拦截提示）、 `team send --type/--scope/--acceptance`、`team checkpoint`（持久化 `task_id`、`working_dir`、`worktree`、`git_branch`、`summary`/`remaining`/`verification`，`BLOCKED`/`NEEDS_VERIFICATION`/`INTERRUPTED`/`ESCALATED` 拦截误消费并保留原文）、`team takeover`（支持单消息 `--id` 与跨 Agent 整会话 `--from '@old'` 接管，并在看板提供「复制接管」与「新开 Claude 接管」零命令入口：点一次复制、粘贴给任意 Codex / Claude / AGY 新会话即可自动加入、接管全部未结任务、继承职责、读取原会话只读记忆/日志并通知主控；含原会话运行态检测、单次授权防并发、保留 `ACKED` 不重派、旧会话 fencing 及 `--escalate` 上报主控）、`MODEL_REFUSAL`/`RESPONSE_BLOCKED`/`SESSION_INTERRUPTED`/`AGENT_CRASHED`/`PROCESS_EXITED`/`CONTEXT_ERROR`/`QUOTA_EXHAUSTED` 异常分类、`mail_events`/`mail_ownership_history` 审计（经 `team status --id` 查询）及 `<AGENTLINK_HOME>\mail-audit.jsonl` 脱敏元数据审计日志。同期已交付的稳定性与体验更新包括：看板 24 小时单实例复用（`dashboard-session.json` + 受鉴权 `/ping`）、项目默认根目录规范化（防 `.worktrees`/`.claude`/`.local` 覆盖）与居中弹窗、Codex 轮询公平 + 10 秒超时退避、`team send`/`ack` 直达 `UNKNOWN` 提醒、AGY `180s` 冷却排空、`backgroundStop` 超期回落及 `UNKNOWN` 队头可见性。
 
@@ -29,9 +33,9 @@ AgentLink Team 让同一台 Windows 电脑上的多个 Codex 桌面线程、Clau
 
 ## 查看项目和故障
 
-**Windows x64 试用**　将便携 ZIP 完整解压到固定目录，双击 [安装到开始菜单.cmd](安装到开始菜单.cmd)，从开始菜单打开 **AgentLink** 或 **AgentLink 项目看板**。若系统要求手动固定，搜索 AgentLink 后分别右键固定。也可以直接运行 [Start-AgentLink.cmd](Start-AgentLink.cmd)。选 1 把创建提示粘贴给主控，选 2 按项目编号生成其他成员共用的加入提示，选 9 看项目。客户端仍由本人登录和授权。操作详见[会话指南](docs/team.md)，实测范围见[单机专项验收](docs/session-acceptance.md)。
+**Windows x64 试用**　将便携 ZIP 完整解压到固定目录，推荐双击 **[一键安装.cmd](一键安装.cmd)**（免管理员，自动完成环境体检、可选安装目录 `%LOCALAPPDATA%\AgentLink` 与独立数据目录 `%APPDATA%\AgentLink\team` 分离、创建开始菜单/开始屏幕 **AgentLink** 与 **AgentLink 项目看板** 以及桌面 **AgentLink 项目看板** 快捷方式，并按需配置登录自启）。也支持绿色直用 [Start-AgentLink.cmd](Start-AgentLink.cmd) 或单独双击 [安装到开始菜单.cmd](安装到开始菜单.cmd)。若由 AI 助手协助部署与排查，可让其阅读便携包根目录的 **[AI使用说明.md](AI使用说明.md)**。选 1 把创建提示粘贴给主控，选 2 按项目编号生成其他成员共用的加入提示，选 9 看项目。客户端仍由本人登录和授权。操作详见[会话指南](docs/team.md)，实测范围见[单机专项验收](docs/session-acceptance.md)。
 
-运行 `bin\team\agentlink.exe team dashboard` 打开本机项目看板（24 小时无访问自动退出，重复打开自动复用已有单实例），支持按 Agent 分组、成员搜索与快捷筛选、目录弹窗管理及一键恢复/新增 Claude 会话，可核对原生会话名称、名称来源、项目地址、主控代次（`main_epoch`）和职责，查看最近联系、收信通道、待核实的投递和通讯量。名称仅供人识别，通讯按项目成员和已验证的平台会话身份寻址。运行 `bin\team\agentlink.exe team health` 检查服务、数据库、派发循环、监控心跳和队列。状态含义、Antigravity 接入及独立监控见[运行指南](docs/monitor.md)。
+运行 `bin\team\agentlink.exe team dashboard` 打开本机项目看板（24 小时无访问自动退出，重复打开复用已有单实例并持久化端点 `dashboard-endpoint.json`），支持按二级组（树形）/ 按机器 / 按 Agent 三视图切换、成员搜索与快捷筛选、弹窗防误触关闭及一键恢复/新增 Claude 会话，并在弹窗、告警、任务账本与 Windows 确认框统一展示 `原始会话名 (@alias)`、名称来源、项目地址、主控代次（`main_epoch`）和职责，查看最近联系、收信通道、人工确认等待、待核实的投递和通讯量。名称仅供人识别，通讯按项目成员和已验证的平台会话身份寻址。运行 `bin\team\agentlink.exe team health` 检查服务、数据库、派发循环、监控心跳、队列及 `CLAUDE_CHANNEL_SUSPECT` / `codex_storage`。状态含义、Antigravity 接入及独立监控见[运行指南](docs/monitor.md)。
 
 **R6 按名称联系、老会话补职责**　可以说“发给 PM”，会话按本项目完整原生名称查找，有重名时让人选。指定当前主控时直接说“发给主控”。打开看板，选成员，复制职责同步提示发给原窗口。业务分工由本人核对后登记，原有名片和地址保留。未填分工的主控自动显示协调职责。查看[更新步骤](docs/team.md)和[待分配提醒](docs/monitor.md)。升级需要新版客户端和本机服务同时生效。
 
@@ -69,8 +73,13 @@ $exe
 
 在同一套 `cmd/agentlink`、`internal/team` 与看板之上扩展可选的办公网多机协作能力，详见 [R7 统一跨机规格](docs/r7-unified-spec.md) 和 [使用手册第 09 章](使用手册.html#lan-plan)。
 
-- **默认纯本机运行**：不指定远程注册服务器时不外联、不生成设备身份文件、不开入站端口、无防火墙弹窗；随时可通过 `team lan unregister` 或菜单 18 退回纯本机模式。
-- **机器级一次注册与自动发现**：每台 PC 通过 `agt1:` 团队码（经 stdin / 菜单 18，或显式确认 `lan-team.txt`）注册 1 次；公网 Linux 注册服务（`TCP 18670`，`cmd/agentlink-registry`）仅存签名 `MachineAnnouncement` 用于地址发现，业务消息不出办公网内网。中心机通过「共享给团队」/ `team lan share` 开放 `TCP 46172`（支持可选 `machine_id` 白名单），非中心参与机全程 0 入站端口并自动发现共享项目；无目录服务时保留 `agl1:` 兜底。
-- **三端统一加入与能力继承**：Codex / Claude Code / Antigravity 沿用菜单 2 同一条无凭证提示，完整继承 `team task`、`main_epoch`、`checkpoint`、跨机 `takeover` 与离线暂存（`STAGED_OFFLINE` + 自动幂等补交）。
-- **简化容灾与升级**：支持 0 端口 Pull 热备（每 10 分钟仅变更拉取）、1 步在线 Pull 迁移（中心本地确认 + `lan_retired=1` + `lan_epoch+1`）、离线 `export/import` 兜底、`lan_protocol_version = 1` 协商及保留 `team.db` / `machine-id.{key,pem}` 的受控覆盖升级。
+- **默认纯本机运行与自动切换界面**：不指定远程注册服务器时不外联、不生成设备身份文件、不开入站端口、无防火墙弹窗。看板按状态自动切换单机模式与集群模式（纯本机或无跨机项目时隐藏筛选条、角标、`按机器` 视图与机器名徽章）；随时可通过 `team lan unregister` 或菜单 18 退回纯本机模式（存在活跃共享项目或待补交暂存消息时默认拦截保护，确需强退加 `--force`）。
+- **机器级一次注册与自动发现**：每台 PC 通过 `agt1:` 团队码（经 stdin / 菜单 18 / 看板，或显式确认 `lan-team.txt`）注册 1 次；看板跨机设置弹窗将「本机显示名」统一为顶部单一输入栏（注册前加入/创建自动复用，注册后点击「保存名称」同步），并支持就地修改中心注册服务器地址（`team lan set-directory`）。公网 Linux 注册服务（`TCP 18670`，`cmd/agentlink-registry`）仅存签名 `MachineAnnouncement` 用于地址发现，业务消息不出办公网内网。中心机通过「共享给团队」/ `team lan share` 开放 `TCP 46172`（支持可选 `machine_id` 白名单），非中心参与机全程 0 入站端口并自动发现共享项目；无目录服务时保留 `agl1:` 兜底。
+- **三端统一加入与能力继承**：Codex / Claude Code / Antigravity 沿用菜单 2 同一条无凭证提示，完整继承 `team task`、`main_epoch`、R6.8 二级控制组与主动瘦身换班、`checkpoint`、跨机 `takeover` 与离线暂存（`STAGED_OFFLINE` + 自动幂等补交）；跨机会话交接采用 3 层分层交接（事务过户 + ≤ 8 KiB `handoff_brief` + Git 分支/相对路径引用，不跨机传大日志）。
+- **简化容灾、防泄漏与升级**：支持 0 端口 Pull 热备（每 10 分钟仅变更拉取）、1 步在线 Pull 迁移（中心本地确认 + `lan_retired=1` + `lan_epoch+1` + 新旧中心成员归属修复与旧中心自动回连）、离线 `export/import` 兜底、长轮询 `known_ids` 去重与连接池复用防泄漏、`lan_protocol_version = 1` 协商及保留 `team.db` / `machine-id.{key,pem}` 的受控覆盖升级。
 - **当前验收边界**：已完成单元测试、双进程 9 路由模拟与 PowerShell 5.1 脚本验证；真实两台物理办公电脑跨机实测、防火墙现场核验与生产服务器升级部署仍待现场验证。
+
+## 分支维护约定
+
+- `master`：活跃开发分支，通过测试与本地验证后持续更新。
+- `release`：稳定发布分支，仅在人工显式确认后从 `master` 同步更新，禁止自动合入或自动推送。

@@ -69,12 +69,12 @@ Write-Output ("SHA256 check failed count: " + $failed)
 
 说明：若提示 `team service is not running`，表示本地后台服务尚未启动；后续执行 `Start-AgentLink.cmd` 或 `team create` / `team lan register` 会自动拉起服务。
 
-### 3. 可选：安装到开始菜单（须经用户同意）
+### 3. 可选：新机一键安装或创建快捷方式（须经用户同意）
 
-征得用户同意后，可让用户双击 `安装到开始菜单.cmd`，或在 PowerShell 中运行：
+征得用户同意后，新机推荐让用户双击 `一键安装.cmd`（底层调用 `scripts\Install-AgentLink.ps1`，免管理员、自动体检 Windows x64 / PowerShell 5.1 / 原生客户端、支持 `-InstallDir` 选择安装目录并与数据目录 `%APPDATA%\AgentLink\team` 分离，创建开始菜单/开始屏幕 **AgentLink** 与 **AgentLink 项目看板** 以及桌面 **AgentLink 项目看板** 快捷方式）。若只需为当前解压目录单独创建入口，可双击 `安装到开始菜单.cmd`，或在 PowerShell 中运行：
 
 ```powershell
-powershell -NoProfile -ExecutionPolicy Bypass -File (Join-Path $pkg 'scripts\Install-TeamStartMenu.ps1')
+powershell -NoProfile -ExecutionPolicy Bypass -File (Join-Path $pkg 'scripts\Install-TeamStartMenu.ps1') -Pin -Desktop
 ```
 
 ---
@@ -205,14 +205,18 @@ Write-Output ("ok={0} team={1} machine_id={2} saved_to={3}" -f $init.ok, $init.t
 |---|---|
 | 查看跨机状态、远端项目、暂存数、热备 | `& $exe team lan status [--project <UUID>]` |
 | 查看项目成员与所属机器 | `& $exe team members` |
+| 查看二级分组与组长 | `& $exe team group list` |
+| 主动瘦身换班（写简报 / 原子接班） | `& $exe team handoff-brief --goal "..."` / `& $exe team session-rotate --from @<别名>` |
 | 任务板（创建/列表/更新/验收） | `& $exe team task create/list/update/accept` |
 | 发送跨机消息 | `& $exe team send --target '@别名' --type task --text "..."` |
 | Antigravity 拉取消息（返回指针 ID） | `& $exe team pull`（随后 `team inbox --id <ID>`） |
 | 安全退出当前会话（两步） | `& $exe team leave`（按指引依次执行 `begin` → `finish`） |
 | 查看离队记录（主控/中心） | `& $exe team departures` |
 | 打开本机看板（不自动开浏览器加 `--no-open`） | `& $exe team dashboard` |
+| 修改本机显示名 | `& $exe team lan rename --name "<名称>"` |
+| 变更或清空中心注册服务器地址 | `& $exe team lan set-directory --directory-url "<URL>"` |
 | 取消共享项目（仅中心机） | `& $exe team lan unshare --project <UUID>` |
-| 退回纯本机模式（保留本地项目和历史） | `& $exe team lan unregister` |
+| 退回纯本机模式（存在活跃共享项目或待补交暂存默认拦截，强退加 `--force`） | `& $exe team lan unregister` |
 | 吊销失联设备 | `& $exe team lan revoke-machine --machine <machine_id>` |
 
 ### 2. 离线暂存与重启恢复
@@ -230,7 +234,7 @@ Write-Output ("ok={0} team={1} machine_id={2} saved_to={3}" -f $init.ok, $init.t
   & $exe team lan backup --project <UUID> --status
   # 关闭：--off
   ```
-- **跨机会话交接**：不要跨机传输旧会话大日志或绝对路径。在中心机授权「瘦身换班」后，接班机应使用本机 `agentlink.exe` 执行 `team join` + `team session-rotate --from @<old>`，并依据返回的 `handoff_brief` 与 Git 分支引用接续工作。
+- **跨机会话交接**：不要跨机传输旧会话大日志或绝对路径。在中心机授权「瘦身换班」后，接班机应使用本机 `agentlink.exe` 执行 `team join` + `team session-rotate --from @<old>`，并依据返回的 `handoff_brief` 与 Git 分支引用接续工作。若原会话存在 Claude `/loop`、Codex `goal` 或 Antigravity `/schedule`、`/goal`，应写入 `handoff_brief` 并由接班会话向用户确认后按当前平台机制重建，避免在旧会话未停前双跑。
 - **在线 1 步迁移（需中心机本机桌面弹窗人工点确认）**：
   ```powershell
   & $exe team lan migrate --project <UUID>
