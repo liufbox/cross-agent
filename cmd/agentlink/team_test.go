@@ -8,6 +8,7 @@ import (
 	"errors"
 	"os"
 	"path/filepath"
+	"runtime"
 	"strings"
 	"sync"
 	"testing"
@@ -978,11 +979,20 @@ func TestPendingClaudeJoinProvidesExactSafeResumeCommand(t *testing.T) {
 	command, _ := output["resume_command"].(string)
 	note, _ := output["resume_note"].(string)
 	roleHint, _ := output["role_hint"].(string)
-	if !strings.Contains(command, "Start-TeamClaude.ps1") || !strings.Contains(command, "-Session '"+nativeID+"'") || !strings.Contains(command, "-Exe '") {
-		t.Fatalf("pending Claude response did not include exact resume invocation: %q", command)
-	}
-	if !strings.Contains(note, "保存工作") || !strings.Contains(note, "安全点") || !strings.Contains(note, "原工作目录") || !strings.Contains(note, "本地开发 Channel") || !strings.Contains(note, "不会自动终止") || !strings.Contains(note, "pending_events 只计成员事件，与验证通知无关") || !strings.Contains(note, "本次创建、加入或恢复已获用户授权") || !strings.Contains(note, "本人原生验证通知") || !strings.Contains(note, "原参数") || !strings.Contains(note, "单条执行 team verify 一次") || !strings.Contains(note, "READY 前不登记职责或处理业务") || !strings.Contains(note, "填写当前原会话 UUID，不要留空") || !strings.Contains(roleHint, "优先按 resume_command") || strings.Count(roleHint, "PENDING") != 1 || strings.Contains(roleHint, "team profile") || strings.Contains(stdout.String(), "private-challenge") {
-		t.Fatalf("resume note/challenge handling is wrong: note=%q output=%q", note, stdout.String())
+	if runtime.GOOS == "darwin" {
+		if !strings.Contains(command, "start-team-claude.sh") || !strings.Contains(command, "--session '"+nativeID+"'") || !strings.Contains(command, "--exe '") {
+			t.Fatalf("pending Claude response did not include exact resume invocation: %q", command)
+		}
+		if !strings.Contains(note, "保存工作") || !strings.Contains(note, "安全点") || !strings.Contains(note, "原工作目录") || !strings.Contains(note, "本地开发 Channel") || !strings.Contains(note, "不会自动终止") || !strings.Contains(note, "pending_events 只计成员事件，与验证通知无关") || !strings.Contains(note, "本次创建、加入或恢复已获用户授权") || !strings.Contains(note, "本人原生验证通知") || !strings.Contains(note, "原参数") || !strings.Contains(note, "单条执行 team verify 一次") || !strings.Contains(note, "READY 前不登记职责或处理业务") || !strings.Contains(note, "start-team-claude.sh") || !strings.Contains(roleHint, "优先按 resume_command") || strings.Count(roleHint, "PENDING") != 1 || strings.Contains(roleHint, "team profile") || strings.Contains(stdout.String(), "private-challenge") {
+			t.Fatalf("resume note/challenge handling is wrong: note=%q output=%q", note, stdout.String())
+		}
+	} else {
+		if !strings.Contains(command, "Start-TeamClaude.ps1") || !strings.Contains(command, "-Session '"+nativeID+"'") || !strings.Contains(command, "-Exe '") {
+			t.Fatalf("pending Claude response did not include exact resume invocation: %q", command)
+		}
+		if !strings.Contains(note, "保存工作") || !strings.Contains(note, "安全点") || !strings.Contains(note, "原工作目录") || !strings.Contains(note, "本地开发 Channel") || !strings.Contains(note, "不会自动终止") || !strings.Contains(note, "pending_events 只计成员事件，与验证通知无关") || !strings.Contains(note, "本次创建、加入或恢复已获用户授权") || !strings.Contains(note, "本人原生验证通知") || !strings.Contains(note, "原参数") || !strings.Contains(note, "单条执行 team verify 一次") || !strings.Contains(note, "READY 前不登记职责或处理业务") || !strings.Contains(note, "填写当前原会话 UUID，不要留空") || !strings.Contains(roleHint, "优先按 resume_command") || strings.Count(roleHint, "PENDING") != 1 || strings.Contains(roleHint, "team profile") || strings.Contains(stdout.String(), "private-challenge") {
+			t.Fatalf("resume note/challenge handling is wrong: note=%q output=%q", note, stdout.String())
+		}
 	}
 }
 
@@ -1045,7 +1055,11 @@ func TestWhoamiPendingClaudeWithoutChannelProvidesRecovery(t *testing.T) {
 			roleHint, _ := output["role_hint"].(string)
 			if tc.wantRecovery {
 				command, _ := resume.(string)
-				if !hasResume || !strings.Contains(command, "Start-TeamClaude.ps1") || !strings.Contains(command, "-Session '"+nativeID+"'") || !strings.Contains(note, "填写当前原会话 UUID，不要留空") {
+				okCmd := hasResume && strings.Contains(command, "Start-TeamClaude.ps1") && strings.Contains(command, "-Session '"+nativeID+"'") && strings.Contains(note, "填写当前原会话 UUID，不要留空")
+				if runtime.GOOS == "darwin" {
+					okCmd = hasResume && strings.Contains(command, "start-team-claude.sh") && strings.Contains(command, "--session '"+nativeID+"'") && strings.Contains(note, "start-team-claude.sh")
+				}
+				if !okCmd {
 					t.Fatalf("missing safe Claude recovery fields: command=%q note=%q output=%s", command, note, stdout.String())
 				}
 				if _, hasJoinHint := output["join_hint"]; hasJoinHint {

@@ -741,6 +741,9 @@ func TestLanManagerMigrateContextCancelAndIdempotentRetry(t *testing.T) {
 	<-entered
 	cancel()
 	<-done
+	// Allow loopback TCP FIN to propagate so the server's r.Context() observes
+	// the disconnect before the confirmation dialog resolves on fast runners.
+	time.Sleep(100 * time.Millisecond)
 	close(release)
 	time.Sleep(100 * time.Millisecond)
 
