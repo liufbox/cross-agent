@@ -22,6 +22,8 @@
 
 ## 2. 在 Windows 上构建 macOS 预览包
 
+> **工具链要求**：macOS 15+ 要求 Mach-O 二进制包含 `LC_UUID`；请使用 **Go 1.23+**（CI 与当前 Windows 构建环境均使用 Go 1.25）。
+
 ```powershell
 # Apple Silicon (M1/M2/M3/M4)
 powershell.exe -NoProfile -ExecutionPolicy Bypass -File .\scripts\Build-Portable-MacOS.ps1 -Arch arm64 -OutputPath .\.local\macos-verify\AgentLink-macos-arm64.tar.gz
