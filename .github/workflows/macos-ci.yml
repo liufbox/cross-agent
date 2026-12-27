@@ -1,0 +1,38 @@
+name: macOS CI
+
+on:
+  push:
+    branches: [feat/macos-support, master]
+  pull_request:
+    branches: [master]
+  workflow_dispatch:
+
+jobs:
+  test-macos:
+    runs-on: macos-latest
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Set up Go
+        uses: actions/setup-go@v5
+        with:
+          go-version-file: go.mod
+
+      - name: Vet Go packages
+        run: go vet ./cmd/... ./internal/...
+
+      - name: Run core & registry tests
+        run: go test -count=1 ./internal/... ./cmd/agentlink-registry
+
+      - name: Run agentlink tests
+        run: go test -count=1 ./cmd/agentlink
+
+      - name: Test macOS shell scripts
+        run: bash scripts/test-macos-scripts.sh
+
+      - name: Cross-build darwin/arm64 and darwin/amd64
+        run: |
+          CGO_ENABLED=0 GOOS=darwin GOARCH=arm64 go build -o /tmp/agentlink-arm64 ./cmd/agentlink
+          CGO_ENABLED=0 GOOS=darwin GOARCH=amd64 go build -o /tmp/agentlink-amd64 ./cmd/agentlink
+          file /tmp/agentlink-arm64 /tmp/agentlink-amd64
