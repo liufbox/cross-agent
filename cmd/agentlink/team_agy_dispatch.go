@@ -1226,7 +1226,7 @@ func agyCommandPointer(exe, id, operation string) (string, error) {
 	if !filepath.IsAbs(exe) || strings.ContainsAny(exe, "\r\n") || !teamRefPattern.MatchString(id) {
 		return "", errors.New("invalid Antigravity inbox command")
 	}
-	return "& " + quotePowerShellLiteral(exe) + " team " + operation + " --id " + id, nil
+	return formatCLIInvoke(exe) + " team " + operation + " --id " + id, nil
 }
 
 func (c *command) agySidecar(ctx context.Context) error {

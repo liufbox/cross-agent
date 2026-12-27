@@ -2181,10 +2181,109 @@ func (d *teamDispatch) claimCodexChallenge(req team.Request, expected string) bo
 }
 
 func desktopCodex(ctx context.Context) (string, error) {
-	if runtimeOS() != "windows" {
-		return "", errors.New("desktop Codex discovery is supported on Windows only")
+	switch runtimeOS() {
+	case "windows":
+		return verifiedDesktopCodex(ctx)
+	case "darwin":
+		return verifiedDarwinCodex(ctx)
+	default:
+		return "", errors.New("desktop Codex discovery is supported on Windows and macOS only")
 	}
-	return verifiedDesktopCodex(ctx)
+}
+
+var darwinCodexCandidates = defaultDarwinCodexCandidates
+
+func defaultDarwinCodexCandidates() []string {
+	var candidates []string
+	candidates = append(candidates, "/Applications/Codex.app/Contents/Resources/codex")
+	if home, err := os.UserHomeDir(); err == nil && home != "" {
+		candidates = append(candidates, filepath.Join(home, "Applications", "Codex.app", "Contents", "Resources", "codex"))
+	}
+	candidates = append(candidates, "/opt/homebrew/bin/codex", "/usr/local/bin/codex")
+	if home, err := os.UserHomeDir(); err == nil && home != "" {
+		candidates = append(candidates, filepath.Join(home, ".local", "bin", "codex"))
+	}
+	for _, dir := range filepath.SplitList(os.Getenv("PATH")) {
+		if filepath.IsAbs(dir) && !isUNCPath(dir) {
+			candidates = append(candidates, filepath.Join(dir, "codex"))
+		}
+	}
+	return candidates
+}
+
+func isValidDarwinCodexCandidate(path string) (string, os.FileInfo, bool) {
+	if !filepath.IsAbs(path) || isUNCPath(path) {
+		return "", nil, false
+	}
+	resolved, err := canonicalLocalPath(path)
+	if err != nil || filepath.Base(resolved) != "codex" {
+		return "", nil, false
+	}
+	info, err := os.Stat(resolved)
+	if err != nil || info.IsDir() {
+		return "", nil, false
+	}
+	if runtime.GOOS != "windows" && info.Mode()&0111 == 0 {
+		return "", nil, false
+	}
+	return resolved, info, true
+}
+
+func verifiedDarwinCodex(ctx context.Context) (string, error) {
+	desktopCodexCacheMu.Lock()
+	defer desktopCodexCacheMu.Unlock()
+	cached := desktopCodexCache
+	staleValid := false
+	if cached.path != "" {
+		if info, err := os.Stat(cached.path); err == nil && !info.IsDir() && info.Size() == cached.size && info.ModTime().Equal(cached.modified) {
+			staleValid = true
+			if time.Since(cached.checked) < desktopCodexMemoryTTL {
+				return cached.path, nil
+			}
+		}
+	}
+	reuseStale := func(err error) (string, error) {
+		if staleValid {
+			cached.checked = time.Now().Add(-desktopCodexMemoryTTL + desktopCodexStaleRetryBackoff)
+			desktopCodexCache = cached
+			fmt.Fprintln(os.Stderr, "agentlink team delivery: codex path revalidation failed, reusing verified binary")
+			return cached.path, nil
+		}
+		return "", err
+	}
+	if cached.path == "" {
+		if path, info, fresh := readCodexPathCacheState(); path != "" && filepath.Base(path) == "codex" {
+			if fresh {
+				desktopCodexCache = codexDiscoveryCache{path, info.Size(), info.ModTime(), time.Now()}
+				return path, nil
+			}
+			cached = codexDiscoveryCache{path: path, size: info.Size(), modified: info.ModTime()}
+			staleValid = true
+		}
+	}
+	seen := make(map[string]struct{})
+	foundFile := false
+	for _, raw := range darwinCodexCandidates() {
+		resolved, info, ok := isValidDarwinCodexCandidate(raw)
+		if !ok {
+			continue
+		}
+		if _, dup := seen[resolved]; dup {
+			continue
+		}
+		seen[resolved] = struct{}{}
+		foundFile = true
+		if !desktopCodexPreflight(ctx, resolved) {
+			continue
+		}
+		desktopCodexCache = codexDiscoveryCache{resolved, info.Size(), info.ModTime(), time.Now()}
+		writeCodexPathCache(resolved, info)
+		return resolved, nil
+	}
+	if foundFile {
+		return reuseStale(errors.New("discovered Codex does not support the required queue options (--thread and --message)"))
+	}
+	return reuseStale(errors.New("Codex executable was not found in Codex.app, Homebrew, or PATH"))
 }
 
 type codexDiscoveryCache struct {
@@ -2335,7 +2434,8 @@ func readCodexPathCacheState() (string, os.FileInfo, bool) {
 	if entry.Path == "" || !filepath.IsAbs(entry.Path) || isUNCPath(entry.Path) {
 		return "", nil, false
 	}
-	if !strings.EqualFold(filepath.Base(entry.Path), "codex.exe") {
+	base := filepath.Base(entry.Path)
+	if !strings.EqualFold(base, "codex.exe") && !(runtimeOS() == "darwin" && base == "codex") {
 		return "", nil, false
 	}
 	age := time.Now().Unix() - entry.CheckedUnix

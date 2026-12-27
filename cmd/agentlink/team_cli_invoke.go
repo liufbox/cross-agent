@@ -15,3 +15,14 @@ func formatCLIInvoke(exePath string) string {
 	}
 	return fmt.Sprintf("& '%s'", strings.ReplaceAll(clean, "'", "''"))
 }
+
+// formatCLIInvokeWithHome prefixes formatCLIInvoke with AGENTLINK_HOME assignment
+// using POSIX syntax for '/' paths and PowerShell syntax for Windows paths.
+func formatCLIInvokeWithHome(home, exePath string) string {
+	cleanExe := strings.TrimSpace(exePath)
+	cleanHome := strings.TrimSpace(home)
+	if strings.HasPrefix(cleanExe, "/") {
+		return "AGENTLINK_HOME='" + strings.ReplaceAll(cleanHome, "'", `'\''`) + "' " + formatCLIInvoke(cleanExe)
+	}
+	return "$env:AGENTLINK_HOME = '" + strings.ReplaceAll(cleanHome, "'", "''") + "'; " + formatCLIInvoke(cleanExe)
+}

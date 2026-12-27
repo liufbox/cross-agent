@@ -75,7 +75,7 @@ lan_menu() {
         read -r -p "团队名称: " tname
         read -r -p "中心注册服务器 URL（可留空仅直连）: " durl
         if [[ -n "$durl" ]]; then
-          "$EXE" team lan team-init --name "$tname" --directory-url "$durl"
+          "$EXE" team lan team-init --name "$tname" --directory "$durl"
         else
           "$EXE" team lan team-init --name "$tname"
         fi
@@ -104,6 +104,7 @@ while true; do
   echo "=== AgentLink Team (macOS 预览版) ==="
   echo "1. 创建项目"
   echo "2. 复制统一加入提示（输入项目 UUID）"
+  echo "7. 启动/恢复 Claude 通道会话（start-team-claude.sh）"
   echo "9. 打开项目看板"
   echo "18. 局域网跨机协作（可选）"
   echo "h. 健康检查（team health）"
@@ -122,6 +123,21 @@ while true; do
         echo ""
         echo "$prompt_text"
         copy_to_clipboard "$prompt_text"
+      fi
+      ;;
+    7)
+      CLAUDE_SCRIPT="${SCRIPT_DIR}/start-team-claude.sh"
+      if [[ ! -f "$CLAUDE_SCRIPT" ]]; then
+        echo "ERROR: 未找到 ${CLAUDE_SCRIPT}" >&2
+      else
+        read -r -p "工作目录（回车使用当前目录）: " wdir
+        if [[ -z "$wdir" ]]; then wdir="$(pwd)"; fi
+        read -r -p "原 Claude 会话 UUID（留空则新建）: " csid
+        if [[ -n "$csid" ]]; then
+          bash "$CLAUDE_SCRIPT" --exe "$EXE" --directory "$wdir" --session "$csid"
+        else
+          bash "$CLAUDE_SCRIPT" --exe "$EXE" --directory "$wdir"
+        fi
       fi
       ;;
     9)

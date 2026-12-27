@@ -31,8 +31,32 @@ jobs:
       - name: Test macOS shell scripts
         run: bash scripts/test-macos-scripts.sh
 
-      - name: Cross-build darwin/arm64 and darwin/amd64
+      - name: Run real-binary macOS E2E smoke test
+        run: bash scripts/test-macos-e2e.sh
+
+      - name: Package macOS portable tarballs (arm64 & amd64)
         run: |
-          CGO_ENABLED=0 GOOS=darwin GOARCH=arm64 go build -o /tmp/agentlink-arm64 ./cmd/agentlink
-          CGO_ENABLED=0 GOOS=darwin GOARCH=amd64 go build -o /tmp/agentlink-amd64 ./cmd/agentlink
-          file /tmp/agentlink-arm64 /tmp/agentlink-amd64
+          mkdir -p dist-macos
+          for ARCH in arm64 amd64; do
+            STAGE="$(mktemp -d)"
+            mkdir -p "$STAGE/bin/team" "$STAGE/scripts" "$STAGE/docs"
+            CGO_ENABLED=0 GOOS=darwin GOARCH="$ARCH" go build -o "$STAGE/bin/team/agentlink" ./cmd/agentlink
+            cp scripts/install-macos.sh scripts/start-agentlink.sh scripts/start-team-claude.sh "$STAGE/scripts/"
+            chmod 755 "$STAGE/scripts/"*.sh
+            cp "使用手册.html" "AI使用说明.md" "$STAGE/"
+            for DOC in team.md monitor.md protocol.md session-acceptance.md claude-code-acceptance.md depotflow-messages.json macos-support.md; do
+              if [ -f "docs/$DOC" ]; then cp "docs/$DOC" "$STAGE/docs/$DOC"; fi
+            done
+            file "$STAGE/bin/team/agentlink"
+            tar -czf "dist-macos/AgentLink-macos-${ARCH}.tar.gz" -C "$STAGE" .
+            tar -tzf "dist-macos/AgentLink-macos-${ARCH}.tar.gz" | head -n 20
+            rm -rf "$STAGE"
+          done
+          (cd dist-macos && shasum -a 256 AgentLink-macos-*.tar.gz > SHA256SUMS.txt && shasum -a 256 -c SHA256SUMS.txt)
+
+      - name: Upload macOS packages
+        uses: actions/upload-artifact@v4
+        with:
+          name: agentlink-macos-packages
+          path: dist-macos/
+          retention-days: 14

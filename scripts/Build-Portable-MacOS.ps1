@@ -62,7 +62,7 @@ try {
         if ($null -eq $prevCGO) { Remove-Item Env:CGO_ENABLED -ErrorAction SilentlyContinue } else { $env:CGO_ENABLED = $prevCGO }
     }
 
-    foreach ($sh in @('install-macos.sh', 'start-agentlink.sh')) {
+    foreach ($sh in @('install-macos.sh', 'start-agentlink.sh', 'start-team-claude.sh')) {
         $srcSh = Join-Path $repoRoot "scripts\$sh"
         if (-not (Test-Path -LiteralPath $srcSh -PathType Leaf)) {
             throw "Missing required script: $srcSh"
@@ -90,7 +90,13 @@ try {
     if ($LASTEXITCODE -ne 0) {
         throw "tar.exe failed with exit code $LASTEXITCODE"
     }
+    $hash = (Get-FileHash -LiteralPath $outFull -Algorithm SHA256).Hash.ToLowerInvariant()
+    $fileName = Split-Path -Leaf $outFull
+    $shaPath = "$outFull.sha256"
+    $utf8NoBom = New-Object System.Text.UTF8Encoding($false)
+    [System.IO.File]::WriteAllText($shaPath, "$hash  $fileName`n", $utf8NoBom)
     Write-Output "macOS portable package created ($Arch): $outFull"
+    Write-Output "SHA256: $hash ($shaPath)"
 } finally {
     if (Test-Path -LiteralPath $stage) {
         Remove-Item -LiteralPath $stage -Recurse -Force -ErrorAction SilentlyContinue

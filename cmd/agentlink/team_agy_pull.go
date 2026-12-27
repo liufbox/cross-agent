@@ -127,9 +127,13 @@ func agyBusyScheduleCommand(exe, home string, out team.Response) (string, error)
 		!uuidPattern.MatchString(out.Window) || out.ChecksRemaining <= 0 {
 		return "", errors.New("cannot confirm the same AgentLink executable and Team home; do not create a native schedule")
 	}
-	program := "$env:AGENTLINK_HOME = " + quotePowerShellLiteral(home) + "; & " + quotePowerShellLiteral(exe)
+	program := formatCLIInvokeWithHome(home, exe)
+	shellName := "PowerShell"
+	if strings.HasPrefix(strings.TrimSpace(exe), "/") {
+		shellName = "终端"
+	}
 	expires := time.Unix(out.ExpiresAt, 0)
-	return "/schedule 仅按本人本次授权创建一项原生定时任务，CronExpression=\"* * * * *\"，MaxIterations=10，IsDaemon=false。每分钟在 PowerShell 中用本次 CLI 的同一 AgentLink 程序和同一 Team 目录执行 `" + program + " team busy-notify --check " + out.Window + "`；EMPTY 本次安静结束，BLOCKED 不换号不重试。仅返回本人 QUEUED 队首 UUID 且 Hook 尚未处理同件时，才在原收件授权内执行 `" + program + " team pull --id <返回UUID>` 一次；仅 ATTEMPTED 同号才执行 `" + program + " team inbox --id <同号>`，不得自动 ACK/consume、不得重发。窗口截至 " + expires.UTC().Format(time.RFC3339) + "；过期、任何错误、达到10次或任务完成时仅由本人取消本项，不无限续期，不重复创建。", nil
+	return "/schedule 仅按本人本次授权创建一项原生定时任务，CronExpression=\"* * * * *\"，MaxIterations=10，IsDaemon=false。每分钟在 " + shellName + " 中用本次 CLI 的同一 AgentLink 程序和同一 Team 目录执行 `" + program + " team busy-notify --check " + out.Window + "`；EMPTY 本次安静结束，BLOCKED 不换号不重试。仅返回本人 QUEUED 队首 UUID 且 Hook 尚未处理同件时，才在原收件授权内执行 `" + program + " team pull --id <返回UUID>` 一次；仅 ATTEMPTED 同号才执行 `" + program + " team inbox --id <同号>`，不得自动 ACK/consume、不得重发。窗口截至 " + expires.UTC().Format(time.RFC3339) + "；过期、任何错误、达到10次或任务完成时仅由本人取消本项，不无限续期，不重复创建。", nil
 }
 
 // The caller holds bindingMu. Scheduling only returns data for a native command;

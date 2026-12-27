@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
 set -euo pipefail
 
-# AgentLink Team macOS installer (Step 1 preview).
+# AgentLink Team macOS installer.
 # Default install directory: $HOME/Applications/AgentLink
 # Default data directory:    $HOME/Library/Application Support/AgentLink/team
 
@@ -9,6 +9,7 @@ INSTALL_DIR="${HOME}/Applications/AgentLink"
 NO_LAUNCHAGENT=0
 NO_PATH_LINK=0
 DRY_RUN=0
+UNINSTALL=0
 ALLOW_NON_DARWIN=0
 
 usage() {
@@ -20,6 +21,7 @@ Options:
   --no-launchagent     Do not write or load ~/Library/LaunchAgents plist
   --no-path-link       Do not create ~/.local/bin/agentlink symlink
   --dry-run            Print planned actions without writing files
+  --uninstall          Remove installed binaries, LaunchAgent, and matching PATH link (preserves team.db)
   --allow-non-darwin   Allow running outside macOS (for script testing)
   -h, --help           Show this help message
 EOF
@@ -35,6 +37,7 @@ while [[ $# -gt 0 ]]; do
     --no-launchagent) NO_LAUNCHAGENT=1; shift ;;
     --no-path-link)   NO_PATH_LINK=1; shift ;;
     --dry-run)        DRY_RUN=1; shift ;;
+    --uninstall)      UNINSTALL=1; shift ;;
     --allow-non-darwin) ALLOW_NON_DARWIN=1; shift ;;
     -h|--help)        usage; exit 0 ;;
     *) echo "ERROR: unknown option: $1" >&2; usage >&2; exit 2 ;;
@@ -44,15 +47,6 @@ done
 OS_NAME="$(uname -s)"
 if [[ "$OS_NAME" != "Darwin" && "$ALLOW_NON_DARWIN" -ne 1 ]]; then
   echo "ERROR: install-macos.sh is intended for macOS (detected: $OS_NAME)." >&2
-  exit 1
-fi
-
-SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
-PKG_ROOT="$(cd "${SCRIPT_DIR}/.." && pwd)"
-SRC_BIN="${PKG_ROOT}/bin/team/agentlink"
-
-if [[ ! -f "$SRC_BIN" ]]; then
-  echo "ERROR: package binary not found: $SRC_BIN" >&2
   exit 1
 fi
 
@@ -66,6 +60,47 @@ PLIST_PATH="${PLIST_DIR}/com.agentlink.team.serve.plist"
 LINK_DIR="${HOME}/.local/bin"
 LINK_PATH="${LINK_DIR}/agentlink"
 
+if [[ "$UNINSTALL" -eq 1 ]]; then
+  echo "=== AgentLink Team macOS 卸载 ==="
+  echo "安装目录: ${INSTALL_DIR}"
+  echo "保留数据: ${DATA_DIR}"
+  if [[ "$DRY_RUN" -eq 1 ]]; then
+    echo "[dry-run] Would unload/remove ${PLIST_PATH}"
+    echo "[dry-run] Would remove ${LINK_PATH} if it points to ${DEST_BIN}"
+    echo "[dry-run] Would remove ${INSTALL_DIR}"
+    exit 0
+  fi
+  if [[ -f "$PLIST_PATH" ]]; then
+    if command -v launchctl >/dev/null 2>&1; then
+      launchctl bootout "gui/$(id -u)" "$PLIST_PATH" 2>/dev/null || launchctl unload "$PLIST_PATH" 2>/dev/null || true
+    fi
+    rm -f "$PLIST_PATH"
+    echo "已移除 LaunchAgent: ${PLIST_PATH}"
+  fi
+  if [[ -L "$LINK_PATH" ]]; then
+    LINK_TARGET="$(readlink "$LINK_PATH" 2>/dev/null || true)"
+    if [[ "$LINK_TARGET" == "$DEST_BIN" ]]; then
+      rm -f "$LINK_PATH"
+      echo "已移除命令行软链: ${LINK_PATH}"
+    fi
+  fi
+  if [[ -d "$INSTALL_DIR" ]]; then
+    rm -rf "$INSTALL_DIR"
+    echo "已移除安装目录: ${INSTALL_DIR}"
+  fi
+  echo "数据目录已保留（含 team.db，未删除）: ${DATA_DIR}"
+  exit 0
+fi
+
+SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+PKG_ROOT="$(cd "${SCRIPT_DIR}/.." && pwd)"
+SRC_BIN="${PKG_ROOT}/bin/team/agentlink"
+
+if [[ ! -f "$SRC_BIN" ]]; then
+  echo "ERROR: package binary not found: $SRC_BIN" >&2
+  exit 1
+fi
+
 xml_escape() {
   local s="$1"
   s="${s//&/&amp;}"
@@ -75,7 +110,7 @@ xml_escape() {
   printf '%s' "$s"
 }
 
-echo "=== AgentLink Team macOS 安装向导（Step 1 预览版）==="
+echo "=== AgentLink Team macOS 安装向导 ==="
 echo "包目录:   ${PKG_ROOT}"
 echo "安装目录: ${INSTALL_DIR}"
 echo "数据目录: ${DATA_DIR}"
@@ -94,7 +129,7 @@ cp "$SRC_BIN" "${DEST_BIN}.new"
 chmod 755 "${DEST_BIN}.new"
 mv -f "${DEST_BIN}.new" "$DEST_BIN"
 
-for sh_file in install-macos.sh start-agentlink.sh; do
+for sh_file in install-macos.sh start-agentlink.sh start-team-claude.sh; do
   if [[ -f "${PKG_ROOT}/scripts/${sh_file}" ]]; then
     cp "${PKG_ROOT}/scripts/${sh_file}" "${SCRIPTS_DST}/${sh_file}"
     chmod 755 "${SCRIPTS_DST}/${sh_file}"

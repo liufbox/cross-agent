@@ -4,6 +4,8 @@ package main
 
 import (
 	"errors"
+	"os"
+	"path/filepath"
 	"strings"
 	"testing"
 )
@@ -104,5 +106,68 @@ func TestDarwinIsLiveClaudeProcessAndDiskSpace(t *testing.T) {
 	free, err := diskAvailableBytes(t.TempDir())
 	if err != nil || free == 0 {
 		t.Fatalf("diskAvailableBytes free=%d err=%v", free, err)
+	}
+}
+
+func TestDarwinLaunchClaudeViaStartScriptAndRecoveryHint(t *testing.T) {
+	orig := runDarwinOsascript
+	t.Cleanup(func() { runDarwinOsascript = orig })
+
+	var gotScript string
+	var gotArgs []string
+	runDarwinOsascript = func(script string, args ...string) (string, int, error) {
+		gotScript = script
+		gotArgs = append([]string(nil), args...)
+		return "OK\n", 0, nil
+	}
+
+	root := filepath.Join(t.TempDir(), "AgentLink's App")
+	home := filepath.Join(t.TempDir(), "team home")
+	work := filepath.Join(t.TempDir(), "repo's")
+	exe := filepath.Join(root, "bin", "team", "agentlink")
+	script := filepath.Join(root, "scripts", "start-team-claude.sh")
+	for _, p := range []string{filepath.Dir(exe), filepath.Dir(script), work, home} {
+		if err := os.MkdirAll(p, 0700); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if err := os.WriteFile(exe, []byte("#!/bin/sh\n"), 0755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(script, []byte("#!/bin/bash\n"), 0755); err != nil {
+		t.Fatal(err)
+	}
+
+	err := launchClaudeViaStartScript(
+		home,
+		exe,
+		"11111111-1111-4111-8111-111111111111",
+		"Demo",
+		"22222222-2222-4222-8222-222222222222",
+		work,
+		"dev",
+		"dev",
+		"hi",
+		[]string{"--model", "sonnet"},
+		false,
+	)
+	if err != nil {
+		t.Fatalf("launchClaudeViaStartScript: %v", err)
+	}
+	if !strings.Contains(gotScript, "on run argv") || len(gotArgs) != 1 {
+		t.Fatalf("unexpected osascript invocation: script=%q args=%q", gotScript, gotArgs)
+	}
+	for _, want := range []string{"/bin/bash", "start-team-claude.sh", "--exe", "--directory", "AGENTLINK_HOME=", "--extra-arg", "sonnet"} {
+		if !strings.Contains(gotArgs[0], want) {
+			t.Fatalf("missing %q in Terminal command: %q", want, gotArgs[0])
+		}
+	}
+
+	hint, note := teamClaudeRecoveryHintFrom("22222222-2222-4222-8222-222222222222", work, exe)
+	if !strings.HasPrefix(hint, "cd '") || !strings.Contains(hint, " && bash '") || !strings.Contains(hint, `repo'\''s`) || !strings.Contains(hint, "--session '22222222-2222-4222-8222-222222222222'") {
+		t.Fatalf("unexpected darwin recovery hint: %q", hint)
+	}
+	if !strings.Contains(note, "start-team-claude.sh") {
+		t.Fatalf("expected start-team-claude.sh in darwin recovery note: %q", note)
 	}
 }

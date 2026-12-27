@@ -279,7 +279,7 @@ blockquote,.note{margin:12px 0;padding:13px 17px;background:#eaf5f2;border-left:
 </tbody></table>
 <p>常用排查命令：<code>team lan status [--project 项目UUID]</code> 查看本机注册状态、共享项目、<code>lan_outbox</code> 暂存计数与热备状态；修改本机显示名用 <code>team lan rename --name "名称"</code>；变更或清空中心注册服务器用 <code>team lan set-directory --directory-url "URL"</code>；退出团队或吊销失联设备可使用 <code>team lan unregister</code> 与 <code>team lan revoke-machine --machine machine_id</code>。</p>
 <p>若在其他电脑上由 AI 助手辅助部署与接入，可直接让 AI 阅读便携包根目录的 <code>AI使用说明.md</code>（含面向 AI 的非交互命令与安全红线；仍遵守不在对话框粘贴 <code>agt1:</code> / <code>agl1:</code> 明文的约定）。</p>
-<div class="note"><b>macOS 支持（规划 / Step 1 预览）</b>　分支 <code>feat/macos-support</code> 已提供 macOS（Apple Silicon <code>arm64</code> / Intel <code>amd64</code>）最小可用 Go 平台适配、安装/启动脚本、打包脚本与 <code>macos-latest</code> CI（详见 <code>docs/macos-support.md</code>）。<b>尚未在真实 Mac 完成实机验收，当前暂不作为正式可执行步骤</b>；正式支持前请先在 CI 与真机核验通过。</div>
+<div class="note"><b>macOS 支持（规划 / CI 验证预览）</b>　分支 <code>feat/macos-support</code> 已提供 macOS（Apple Silicon <code>arm64</code> / Intel <code>amd64</code>）Go 平台适配、Codex 自动发现、POSIX 父进程守护、Claude 通道脚本（<code>scripts/start-team-claude.sh</code>，对应菜单 <code>7</code>）、<code>install-macos.sh --uninstall</code>（保留 <code>team.db</code>）、打包脚本及 <code>macos-latest</code> CI 真实二进制回环 E2E 冒烟与产物包（详见 <code>docs/macos-support.md</code>）。<b>物理 Mac 桌面 GUI 交互与跨机联调仍待实机验收，当前暂不作为正式可执行步骤</b>。</div>
 </section></article></main>
 <script>
 for(const box of document.querySelectorAll('.prompt')){
