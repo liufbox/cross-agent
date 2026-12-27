@@ -69,6 +69,38 @@ if (-not (Test-Path -LiteralPath $agentLinkExe -PathType Leaf)) { throw "AgentLi
 $oldHome = [Environment]::GetEnvironmentVariable('AGENTLINK_HOME', 'Process')
 $oldPeer = [Environment]::GetEnvironmentVariable('AGENTLINK_CLAUDE_PEER', 'Process')
 $oldTitleExe = [Environment]::GetEnvironmentVariable('AGENTLINK_CLAUDE_TITLE_EXE', 'Process')
+$oldPath = [Environment]::GetEnvironmentVariable('PATH', 'Process')
+$oldAgentLinkExe = [Environment]::GetEnvironmentVariable('AGENTLINK_EXE', 'Process')
+
+function Merge-TeamProcessPath {
+    param(
+        [string]$CurrentPath = '',
+        [Parameter(Mandatory)][string]$BinDir
+    )
+    $norm = {
+        param([string]$Entry)
+        if ($null -eq $Entry) { return '' }
+        $t = $Entry.Trim().Trim('"').Trim()
+        if ($t -eq '') { return '' }
+        $t = $t.Replace('/', '\')
+        if ($t.Length -gt 3) { $t = $t.TrimEnd('\') }
+        return $t
+    }
+    $target = & $norm $BinDir
+    if (-not $target) { return $CurrentPath }
+    $items = New-Object System.Collections.Generic.List[string]
+    $items.Add($target)
+    if ($CurrentPath) {
+        foreach ($part in ($CurrentPath -split ';')) {
+            $cleaned = & $norm $part
+            if (-not $cleaned) { continue }
+            if ([string]::Equals($cleaned, $target, [System.StringComparison]::OrdinalIgnoreCase)) { continue }
+            $items.Add($part.Trim())
+        }
+    }
+    return ($items.ToArray() -join ';')
+}
+
 function Resolve-TeamClaudeCommand {
     param([string]$UserProfileDir = ([Environment]::GetFolderPath('UserProfile')))
     $cmd = Get-Command claude.exe -ErrorAction SilentlyContinue
@@ -219,6 +251,9 @@ try {
     [Environment]::SetEnvironmentVariable('AGENTLINK_HOME', $teamHome, 'Process')
     [Environment]::SetEnvironmentVariable('AGENTLINK_CLAUDE_PEER', $peerName, 'Process')
     [Environment]::SetEnvironmentVariable('AGENTLINK_CLAUDE_TITLE_EXE', $agentLinkExe, 'Process')
+    $agentLinkBinDir = Split-Path -Parent $agentLinkExe
+    [Environment]::SetEnvironmentVariable('PATH', (Merge-TeamProcessPath -CurrentPath $oldPath -BinDir $agentLinkBinDir), 'Process')
+    [Environment]::SetEnvironmentVariable('AGENTLINK_EXE', $agentLinkExe, 'Process')
     if ($Directory) { Push-Location -LiteralPath $Directory }
     $isResume = $PSBoundParameters.ContainsKey('Session') -and $PSBoundParameters['Session'] -ne ''
     $cleanSessionName = (($SessionName -replace '[\x00-\x1f\x7f"]', '').Trim()).TrimEnd([char[]]@('\')).Trim()
@@ -278,5 +313,7 @@ try {
     [Environment]::SetEnvironmentVariable('AGENTLINK_HOME', $oldHome, 'Process')
     [Environment]::SetEnvironmentVariable('AGENTLINK_CLAUDE_PEER', $oldPeer, 'Process')
     [Environment]::SetEnvironmentVariable('AGENTLINK_CLAUDE_TITLE_EXE', $oldTitleExe, 'Process')
+    [Environment]::SetEnvironmentVariable('PATH', $oldPath, 'Process')
+    [Environment]::SetEnvironmentVariable('AGENTLINK_EXE', $oldAgentLinkExe, 'Process')
 }
 exit $result

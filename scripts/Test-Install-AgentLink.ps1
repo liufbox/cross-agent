@@ -1,5 +1,6 @@
 ﻿$ErrorActionPreference = 'Stop'
 . (Join-Path $PSScriptRoot 'Install-AgentLink.ps1')
+. (Join-Path $PSScriptRoot 'Install-TeamStartMenu.ps1')
 . (Join-Path $PSScriptRoot 'Start-TeamClaude.ps1')
 
 $base = Join-Path ([System.IO.Path]::GetTempPath()) ('AgentLink installer test-' + [guid]::NewGuid().ToString('N'))
@@ -112,6 +113,35 @@ try {
     $foundExe = Resolve-TeamClaudeCommand -UserProfileDir $fakeHome
     if (-not [string]::Equals($foundExe, $exePath, [System.StringComparison]::OrdinalIgnoreCase)) {
         throw "Expected preference for claude.exe ($exePath), got: $foundExe"
+    }
+
+    # 7. Merge-TeamProcessPath prepends and deduplicates bin\team.
+    $mergedProc = Merge-TeamProcessPath -CurrentPath 'C:\Windows\System32; f:\tools\bin\ ;C:\Other' -BinDir 'F:\Tools\Bin'
+    if ($mergedProc -cne 'F:\Tools\Bin;C:\Windows\System32;C:\Other') {
+        throw "Unexpected Merge-TeamProcessPath result: $mergedProc"
+    }
+
+    # 8. User PATH pure string helpers preserve %VAR% entries, dedupe, prepend on upgrade, and remove cleanly.
+    $rawUserPath = '%USERPROFILE%\.local\bin;C:\Tools;F:\Old\bin\team\'
+    $added1 = Add-AgentLinkBinToPathString -CurrentPath $rawUserPath -BinDir 'F:\New\bin\team'
+    if (-not $added1.Changed -or $added1.Value -cne 'F:\New\bin\team;%USERPROFILE%\.local\bin;C:\Tools;F:\Old\bin\team\') {
+        throw "Unexpected Add-AgentLinkBinToPathString(add): changed=$($added1.Changed) value=$($added1.Value)"
+    }
+    $added2 = Add-AgentLinkBinToPathString -CurrentPath $added1.Value -BinDir 'f:\new\bin\team\'
+    if ($added2.Changed -or $added2.Value -cne $added1.Value) {
+        throw "Expected idempotent Add-AgentLinkBinToPathString: changed=$($added2.Changed) value=$($added2.Value)"
+    }
+    $addedMove = Add-AgentLinkBinToPathString -CurrentPath $rawUserPath -BinDir 'F:\Old\bin\team'
+    if (-not $addedMove.Changed -or $addedMove.Value -cne 'F:\Old\bin\team;%USERPROFILE%\.local\bin;C:\Tools') {
+        throw "Expected Add-AgentLinkBinToPathString to move existing entry to front: changed=$($addedMove.Changed) value=$($addedMove.Value)"
+    }
+    $removed = Remove-AgentLinkBinFromPathString -CurrentPath $added1.Value -BinDir 'F:\NEW\bin\team\'
+    if (-not $removed.Changed -or $removed.Value -cne '%USERPROFILE%\.local\bin;C:\Tools;F:\Old\bin\team\') {
+        throw "Unexpected Remove-AgentLinkBinFromPathString: changed=$($removed.Changed) value=$($removed.Value)"
+    }
+    $removedMissing = Remove-AgentLinkBinFromPathString -CurrentPath $removed.Value -BinDir 'F:\Missing\bin\team'
+    if ($removedMissing.Changed -or $removedMissing.Value -cne $removed.Value) {
+        throw "Expected Remove-AgentLinkBinFromPathString no-op when absent: changed=$($removedMissing.Changed) value=$($removedMissing.Value)"
     }
 } finally {
     $env:PATH = $oldPath

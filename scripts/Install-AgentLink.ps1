@@ -4,6 +4,7 @@
     [switch]$NoStartMenu,
     [switch]$NoPin,
     [switch]$NoDesktop,
+    [switch]$NoPath,
     [switch]$EnableServiceLogon,
     [switch]$SkipServiceLogon,
     [switch]$EnableMonitorLogon,
@@ -355,10 +356,11 @@ function Invoke-AgentLinkInstaller {
     Write-Host '[4/5] 创建开始菜单、开始屏幕与桌面入口...' -ForegroundColor Cyan
     $startMenuStatus = '已跳过'
     $desktopStatus = '已跳过'
+    $pathStatus = '已跳过'
     $startMenuScript = Join-Path $targetRoot 'scripts\Install-TeamStartMenu.ps1'
     try {
         if (-not $NoStartMenu) {
-            & $startMenuScript -Pin:(-not $NoPin) -Desktop:(-not $NoDesktop)
+            & $startMenuScript -Pin:(-not $NoPin) -Desktop:(-not $NoDesktop) -NoPath
             $startMenuStatus = '已创建（AgentLink / AgentLink 项目看板）'
             if (-not $NoDesktop) { $desktopStatus = '已创建（AgentLink 项目看板）' }
         } elseif (-not $NoDesktop) {
@@ -376,6 +378,13 @@ function Invoke-AgentLinkInstaller {
             }
             $desktopStatus = '已创建（AgentLink 项目看板）'
             Write-Host '  已在桌面创建入口：AgentLink 项目看板' -ForegroundColor Green
+        }
+        if (-not $NoPath) {
+            . $startMenuScript
+            $targetBinDir = Join-Path $targetRoot 'bin\team'
+            $null = Update-AgentLinkUserPath -BinDir $targetBinDir
+            $pathStatus = "已自动加入（$targetBinDir，新开终端与 Agent 可直接运行 agentlink）"
+            Write-Host "  已自动将命令行目录加入当前用户 PATH：$targetBinDir" -ForegroundColor Green
         }
     } catch {
         Write-Warning "快捷方式创建受阻：$($_.Exception.Message)"
@@ -437,6 +446,7 @@ function Invoke-AgentLinkInstaller {
     Write-Host "  数据目录：$chosenDataDir"
     Write-Host "  开始菜单：$startMenuStatus"
     Write-Host "  桌面快捷：$desktopStatus"
+    Write-Host "  命令 PATH：$pathStatus"
     Write-Host "  服务自启：$serviceLogonStatus"
     Write-Host "  监控自启：$monitorLogonStatus"
     Write-Host ''

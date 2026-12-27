@@ -1,6 +1,158 @@
-﻿param([switch]$Disable, [switch]$Pin, [switch]$Desktop)
+﻿param([switch]$Disable, [switch]$Pin, [switch]$Desktop, [switch]$NoPath)
 
 $ErrorActionPreference = 'Stop'
+
+function Normalize-AgentLinkPathEntry {
+    param([string]$Entry)
+    if ($null -eq $Entry) { return '' }
+    $trimmed = $Entry.Trim().Trim('"').Trim()
+    if (-not $trimmed) { return '' }
+    $normalized = $trimmed.Replace('/', '\')
+    if ($normalized.Length -gt 3) {
+        $normalized = $normalized.TrimEnd('\')
+    }
+    return $normalized
+}
+
+function Add-AgentLinkBinToPathString {
+    param(
+        [string]$CurrentPath = '',
+        [Parameter(Mandatory)][string]$BinDir
+    )
+    $target = Normalize-AgentLinkPathEntry -Entry $BinDir
+    if (-not $target) {
+        return [pscustomobject]@{ Value = $CurrentPath; Changed = $false }
+    }
+    $parts = @()
+    if ($CurrentPath) {
+        $parts = @($CurrentPath -split ';' | Where-Object { -not [string]::IsNullOrWhiteSpace($_) })
+    }
+    $newParts = New-Object System.Collections.Generic.List[string]
+    $newParts.Add($target)
+    $seenTargetCount = 0
+    foreach ($part in $parts) {
+        $norm = Normalize-AgentLinkPathEntry -Entry $part
+        if (-not $norm) { continue }
+        if ([string]::Equals($norm, $target, [System.StringComparison]::OrdinalIgnoreCase)) {
+            $seenTargetCount++
+            continue
+        }
+        $newParts.Add($part.Trim())
+    }
+    $newValue = $newParts.ToArray() -join ';'
+    $alreadyFirstExact = ($parts.Count -gt 0 -and $seenTargetCount -eq 1 -and [string]::Equals($parts[0].Trim(), $target, [System.StringComparison]::OrdinalIgnoreCase))
+    $changed = -not $alreadyFirstExact
+    if (-not $changed) {
+        return [pscustomobject]@{ Value = $CurrentPath; Changed = $false }
+    }
+    return [pscustomobject]@{ Value = $newValue; Changed = $true }
+}
+
+function Remove-AgentLinkBinFromPathString {
+    param(
+        [string]$CurrentPath = '',
+        [Parameter(Mandatory)][string]$BinDir
+    )
+    $target = Normalize-AgentLinkPathEntry -Entry $BinDir
+    if (-not $target -or -not $CurrentPath) {
+        return [pscustomobject]@{ Value = $CurrentPath; Changed = $false }
+    }
+    $parts = @($CurrentPath -split ';')
+    $kept = New-Object System.Collections.Generic.List[string]
+    $removed = $false
+    foreach ($part in $parts) {
+        if ([string]::IsNullOrWhiteSpace($part)) { continue }
+        $norm = Normalize-AgentLinkPathEntry -Entry $part
+        if ([string]::Equals($norm, $target, [System.StringComparison]::OrdinalIgnoreCase)) {
+            $removed = $true
+            continue
+        }
+        $kept.Add($part.Trim())
+    }
+    if (-not $removed) {
+        return [pscustomobject]@{ Value = $CurrentPath; Changed = $false }
+    }
+    return [pscustomobject]@{ Value = ($kept.ToArray() -join ';'); Changed = $true }
+}
+
+function Broadcast-AgentLinkEnvironmentChange {
+    try {
+        if (-not ('AgentLink.NativeMethods' -as [type])) {
+            Add-Type -Namespace 'AgentLink' -Name 'NativeMethods' -MemberDefinition @'
+[System.Runtime.InteropServices.DllImport("user32.dll", SetLastError = true, CharSet = System.Runtime.InteropServices.CharSet.Auto)]
+public static extern System.IntPtr SendMessageTimeout(
+    System.IntPtr hWnd,
+    uint Msg,
+    System.UIntPtr wParam,
+    string lParam,
+    uint fuFlags,
+    uint uTimeout,
+    out System.UIntPtr lpdwResult
+);
+'@
+        }
+        $result = [UIntPtr]::Zero
+        [void][AgentLink.NativeMethods]::SendMessageTimeout(
+            [IntPtr]0xFFFF,
+            0x001A,
+            [UIntPtr]::Zero,
+            'Environment',
+            0x0002,
+            5000,
+            [ref]$result
+        )
+    } catch {}
+}
+
+function Update-AgentLinkUserPath {
+    param(
+        [Parameter(Mandatory)][string]$BinDir,
+        [switch]$Remove
+    )
+    $target = Normalize-AgentLinkPathEntry -Entry $BinDir
+    if (-not $target) { return [pscustomobject]@{ Changed = $false; BinDir = '' } }
+    $envKey = [Microsoft.Win32.Registry]::CurrentUser.OpenSubKey('Environment', $true)
+    if ($null -eq $envKey) {
+        throw '无法打开当前用户环境变量注册表项 HKCU\Environment。'
+    }
+    try {
+        $rawCurrent = [string]$envKey.GetValue('Path', '', [Microsoft.Win32.RegistryValueOptions]::DoNotExpandEnvironmentNames)
+        $kind = [Microsoft.Win32.RegistryValueKind]::ExpandString
+        try {
+            if ($envKey.GetValueNames() -contains 'Path') {
+                $existingKind = $envKey.GetValueKind('Path')
+                if ($existingKind -eq [Microsoft.Win32.RegistryValueKind]::String -or $existingKind -eq [Microsoft.Win32.RegistryValueKind]::ExpandString) {
+                    $kind = $existingKind
+                }
+            }
+        } catch {}
+        if ($Remove) {
+            $res = Remove-AgentLinkBinFromPathString -CurrentPath $rawCurrent -BinDir $target
+        } else {
+            $res = Add-AgentLinkBinToPathString -CurrentPath $rawCurrent -BinDir $target
+        }
+        if ($res.Changed) {
+            if ($res.Value.Contains('%')) {
+                $kind = [Microsoft.Win32.RegistryValueKind]::ExpandString
+            }
+            $envKey.SetValue('Path', $res.Value, $kind)
+        }
+    } finally {
+        $envKey.Dispose()
+    }
+    $procRes = if ($Remove) {
+        Remove-AgentLinkBinFromPathString -CurrentPath ([Environment]::GetEnvironmentVariable('PATH', 'Process')) -BinDir $target
+    } else {
+        Add-AgentLinkBinToPathString -CurrentPath ([Environment]::GetEnvironmentVariable('PATH', 'Process')) -BinDir $target
+    }
+    if ($procRes.Changed) {
+        [Environment]::SetEnvironmentVariable('PATH', $procRes.Value, 'Process')
+    }
+    if ($res.Changed) {
+        Broadcast-AgentLinkEnvironmentChange
+    }
+    return [pscustomobject]@{ Changed = [bool]$res.Changed; BinDir = $target }
+}
 
 function Get-TeamStartMenuSpecs {
     param([Parameter(Mandatory)][string]$InstallRoot)
@@ -142,7 +294,7 @@ function Request-TeamStartPin($Folder, [string]$Name) {
 }
 
 function Invoke-TeamStartMenuInstallScript {
-    param([switch]$Remove, [switch]$IncludeDesktop)
+    param([switch]$Remove, [switch]$IncludeDesktop, [switch]$SkipPath)
     $installRoot = [System.IO.Path]::GetFullPath((Join-Path $PSScriptRoot '..'))
     if (-not $Remove) {
         foreach ($relative in @('Start-AgentLink.cmd','Start-AgentLink.ps1','bin\team\agentlink.exe')) {
@@ -178,7 +330,20 @@ function Invoke-TeamStartMenuInstallScript {
     } finally {
         if ($null -ne $shell) { [void][System.Runtime.InteropServices.Marshal]::FinalReleaseComObject($shell) }
     }
-    if ($Remove) { Write-Host '已处理此安装目录对应的开始菜单与桌面入口。项目数据和登录项保持不变。'; return }
+    if ($Remove) {
+        if (-not $SkipPath) {
+            $binDir = Join-Path $installRoot 'bin\team'
+            $null = Update-AgentLinkUserPath -BinDir $binDir -Remove
+            Write-Host "已从当前用户 PATH 清理对应目录（若存在）：$binDir"
+        }
+        Write-Host '已处理此安装目录对应的开始菜单与桌面入口。项目数据和登录项保持不变。'
+        return
+    }
+    if (-not $SkipPath) {
+        $binDir = Join-Path $installRoot 'bin\team'
+        $null = Update-AgentLinkUserPath -BinDir $binDir
+        Write-Host "已自动将命令行目录加入当前用户 PATH：$binDir（新开终端和各 Agent 会话可直接运行 agentlink）"
+    }
     Write-Host '已添加到当前用户的开始菜单。搜索 AgentLink 可找到以下两个入口。'
     Write-Host 'AgentLink          打开中文启动菜单'
     Write-Host 'AgentLink 项目看板   直接查看项目与会话状态'
@@ -204,4 +369,4 @@ function Invoke-TeamStartMenuInstallScript {
     }
 }
 
-if ($MyInvocation.InvocationName -ne '.') { Invoke-TeamStartMenuInstallScript -Remove:$Disable -IncludeDesktop:$Desktop }
+if ($MyInvocation.InvocationName -ne '.') { Invoke-TeamStartMenuInstallScript -Remove:$Disable -IncludeDesktop:$Desktop -SkipPath:$NoPath }

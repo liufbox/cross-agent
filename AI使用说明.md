@@ -71,7 +71,7 @@ Write-Output ("SHA256 check failed count: " + $failed)
 
 ### 3. 可选：新机一键安装或创建快捷方式（须经用户同意）
 
-征得用户同意后，新机推荐让用户双击 `一键安装.cmd`（底层调用 `scripts\Install-AgentLink.ps1`，免管理员、自动体检 Windows x64 / PowerShell 5.1 / 原生客户端、支持 `-InstallDir` 选择安装目录并与数据目录 `%APPDATA%\AgentLink\team` 分离，创建开始菜单/开始屏幕 **AgentLink** 与 **AgentLink 项目看板** 以及桌面 **AgentLink 项目看板** 快捷方式）。若只需为当前解压目录单独创建入口，可双击 `安装到开始菜单.cmd`，或在 PowerShell 中运行：
+征得用户同意后，新机推荐让用户双击 `一键安装.cmd`（底层调用 `scripts\Install-AgentLink.ps1`，免管理员、自动体检 Windows x64 / PowerShell 5.1 / 原生客户端、支持 `-InstallDir` 选择安装目录并与数据目录 `%APPDATA%\AgentLink\team` 分离，创建开始菜单/开始屏幕 **AgentLink** 与 **AgentLink 项目看板**、桌面 **AgentLink 项目看板** 快捷方式，并自动将 `<安装目录>\bin\team` 加入当前用户 `PATH`，保留既有 `%...%` 变量）。若只需为当前解压目录单独创建入口并配置用户 `PATH`，可双击 `安装到开始菜单.cmd`，或在 PowerShell 中运行：
 
 ```powershell
 powershell -NoProfile -ExecutionPolicy Bypass -File (Join-Path $pkg 'scripts\Install-TeamStartMenu.ps1') -Pin -Desktop

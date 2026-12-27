@@ -2586,7 +2586,7 @@ func (c *command) teamChannel(ctx context.Context, home string, args []string) e
 			switch req.Method {
 			case "initialize":
 				writeMu.Lock()
-				err := writeTeamRPC(c.stdout, map[string]any{"jsonrpc": "2.0", "id": req.ID, "result": map[string]any{"protocolVersion": "2024-11-05", "capabilities": map[string]any{"tools": map[string]any{"listChanged": false}, "experimental": map[string]any{"claude/channel": map[string]any{}}}, "serverInfo": map[string]string{"name": "agentlink-team-channel", "version": "0.2.0"}}})
+				err := writeTeamRPC(c.stdout, map[string]any{"jsonrpc": "2.0", "id": req.ID, "result": teamChannelInitializeResult()})
 				writeMu.Unlock()
 				if err != nil {
 					return err

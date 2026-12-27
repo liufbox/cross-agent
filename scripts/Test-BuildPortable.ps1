@@ -37,7 +37,7 @@ try {
     if ($normalizedInstalledJoinPrompt -cne $shortPathNormalizedJoinPrompt -or $normalizedInstalledJoinPrompt -cne $longPathNormalizedJoinPrompt) { throw 'Extracted Join prompt path-normalized content must be identical for short and long installation paths.' }
     if ($normalizedInstalledJoinPrompt.Length -gt 800) { throw "Extracted Join prompt path-normalized content must fit the short single-paste flow; actual length=$($normalizedInstalledJoinPrompt.Length)" }
     $installedTarget = Join-Path $tempRoot 'installed target'
-    & (Join-Path $installRoot 'scripts\Install-AgentLink.ps1') -NonInteractive -InstallDir $installedTarget -NoStartMenu -NoDesktop -SkipServiceLogon -SkipMonitorLogon -NoOpenDashboard
+    & (Join-Path $installRoot 'scripts\Install-AgentLink.ps1') -NonInteractive -InstallDir $installedTarget -NoStartMenu -NoDesktop -NoPath -SkipServiceLogon -SkipMonitorLogon -NoOpenDashboard
     foreach ($installedRel in @('bin\team\agentlink.exe','一键安装.cmd','Start-AgentLink.cmd','使用手册.html','scripts\Install-TeamStartMenu.ps1')) {
         if (-not (Test-Path -LiteralPath (Join-Path $installedTarget $installedRel) -PathType Leaf)) {
             throw "End-to-end extracted install missing: $installedRel"

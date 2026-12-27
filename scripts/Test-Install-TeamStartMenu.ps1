@@ -127,6 +127,20 @@ try {
     $otherDesk.Save()
     Invoke-TeamDesktopLinks -InstallRoot $root -DesktopDirectory $desktopDir -Shell $shell -Remove
     if (-not (Test-Path -LiteralPath $deskPath)) { throw 'Desktop disable removed a link owned by another install root.' }
+
+    # Pure user-PATH string helpers (never touch live HKCU\Environment).
+    $pathSample = '%USERPROFILE%\.local\bin;C:\Program Files\Git\cmd'
+    $addRes = Add-AgentLinkBinToPathString -CurrentPath $pathSample -BinDir (Join-Path $root 'bin\team')
+    $expectedBin = Normalize-AgentLinkPathEntry -Entry (Join-Path $root 'bin\team')
+    if (-not $addRes.Changed -or $addRes.Value -cne ($expectedBin + ';' + $pathSample)) {
+        throw "Add-AgentLinkBinToPathString failed: $($addRes.Value)"
+    }
+    $addAgain = Add-AgentLinkBinToPathString -CurrentPath $addRes.Value -BinDir ($expectedBin + '\')
+    if ($addAgain.Changed) { throw 'Add-AgentLinkBinToPathString should be idempotent when already first.' }
+    $remRes = Remove-AgentLinkBinFromPathString -CurrentPath $addRes.Value -BinDir $expectedBin
+    if (-not $remRes.Changed -or $remRes.Value -cne $pathSample) {
+        throw "Remove-AgentLinkBinFromPathString failed: $($remRes.Value)"
+    }
 } finally {
     $resolvedBase = [IO.Path]::GetFullPath($base)
     $tempRoot = [IO.Path]::GetFullPath([IO.Path]::GetTempPath()).TrimEnd('\')

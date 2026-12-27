@@ -33,7 +33,7 @@ AgentLink Team 让同一台 Windows 电脑上的多个 Codex 桌面线程、Clau
 
 ## 查看项目和故障
 
-**Windows x64 试用**　将便携 ZIP 完整解压到固定目录，推荐双击 **[一键安装.cmd](一键安装.cmd)**（免管理员，自动完成环境体检、可选安装目录 `%LOCALAPPDATA%\AgentLink` 与独立数据目录 `%APPDATA%\AgentLink\team` 分离、创建开始菜单/开始屏幕 **AgentLink** 与 **AgentLink 项目看板** 以及桌面 **AgentLink 项目看板** 快捷方式，并按需配置登录自启）。也支持绿色直用 [Start-AgentLink.cmd](Start-AgentLink.cmd) 或单独双击 [安装到开始菜单.cmd](安装到开始菜单.cmd)。若由 AI 助手协助部署与排查，可让其阅读便携包根目录的 **[AI使用说明.md](AI使用说明.md)**。选 1 把创建提示粘贴给主控，选 2 按项目编号生成其他成员共用的加入提示，选 9 看项目。客户端仍由本人登录和授权。操作详见[会话指南](docs/team.md)，实测范围见[单机专项验收](docs/session-acceptance.md)。
+**Windows x64 试用**　将便携 ZIP 完整解压到固定目录，推荐双击 **[一键安装.cmd](一键安装.cmd)**（免管理员，自动完成环境体检、可选安装目录 `%LOCALAPPDATA%\AgentLink` 与独立数据目录 `%APPDATA%\AgentLink\team` 分离、创建开始菜单/开始屏幕 **AgentLink** 与 **AgentLink 项目看板** 以及桌面 **AgentLink 项目看板** 快捷方式、**自动将 `<安装目录>\bin\team` 加入当前用户 `PATH`**（无需人工配置，新开终端及三端会话可直接执行 `agentlink`），并按需配置登录自启）。也支持绿色直用 [Start-AgentLink.cmd](Start-AgentLink.cmd)（Claude 启动器会自动注入子进程 `PATH` 且 MCP 握手常驻 `instructions` 告知受信 `agentlink.exe` 路径，防长会话压缩后丢失命令入口）或单独双击 [安装到开始菜单.cmd](安装到开始菜单.cmd)。若由 AI 助手协助部署与排查，可让其阅读便携包根目录的 **[AI使用说明.md](AI使用说明.md)**。选 1 把创建提示粘贴给主控，选 2 按项目编号生成其他成员共用的加入提示，选 9 看项目。客户端仍由本人登录和授权。操作详见[会话指南](docs/team.md)，实测范围见[单机专项验收](docs/session-acceptance.md)。
 
 运行 `bin\team\agentlink.exe team dashboard` 打开本机项目看板（24 小时无访问自动退出，重复打开复用已有单实例并持久化端点 `dashboard-endpoint.json`），支持按二级组（树形）/ 按机器 / 按 Agent 三视图切换、成员搜索与快捷筛选、弹窗防误触关闭及一键恢复/新增 Claude 会话，并在弹窗、告警、任务账本与 Windows 确认框统一展示 `原始会话名 (@alias)`、名称来源、项目地址、主控代次（`main_epoch`）和职责，查看最近联系、收信通道、人工确认等待、待核实的投递和通讯量。名称仅供人识别，通讯按项目成员和已验证的平台会话身份寻址。运行 `bin\team\agentlink.exe team health` 检查服务、数据库、派发循环、监控心跳、队列及 `CLAUDE_CHANNEL_SUSPECT` / `codex_storage`。状态含义、Antigravity 接入及独立监控见[运行指南](docs/monitor.md)。
 

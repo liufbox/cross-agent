@@ -28,7 +28,7 @@ R6.3 的消息诊断、积压口径、权限及验收见[通讯可观测性与�
 
 ### Windows 安装与入口（开始菜单 / 开始屏幕 / 桌面）
 
-完整便携包提供免管理员的 `一键安装.cmd` 新机安装向导：自动体检 Windows x64、系统 `WindowsPowerShell\v1.0\powershell.exe` 及本机原生客户端，自动解除文件锁定，支持可选安装目录（默认 `%LOCALAPPDATA%\AgentLink`）与独立数据目录（默认 `%APPDATA%\AgentLink\team`，保留已有数据不覆盖），并按用户选择配置服务登录自启（监控默认不开启）。在开始菜单/开始屏幕提供 **AgentLink**（中文启动菜单）与 **AgentLink 项目看板**，同时在桌面提供 **AgentLink 项目看板**；安装时请求固定开始屏幕两项并逐项反馈。继续保留 `Start-AgentLink.cmd` 直接解压使用和 `安装到开始菜单.cmd` 快捷方式入口，重装、迁移和停用指引随包提供。
+完整便携包提供免管理员的 `一键安装.cmd` 新机安装向导：自动体检 Windows x64、系统 `WindowsPowerShell\v1.0\powershell.exe` 及本机原生客户端，自动解除文件锁定，支持可选安装目录（默认 `%LOCALAPPDATA%\AgentLink`）与独立数据目录（默认 `%APPDATA%\AgentLink\team`，保留已有数据不覆盖），自动将 `<安装目录>\bin\team` 加入当前用户 `PATH`（免管理员、无需人工配置、保留既有 `REG_EXPAND_SZ` 变量，`-Disable` 卸载/迁移时同步清理），并按用户选择配置服务登录自启（监控默认不开启）。在开始菜单/开始屏幕提供 **AgentLink**（中文启动菜单）与 **AgentLink 项目看板**，同时在桌面提供 **AgentLink 项目看板**；安装时请求固定开始屏幕两项并逐项反馈。继续保留 `Start-AgentLink.cmd` 直接解压使用和 `安装到开始菜单.cmd` 快捷方式入口，重装、迁移和停用指引随包提供。Claude 启动器自动注入子进程 `PATH` 且 MCP `initialize` 常驻告知受信 `agentlink.exe` 路径与常用子命令，防止长会话上下文压缩后找不到入口。
 
 ### 本次交付顺序
 

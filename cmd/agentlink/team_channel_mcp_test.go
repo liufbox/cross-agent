@@ -172,12 +172,17 @@ func TestTeamChannelMCPInitializeToolsAndCalls(t *testing.T) {
 		ServerInfo struct {
 			Version string `json:"version"`
 		} `json:"serverInfo"`
+		Instructions string `json:"instructions"`
 	}
 	if err := json.Unmarshal(initEnv.Result, &initRes); err != nil {
 		t.Fatal(err)
 	}
 	if initRes.Capabilities.Tools == nil || initRes.Capabilities.Experimental.Channel == nil || initRes.ServerInfo.Version != "0.2.0" {
 		t.Fatalf("unexpected initialize result: %s", string(initEnv.Result))
+	}
+	exeSelf, _ := os.Executable()
+	if !strings.Contains(initRes.Instructions, "team whoami") || !strings.Contains(initRes.Instructions, "leave") || !strings.Contains(initRes.Instructions, "inbox_batch") || (exeSelf != "" && !strings.Contains(initRes.Instructions, exeSelf) && !strings.Contains(initRes.Instructions, "agentlink")) {
+		t.Fatalf("unexpected initialize instructions: %q", initRes.Instructions)
 	}
 
 	// 2. tools/list
