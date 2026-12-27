@@ -60,7 +60,7 @@ agentlink team checkpoint --id <ID> --stage RECEIVED|IN_PROGRESS|BLOCKED|NEEDS_V
 支持的异常分类（`--anomaly`）：
 
 - `MODEL_REFUSAL`：模型明确拒绝执行
-- `RESPONSE_BLOCKED`：回复不可显示 / 被模型安全策略拦截
+- `RESPONSE_BLOCKED`：会话上报回复受限，或 Codex 队列进程非零退出且输出含明确的回复限制提示。队列正常退出仅记为 `ATTEMPTED`，无法据此判断后续模型回复。签收超时 `ACK_TIMEOUT` 只表示未在期限内签收，原因未知。
 - `SESSION_INTERRUPTED`：会话中断
 - `AGENT_CRASHED`：Agent 崩溃
 - `PROCESS_EXITED` / `CONTEXT_ERROR` / `QUOTA_EXHAUSTED`：进程退出 / 上下文异常 / 额度耗尽

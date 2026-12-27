@@ -613,6 +613,20 @@ func TestCodexChallengeFailureSurfacesRedactedWarningOnWhoami(t *testing.T) {
 			}
 		})
 	}
+
+	exe, err := os.Executable()
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Setenv("AGENTLINK_QUEUE_TEST", "success")
+	teamDesktopCodexCLI = func(context.Context) (string, error) { return exe, nil }
+	teamRunCodex = runTeamCodex
+	if !d.dispatchCodex(ctx, nativeID) {
+		t.Fatal("expected rejoin challenge to be queued")
+	}
+	if _, failed := d.challengeFailureFor("codex", nativeID, secret); failed {
+		t.Fatal("successful challenge queue was recorded as failed")
+	}
 }
 
 func TestRotateCodexTargetsAndBackoffOnTimeout(t *testing.T) {

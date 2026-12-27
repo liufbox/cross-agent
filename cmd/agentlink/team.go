@@ -1447,9 +1447,6 @@ func runTeamCodex(ctx context.Context, exe, peer, body string) error {
 	cmd.Stdout = &out
 	cmd.Stderr = &out
 	err := cmd.Run()
-	if blocked := classifyCodexQueueOutput(out.String()); blocked != nil {
-		return blocked
-	}
 	if err == nil {
 		return nil
 	}
@@ -1458,6 +1455,13 @@ func runTeamCodex(ctx context.Context, exe, peer, body string) error {
 	}
 	if errors.Is(callCtx.Err(), context.DeadlineExceeded) {
 		return errTeamCodexQueueTimeout
+	}
+	// Queue output describes this invocation, not the subsequent model response.
+	var exit *exec.ExitError
+	if errors.As(err, &exit) && exit.ExitCode() > 0 {
+		if blocked := classifyCodexQueueOutput(out.String()); blocked != nil {
+			return blocked
+		}
 	}
 	return err
 }

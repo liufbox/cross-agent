@@ -23,7 +23,7 @@ const (
 )
 
 var (
-	errTeamModelResponseBlocked = errors.New("Codex response was blocked or refused by model safety filter")
+	errTeamModelResponseBlocked = errors.New("Codex queue reported a response restriction")
 	teamMailAuditMu             sync.Mutex
 )
 
@@ -137,22 +137,12 @@ func classifyCodexQueueOutput(output string) error {
 	markers := []string{
 		"无法显示此回复",
 		"出于安全考虑，我们会限制部分网络安全相关回复",
-		"出于安全考虑",
-		"对于某些网络安全请求，我们会格外谨慎",
-		"可信访问可用于经授权的安全工作",
-		"we take extra care with certain cybersecurity requests",
-		"trusted access is available for authorized security work",
-		"cybersecurity requests",
-		"trusted access",
 		"cannot display this response",
 		"unable to display this response",
 		"we limit certain cybersecurity-related responses",
-		"content policy",
-		"safety filter",
-		"response was blocked",
 	}
 	for _, marker := range markers {
-		if strings.Contains(lower, strings.ToLower(marker)) {
+		if strings.Contains(lower, marker) {
 			return errTeamModelResponseBlocked
 		}
 	}

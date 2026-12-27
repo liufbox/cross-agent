@@ -18,6 +18,14 @@ import (
 )
 
 func TestMain(m *testing.M) {
+	if mode := os.Getenv("AGENTLINK_QUEUE_TEST"); mode != "" && len(os.Args) == 6 && os.Args[1] == "queue" {
+		if mode == "success" {
+			fmt.Fprintln(os.Stderr, "无法显示此回复。出于安全考虑，我们会限制部分网络安全相关回复。")
+			os.Exit(0)
+		}
+		fmt.Fprintln(os.Stderr, os.Args[5])
+		os.Exit(2)
+	}
 	if os.Getenv("AGENTLINK_SERVE_HELPER") == "1" {
 		c := command{stdout: os.Stdout, stderr: os.Stderr}
 		if err := c.run(context.Background(), os.Args[1:]); err != nil {

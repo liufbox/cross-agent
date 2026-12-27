@@ -3,7 +3,9 @@ package main
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"os"
+	"os/exec"
 	"path/filepath"
 	"strings"
 	"testing"
@@ -53,17 +55,44 @@ func TestClassifyCodexQueueOutputDetectsSafetyBlock(t *testing.T) {
 	if err := classifyCodexQueueOutput("无法显示此回复。出于安全考虑，我们会限制部分网络安全相关回复。"); err != errTeamModelResponseBlocked {
 		t.Fatalf("expected errTeamModelResponseBlocked for Chinese refusal, got %v", err)
 	}
-	if err := classifyCodexQueueOutput("对于某些网络安全请求，我们会格外谨慎。可信访问可用于经授权的安全工作。"); err != errTeamModelResponseBlocked {
-		t.Fatalf("expected errTeamModelResponseBlocked for Chinese Trusted Access banner, got %v", err)
-	}
-	if err := classifyCodexQueueOutput("We take extra care with certain cybersecurity requests. Trusted access is available for authorized security work."); err != errTeamModelResponseBlocked {
-		t.Fatalf("expected errTeamModelResponseBlocked for English Trusted Access banner, got %v", err)
+	for _, text := range []string{"", "出于安全考虑", "对于某些网络安全请求，我们会格外谨慎。可信访问可用于经授权的安全工作。",
+		"We take extra care with certain cybersecurity requests. Trusted access is available for authorized security work.",
+		"trusted access", "content policy", "safety filter", "response was blocked"} {
+		if err := classifyCodexQueueOutput(text); err != nil {
+			t.Errorf("false positive for %q: %v", text, err)
+		}
 	}
 	if err := classifyCodexQueueOutput("Cannot display this response. We limit certain cybersecurity-related responses."); err != errTeamModelResponseBlocked {
 		t.Fatalf("expected errTeamModelResponseBlocked for English refusal, got %v", err)
 	}
 	if err := classifyCodexQueueOutput("queued successfully"); err != nil {
 		t.Fatalf("expected nil for normal output, got %v", err)
+	}
+}
+
+func TestRunTeamCodexQueueResult(t *testing.T) {
+	exe, err := os.Executable()
+	if err != nil {
+		t.Fatal(err)
+	}
+	const notice = "无法显示此回复。出于安全考虑，我们会限制部分网络安全相关回复。"
+	ctx := context.Background()
+	t.Setenv("AGENTLINK_QUEUE_TEST", "success")
+	if err := runTeamCodex(ctx, exe, "test", notice); err != nil {
+		t.Errorf("successful queue: %v", err)
+	}
+	t.Setenv("AGENTLINK_QUEUE_TEST", "failure")
+	if err := runTeamCodex(ctx, exe, "test", notice); err != errTeamModelResponseBlocked {
+		t.Errorf("explicit restriction: %v", err)
+	}
+	var exit *exec.ExitError
+	if err := runTeamCodex(ctx, exe, "test", "content policy"); !errors.As(err, &exit) {
+		t.Errorf("expected original exit error, got %v", err)
+	}
+	cancelled, cancel := context.WithCancel(ctx)
+	cancel()
+	if err := runTeamCodex(cancelled, exe, "test", notice); err != context.Canceled {
+		t.Errorf("cancellation: %v", err)
 	}
 }
 
@@ -190,6 +219,11 @@ func TestDispatchCodexStructuredPayloadAndBlockedAudit(t *testing.T) {
 		t.Fatalf("unexpected status-id after blocked response: %+v", m)
 	}
 
+	teamRunCodex = func(context.Context, string, string, string) error {
+		t.Fatal("unexpected redelivery of UNKNOWN message")
+		return nil
+	}
+	d.dispatchCodexWithBackoff(ctx, codexNative)
 	// Verify mail-audit.jsonl exists, contains correlation metadata, and contains NO body or secrets.
 	auditBytes, err := os.ReadFile(filepath.Join(home, teamMailAuditFileName))
 	if err != nil {
