@@ -12,6 +12,7 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"runtime"
 	"strings"
 	"testing"
 	"time"
@@ -276,6 +277,9 @@ func TestBindStoresSecretAndDoesNotPrintIt(t *testing.T) {
 }
 
 func TestAGYHookMatchesOnlyCurrentExecutableAndDeniesUnsafeProbe(t *testing.T) {
+	if runtime.GOOS != "windows" {
+		t.Skip("uses Windows-specific executable path")
+	}
 	const exe = `F:\code\cross-agent\bin\agentlink.exe`
 	input := agyHookInput{HookEventName: "PreToolUse", ConversationID: "agy-1", ModelName: "model-x"}
 	input.ToolCall.Name, input.ToolCall.ID = "run_command", "call-1"
@@ -306,6 +310,9 @@ func TestAGYHookMatchesOnlyCurrentExecutableAndDeniesUnsafeProbe(t *testing.T) {
 }
 
 func TestAGYHookTicketsOnlyMatchingBrokerCommand(t *testing.T) {
+	if runtime.GOOS != "windows" {
+		t.Skip("uses Windows-specific executable path")
+	}
 	const exe = `F:\code\cross-agent\bin\agentlink.exe`
 	var got map[string]any
 	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {

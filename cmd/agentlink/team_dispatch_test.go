@@ -338,6 +338,9 @@ func TestAppendTeamSendUnknownWarningPreservesBothWarnings(t *testing.T) {
 func TestTeamDispatchRediscoversMissingCodexExecutable(t *testing.T) {
 	t.Setenv("AGENTLINK_HOME", t.TempDir())
 	dir := t.TempDir()
+	if resolved, err := filepath.EvalSymlinks(dir); err == nil {
+		dir = resolved
+	}
 	newExe := filepath.Join(dir, "app", "resources", "codex.exe")
 	if err := os.MkdirAll(filepath.Dir(newExe), 0700); err != nil {
 		t.Fatal(err)
@@ -376,6 +379,9 @@ func TestTeamDispatchRediscoversMissingCodexExecutable(t *testing.T) {
 func TestVerifiedDesktopCodexReusesUnchangedBinaryOnRevalidationError(t *testing.T) {
 	t.Setenv("AGENTLINK_HOME", t.TempDir())
 	dir := t.TempDir()
+	if resolved, err := filepath.EvalSymlinks(dir); err == nil {
+		dir = resolved
+	}
 	newExe := filepath.Join(dir, "app", "resources", "codex.exe")
 	if err := os.MkdirAll(filepath.Dir(newExe), 0700); err != nil {
 		t.Fatal(err)

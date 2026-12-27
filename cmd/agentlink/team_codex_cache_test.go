@@ -25,7 +25,11 @@ type codexFileCacheFixture struct {
 func newCodexFileCacheFixture(t *testing.T) *codexFileCacheFixture {
 	t.Helper()
 	fixture := &codexFileCacheFixture{home: t.TempDir()}
-	fixture.packageRoot = filepath.Join(t.TempDir(), "pkg")
+	tmpBase := t.TempDir()
+	if resolved, err := filepath.EvalSymlinks(tmpBase); err == nil {
+		tmpBase = resolved
+	}
+	fixture.packageRoot = filepath.Join(tmpBase, "pkg")
 	fixture.exe = filepath.Join(fixture.packageRoot, "app", "resources", "codex.exe")
 	if err := os.MkdirAll(filepath.Dir(fixture.exe), 0700); err != nil {
 		t.Fatal(err)

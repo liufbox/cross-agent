@@ -53,6 +53,9 @@ func TestCodexPackagePathValidationAndQueueOptions(t *testing.T) {
 func TestDesktopCodexUsesPackagePathAndBoundsCacheRefresh(t *testing.T) {
 	t.Setenv("AGENTLINK_HOME", t.TempDir())
 	root := t.TempDir()
+	if resolved, err := filepath.EvalSymlinks(root); err == nil {
+		root = resolved
+	}
 	preferred := filepath.Join(root, "bin", "codex.exe")
 	legacy := filepath.Join(root, "app", "resources", "codex.exe")
 	for _, p := range []string{preferred, legacy} {

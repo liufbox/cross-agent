@@ -10,6 +10,7 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"runtime"
 	"strings"
 	"sync/atomic"
 	"testing"
@@ -433,9 +434,11 @@ func TestDashboardHTMLStaticGuards(t *testing.T) {
 	if got := strings.Count(html, "sessionNameDisplay(m)"); got != 3 {
 		t.Fatalf("dashboard.html sessionNameDisplay(m) count=%d, want 3", got)
 	}
-	for i := 0; i < len(raw); i++ {
-		if raw[i] == '\n' && (i == 0 || raw[i-1] != '\r') {
-			t.Fatalf("dashboard.html contains non-CRLF newline at byte %d", i)
+	if runtime.GOOS == "windows" {
+		for i := 0; i < len(raw); i++ {
+			if raw[i] == '\n' && (i == 0 || raw[i-1] != '\r') {
+				t.Fatalf("dashboard.html contains non-CRLF newline at byte %d", i)
+			}
 		}
 	}
 

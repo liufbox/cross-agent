@@ -159,7 +159,11 @@ func TestTeamClaudeProjectsDirAllowsConfiguredProjectsJunction(t *testing.T) {
 		t.Skipf("directory symlink unavailable: %v", err)
 	}
 	got, ok := teamClaudeProjectsDir()
-	if !ok || filepath.Clean(got) != filepath.Clean(target) {
-		t.Fatalf("projects dir = %q ok=%v, want resolved configured target", got, ok)
+	want := target
+	if resolved, err := filepath.EvalSymlinks(target); err == nil {
+		want = resolved
+	}
+	if !ok || filepath.Clean(got) != filepath.Clean(want) {
+		t.Fatalf("projects dir = %q ok=%v, want %q", got, ok, want)
 	}
 }
