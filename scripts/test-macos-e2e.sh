@@ -115,11 +115,10 @@ wait_for_health() {
   local label="$2"
   local out=""
   for _ in $(seq 1 80); do
-    if out="$(AGENTLINK_HOME="$node_home" "$EXE" team health 2>/dev/null)"; then
-      if [[ "$out" == *'"service_compatible":true'* ]]; then
-        echo "E2E: ${label} healthy"
-        return 0
-      fi
+    out="$(AGENTLINK_HOME="$node_home" "$EXE" team health 2>/dev/null || true)"
+    if [[ "$out" == *'"service_compatible":true'* ]]; then
+      echo "E2E: ${label} healthy (service_compatible=true)"
+      return 0
     fi
     sleep 0.1
   done
