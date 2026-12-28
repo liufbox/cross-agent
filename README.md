@@ -81,5 +81,7 @@ $exe
 
 ## 分支维护约定
 
-- `master`：活跃开发分支，通过测试与本地验证后持续更新。
+- **分支与 Worktree 开发规范**：所有功能开发、缺陷修复与受控改动必须基于最新 `master` 新建独立分支并在独立 `git worktree` 中完成；**未测试通过的改动禁止合入 `master`**。
+- `master`：活跃主干分支，仅接收测试与本地验证通过后的合入，并快进推送至 `origin` 与 `github`。
 - `release`：稳定发布分支，仅在人工显式确认后从 `master` 同步更新，禁止自动合入或自动推送。
+- 仓库内全部项目成员与三端 Agent 的共享约定见 [AGENTS.md](AGENTS.md)（Claude Code 通过 [CLAUDE.md](CLAUDE.md) 自动导入同一份权威规范）。
