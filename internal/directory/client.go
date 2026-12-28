@@ -19,6 +19,8 @@ const (
 	// MaxResponseBytes caps both request payloads and lookup response bodies
 	// to match the deployed registry server's maxRequestBytes limit.
 	MaxResponseBytes = 4096
+	// MaxRotateRequestBytes caps the /v1/machines/rotate-invite request body.
+	MaxRotateRequestBytes = 16384
 	// MaxListResponseBytes caps the /v1/machines/list response body.
 	MaxListResponseBytes = 256 << 10
 )
@@ -27,6 +29,9 @@ var (
 	// ErrNotFound indicates the registry has no active announcement for the
 	// requested key/pin (missing, expired, or withdrawn).
 	ErrNotFound = errors.New("directory: announcement not found")
+	// ErrForbidden indicates the registry rejected the request because the
+	// invite token is invalid/rotated or the caller lacks admin authorization.
+	ErrForbidden = errors.New("directory: forbidden")
 	// ErrRedirect indicates the server attempted an HTTP redirect, which the
 	// client refuses to follow.
 	ErrRedirect = errors.New("directory: redirects are not allowed")
@@ -218,9 +223,15 @@ func (c *Client) Lookup(ctx context.Context, key, pin string, loopback bool) (An
 }
 
 // RegisterMachine sends a signed MachineAnnouncement to
-// POST /v1/machines/register. The registry responds with 204 No Content on
-// success.
+// POST /v1/machines/register without an invite token.
 func (c *Client) RegisterMachine(ctx context.Context, a MachineAnnouncement) error {
+	return c.RegisterMachineWithInvite(ctx, a, "")
+}
+
+// RegisterMachineWithInvite sends a signed MachineAnnouncement to
+// POST /v1/machines/register with an optional X-AgentLink-Invite header.
+// The registry responds with 204 No Content on success.
+func (c *Client) RegisterMachineWithInvite(ctx context.Context, a MachineAnnouncement, inviteToken string) error {
 	if ctx == nil {
 		return errors.New("directory: nil context")
 	}
@@ -232,6 +243,53 @@ func (c *Client) RegisterMachine(ctx context.Context, a MachineAnnouncement) err
 		return errors.New("directory: machine announcement payload exceeds size limit")
 	}
 	req, err := http.NewRequestWithContext(ctx, http.MethodPost, c.baseURL+"/v1/machines/register", bytes.NewReader(body))
+	if err != nil {
+		return err
+	}
+	req.Header.Set("Content-Type", "application/json")
+	if tok := strings.TrimSpace(inviteToken); tok != "" {
+		req.Header.Set(InviteTokenHeader, tok)
+	}
+
+	resp, err := c.httpClient.Do(req)
+	if err != nil {
+		return err
+	}
+	defer func() {
+		_, _ = io.Copy(io.Discard, io.LimitReader(resp.Body, MaxResponseBytes))
+		_ = resp.Body.Close()
+	}()
+
+	if resp.StatusCode >= 300 && resp.StatusCode < 400 {
+		return ErrRedirect
+	}
+	if resp.StatusCode == http.StatusNoContent {
+		return nil
+	}
+	if resp.StatusCode == http.StatusForbidden {
+		return ErrForbidden
+	}
+	if resp.StatusCode == http.StatusNotFound {
+		return ErrNotFound
+	}
+	return &HTTPError{StatusCode: resp.StatusCode}
+}
+
+// RotateInvite sends a signed RotateInviteRequest to
+// POST /v1/machines/rotate-invite. The registry responds with 204 No Content
+// on success.
+func (c *Client) RotateInvite(ctx context.Context, rotateReq RotateInviteRequest) error {
+	if ctx == nil {
+		return errors.New("directory: nil context")
+	}
+	body, err := json.Marshal(rotateReq)
+	if err != nil {
+		return errors.New("directory: failed to encode rotate invite request")
+	}
+	if len(body) > MaxRotateRequestBytes {
+		return errors.New("directory: rotate invite payload exceeds size limit")
+	}
+	req, err := http.NewRequestWithContext(ctx, http.MethodPost, c.baseURL+"/v1/machines/rotate-invite", bytes.NewReader(body))
 	if err != nil {
 		return err
 	}
@@ -251,6 +309,9 @@ func (c *Client) RegisterMachine(ctx context.Context, a MachineAnnouncement) err
 	}
 	if resp.StatusCode == http.StatusNoContent {
 		return nil
+	}
+	if resp.StatusCode == http.StatusForbidden {
+		return ErrForbidden
 	}
 	if resp.StatusCode == http.StatusNotFound {
 		return ErrNotFound

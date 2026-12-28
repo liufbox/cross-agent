@@ -211,3 +211,61 @@ func TestSignVerifyMachineRejections(t *testing.T) {
 		t.Fatal("expected P-384 key to be rejected")
 	}
 }
+
+func TestInviteHashAndSignVerifyRotateInvite(t *testing.T) {
+	teamKey := TeamKeyFor("synthetic-team-rotate-secret-1234567890")
+	if got := InviteHashFor("", "token"); got != "" {
+		t.Fatalf("expected empty hash for empty teamKey, got %q", got)
+	}
+	if got := InviteHashFor(teamKey, ""); got != "" {
+		t.Fatalf("expected empty hash for empty token, got %q", got)
+	}
+	h1 := InviteHashFor(teamKey, "tok-1")
+	h2 := InviteHashFor(teamKey, "tok-2")
+	if len(h1) != 64 || h1 == h2 {
+		t.Fatalf("unexpected invite hashes: h1=%q h2=%q", h1, h2)
+	}
+
+	priv := generateP256(t)
+	now := time.Now().Truncate(time.Millisecond)
+	m1 := strings.Repeat("a", 64)
+	m2 := strings.Repeat("b", 64)
+	req, err := SignRotateInvite(priv, teamKey, h1, 1, []string{m2, m1, strings.ToUpper(m1), ""}, now)
+	if err != nil {
+		t.Fatalf("SignRotateInvite: %v", err)
+	}
+	if len(req.KeepMembers) != 2 || req.KeepMembers[0] != m1 || req.KeepMembers[1] != m2 {
+		t.Fatalf("unexpected normalized KeepMembers: %v", req.KeepMembers)
+	}
+	if err := VerifyRotateInvite(req, now.Add(time.Second)); err != nil {
+		t.Fatalf("VerifyRotateInvite valid: %v", err)
+	}
+
+	// Tampered epoch rejected.
+	badEpoch := req
+	badEpoch.InviteEpoch = 2
+	if err := VerifyRotateInvite(badEpoch, now); err == nil {
+		t.Fatal("expected signature failure on tampered epoch")
+	}
+	// Expired rejected.
+	if err := VerifyRotateInvite(req, now.Add(301*time.Second)); err == nil {
+		t.Fatal("expected expired rotate invite error")
+	}
+	// Future rejected.
+	if err := VerifyRotateInvite(req, now.Add(-31*time.Second)); err == nil {
+		t.Fatal("expected future rotate invite error")
+	}
+	// >64 keepMembers rejected.
+	tooMany := make([]string, maxKeepMembers+1)
+	for i := range tooMany {
+		tooMany[i] = sha256Hex([]byte{byte(i), byte(i >> 8)})
+	}
+	if _, err := SignRotateInvite(priv, teamKey, h1, 1, tooMany, now); err == nil {
+		t.Fatal("expected error for >64 keepMembers")
+	}
+	// Non-P256 key rejected.
+	p384, _ := ecdsa.GenerateKey(elliptic.P384(), rand.Reader)
+	if _, err := SignRotateInvite(p384, teamKey, h1, 1, nil, now); err == nil {
+		t.Fatal("expected P-384 key to be rejected")
+	}
+}

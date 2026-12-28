@@ -220,6 +220,16 @@ func TestTeamLanCLISubcommands(t *testing.T) {
 		}
 	})
 
+	t.Run("rotate-team-code", func(t *testing.T) {
+		cmd, _, _, got, _ := newTestLanCLI(t)
+		if err := cmd.teamLan(context.Background(), []string{"rotate-team-code"}); err != nil {
+			t.Fatalf("rotate-team-code failed: %v", err)
+		}
+		if got.Op != "rotate-team-code" {
+			t.Fatalf("unexpected request: %+v", got)
+		}
+	})
+
 	t.Run("share", func(t *testing.T) {
 		cmd, _, _, got, _ := newTestLanCLI(t)
 		if err := cmd.teamLan(context.Background(), []string{"share", "--project", "p1", "--rotate-token"}); err != nil {

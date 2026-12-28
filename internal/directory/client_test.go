@@ -374,3 +374,65 @@ func TestClientListMachinesRejectsTamperedEntryAndRedirectsAndOversize(t *testin
 		}
 	})
 }
+
+func TestClientRegisterWithInviteAndRotateInvite(t *testing.T) {
+	var gotHeader string
+	var gotRotate RotateInviteRequest
+	statusReg := http.StatusNoContent
+	statusRot := http.StatusNoContent
+	mux := http.NewServeMux()
+	mux.HandleFunc("/v1/machines/register", func(w http.ResponseWriter, r *http.Request) {
+		gotHeader = r.Header.Get(InviteTokenHeader)
+		w.WriteHeader(statusReg)
+	})
+	mux.HandleFunc("/v1/machines/rotate-invite", func(w http.ResponseWriter, r *http.Request) {
+		if err := json.NewDecoder(r.Body).Decode(&gotRotate); err != nil {
+			http.Error(w, "bad json", http.StatusBadRequest)
+			return
+		}
+		w.WriteHeader(statusRot)
+	})
+	srv := httptest.NewServer(mux)
+	defer srv.Close()
+
+	c, err := NewClient(srv.URL, 2*time.Second)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer c.Close()
+
+	priv := generateP256(t)
+	teamKey := TeamKeyFor("synthetic-invite-client-1234567890")
+	now := time.Now().Truncate(time.Millisecond)
+	m, _ := SignMachine(priv, teamKey, "node", "", 0, now, false, false)
+
+	if err := c.RegisterMachineWithInvite(context.Background(), m, "tok-abc"); err != nil {
+		t.Fatalf("RegisterMachineWithInvite: %v", err)
+	}
+	if gotHeader != "tok-abc" {
+		t.Fatalf("invite header = %q, want tok-abc", gotHeader)
+	}
+	statusReg = http.StatusForbidden
+	if err := c.RegisterMachineWithInvite(context.Background(), m, "bad"); !errors.Is(err, ErrForbidden) {
+		t.Fatalf("expected ErrForbidden, got %v", err)
+	}
+
+	rotReq, err := SignRotateInvite(priv, teamKey, InviteHashFor(teamKey, "tok-abc"), 1, []string{m.MachineID}, now)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := c.RotateInvite(context.Background(), rotReq); err != nil {
+		t.Fatalf("RotateInvite: %v", err)
+	}
+	if gotRotate.InviteEpoch != 1 || gotRotate.TeamKey != teamKey {
+		t.Fatalf("unexpected decoded rotate req: %+v", gotRotate)
+	}
+	statusRot = http.StatusForbidden
+	if err := c.RotateInvite(context.Background(), rotReq); !errors.Is(err, ErrForbidden) {
+		t.Fatalf("expected ErrForbidden on rotate, got %v", err)
+	}
+	statusRot = http.StatusNotFound
+	if err := c.RotateInvite(context.Background(), rotReq); !errors.Is(err, ErrNotFound) {
+		t.Fatalf("expected ErrNotFound on rotate, got %v", err)
+	}
+}

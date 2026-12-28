@@ -15,10 +15,11 @@ import (
 )
 
 const (
-	maxRequestBytes   = 4096
-	requestTimeout    = 5 * time.Second
-	maxSources        = 4096
-	requestsPerMinute = 600
+	maxRequestBytes      = 4096
+	maxRotateInviteBytes = 16384
+	requestTimeout       = 5 * time.Second
+	maxSources           = 4096
+	requestsPerMinute    = 600
 )
 
 type lookupRequest struct {
@@ -88,7 +89,23 @@ func NewHandler(store *Store) http.Handler {
 			writeError(w, http.StatusBadRequest)
 			return
 		}
-		if err := store.RegisterMachine(announcement, time.Now()); err != nil {
+		inviteToken := strings.TrimSpace(r.Header.Get(directory.InviteTokenHeader))
+		if err := store.RegisterMachineWithInvite(announcement, inviteToken, time.Now()); err != nil {
+			writeStoreError(w, err)
+			return
+		}
+		w.WriteHeader(http.StatusNoContent)
+	})
+	mux.HandleFunc("/v1/machines/rotate-invite", func(w http.ResponseWriter, r *http.Request) {
+		if !preflight(w, r, limiter) {
+			return
+		}
+		var req directory.RotateInviteRequest
+		if err := decodeStrictLimit(w, r, &req, maxRotateInviteBytes); err != nil {
+			writeError(w, http.StatusBadRequest)
+			return
+		}
+		if err := store.RotateInvite(req, time.Now()); err != nil {
 			writeStoreError(w, err)
 			return
 		}
@@ -138,7 +155,11 @@ func preflight(w http.ResponseWriter, r *http.Request, limiter *sourceLimiter) b
 }
 
 func decodeStrict(w http.ResponseWriter, r *http.Request, dst any) error {
-	r.Body = http.MaxBytesReader(w, r.Body, maxRequestBytes)
+	return decodeStrictLimit(w, r, dst, maxRequestBytes)
+}
+
+func decodeStrictLimit(w http.ResponseWriter, r *http.Request, dst any, maxBytes int64) error {
+	r.Body = http.MaxBytesReader(w, r.Body, maxBytes)
 	dec := json.NewDecoder(r.Body)
 	dec.DisallowUnknownFields()
 	if err := dec.Decode(dst); err != nil {
@@ -217,6 +238,8 @@ func writeStoreError(w http.ResponseWriter, err error) {
 	switch {
 	case errors.Is(err, ErrMissing):
 		writeError(w, http.StatusNotFound)
+	case errors.Is(err, ErrForbidden):
+		writeError(w, http.StatusForbidden)
 	case errors.Is(err, ErrInvalid):
 		writeError(w, http.StatusBadRequest)
 	case errors.Is(err, ErrConflict):

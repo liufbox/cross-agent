@@ -26,6 +26,7 @@ type TeamCode struct {
 	Version        int      `json:"version"`
 	TeamName       string   `json:"team_name"`
 	TeamSecret     string   `json:"team_secret"`
+	InviteToken    string   `json:"invite_token,omitempty"`
 	DirectoryURL   string   `json:"directory_url,omitempty"`
 	BootstrapAddrs []string `json:"bootstrap_addrs,omitempty"`
 }
@@ -143,6 +144,11 @@ func validateTeamCode(tc TeamCode) error {
 	}
 	if len(tc.TeamSecret) < minTeamSecret || strings.TrimSpace(tc.TeamSecret) != tc.TeamSecret {
 		return errors.New("lan: team_secret must be at least 32 characters without surrounding whitespace")
+	}
+	if tc.InviteToken != "" {
+		if len(tc.InviteToken) < minTeamSecret || strings.TrimSpace(tc.InviteToken) != tc.InviteToken {
+			return errors.New("lan: invite_token must be at least 32 characters without surrounding whitespace")
+		}
 	}
 	if tc.DirectoryURL != "" {
 		if err := validateDirectoryURL(tc.DirectoryURL); err != nil {

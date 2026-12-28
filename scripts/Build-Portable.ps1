@@ -1,6 +1,8 @@
 ﻿param(
     [Parameter(Mandatory)][string]$Exe,
-    [Parameter(Mandatory)][string]$OutputPath
+    [Parameter(Mandatory)][string]$OutputPath,
+    [string]$RegistryUrl = '',
+    [string]$LanTeamFile = ''
 )
 
 function Resolve-FullPathFromPwd([string]$Path) {
@@ -26,6 +28,27 @@ try {
     if ($reader.ReadUInt32() -ne 0x00004550 -or $reader.ReadUInt16() -ne 0x8664) { throw 'The supplied executable must be Windows x64 (AMD64).' }
 } finally { $stream.Dispose() }
 if ([string]::Equals($exePath, $zipPath, [StringComparison]::OrdinalIgnoreCase)) { throw 'OutputPath must not be the executable path.' }
+$trimmedRegistryUrl = $RegistryUrl.Trim()
+if ($trimmedRegistryUrl) {
+    if ($trimmedRegistryUrl -match '[\s\r\n]') { throw 'RegistryUrl must not contain whitespace or newlines.' }
+    if ($trimmedRegistryUrl -match '^(?i)(agt1:|agl1:)') { throw 'RegistryUrl must be an HTTP(S) registry server URL, not a team/join secret code.' }
+    $regUri = $null
+    if ($trimmedRegistryUrl -notmatch '^https?://[^\s]+$' -or -not [System.Uri]::TryCreate($trimmedRegistryUrl, [System.UriKind]::Absolute, [ref]$regUri) -or ($regUri.Scheme -notin @('http','https')) -or [string]::IsNullOrWhiteSpace($regUri.Host)) {
+        throw "RegistryUrl must be a valid HTTP(S) URL: $trimmedRegistryUrl"
+    }
+}
+$lanTeamContent = ''
+if ($LanTeamFile) {
+    $lanTeamPath = Resolve-FullPathFromPwd $LanTeamFile
+    if (-not (Test-Path -LiteralPath $lanTeamPath -PathType Leaf)) { throw "LanTeamFile not found: $lanTeamPath" }
+    $rawLanTeam = ([System.IO.File]::ReadAllText($lanTeamPath, [System.Text.Encoding]::UTF8)).Trim()
+    if (-not $rawLanTeam) { throw 'LanTeamFile is empty.' }
+    if ($rawLanTeam.Length -gt 8192) { throw 'LanTeamFile exceeds maximum allowed length.' }
+    if ($rawLanTeam.StartsWith('agl1:', [System.StringComparison]::OrdinalIgnoreCase)) { throw 'LanTeamFile must contain an agt1: team code, not an agl1: join code.' }
+    if (-not $rawLanTeam.StartsWith('agt1:', [System.StringComparison]::Ordinal)) { throw 'LanTeamFile must start with agt1: prefix.' }
+    if ($rawLanTeam -match '[\s\r\n]') { throw 'LanTeamFile must not contain internal whitespace or newlines.' }
+    $lanTeamContent = $rawLanTeam
+}
 $outputDir = Split-Path -Parent $zipPath
 if (-not (Test-Path -LiteralPath $outputDir -PathType Container)) { [void][System.IO.Directory]::CreateDirectory($outputDir) }
 $stage = Join-Path $outputDir ('.agentlink-portable-' + [guid]::NewGuid().ToString('N'))
@@ -55,6 +78,12 @@ try {
         Copy-Item -LiteralPath (Join-Path $PSScriptRoot $script) -Destination (Join-Path $stage 'scripts')
     }
     foreach ($doc in $requiredDocs) { Copy-Item -LiteralPath (Join-Path $repoRoot "docs\$doc") -Destination (Join-Path $stage 'docs') }
+    if ($trimmedRegistryUrl) {
+        [System.IO.File]::WriteAllText((Join-Path $stage 'registry-server.txt'), ($trimmedRegistryUrl + [Environment]::NewLine), (New-Object System.Text.UTF8Encoding($false)))
+    }
+    if ($lanTeamContent) {
+        [System.IO.File]::WriteAllText((Join-Path $stage 'bin\team\lan-team.txt'), ($lanTeamContent + [Environment]::NewLine), (New-Object System.Text.UTF8Encoding($false)))
+    }
     $files = @(Get-ChildItem -LiteralPath $stage -Recurse -File | Sort-Object FullName)
     $lines = foreach ($file in $files) {
         $relative = $file.FullName.Substring($stage.Length + 1).Replace('\','/')

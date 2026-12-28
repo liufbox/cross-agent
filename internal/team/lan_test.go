@@ -1804,6 +1804,10 @@ func TestLanLocalMachineNameDirectoryAndDashboardProjection(t *testing.T) {
 	if err != nil || updated.DirectoryURL != "http://192.168.10.20:18670" {
 		t.Fatalf("UpdateLanTeamDirectoryURL = %+v err=%v", updated, err)
 	}
+	invUpdated, err := s.UpdateLanTeamInvite("invite-token-value-1234567890123456", 2)
+	if err != nil || invUpdated.InviteToken != "invite-token-value-1234567890123456" || invUpdated.InviteEpoch != 2 {
+		t.Fatalf("UpdateLanTeamInvite = %+v err=%v", invUpdated, err)
+	}
 	// Rename again after registration -> updates local profile, team config, and local members.
 	if _, err := s.SaveLocalMachineName("中心主控机", ""); err != nil {
 		t.Fatal(err)

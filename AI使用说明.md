@@ -6,6 +6,34 @@
 
 ---
 
+## 零、AI 一键自动安装与入队速查（新机首选）
+
+若用户让你按本文件自动完成新机安装与配置（设 `$pkg` 为本文件所在的解压目录），请按以下 4 步执行：
+
+1. **先向用户确认 1 句**（同时严守第一节安全红线：**严禁读取、打印或回显 `lan-team.txt` 的内容**）：
+   - 确认允许自动安装到 `%LOCALAPPDATA%\AgentLink`（会创建开始菜单/桌面入口、加入当前用户 `PATH` 并开启服务登录自启）；
+   - 仅检查 `(Test-Path -LiteralPath (Join-Path $pkg 'bin\team\lan-team.txt') -PathType Leaf)` 是否为 `True`：若存在，确认是否作为**参与机**加入包内预置团队（**0 入站端口、不修改防火墙、不自动加入任何具体项目**），以及是否指定本机显示名（留空默认主机名）；若不存在，按第一节第 3 条确认使用场景。
+2. **校验完整性**：执行第二节第 1 条的 `SHA256SUMS.txt` 校验，确认 `SHA256 check failed count: 0`。
+3. **无人值守自动安装**：
+   ```powershell
+   powershell -NoProfile -ExecutionPolicy Bypass -File (Join-Path $pkg 'scripts\Install-AgentLink.ps1') -NonInteractive
+   ```
+   说明：自动安装程序到 `%LOCALAPPDATA%\AgentLink`、保留 `%APPDATA%\AgentLink\team`、创建快捷方式、配置用户 `PATH`、注册服务登录自启，并自动复制包内可选的 `registry-server.txt` 与 `bin\team\lan-team.txt`。若提示旧安装目录占用同名快捷方式，先按报错指引在旧目录运行 `scripts\Install-TeamStartMenu.ps1 -Disable`，或经用户确认后改用原地安装 `-InstallDir .`。
+4. **一键入队并验收**（仅当用户已确认加入预置团队且存在 `bin\team\lan-team.txt`）：
+   ```powershell
+   $installDir = Join-Path $env:LOCALAPPDATA 'AgentLink'
+   $exe = Join-Path $installDir 'bin\team\agentlink.exe'
+   # 如用户指定了本机显示名，在 register 后追加 --name "<显示名>"
+   & $exe team lan register --from-package
+   # 若旧目录后台服务仍在运行导致 --from-package 找不到文件，改用已安装路径（严禁读取文件内容）：
+   # & $exe team lan register --file (Join-Path $installDir 'bin\team\lan-team.txt')
+   Start-Sleep -Seconds 5
+   & $exe team lan status
+   ```
+   向用户汇报：`registered` 是否为 `true`、`team_name`、`listen_addr` 是否为空（0 入站端口）、已发现的中心机与共享项目列表；注册成功后询问用户是否删除解压目录及安装目录下的明文 `bin\team\lan-team.txt`（凭证已持久化到本机数据库与 `machine-id.{key,pem}`，后续重启无需保留该文件）。
+
+---
+
 ## 一、AI 执行前必读
 
 ### 1. 路径与变量约定
@@ -71,11 +99,30 @@ Write-Output ("SHA256 check failed count: " + $failed)
 
 ### 3. 可选：新机一键安装或创建快捷方式（须经用户同意）
 
-征得用户同意后，新机推荐让用户双击 `一键安装.cmd`（底层调用 `scripts\Install-AgentLink.ps1`，免管理员、自动体检 Windows x64 / PowerShell 5.1 / 原生客户端、支持 `-InstallDir` 选择安装目录并与数据目录 `%APPDATA%\AgentLink\team` 分离，创建开始菜单/开始屏幕 **AgentLink** 与 **AgentLink 项目看板**、桌面 **AgentLink 项目看板** 快捷方式，并自动将 `<安装目录>\bin\team` 加入当前用户 `PATH`，保留既有 `%...%` 变量）。若只需为当前解压目录单独创建入口并配置用户 `PATH`，可双击 `安装到开始菜单.cmd`，或在 PowerShell 中运行：
+征得用户同意后，新机推荐让用户双击 `一键安装.cmd`（底层调用 `scripts\Install-AgentLink.ps1`，免管理员、自动体检 Windows x64 / PowerShell 5.1 / 原生客户端、支持 `-InstallDir` 选择安装目录并与数据目录 `%APPDATA%\AgentLink\team` 分离，创建开始菜单/开始屏幕 **AgentLink** 与 **AgentLink 项目看板**、桌面 **AgentLink 项目看板** 快捷方式，并自动将 `<安装目录>\bin\team` 加入当前用户 `PATH`，保留既有 `%...%` 变量）。若由 AI 助手在用户同意后执行无人值守安装，可运行：
+
+```powershell
+powershell -NoProfile -ExecutionPolicy Bypass -File (Join-Path $pkg 'scripts\Install-AgentLink.ps1') -NonInteractive
+```
+
+说明：默认安装到 `%LOCALAPPDATA%\AgentLink`，完成后自动将 `bin\team` 加入当前用户 `PATH`（新开终端可直接运行 `agentlink`；当前终端可更新 `$exe = Join-Path $env:LOCALAPPDATA 'AgentLink\bin\team\agentlink.exe'`），且包内若含可选的 `registry-server.txt` 或 `bin\team\lan-team.txt`，安装脚本会自动一并复制到安装目录。若只需为当前解压目录单独创建入口并配置用户 `PATH`，可双击 `安装到开始菜单.cmd`，或在 PowerShell 中运行：
 
 ```powershell
 powershell -NoProfile -ExecutionPolicy Bypass -File (Join-Path $pkg 'scripts\Install-TeamStartMenu.ps1') -Pin -Desktop
 ```
+
+### 4. 检测包内预置的中心注册服务器地址（可选）
+
+便携包根目录可能预置可选文件 `registry-server.txt`（仅包含中心注册服务器地址，例如 `http://<IP>:18670`，**不含**任何 `agt1:` 团队密钥或项目数据）：
+
+```powershell
+$regFile = Join-Path $pkg 'registry-server.txt'
+$regUrl = if (Test-Path -LiteralPath $regFile -PathType Leaf) { (Get-Content -LiteralPath $regFile -Raw -Encoding UTF8).Trim() } else { '' }
+```
+
+- **场景 A（纯本机模式）**：必须继续保持零外联，忽略 `$regUrl`。
+- **场景 B（中心机建队）或 `team lan set-directory`**：若 `$regUrl` 非空，AI 可直接复用该地址向用户确认，无需再让用户手输服务器 IP（仍须先确认团队名与本机角色）。
+- **场景 C（参与机加入已有团队）**：`registry-server.txt` 仅提供注册服务器地址，**不包含** `agt1:` 团队凭证；加入已有团队仍须通过 `lan-team.txt`（`--from-package` / `--file`）或由用户在菜单 `18` / 看板粘贴 `agt1:` 完成。
 
 ---
 
@@ -95,7 +142,7 @@ powershell -NoProfile -ExecutionPolicy Bypass -File (Join-Path $pkg 'scripts\Ins
 
 先向用户确认以下信息（不要自行编造）：
 1. **团队名称**（例如 `DevTeam`）；
-2. **远程注册服务器地址**（格式 `http://<注册服务器IP>:18670`，由用户提供；若不指定则走无目录服务兜底）；
+2. **远程注册服务器地址**（格式 `http://<注册服务器IP>:18670`；若 `$pkg\registry-server.txt` 已存在，直接按第二节第 4 条读取 `$regUrl` 并向用户确认，无需再次询问 IP；若无该文件且用户也不指定，则走无目录服务兜底）；
 3. **本机显示名**（可选，留空默认使用 OS 主机名）。
 
 ### 1. 初始化团队并安全保存团队码（严禁回显 `agt1:` 明文）
@@ -215,6 +262,7 @@ Write-Output ("ok={0} team={1} machine_id={2} saved_to={3}" -f $init.ok, $init.t
 | 打开本机看板（不自动开浏览器加 `--no-open`） | `& $exe team dashboard` |
 | 修改本机显示名 | `& $exe team lan rename --name "<名称>"` |
 | 变更或清空中心注册服务器地址 | `& $exe team lan set-directory --directory-url "<URL>"` |
+| 更换团队码（旧码作废，不影响已加入同事） | `& $exe team lan rotate-team-code`（需注册服务器 `agentlink-registry` 已同步升级） |
 | 取消共享项目（仅中心机） | `& $exe team lan unshare --project <UUID>` |
 | 退回纯本机模式（存在活跃共享项目或待补交暂存默认拦截，强退加 `--force`） | `& $exe team lan unregister` |
 | 吊销失联设备 | `& $exe team lan revoke-machine --machine <machine_id>` |

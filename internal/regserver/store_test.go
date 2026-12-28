@@ -302,3 +302,112 @@ func TestStoreMachinesTeamCapacityLimit(t *testing.T) {
 		t.Fatalf("teamB machine failed while teamA full: %v", err)
 	}
 }
+
+func TestStoreInviteRotationPreservesExistingAndOfflineMembers(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "invite.db")
+	s := openTestStore(t, path, false)
+	now := time.Now().UTC().Truncate(time.Millisecond)
+	teamKey := directory.TeamKeyFor("synthetic-team-invite-rotate-123456")
+
+	adminPriv := testStoreKey(t)
+	colleaguePriv := testStoreKey(t)
+	offlinePriv := testStoreKey(t)
+	newPriv := testStoreKey(t)
+	uninvitedPriv := testStoreKey(t)
+
+	adminM, _ := directory.SignMachine(adminPriv, teamKey, "admin", "192.168.1.10", 46172, now, false, false)
+	colleagueM, _ := directory.SignMachine(colleaguePriv, teamKey, "colleague", "", 0, now, false, false)
+	offlineM, _ := directory.SignMachine(offlinePriv, teamKey, "offline-colleague", "", 0, now, false, false)
+
+	// Pre-rotation registrations succeed with no invite token (backward compatible).
+	if err := s.RegisterMachine(adminM, now); err != nil {
+		t.Fatalf("register admin: %v", err)
+	}
+	if err := s.RegisterMachine(colleagueM, now); err != nil {
+		t.Fatalf("register colleague: %v", err)
+	}
+	// Close and reopen to verify migration seeds team_members from existing machines.
+	if err := s.Close(); err != nil {
+		t.Fatal(err)
+	}
+	s = openTestStore(t, path, false)
+
+	// Rotate #1 with offlineM passed via KeepMembers.
+	tok1 := "invite-token-one-0123456789abcdef0123456789"
+	rot1, err := directory.SignRotateInvite(adminPriv, teamKey, directory.InviteHashFor(teamKey, tok1), 1, []string{offlineM.MachineID}, now.Add(time.Second))
+	if err != nil {
+		t.Fatal(err)
+	}
+	// Non-admin colleague cannot initiate rotation once admin has rotated — test non-member first:
+	strangerRot, _ := directory.SignRotateInvite(uninvitedPriv, teamKey, directory.InviteHashFor(teamKey, tok1), 1, nil, now.Add(time.Second))
+	if err := s.RotateInvite(strangerRot, now.Add(time.Second)); !errors.Is(err, ErrForbidden) {
+		t.Fatalf("stranger rotation got %v, want ErrForbidden", err)
+	}
+	if err := s.RotateInvite(rot1, now.Add(time.Second)); err != nil {
+		t.Fatalf("rot1: %v", err)
+	}
+	// Idempotent replay succeeds.
+	if err := s.RotateInvite(rot1, now.Add(2*time.Second)); err != nil {
+		t.Fatalf("rot1 idempotent replay: %v", err)
+	}
+
+	// Uninvited / missing / wrong token rejected with ErrForbidden.
+	uninvM, _ := directory.SignMachine(uninvitedPriv, teamKey, "stranger", "", 0, now.Add(2*time.Second), false, false)
+	if err := s.RegisterMachineWithInvite(uninvM, "", now.Add(2*time.Second)); !errors.Is(err, ErrForbidden) {
+		t.Fatalf("missing invite got %v, want ErrForbidden", err)
+	}
+	if err := s.RegisterMachineWithInvite(uninvM, "wrong-token", now.Add(2*time.Second)); !errors.Is(err, ErrForbidden) {
+		t.Fatalf("wrong invite got %v, want ErrForbidden", err)
+	}
+
+	// Already-joined colleague and offline colleague can re-register AFTER 300s TTL with NO invite token!
+	later := now.Add(400 * time.Second)
+	colleagueLater, _ := directory.SignMachine(colleaguePriv, teamKey, "colleague", "", 0, later, false, false)
+	if err := s.RegisterMachine(colleagueLater, later); err != nil {
+		t.Fatalf("existing colleague re-register after TTL without invite failed: %v", err)
+	}
+	offlineLater, _ := directory.SignMachine(offlinePriv, teamKey, "offline-colleague", "", 0, later, false, false)
+	if err := s.RegisterMachine(offlineLater, later); err != nil {
+		t.Fatalf("offline colleague (KeepMembers) register after TTL without invite failed: %v", err)
+	}
+
+	// New machine joins with valid tok1.
+	newM, _ := directory.SignMachine(newPriv, teamKey, "new-hire", "", 0, later, false, false)
+	if err := s.RegisterMachineWithInvite(newM, tok1, later); err != nil {
+		t.Fatalf("new machine with tok1 failed: %v", err)
+	}
+
+	// Non-admin cannot perform rotation #2.
+	tok2 := "invite-token-two-0123456789abcdef0123456789"
+	colleagueRot, _ := directory.SignRotateInvite(colleaguePriv, teamKey, directory.InviteHashFor(teamKey, tok2), 2, nil, later.Add(time.Second))
+	if err := s.RotateInvite(colleagueRot, later.Add(time.Second)); !errors.Is(err, ErrForbidden) {
+		t.Fatalf("non-admin rot2 got %v, want ErrForbidden", err)
+	}
+
+	// Admin rotates to tok2 -> old tok1 fails for new machines, already-joined newM survives!
+	rot2, _ := directory.SignRotateInvite(adminPriv, teamKey, directory.InviteHashFor(teamKey, tok2), 2, nil, later.Add(time.Second))
+	if err := s.RotateInvite(rot2, later.Add(time.Second)); err != nil {
+		t.Fatalf("rot2: %v", err)
+	}
+	uninvM2, _ := directory.SignMachine(uninvitedPriv, teamKey, "stranger2", "", 0, later.Add(2*time.Second), false, false)
+	if err := s.RegisterMachineWithInvite(uninvM2, tok1, later.Add(2*time.Second)); !errors.Is(err, ErrForbidden) {
+		t.Fatalf("old tok1 after rot2 got %v, want ErrForbidden", err)
+	}
+	newMLater, _ := directory.SignMachine(newPriv, teamKey, "new-hire", "", 0, later.Add(400*time.Second), false, false)
+	if err := s.RegisterMachine(newMLater, later.Add(400*time.Second)); err != nil {
+		t.Fatalf("joined newM should survive rot2 without invite: %v", err)
+	}
+
+	// Withdraw removes machine from team_members; rejoining requires valid tok2.
+	wd, _ := directory.SignMachine(newPriv, teamKey, "new-hire", "", 0, later.Add(401*time.Second), true, false)
+	if err := s.RegisterMachine(wd, later.Add(401*time.Second)); err != nil {
+		t.Fatalf("withdraw newM: %v", err)
+	}
+	rejoin, _ := directory.SignMachine(newPriv, teamKey, "new-hire", "", 0, later.Add(402*time.Second), false, false)
+	if err := s.RegisterMachine(rejoin, later.Add(402*time.Second)); !errors.Is(err, ErrForbidden) {
+		t.Fatalf("withdrawn machine without invite got %v, want ErrForbidden", err)
+	}
+	if err := s.RegisterMachineWithInvite(rejoin, tok2, later.Add(402*time.Second)); err != nil {
+		t.Fatalf("withdrawn machine with tok2 failed: %v", err)
+	}
+}

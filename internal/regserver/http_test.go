@@ -224,3 +224,64 @@ func TestDirectoryHTTPMapsStoreErrors(t *testing.T) {
 		t.Fatalf("missing lookup status = %d", response.Code)
 	}
 }
+
+func TestRotateInviteAndRegisterInviteHTTP(t *testing.T) {
+	store, err := Open(filepath.Join(t.TempDir(), "registry-invite.db"), true)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer store.Close()
+	handler := NewHandler(store)
+
+	adminPriv := testStoreKey(t)
+	newPriv := testStoreKey(t)
+	teamKey := directory.TeamKeyFor("synthetic-http-invite-1234567890")
+	now := time.Now().UTC().Truncate(time.Millisecond)
+
+	adminM, _ := directory.SignMachine(adminPriv, teamKey, "admin", "127.0.0.1", 18443, now, false, true)
+	body, _ := json.Marshal(adminM)
+	req := httptest.NewRequest(http.MethodPost, "/v1/machines/register", bytes.NewReader(body))
+	req.Header.Set("Content-Type", "application/json")
+	req.RemoteAddr = "127.0.0.1:40001"
+	rr := httptest.NewRecorder()
+	handler.ServeHTTP(rr, req)
+	if rr.Code != http.StatusNoContent {
+		t.Fatalf("admin register status = %d", rr.Code)
+	}
+
+	tok := "http-invite-token-0123456789abcdef012345"
+	rot, _ := directory.SignRotateInvite(adminPriv, teamKey, directory.InviteHashFor(teamKey, tok), 1, []string{adminM.MachineID}, now)
+	rotBody, _ := json.Marshal(rot)
+	req = httptest.NewRequest(http.MethodPost, "/v1/machines/rotate-invite", bytes.NewReader(rotBody))
+	req.Header.Set("Content-Type", "application/json")
+	req.RemoteAddr = "127.0.0.1:40001"
+	rr = httptest.NewRecorder()
+	handler.ServeHTTP(rr, req)
+	if rr.Code != http.StatusNoContent {
+		t.Fatalf("rotate-invite status = %d", rr.Code)
+	}
+
+	newM, _ := directory.SignMachine(newPriv, teamKey, "new", "", 0, now, false, true)
+	newBody, _ := json.Marshal(newM)
+
+	// Missing header -> 403.
+	req = httptest.NewRequest(http.MethodPost, "/v1/machines/register", bytes.NewReader(newBody))
+	req.Header.Set("Content-Type", "application/json")
+	req.RemoteAddr = "127.0.0.1:40002"
+	rr = httptest.NewRecorder()
+	handler.ServeHTTP(rr, req)
+	if rr.Code != http.StatusForbidden {
+		t.Fatalf("missing invite header status = %d, want 403", rr.Code)
+	}
+
+	// Valid header -> 204.
+	req = httptest.NewRequest(http.MethodPost, "/v1/machines/register", bytes.NewReader(newBody))
+	req.Header.Set("Content-Type", "application/json")
+	req.Header.Set(directory.InviteTokenHeader, tok)
+	req.RemoteAddr = "127.0.0.1:40002"
+	rr = httptest.NewRecorder()
+	handler.ServeHTTP(rr, req)
+	if rr.Code != http.StatusNoContent {
+		t.Fatalf("valid invite header status = %d, want 204", rr.Code)
+	}
+}

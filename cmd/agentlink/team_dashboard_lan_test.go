@@ -273,6 +273,14 @@ func TestTeamDashboardLanAPIEndpoints(t *testing.T) {
 		t.Fatalf("set-directory failed: code=%d req=%+v body=%s", rr.Code, lastReq, rr.Body.String())
 	}
 
+	// rotate-team-code forwards op.
+	mockResp = lanLocalResponse{OK: true, Registered: true, TeamCode: "agt1:rotated"}
+	rr = httptest.NewRecorder()
+	h.ServeHTTP(rr, postDashboardAPI("http://127.0.0.1:43127/tok/api/lan/rotate-team-code", "127.0.0.1:43127", "http://127.0.0.1:43127", true, map[string]any{}))
+	if rr.Code != http.StatusOK || lastReq.Op != "rotate-team-code" {
+		t.Fatalf("rotate-team-code failed: code=%d req=%+v body=%s", rr.Code, lastReq, rr.Body.String())
+	}
+
 	// Participant-safe local rotation prompt route requires valid project UUID & alias.
 	rr = httptest.NewRecorder()
 	h.ServeHTTP(rr, postDashboardAPI("http://127.0.0.1:43127/tok/api/session-rotate/local-prompt", "127.0.0.1:43127", "http://127.0.0.1:43127", true, map[string]any{
@@ -439,7 +447,7 @@ func TestDashboardHTMLStaticGuards(t *testing.T) {
 		}
 	}
 
-	for _, want := range []string{"本地项目", "轮换并复制加入码", "中心电脑暂时离线，正在自动重连", "staged_outbox_count", "view-machine-btn", "lan/rename-machine", "lan/set-directory", "按机器", "project-filter-joined", "lan/allowlist", "session-rotate/local-prompt", "hasCrossMachineProjects", "isClusterMode", "isProjectMultiMachine", "启用跨机协作"} {
+	for _, want := range []string{"本地项目", "轮换并复制加入码", "中心电脑暂时离线，正在自动重连", "staged_outbox_count", "view-machine-btn", "lan/rename-machine", "lan/set-directory", "lan/rotate-team-code", "更换团队码", "按机器", "project-filter-joined", "lan/allowlist", "session-rotate/local-prompt", "hasCrossMachineProjects", "isClusterMode", "isProjectMultiMachine", "启用跨机协作"} {
 		if !strings.Contains(html, want) {
 			t.Fatalf("dashboard.html missing required UX copy %q", want)
 		}

@@ -708,6 +708,7 @@ function Start-AgentLinkLanMenu {
         Write-Host '5. 兜底：粘贴 agl1: 项目加入码'
         Write-Host '6. 本机快照备份开关（备机 Pull）或在线迁移中心'
         Write-Host '7. 注销团队注册并退回纯本机模式'
+        Write-Host '8. 更换团队码（旧码作废，不影响已加入同事）'
         Write-Host '0. 返回主菜单'
         $lanChoice = Read-AgentLinkTrimmed '请选择局域网操作'
         if ($null -eq $lanChoice -or $lanChoice -eq '0') { return }
@@ -882,6 +883,16 @@ function Start-AgentLinkLanMenu {
                     if ($unregConfirm -ne '1') { continue }
                     $null = Invoke-AgentLinkLanJson -Arguments @('team', 'lan', 'unregister')
                     Write-Host '已注销团队注册，已退回纯本机模式。' -ForegroundColor Green
+                }
+                '8' {
+                    Write-Host '更换后旧团队码立即无法再接入新机器；已加入的同事（含离线重启）不受影响。' -ForegroundColor Yellow
+                    $rotConfirm = Read-AgentLinkTrimmed '确认更换团队码？输入 1 继续，其他取消'
+                    if ($rotConfirm -ne '1') { continue }
+                    $res = Invoke-AgentLinkLanJson -Arguments @('team', 'lan', 'rotate-team-code')
+                    Write-Host '团队码已更换，旧码已对新机器失效（已加入同事不受影响）。' -ForegroundColor Green
+                    if ($res.team_code) {
+                        Copy-AgentLinkSecret -Value ([string]$res.team_code) -Label '新 agt1: 团队码'
+                    }
                 }
                 default {
                     Write-Host '选择无效。' -ForegroundColor Yellow

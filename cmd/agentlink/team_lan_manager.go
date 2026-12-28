@@ -702,7 +702,7 @@ func (m *lanManager) registerAndDiscover(ctx context.Context, cfg team.LanTeamCo
 	if err != nil {
 		return err
 	}
-	if err := client.RegisterMachine(ctx, ann); err != nil {
+	if err := client.RegisterMachineWithInvite(ctx, ann, cfg.InviteToken); err != nil {
 		return err
 	}
 	_ = m.store.UpdateLanTeamRegistration(ip, now.Unix())
@@ -1887,6 +1887,8 @@ func (m *lanManager) HandleLocalOp(ctx context.Context, req lanLocalRequest) lan
 		return m.opRenameMachine(ctx, req)
 	case "set-directory":
 		return m.opSetDirectory(ctx, req)
+	case "rotate-team-code":
+		return m.opRotateTeamCode(ctx, req)
 	case "register":
 		return m.opRegister(ctx, req)
 	case "unregister":
@@ -1928,9 +1930,7 @@ func (m *lanManager) opStatus() lanLocalResponse {
 	}
 	if cfg, ok, err := m.store.GetLanTeamConfig(); err == nil && ok {
 		resp.Registered = true
-		redacted := cfg
-		redacted.TeamSecret = ""
-		resp.TeamConfig = &redacted
+		resp.TeamConfig = redactTeamConfig(cfg)
 	}
 	if shared, err := m.store.ListLanSharedProjects(); err == nil {
 		for i := range shared {
@@ -2017,13 +2017,35 @@ func (m *lanManager) opTeamInit(ctx context.Context, req lanLocalRequest) lanLoc
 	if dirURL != "" {
 		if err := m.registerAndDiscover(ctx, cfg); err != nil {
 			warning = "已创建团队并保存中心注册服务器地址，但暂无法连接注册服务器，后台将自动重试。"
-		} else if refreshed, ok, err := m.store.GetLanTeamConfig(); err == nil && ok {
-			cfg = refreshed
+		} else {
+			if refreshed, ok, err := m.store.GetLanTeamConfig(); err == nil && ok {
+				cfg = refreshed
+			}
+			if inviteToken, genErr := lan.GenerateTeamSecret(); genErr == nil {
+				if client, cErr := directory.NewClient(dirURL, lanDirTimeout); cErr == nil {
+					inviteHash := directory.InviteHashFor(cfg.TeamKey, inviteToken)
+					if rotReq, sErr := directory.SignRotateInvite(id.PrivKey, cfg.TeamKey, inviteHash, 1, []string{id.MachineID}, m.now()); sErr == nil {
+						if rErr := client.RotateInvite(ctx, rotReq); rErr == nil {
+							if updated, uErr := m.store.UpdateLanTeamInvite(inviteToken, 1); uErr == nil {
+								cfg = updated
+								if enc, eErr := lan.EncodeTeamCode(lan.TeamCode{
+									Version:      lan.TeamCodeVersion,
+									TeamName:     cfg.TeamName,
+									TeamSecret:   cfg.TeamSecret,
+									InviteToken:  cfg.InviteToken,
+									DirectoryURL: cfg.DirectoryURL,
+								}); eErr == nil {
+									code = enc
+								}
+							}
+						}
+					}
+					client.Close()
+				}
+			}
 		}
 	}
 	m.wakeSync()
-	redacted := cfg
-	redacted.TeamSecret = ""
 	resp := lanLocalResponse{
 		OK:                 true,
 		Registered:         true,
@@ -2031,7 +2053,7 @@ func (m *lanManager) opTeamInit(ctx context.Context, req lanLocalRequest) lanLoc
 		MachineID:          id.MachineID,
 		MachineName:        machineName,
 		TeamCode:           code,
-		TeamConfig:         &redacted,
+		TeamConfig:         redactTeamConfig(cfg),
 		LanProtocolVersion: lanProtocolVersion,
 	}
 	if machines, err := m.store.ListLanMachines(); err == nil {
@@ -2098,9 +2120,7 @@ func (m *lanManager) opRenameMachine(ctx context.Context, req lanLocalRequest) l
 		LanProtocolVersion: lanProtocolVersion,
 	}
 	if registered {
-		redacted := cfg
-		redacted.TeamSecret = ""
-		resp.TeamConfig = &redacted
+		resp.TeamConfig = redactTeamConfig(cfg)
 	}
 	if machines, err := m.store.ListLanMachines(); err == nil {
 		resp.TeamMachines = machines
@@ -2130,6 +2150,7 @@ func (m *lanManager) opSetDirectory(ctx context.Context, req lanLocalRequest) la
 		Version:      lan.TeamCodeVersion,
 		TeamName:     updated.TeamName,
 		TeamSecret:   updated.TeamSecret,
+		InviteToken:  updated.InviteToken,
 		DirectoryURL: updated.DirectoryURL,
 	})
 	var warning string
@@ -2145,8 +2166,6 @@ func (m *lanManager) opSetDirectory(ctx context.Context, req lanLocalRequest) la
 	if id := m.peekIdentity(); id != nil {
 		localID = id.MachineID
 	}
-	redacted := updated
-	redacted.TeamSecret = ""
 	resp := lanLocalResponse{
 		OK:                 true,
 		Registered:         true,
@@ -2154,7 +2173,132 @@ func (m *lanManager) opSetDirectory(ctx context.Context, req lanLocalRequest) la
 		MachineID:          localID,
 		MachineName:        m.defaultMachineName(),
 		TeamCode:           code,
-		TeamConfig:         &redacted,
+		TeamConfig:         redactTeamConfig(updated),
+		LanProtocolVersion: lanProtocolVersion,
+	}
+	if machines, err := m.store.ListLanMachines(); err == nil {
+		resp.TeamMachines = machines
+	}
+	return resp
+}
+
+func redactTeamConfig(cfg team.LanTeamConfig) *team.LanTeamConfig {
+	redacted := cfg
+	redacted.TeamSecret = ""
+	redacted.InviteToken = ""
+	return &redacted
+}
+
+func (m *lanManager) collectKeepMembers(selfMachineID string) []string {
+	seen := make(map[string]struct{})
+	out := make([]string, 0, 16)
+	add := func(raw string) {
+		mid := strings.ToLower(strings.TrimSpace(raw))
+		if len(mid) != 64 || len(out) >= 64 {
+			return
+		}
+		if _, exists := seen[mid]; exists {
+			return
+		}
+		seen[mid] = struct{}{}
+		out = append(out, mid)
+	}
+	add(selfMachineID)
+	if machines, err := m.store.ListLanMachines(); err == nil {
+		for _, ma := range machines {
+			if strings.EqualFold(ma.State, "ACTIVE") {
+				add(ma.MachineID)
+			}
+		}
+	}
+	if shared, err := m.store.ListLanSharedProjects(); err == nil {
+		for _, sp := range shared {
+			if peers, err := m.store.ListLanPeers(sp.Project); err == nil {
+				for _, peer := range peers {
+					if strings.EqualFold(peer.State, "ACTIVE") {
+						add(peer.MachineID)
+					}
+				}
+			}
+		}
+	}
+	return out
+}
+
+func (m *lanManager) opRotateTeamCode(ctx context.Context, _ lanLocalRequest) lanLocalResponse {
+	cfg, ok, err := m.store.GetLanTeamConfig()
+	if err != nil {
+		return lanLocalResponse{Error: err.Error()}
+	}
+	if !ok {
+		return lanLocalResponse{Error: "本机尚未加入或创建团队，请先创建团队或粘贴团队码注册。"}
+	}
+	if strings.TrimSpace(cfg.DirectoryURL) == "" {
+		return lanLocalResponse{Error: "当前未配置中心注册服务器，无法在服务端更换团队码；如需轮换单项目直连加入码请使用项目「轮换并复制加入码」。"}
+	}
+	id, err := m.ensureIdentity()
+	if err != nil {
+		return lanLocalResponse{Error: err.Error()}
+	}
+	client, err := directory.NewClient(cfg.DirectoryURL, lanDirTimeout)
+	if err != nil {
+		return lanLocalResponse{Error: "中心注册服务器地址无效：" + err.Error()}
+	}
+	defer client.Close()
+	if cfg.InviteEpoch == 0 {
+		port := m.listenPort()
+		if ip, ipErr := m.detectAnnouncementIPFor(port, cfg.DirectoryURL); ipErr == nil {
+			if ann, sErr := directory.SignMachine(id.PrivKey, cfg.TeamKey, m.defaultMachineName(), ip, port, m.now(), false, lanLoopbackMode()); sErr == nil {
+				_ = client.RegisterMachineWithInvite(ctx, ann, cfg.InviteToken)
+			}
+		}
+	}
+	inviteToken, err := lan.GenerateTeamSecret()
+	if err != nil {
+		return lanLocalResponse{Error: err.Error()}
+	}
+	nextEpoch := cfg.InviteEpoch + 1
+	if nextEpoch < 1 {
+		nextEpoch = 1
+	}
+	inviteHash := directory.InviteHashFor(cfg.TeamKey, inviteToken)
+	keepMembers := m.collectKeepMembers(id.MachineID)
+	rotateReq, err := directory.SignRotateInvite(id.PrivKey, cfg.TeamKey, inviteHash, nextEpoch, keepMembers, m.now())
+	if err != nil {
+		return lanLocalResponse{Error: err.Error()}
+	}
+	if err := client.RotateInvite(ctx, rotateReq); err != nil {
+		switch {
+		case errors.Is(err, directory.ErrNotFound):
+			return lanLocalResponse{Error: "中心注册服务器尚未升级支持更换团队码（HTTP 404），请先升级服务器上的 agentlink-registry 后重试。"}
+		case errors.Is(err, directory.ErrForbidden):
+			return lanLocalResponse{Error: "仅团队管理员机器（建队或首次轮换机器）有权更换团队码。"}
+		default:
+			return lanLocalResponse{Error: "无法连接中心注册服务器完成团队码轮换，现有团队码保持不变：" + teamLanFriendlyError(err)}
+		}
+	}
+	updated, err := m.store.UpdateLanTeamInvite(inviteToken, nextEpoch)
+	if err != nil {
+		return lanLocalResponse{Error: err.Error()}
+	}
+	code, err := lan.EncodeTeamCode(lan.TeamCode{
+		Version:      lan.TeamCodeVersion,
+		TeamName:     updated.TeamName,
+		TeamSecret:   updated.TeamSecret,
+		InviteToken:  updated.InviteToken,
+		DirectoryURL: updated.DirectoryURL,
+	})
+	if err != nil {
+		return lanLocalResponse{Error: err.Error()}
+	}
+	m.wakeSync()
+	resp := lanLocalResponse{
+		OK:                 true,
+		Registered:         true,
+		MachineID:          id.MachineID,
+		MachineName:        m.defaultMachineName(),
+		TeamCode:           code,
+		TeamConfig:         redactTeamConfig(updated),
 		LanProtocolVersion: lanProtocolVersion,
 	}
 	if machines, err := m.store.ListLanMachines(); err == nil {
@@ -2199,10 +2343,13 @@ func (m *lanManager) opRegister(ctx context.Context, req lanLocalRequest) lanLoc
 	if machineName == "" {
 		machineName = m.defaultMachineName()
 	}
+	prevCfg, hadPrev, _ := m.store.GetLanTeamConfig()
 	cfg := team.LanTeamConfig{
 		TeamName:     tc.TeamName,
 		TeamKey:      directory.TeamKeyFor(tc.TeamSecret),
 		TeamSecret:   tc.TeamSecret,
+		InviteToken:  tc.InviteToken,
+		InviteEpoch:  0,
 		DirectoryURL: tc.DirectoryURL,
 		MachineName:  machineName,
 		LanPort:      m.listenPort(),
@@ -2219,21 +2366,27 @@ func (m *lanManager) opRegister(ctx context.Context, req lanLocalRequest) lanLoc
 	var warning string
 	if cfg.DirectoryURL != "" {
 		if err := m.registerAndDiscover(ctx, cfg); err != nil {
+			if errors.Is(err, directory.ErrForbidden) {
+				if hadPrev {
+					_ = m.store.SaveLanTeamConfig(prevCfg)
+				} else {
+					_ = m.store.ClearLanTeamConfig()
+				}
+				return lanLocalResponse{Error: "该团队码已失效或已被更换，请联系团队管理员获取最新团队码后重试。"}
+			}
 			warning = "已保存本机团队配置，但暂无法连接注册服务器，后台将自动重试注册。"
 		} else if refreshed, ok, err := m.store.GetLanTeamConfig(); err == nil && ok {
 			cfg = refreshed
 		}
 	}
 	m.wakeSync()
-	redacted := cfg
-	redacted.TeamSecret = ""
 	resp := lanLocalResponse{
 		OK:                 true,
 		Registered:         true,
 		Warning:            warning,
 		MachineID:          id.MachineID,
 		MachineName:        machineName,
-		TeamConfig:         &redacted,
+		TeamConfig:         redactTeamConfig(cfg),
 		LanProtocolVersion: lanProtocolVersion,
 	}
 	if machines, err := m.store.ListLanMachines(); err == nil {

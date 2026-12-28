@@ -30,8 +30,9 @@ Subcommands:
   team-init      --name "<Team>" [--directory <url>] [--machine-name "<MachineName>"]
   register       (--code-stdin | --file <path> | --from-package) [--name "<MachineName>"]
   rename         --name "<MachineName>"
-  set-directory  --directory-url "<url>"
-  unregister     [--force]
+  set-directory    --directory-url "<url>"
+  rotate-team-code
+  unregister       [--force]
   share          --project <UUID> [--rotate-token]
   unshare        --project <UUID> [--force]
   allowlist      --project <UUID> (--machines id1,id2 | --all)
@@ -58,6 +59,7 @@ func isTeamLanAdminOp(op string) bool {
 		"register",
 		"rename-machine",
 		"set-directory",
+		"rotate-team-code",
 		"unregister",
 		"share",
 		"unshare",
@@ -293,6 +295,13 @@ func (c *command) teamLan(ctx context.Context, args []string) error {
 			Op:           "set-directory",
 			DirectoryURL: strings.TrimSpace(*dirURL),
 		}
+
+	case "rotate-team-code":
+		fs := newTeamLanFlagSet(sub, errOut)
+		if err := parseTeamLanFlags(fs, rest); err != nil {
+			return err
+		}
+		req = lanLocalRequest{Op: "rotate-team-code"}
 
 	case "register":
 		if hasForbiddenLanCodeArg(rest) {

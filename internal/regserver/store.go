@@ -2,6 +2,7 @@ package regserver
 
 import (
 	"bytes"
+	"crypto/subtle"
 	"database/sql"
 	"errors"
 	"os"
@@ -14,17 +15,19 @@ import (
 )
 
 var (
-	ErrMissing  = errors.New("announcement missing")
-	ErrInvalid  = errors.New("announcement invalid")
-	ErrConflict = errors.New("announcement conflicts with stored sequence")
-	ErrFull     = errors.New("directory capacity reached")
+	ErrMissing   = errors.New("announcement missing")
+	ErrInvalid   = errors.New("announcement invalid")
+	ErrConflict  = errors.New("announcement conflicts with stored sequence")
+	ErrFull      = errors.New("directory capacity reached")
+	ErrForbidden = errors.New("forbidden")
 )
 
 const (
-	maxPerPublisher    = 128
-	maxRecords         = 4096
-	maxMachinesPerTeam = 64
-	maxMachinesGlobal  = 4096
+	maxPerPublisher       = 128
+	maxRecords            = 4096
+	maxMachinesPerTeam    = 64
+	maxTeamMembersPerTeam = 128
+	maxMachinesGlobal     = 4096
 )
 
 type Store struct {
@@ -98,7 +101,23 @@ func (s *Store) init() error {
 	 withdraw INTEGER NOT NULL,
 	 signature BLOB NOT NULL,
 	 PRIMARY KEY(team_key, machine_id)
-	);`)
+	);
+	CREATE TABLE IF NOT EXISTS team_members (
+	 team_key TEXT NOT NULL,
+	 machine_id TEXT NOT NULL,
+	 joined_at INTEGER NOT NULL,
+	 revoked INTEGER NOT NULL DEFAULT 0,
+	 PRIMARY KEY(team_key, machine_id)
+	);
+	CREATE TABLE IF NOT EXISTS team_invites (
+	 team_key TEXT NOT NULL PRIMARY KEY,
+	 invite_hash TEXT NOT NULL,
+	 invite_epoch INTEGER NOT NULL,
+	 admin_id TEXT NOT NULL,
+	 updated_at INTEGER NOT NULL
+	);
+	INSERT OR IGNORE INTO team_members(team_key, machine_id, joined_at, revoked)
+	SELECT team_key, machine_id, issued, 0 FROM machines WHERE withdraw=0;`)
 	return err
 }
 
@@ -197,6 +216,14 @@ func (s *Store) Lookup(key, pin string, now time.Time) (directory.Announcement, 
 // ErrConflict); newer Issued timestamps replace the stored row so reboots with
 // a new IP/port update the same machine_id cleanly.
 func (s *Store) RegisterMachine(a directory.MachineAnnouncement, now time.Time) error {
+	return s.RegisterMachineWithInvite(a, "", now)
+}
+
+// RegisterMachineWithInvite verifies and upserts a team machine announcement.
+// Once a team has an active invite hash in team_invites, machines not yet
+// recorded in team_members must supply a matching inviteToken, while already
+// joined (non-revoked) members may re-register without an inviteToken.
+func (s *Store) RegisterMachineWithInvite(a directory.MachineAnnouncement, inviteToken string, now time.Time) error {
 	if directory.VerifyMachine(a, a.TeamKey, now, s.loopback) != nil {
 		return ErrInvalid
 	}
@@ -214,6 +241,37 @@ func (s *Store) RegisterMachine(a directory.MachineAnnouncement, now time.Time) 
 		return errors.New("store unavailable")
 	}
 
+	var memberExists bool
+	var memberRevoked int
+	err = tx.QueryRow(`SELECT revoked FROM team_members WHERE team_key=? AND machine_id=?`, a.TeamKey, a.MachineID).Scan(&memberRevoked)
+	if err == nil {
+		memberExists = true
+		if memberRevoked != 0 {
+			return ErrForbidden
+		}
+	} else if err != sql.ErrNoRows {
+		return errors.New("store unavailable")
+	}
+
+	var inviteActive bool
+	var expectedHash string
+	err = tx.QueryRow(`SELECT invite_hash FROM team_invites WHERE team_key=?`, a.TeamKey).Scan(&expectedHash)
+	if err == nil && expectedHash != "" {
+		inviteActive = true
+	} else if err != nil && err != sql.ErrNoRows {
+		return errors.New("store unavailable")
+	}
+
+	if inviteActive && !memberExists {
+		if a.Withdraw {
+			return ErrForbidden
+		}
+		gotHash := directory.InviteHashFor(a.TeamKey, strings.TrimSpace(inviteToken))
+		if gotHash == "" || subtle.ConstantTimeCompare([]byte(gotHash), []byte(expectedHash)) != 1 {
+			return ErrForbidden
+		}
+	}
+
 	var old directory.MachineAnnouncement
 	var existingWithdraw int
 	err = tx.QueryRow(`SELECT machine_name,public_key,ip,port,issued,until,withdraw,signature
@@ -228,6 +286,12 @@ func (s *Store) RegisterMachine(a directory.MachineAnnouncement, now time.Time) 
 		}
 		if a.Issued == old.Issued {
 			if sameMachineContent(old, a) {
+				if a.Withdraw {
+					_, _ = tx.Exec(`DELETE FROM team_members WHERE team_key=? AND machine_id=?`, a.TeamKey, a.MachineID)
+					if err = tx.Commit(); err != nil {
+						return errors.New("store unavailable")
+					}
+				}
 				return nil
 			}
 			return ErrConflict
@@ -256,6 +320,15 @@ func (s *Store) RegisterMachine(a directory.MachineAnnouncement, now time.Time) 
 			return ErrFull
 		}
 	}
+	if !a.Withdraw && !memberExists {
+		var memberCount int
+		if err = tx.QueryRow(`SELECT COUNT(*) FROM team_members WHERE team_key=?`, a.TeamKey).Scan(&memberCount); err != nil {
+			return errors.New("store unavailable")
+		}
+		if memberCount >= maxTeamMembersPerTeam {
+			return ErrFull
+		}
+	}
 
 	_, err = tx.Exec(`INSERT INTO machines(team_key,machine_id,machine_name,public_key,ip,port,issued,until,withdraw,signature)
 	 VALUES(?,?,?,?,?,?,?,?,?,?) ON CONFLICT(team_key,machine_id) DO UPDATE SET
@@ -264,6 +337,122 @@ func (s *Store) RegisterMachine(a directory.MachineAnnouncement, now time.Time) 
 		a.TeamKey, a.MachineID, a.MachineName, a.PublicKey, a.IP, a.Port, a.Issued, a.Until, boolInt(a.Withdraw), a.Signature)
 	if err != nil {
 		return errors.New("store unavailable")
+	}
+	if a.Withdraw {
+		if _, err = tx.Exec(`DELETE FROM team_members WHERE team_key=? AND machine_id=?`, a.TeamKey, a.MachineID); err != nil {
+			return errors.New("store unavailable")
+		}
+	} else {
+		if _, err = tx.Exec(`INSERT OR IGNORE INTO team_members(team_key,machine_id,joined_at,revoked) VALUES(?,?,?,0)`,
+			a.TeamKey, a.MachineID, a.Issued); err != nil {
+			return errors.New("store unavailable")
+		}
+	}
+	if err = tx.Commit(); err != nil {
+		return errors.New("store unavailable")
+	}
+	return nil
+}
+
+// RotateInvite sets or rotates the invite token hash for a team while
+// preserving existing members (including offline machines passed via KeepMembers).
+func (s *Store) RotateInvite(req directory.RotateInviteRequest, now time.Time) error {
+	if directory.VerifyRotateInvite(req, now) != nil {
+		return ErrInvalid
+	}
+
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	tx, err := s.db.Begin()
+	if err != nil {
+		return errors.New("store unavailable")
+	}
+	defer tx.Rollback()
+
+	nowMs := now.UnixMilli()
+	if _, err = tx.Exec(`DELETE FROM machines WHERE until<=?`, nowMs); err != nil {
+		return errors.New("store unavailable")
+	}
+
+	var oldHash, adminID string
+	var oldEpoch, oldUpdated int64
+	err = tx.QueryRow(`SELECT invite_hash,invite_epoch,admin_id,updated_at FROM team_invites WHERE team_key=?`, req.TeamKey).
+		Scan(&oldHash, &oldEpoch, &adminID, &oldUpdated)
+	if err == nil {
+		if adminID != req.MachineID {
+			return ErrForbidden
+		}
+		if req.InviteEpoch < oldEpoch {
+			return ErrConflict
+		}
+		if req.InviteEpoch == oldEpoch {
+			if req.InviteHash == oldHash && req.Issued == oldUpdated {
+				return nil
+			}
+			return ErrConflict
+		}
+		if req.Issued < oldUpdated {
+			return ErrConflict
+		}
+		if _, err = tx.Exec(`UPDATE team_invites SET invite_hash=?, invite_epoch=?, updated_at=? WHERE team_key=?`,
+			req.InviteHash, req.InviteEpoch, req.Issued, req.TeamKey); err != nil {
+			return errors.New("store unavailable")
+		}
+	} else if err == sql.ErrNoRows {
+		if _, err = tx.Exec(`INSERT OR IGNORE INTO team_members(team_key,machine_id,joined_at,revoked)
+		 SELECT team_key,machine_id,issued,0 FROM machines WHERE team_key=? AND withdraw=0`, req.TeamKey); err != nil {
+			return errors.New("store unavailable")
+		}
+		var callerRevoked int
+		rErr := tx.QueryRow(`SELECT revoked FROM team_members WHERE team_key=? AND machine_id=?`, req.TeamKey, req.MachineID).Scan(&callerRevoked)
+		callerExists := false
+		if rErr == nil {
+			callerExists = true
+			if callerRevoked != 0 {
+				return ErrForbidden
+			}
+		} else if rErr != sql.ErrNoRows {
+			return errors.New("store unavailable")
+		}
+		var activeMembers int
+		if err = tx.QueryRow(`SELECT COUNT(*) FROM team_members WHERE team_key=? AND revoked=0`, req.TeamKey).Scan(&activeMembers); err != nil {
+			return errors.New("store unavailable")
+		}
+		if activeMembers > 0 && !callerExists {
+			return ErrForbidden
+		}
+		if _, err = tx.Exec(`INSERT INTO team_invites(team_key,invite_hash,invite_epoch,admin_id,updated_at) VALUES(?,?,?,?,?)`,
+			req.TeamKey, req.InviteHash, req.InviteEpoch, req.MachineID, req.Issued); err != nil {
+			return errors.New("store unavailable")
+		}
+	} else {
+		return errors.New("store unavailable")
+	}
+
+	var memberCount int
+	if err = tx.QueryRow(`SELECT COUNT(*) FROM team_members WHERE team_key=?`, req.TeamKey).Scan(&memberCount); err != nil {
+		return errors.New("store unavailable")
+	}
+	keepList := make([]string, 0, len(req.KeepMembers)+1)
+	keepList = append(keepList, req.MachineID)
+	keepList = append(keepList, req.KeepMembers...)
+	for _, mid := range keepList {
+		var exists int
+		qErr := tx.QueryRow(`SELECT 1 FROM team_members WHERE team_key=? AND machine_id=?`, req.TeamKey, mid).Scan(&exists)
+		if qErr == nil {
+			continue
+		}
+		if qErr != sql.ErrNoRows {
+			return errors.New("store unavailable")
+		}
+		if memberCount >= maxTeamMembersPerTeam {
+			return ErrFull
+		}
+		if _, err = tx.Exec(`INSERT OR IGNORE INTO team_members(team_key,machine_id,joined_at,revoked) VALUES(?,?,?,0)`,
+			req.TeamKey, mid, req.Issued); err != nil {
+			return errors.New("store unavailable")
+		}
+		memberCount++
 	}
 	if err = tx.Commit(); err != nil {
 		return errors.New("store unavailable")

@@ -77,12 +77,37 @@ func TestTeamCodeRoundTrip(t *testing.T) {
 	if err != nil {
 		t.Fatalf("EncodeTeamCode minimal: %v", err)
 	}
+	minJSON, err := base64.RawURLEncoding.Strict().DecodeString(strings.TrimPrefix(encMin, "agt1:"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if strings.Contains(string(minJSON), "invite_token") {
+		t.Fatalf("empty invite_token must be omitted from JSON: %s", string(minJSON))
+	}
 	decMin, err := DecodeTeamCode(encMin)
 	if err != nil {
 		t.Fatalf("DecodeTeamCode minimal: %v", err)
 	}
-	if decMin.DirectoryURL != "" || len(decMin.BootstrapAddrs) != 0 {
+	if decMin.DirectoryURL != "" || decMin.InviteToken != "" || len(decMin.BootstrapAddrs) != 0 {
 		t.Fatalf("unexpected optional fields: %+v", decMin)
+	}
+
+	// InviteToken round-trip.
+	invite, err := GenerateTeamSecret()
+	if err != nil {
+		t.Fatal(err)
+	}
+	withInvite := TeamCode{Version: 1, TeamName: "rotatable", TeamSecret: secret, InviteToken: invite}
+	encInv, err := EncodeTeamCode(withInvite)
+	if err != nil {
+		t.Fatalf("EncodeTeamCode with InviteToken: %v", err)
+	}
+	decInv, err := DecodeTeamCode(encInv)
+	if err != nil {
+		t.Fatalf("DecodeTeamCode with InviteToken: %v", err)
+	}
+	if decInv.InviteToken != invite {
+		t.Fatalf("InviteToken mismatch: got len=%d want len=%d", len(decInv.InviteToken), len(invite))
 	}
 }
 
@@ -97,6 +122,8 @@ func TestTeamCodeValidationAndSecretRedaction(t *testing.T) {
 		{"empty team name", func(c *TeamCode) { c.TeamName = "   " }},
 		{"short secret", func(c *TeamCode) { c.TeamSecret = "too-short-secret" }},
 		{"secret with whitespace", func(c *TeamCode) { c.TeamSecret = " " + secret }},
+		{"short invite token", func(c *TeamCode) { c.InviteToken = "INVITE_NEVER_LEAK_SHORT" }},
+		{"invite token with whitespace", func(c *TeamCode) { c.InviteToken = " " + secret }},
 		{"dir ftp scheme", func(c *TeamCode) { c.DirectoryURL = "ftp://dir.example.invalid" }},
 		{"dir query", func(c *TeamCode) { c.DirectoryURL = "https://dir.example.invalid?a=1" }},
 		{"dir fragment", func(c *TeamCode) { c.DirectoryURL = "https://dir.example.invalid#frag" }},
@@ -114,8 +141,8 @@ func TestTeamCodeValidationAndSecretRedaction(t *testing.T) {
 			if err == nil {
 				t.Fatalf("expected error for %s", tc.name)
 			}
-			if strings.Contains(err.Error(), secret) {
-				t.Fatalf("error leaked TeamSecret: %v", err)
+			if strings.Contains(err.Error(), secret) || strings.Contains(err.Error(), "INVITE_NEVER_LEAK_SHORT") {
+				t.Fatalf("error leaked secret/invite token: %v", err)
 			}
 		})
 	}

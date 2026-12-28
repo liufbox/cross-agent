@@ -3144,6 +3144,26 @@
         }
         dirSec.append(dirRow);
         panel.append(dirSec);
+        const rotSec=el('section','lan-section');
+        const invEpoch=Number(lan.team_config?.invite_epoch||0);
+        rotSec.append(el('h4','',invEpoch>0?`更换团队码（当前代次 #${invEpoch}）`:'更换团队码（旧码作废，不影响已加入同事）'));
+        rotSec.append(el('p','detection-note','更换后旧团队码立即无法再接入新机器；已加入的同事（含离线重启）不受影响，无需重新粘贴团队码。需中心注册服务器已升级支持轮换接口。'));
+        const rotActions=el('div','ctrl-actions');
+        const rotBtn=el('button','ctrl-btn','更换团队码');rotBtn.type='button';rotBtn.disabled=unavailable||!curDirUrl;
+        rotBtn.addEventListener('click',async()=>{
+          rotBtn.disabled=true;
+          const {data}=await postControlAPI('lan/rotate-team-code',{});
+          if(!data.ok){rotBtn.disabled=false;showCtrlToast(data.error||'更换团队码失败。','err');return}
+          if(data.team_code){
+            state.lanCodeBox={title:'已更换的新团队码（agt1: · 旧码已作废）',text:data.team_code,note:'旧团队码已对新机器失效；已加入同事不受影响。请仅将此新团队码私发给新加入的同事。'};
+          }
+          showCtrlToast('已更换团队码，旧码已作废（已加入同事不受影响）。','ok');
+          await refresh();
+          renderLanModal(true);
+        });
+        rotActions.append(rotBtn);
+        rotSec.append(rotActions);
+        panel.append(rotSec);
       }
 
       appendLanCodeBox(panel);

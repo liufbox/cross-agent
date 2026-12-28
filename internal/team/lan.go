@@ -129,6 +129,8 @@ type LanTeamConfig struct {
 	TeamName     string `json:"team_name"`
 	TeamKey      string `json:"team_key"`
 	TeamSecret   string `json:"team_secret"`
+	InviteToken  string `json:"invite_token,omitempty"`
+	InviteEpoch  int64  `json:"invite_epoch,omitempty"`
 	DirectoryURL string `json:"directory_url"`
 	MachineName  string `json:"machine_name"`
 	LanPort      int    `json:"lan_port"`
@@ -615,6 +617,12 @@ CREATE TABLE IF NOT EXISTS lan_backups (
 		return err
 	}
 	if err := ensureColumn(db, "lan_machines", "issued_ms", "issued_ms INTEGER NOT NULL DEFAULT 0"); err != nil {
+		return err
+	}
+	if err := ensureColumn(db, "lan_team_config", "invite_token", "invite_token TEXT NOT NULL DEFAULT ''"); err != nil {
+		return err
+	}
+	if err := ensureColumn(db, "lan_team_config", "invite_epoch", "invite_epoch INTEGER NOT NULL DEFAULT 0"); err != nil {
 		return err
 	}
 	return ensureColumn(db, "lan_outbox", "bypass_tier", "bypass_tier INTEGER NOT NULL DEFAULT 0")
@@ -2255,18 +2263,20 @@ func (s *Store) SaveLanTeamConfig(cfg LanTeamConfig) error {
 	}
 	defer tx.Rollback()
 	if _, err := tx.Exec(`
-INSERT INTO lan_team_config(id,team_name,team_key,team_secret,directory_url,machine_name,lan_port,registered_at,last_ip)
-VALUES(1,?,?,?,?,?,?,?,?)
+INSERT INTO lan_team_config(id,team_name,team_key,team_secret,invite_token,invite_epoch,directory_url,machine_name,lan_port,registered_at,last_ip)
+VALUES(1,?,?,?,?,?,?,?,?,?,?)
 ON CONFLICT(id) DO UPDATE SET
 	team_name=excluded.team_name,
 	team_key=excluded.team_key,
 	team_secret=excluded.team_secret,
+	invite_token=excluded.invite_token,
+	invite_epoch=excluded.invite_epoch,
 	directory_url=excluded.directory_url,
 	machine_name=excluded.machine_name,
 	lan_port=excluded.lan_port,
 	registered_at=excluded.registered_at,
 	last_ip=excluded.last_ip`,
-		cfg.TeamName, cfg.TeamKey, cfg.TeamSecret, cfg.DirectoryURL, cfg.MachineName, cfg.LanPort, cfg.RegisteredAt, cfg.LastIP,
+		cfg.TeamName, cfg.TeamKey, cfg.TeamSecret, strings.TrimSpace(cfg.InviteToken), cfg.InviteEpoch, cfg.DirectoryURL, cfg.MachineName, cfg.LanPort, cfg.RegisteredAt, cfg.LastIP,
 	); err != nil {
 		return err
 	}
@@ -2371,8 +2381,41 @@ func (s *Store) UpdateLanTeamDirectoryURL(directoryURL string) (LanTeamConfig, e
 		return LanTeamConfig{}, errors.New("LAN team config not found")
 	}
 	var cfg LanTeamConfig
-	if err := tx.QueryRow(`SELECT team_name,team_key,team_secret,directory_url,machine_name,lan_port,registered_at,last_ip FROM lan_team_config WHERE id=1`).
-		Scan(&cfg.TeamName, &cfg.TeamKey, &cfg.TeamSecret, &cfg.DirectoryURL, &cfg.MachineName, &cfg.LanPort, &cfg.RegisteredAt, &cfg.LastIP); err != nil {
+	if err := tx.QueryRow(`SELECT team_name,team_key,team_secret,invite_token,invite_epoch,directory_url,machine_name,lan_port,registered_at,last_ip FROM lan_team_config WHERE id=1`).
+		Scan(&cfg.TeamName, &cfg.TeamKey, &cfg.TeamSecret, &cfg.InviteToken, &cfg.InviteEpoch, &cfg.DirectoryURL, &cfg.MachineName, &cfg.LanPort, &cfg.RegisteredAt, &cfg.LastIP); err != nil {
+		return LanTeamConfig{}, err
+	}
+	if err := tx.Commit(); err != nil {
+		return LanTeamConfig{}, err
+	}
+	return cfg, nil
+}
+
+// UpdateLanTeamInvite updates invite_token and invite_epoch on row id=1 and
+// returns the updated config.
+func (s *Store) UpdateLanTeamInvite(inviteToken string, inviteEpoch int64) (LanTeamConfig, error) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	inviteToken = strings.TrimSpace(inviteToken)
+	tx, err := s.db.Begin()
+	if err != nil {
+		return LanTeamConfig{}, err
+	}
+	defer tx.Rollback()
+	res, err := tx.Exec(`UPDATE lan_team_config SET invite_token=?, invite_epoch=? WHERE id=1`, inviteToken, inviteEpoch)
+	if err != nil {
+		return LanTeamConfig{}, err
+	}
+	n, err := res.RowsAffected()
+	if err != nil {
+		return LanTeamConfig{}, err
+	}
+	if n == 0 {
+		return LanTeamConfig{}, errors.New("LAN team config not found")
+	}
+	var cfg LanTeamConfig
+	if err := tx.QueryRow(`SELECT team_name,team_key,team_secret,invite_token,invite_epoch,directory_url,machine_name,lan_port,registered_at,last_ip FROM lan_team_config WHERE id=1`).
+		Scan(&cfg.TeamName, &cfg.TeamKey, &cfg.TeamSecret, &cfg.InviteToken, &cfg.InviteEpoch, &cfg.DirectoryURL, &cfg.MachineName, &cfg.LanPort, &cfg.RegisteredAt, &cfg.LastIP); err != nil {
 		return LanTeamConfig{}, err
 	}
 	if err := tx.Commit(); err != nil {
@@ -2434,8 +2477,8 @@ func (s *Store) GetLanTeamConfig() (LanTeamConfig, bool, error) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	var cfg LanTeamConfig
-	err := s.db.QueryRow(`SELECT team_name,team_key,team_secret,directory_url,machine_name,lan_port,registered_at,last_ip FROM lan_team_config WHERE id=1`).
-		Scan(&cfg.TeamName, &cfg.TeamKey, &cfg.TeamSecret, &cfg.DirectoryURL, &cfg.MachineName, &cfg.LanPort, &cfg.RegisteredAt, &cfg.LastIP)
+	err := s.db.QueryRow(`SELECT team_name,team_key,team_secret,invite_token,invite_epoch,directory_url,machine_name,lan_port,registered_at,last_ip FROM lan_team_config WHERE id=1`).
+		Scan(&cfg.TeamName, &cfg.TeamKey, &cfg.TeamSecret, &cfg.InviteToken, &cfg.InviteEpoch, &cfg.DirectoryURL, &cfg.MachineName, &cfg.LanPort, &cfg.RegisteredAt, &cfg.LastIP)
 	if errors.Is(err, sql.ErrNoRows) {
 		return LanTeamConfig{}, false, nil
 	}

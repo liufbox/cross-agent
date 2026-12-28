@@ -20,6 +20,7 @@ import (
 
 	"agentlink/internal/directory"
 	"agentlink/internal/lan"
+	"agentlink/internal/regserver"
 	"agentlink/internal/team"
 )
 
@@ -868,5 +869,78 @@ func TestTeamLanFriendlyError(t *testing.T) {
 		if tc.noEcho != "" && strings.Contains(got, tc.noEcho) {
 			t.Errorf("teamLanFriendlyError(%v) leaked secret %q in %q", tc.err, tc.noEcho, got)
 		}
+	}
+}
+
+func TestLanRotateTeamCodeEndToEnd(t *testing.T) {
+	ctx := context.Background()
+	regStore, err := regserver.Open(filepath.Join(t.TempDir(), "registry.db"), true)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer regStore.Close()
+	regSrv := httptest.NewServer(regserver.NewHandler(regStore))
+	defer regSrv.Close()
+
+	// A = team creator / admin, B = already-joined colleague, C = new joiner after rot1,
+	// D = late joiner trying old code, E = offline colleague seeded in B's/A's peer list.
+	_, mA := newTestLanNode(t, t.TempDir(), nil)
+	_, mB := newTestLanNode(t, t.TempDir(), nil)
+	_, mC := newTestLanNode(t, t.TempDir(), nil)
+	sD, mD := newTestLanNode(t, t.TempDir(), nil)
+
+	initResp := mA.HandleLocalOp(ctx, lanLocalRequest{Op: "team-init", Name: "RotTeam", DirectoryURL: regSrv.URL, MachineName: "Admin"})
+	if !initResp.OK || initResp.TeamCode == "" {
+		t.Fatalf("team-init failed: %+v", initResp)
+	}
+	if initResp.TeamConfig == nil || initResp.TeamConfig.InviteToken != "" || initResp.TeamConfig.TeamSecret != "" {
+		t.Fatalf("team-init leaked secrets in response: %+v", initResp.TeamConfig)
+	}
+	if initResp.TeamConfig.InviteEpoch != 1 {
+		t.Fatalf("expected initial InviteEpoch=1, got %d", initResp.TeamConfig.InviteEpoch)
+	}
+	code1 := initResp.TeamCode
+
+	// Colleague B joins with code1.
+	regB := mB.HandleLocalOp(ctx, lanLocalRequest{Op: "register", Code: code1, Name: "ColleagueB"})
+	if !regB.OK {
+		t.Fatalf("B register with code1 failed: %+v", regB)
+	}
+
+	// Non-admin B cannot rotate team code.
+	badRot := mB.HandleLocalOp(ctx, lanLocalRequest{Op: "rotate-team-code"})
+	if badRot.OK || !strings.Contains(badRot.Error, "管理员") {
+		t.Fatalf("expected non-admin rotate rejection, got: %+v", badRot)
+	}
+
+	// Admin A rotates team code -> code2 (epoch 2).
+	rotResp := mA.HandleLocalOp(ctx, lanLocalRequest{Op: "rotate-team-code"})
+	if !rotResp.OK || rotResp.TeamCode == "" || rotResp.TeamCode == code1 {
+		t.Fatalf("rotate-team-code failed: %+v", rotResp)
+	}
+	if rotResp.TeamConfig == nil || rotResp.TeamConfig.InviteEpoch != 2 || rotResp.TeamConfig.InviteToken != "" {
+		t.Fatalf("unexpected rotated TeamConfig: %+v", rotResp.TeamConfig)
+	}
+	code2 := rotResp.TeamCode
+
+	// D tries joining with old code1 -> rejected AND local config rolled back cleanly.
+	regD := mD.HandleLocalOp(ctx, lanLocalRequest{Op: "register", Code: code1, Name: "StrangerD"})
+	if regD.OK || !strings.Contains(regD.Error, "失效") {
+		t.Fatalf("expected D register with old code1 to fail, got: %+v", regD)
+	}
+	if _, ok, _ := sD.GetLanTeamConfig(); ok {
+		t.Fatal("D local lan_team_config must be rolled back after forbidden register")
+	}
+
+	// Already-joined colleague B still re-registers cleanly with NO invite change (even via rename).
+	renameB := mB.HandleLocalOp(ctx, lanLocalRequest{Op: "rename-machine", Name: "ColleagueB-Renamed"})
+	if !renameB.OK || renameB.Warning != "" {
+		t.Fatalf("B rename/re-register after rotation should succeed cleanly: %+v", renameB)
+	}
+
+	// New colleague C joins with code2 -> succeeds!
+	regC := mC.HandleLocalOp(ctx, lanLocalRequest{Op: "register", Code: code2, Name: "ColleagueC"})
+	if !regC.OK || regC.Warning != "" {
+		t.Fatalf("C register with code2 failed: %+v", regC)
 	}
 }

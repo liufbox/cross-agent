@@ -277,8 +277,8 @@ blockquote,.note{margin:12px 0;padding:13px 17px;background:#eaf5f2;border-left:
 <tr><th>中心健康但主控失联</th><td>在中心机本机执行 <code>team main</code></td><td>受本机 <code>main-admin.key</code> 与 Windows 弹窗确认保护，将主控重授给其他已验证的 <code>READY</code> 成员。</td></tr>
 <tr><th>协议检查与升级</th><td>替换程序前核对包内 <code>SHA256SUMS.txt</code> 并备份数据目录</td><td>跨机协议为 <code>lan_protocol_version = 1</code>（与单机协议 3 独立），不兼容时拒绝写入并提示升级。采用受控手工覆盖升级，<b>保留 <code>team.db</code> 与 <code>machine-id.{key,pem}</code></b>，无需重新入网。</td></tr>
 </tbody></table>
-<p>常用排查命令：<code>team lan status [--project 项目UUID]</code> 查看本机注册状态、共享项目、<code>lan_outbox</code> 暂存计数与热备状态；修改本机显示名用 <code>team lan rename --name "名称"</code>；变更或清空中心注册服务器用 <code>team lan set-directory --directory-url "URL"</code>；退出团队或吊销失联设备可使用 <code>team lan unregister</code> 与 <code>team lan revoke-machine --machine machine_id</code>。</p>
-<p>若在其他电脑上由 AI 助手辅助部署与接入，可直接让 AI 阅读便携包根目录的 <code>AI使用说明.md</code>（含面向 AI 的非交互命令与安全红线；仍遵守不在对话框粘贴 <code>agt1:</code> / <code>agl1:</code> 明文的约定）。</p>
+<p>常用排查命令：<code>team lan status [--project 项目UUID]</code> 查看本机注册状态、共享项目、<code>lan_outbox</code> 暂存计数与热备状态；修改本机显示名用 <code>team lan rename --name "名称"</code>；变更或清空中心注册服务器用 <code>team lan set-directory --directory-url "URL"</code>；<b>更换团队码（旧码作废、不影响已加入同事）</b>可在看板右上角弹窗点击<b>「更换团队码」</b>、菜单 <kbd>18</kbd> → <kbd>8</kbd> 或执行 <code>team lan rotate-team-code</code>（需中心注册服务器 <code>agentlink-registry</code> 已同步升级，已加入的同事包括离线重启后均无需重贴新码）；退出团队或吊销失联设备可使用 <code>team lan unregister</code> 与 <code>team lan revoke-machine --machine machine_id</code>。</p>
+<p>若在其他电脑上由 AI 助手辅助部署与接入，可直接让 AI 阅读便携包根目录的 <code>AI使用说明.md</code>（含面向 AI 的一键自动安装速查、非交互命令与安全红线；若包内附带可选的 <code>registry-server.txt</code>，仅含中心注册服务器地址而不含团队密钥，AI 可在用户确认后自动读取；内部私密团队包还可能附带 <code>bin\team\lan-team.txt</code>，仅限团队内部私密分发、禁止入库，AI 可在用户确认后通过 <code>--from-package</code> 完成注册且不读取或回显文件内容，注册后即可删除该明文文件；仍遵守不在对话框粘贴 <code>agt1:</code> / <code>agl1:</code> 明文的约定）。</p>
 </section></article></main>
 <script>
 for(const box of document.querySelectorAll('.prompt')){

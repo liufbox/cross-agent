@@ -327,6 +327,8 @@ func handleTeamDashboardAPI(w http.ResponseWriter, r *http.Request, apiPath, hom
 		handleDashboardLanRenameMachine(w, r, home)
 	case "lan/set-directory":
 		handleDashboardLanSetDirectory(w, r, home)
+	case "lan/rotate-team-code":
+		handleDashboardLanRotateTeamCode(w, r, home)
 	case "lan/share":
 		handleDashboardLanShare(w, r, home)
 	case "lan/unshare":
@@ -1749,6 +1751,18 @@ func handleDashboardLanSetDirectory(w http.ResponseWriter, r *http.Request, home
 		Op:           "set-directory",
 		DirectoryURL: strings.TrimSpace(req.DirectoryURL),
 	})
+	if !ok {
+		return
+	}
+	writeDashboardJSON(w, http.StatusOK, resp)
+}
+
+func handleDashboardLanRotateTeamCode(w http.ResponseWriter, r *http.Request, home string) {
+	var req struct{}
+	if !decodeDashboardJSON(w, r, &req) {
+		return
+	}
+	resp, ok := callDashboardLanOp(w, r, home, lanLocalRequest{Op: "rotate-team-code"})
 	if !ok {
 		return
 	}
