@@ -6,31 +6,106 @@
 
 ---
 
-## 零、AI 一键自动安装与入队速查（新机首选）
+## 零、AI 一键自动安装、升级与入队速查（新机 / 老机升级首选）
 
-若用户让你按本文件自动完成新机安装与配置（设 `$pkg` 为本文件所在的解压目录），请按以下 4 步执行：
+若用户让你按本文件自动完成**新机安装**或**老机平滑升级**与入队（设 `$pkg` 为本文件所在的解压目录），请按以下 5 步执行：
 
-1. **先向用户确认 1 句**（同时严守第一节安全红线：**严禁读取、打印或回显 `lan-team.txt` 的内容**）：
-   - 确认允许自动安装到 `%LOCALAPPDATA%\AgentLink`（会创建开始菜单/桌面入口、加入当前用户 `PATH` 并开启服务登录自启）；
+1. **自动检测是「新机安装」还是「老机升级」**（优先复用既有安装目录，避免开始菜单/计划任务路径冲突）：
+   ```powershell
+   $pkgFull = [System.IO.Path]::GetFullPath($pkg).TrimEnd('\')
+   $targetDir = ''
+   # 1) 优先从运行中的 AgentLink Team 进程定位
+   $procs = @(Get-CimInstance Win32_Process -Filter "Name='agentlink.exe'" -ErrorAction SilentlyContinue | Where-Object {
+       $_.ExecutablePath -and ([string]$_.CommandLine -match '\bteam\s+(serve|dashboard|watch|channel)\b')
+   })
+   if ($procs.Count -gt 0) {
+       $targetDir = Split-Path -Parent (Split-Path -Parent $procs[0].ExecutablePath)
+   }
+   # 2) 其次从开始菜单快捷方式定位
+   if (-not $targetDir) {
+       $lnk = Join-Path ([Environment]::GetFolderPath('Programs')) 'AgentLink.lnk'
+       if (Test-Path -LiteralPath $lnk -PathType Leaf) {
+           $sh = New-Object -ComObject WScript.Shell
+           try { $wd = [string]$sh.CreateShortcut($lnk).WorkingDirectory } finally { [void][System.Runtime.InteropServices.Marshal]::FinalReleaseComObject($sh) }
+           if ($wd -and (Test-Path -LiteralPath (Join-Path $wd 'bin\team\agentlink.exe') -PathType Leaf)) { $targetDir = $wd }
+       }
+   }
+   # 3) 再次从用户 PATH 中的 agentlink 命令定位
+   if (-not $targetDir) {
+       $cmd = Get-Command agentlink -ErrorAction SilentlyContinue
+       if ($cmd -and $cmd.Source -and ($cmd.Source -like '*\bin\team\agentlink.exe')) {
+           $targetDir = Split-Path -Parent (Split-Path -Parent $cmd.Source)
+       }
+   }
+   $isUpgrade = $false
+   if ($targetDir) {
+       $tFull = [System.IO.Path]::GetFullPath($targetDir).TrimEnd('\')
+       if (-not $tFull.StartsWith($pkgFull + '\', [System.StringComparison]::OrdinalIgnoreCase)) {
+           $targetDir = $tFull
+           $isUpgrade = $true
+       } else {
+           $targetDir = ''
+       }
+   }
+   if (-not $targetDir) {
+       $targetDir = Join-Path $env:LOCALAPPDATA 'AgentLink'
+   }
+   Write-Output ("MODE=" + $(if ($isUpgrade) { 'UPGRADE' } else { 'FRESH_INSTALL' }) + " TARGET=$targetDir")
+   ```
+2. **先向用户确认 1 句**（严守第一节安全红线：**严禁读取、打印或回显 `bin\team\lan-team.txt` 的内容**）：
+   - 告知已识别为「新机安装到 `$targetDir`」或「平滑升级既有目录 `$targetDir`（保留 `%APPDATA%\AgentLink\team` 全部项目数据、机器身份与正在运行的 `team channel` 会话）」；
    - 仅检查 `(Test-Path -LiteralPath (Join-Path $pkg 'bin\team\lan-team.txt') -PathType Leaf)` 是否为 `True`：若存在，确认是否作为**参与机**加入包内预置团队（**0 入站端口、不修改防火墙、不自动加入任何具体项目**），以及是否指定本机显示名（留空默认主机名）；若不存在，按第一节第 3 条确认使用场景。
-2. **校验完整性**：执行第二节第 1 条的 `SHA256SUMS.txt` 校验，确认 `SHA256 check failed count: 0`。
-3. **无人值守自动安装**：
+3. **校验压缩包完整性**：执行第二节第 1 条的 `SHA256SUMS.txt` 校验，确认 `SHA256 check failed count: 0`。
+4. **执行新安装或平滑升级，并拉起新版后台服务**：
+   - 若 `$isUpgrade` 为 `True`（平滑升级）：
+     ```powershell
+     # 仅停止目标目录下的旧 team serve 与 team dashboard；不要结束运行中的 team channel / watch / agy-sidecar
+     $oldExe = Join-Path $targetDir 'bin\team\agentlink.exe'
+     $toStop = @(Get-CimInstance Win32_Process -Filter "Name='agentlink.exe'" -ErrorAction SilentlyContinue | Where-Object {
+         $_.ExecutablePath -and
+         [string]::Equals([System.IO.Path]::GetFullPath($_.ExecutablePath), $oldExe, [System.StringComparison]::OrdinalIgnoreCase) -and
+         ([string]$_.CommandLine -match '\bteam\s+(serve|dashboard)\b')
+     })
+     foreach ($p in $toStop) { Stop-Process -Id $p.ProcessId -Force -ErrorAction SilentlyContinue }
+     Start-Sleep -Seconds 2
+     # 备份现有 team.db（严禁删除 team.db / WAL / machine-id.{key,pem}）
+     $dataDir = if ($env:AGENTLINK_HOME) { $env:AGENTLINK_HOME } else { Join-Path $env:APPDATA 'AgentLink\team' }
+     $dbFile = Join-Path $dataDir 'team.db'
+     if (Test-Path -LiteralPath $dbFile -PathType Leaf) {
+         $bak = Join-Path $dataDir ('team.db.bak-' + (Get-Date -Format 'yyyyMMdd-HHmmss'))
+         Copy-Item -LiteralPath $dbFile -Destination $bak -Force
+     }
+     ```
+   - 运行无人值守安装 / 覆盖升级（锁定的旧 `agentlink.exe` 会自动重命名备份后写入新版，同时自动复制包内可选的 `registry-server.txt` 与 `bin\team\lan-team.txt`、更新快捷方式/用户 `PATH`/登录计划任务）：
+     ```powershell
+     powershell -NoProfile -ExecutionPolicy Bypass -File (Join-Path $pkg 'scripts\Install-AgentLink.ps1') -NonInteractive -InstallDir $targetDir
+     ```
+   - 拉起新版后台服务：
+     ```powershell
+     $exe = Join-Path $targetDir 'bin\team\agentlink.exe'
+     if (Get-ScheduledTask -TaskName 'AgentLink Team Service' -ErrorAction SilentlyContinue) {
+         Start-ScheduledTask -TaskName 'AgentLink Team Service'
+     } else {
+         Start-Process -WindowStyle Hidden -FilePath $exe -ArgumentList 'team','serve','--existing'
+     }
+     Start-Sleep -Seconds 3
+     ```
+5. **检查团队状态、零粘贴入队并验收**：
    ```powershell
-   powershell -NoProfile -ExecutionPolicy Bypass -File (Join-Path $pkg 'scripts\Install-AgentLink.ps1') -NonInteractive
-   ```
-   说明：自动安装程序到 `%LOCALAPPDATA%\AgentLink`、保留 `%APPDATA%\AgentLink\team`、创建快捷方式、配置用户 `PATH`、注册服务登录自启，并自动复制包内可选的 `registry-server.txt` 与 `bin\team\lan-team.txt`。若提示旧安装目录占用同名快捷方式，先按报错指引在旧目录运行 `scripts\Install-TeamStartMenu.ps1 -Disable`，或经用户确认后改用原地安装 `-InstallDir .`。
-4. **一键入队并验收**（仅当用户已确认加入预置团队且存在 `bin\team\lan-team.txt`）：
-   ```powershell
-   $installDir = Join-Path $env:LOCALAPPDATA 'AgentLink'
-   $exe = Join-Path $installDir 'bin\team\agentlink.exe'
-   # 如用户指定了本机显示名，在 register 后追加 --name "<显示名>"
-   & $exe team lan register --from-package
-   # 若旧目录后台服务仍在运行导致 --from-package 找不到文件，改用已安装路径（严禁读取文件内容）：
-   # & $exe team lan register --file (Join-Path $installDir 'bin\team\lan-team.txt')
-   Start-Sleep -Seconds 5
+   $exe = Join-Path $targetDir 'bin\team\agentlink.exe'
+   $st = (& $exe team lan status | Out-String) | ConvertFrom-Json
+   # 仅在尚未注册且存在 bin\team\lan-team.txt 且用户已确认时执行注册；已在团队内的老机绝不注销或重复覆盖！
+   if (-not $st.registered -and (Test-Path -LiteralPath (Join-Path $targetDir 'bin\team\lan-team.txt') -PathType Leaf)) {
+       # 如用户指定了本机显示名，在 register 后追加 --name "<显示名>"
+       & $exe team lan register --from-package
+       # 若旧目录后台服务仍在运行导致 --from-package 找不到文件，改用已安装路径（严禁读取文件内容）：
+       # & $exe team lan register --file (Join-Path $targetDir 'bin\team\lan-team.txt')
+       Start-Sleep -Seconds 5
+   }
    & $exe team lan status
+   & $exe team health
    ```
-   向用户汇报：`registered` 是否为 `true`、`team_name`、`listen_addr` 是否为空（0 入站端口）、已发现的中心机与共享项目列表；注册成功后询问用户是否删除解压目录及安装目录下的明文 `bin\team\lan-team.txt`（凭证已持久化到本机数据库与 `machine-id.{key,pem}`，后续重启无需保留该文件）。
+   向用户汇报：本次是新装还是升级、安装目录、`registered` 是否为 `true`、`team_name`、`listen_addr` 是否为空（0 入站端口）、已发现的中心机与共享项目列表；确认无误后询问用户是否删除解压目录及安装目录下的明文 `bin\team\lan-team.txt`（凭证已持久化到本机数据库与 `machine-id.{key,pem}`，后续重启无需保留该文件）。
 
 ---
 
