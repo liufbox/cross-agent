@@ -12,3 +12,4 @@
 - 面向使用者写清人要做的操作、可交给会话的内容、成功标志和失败恢复。菜单编号及文案与启动器保持一致。发布包从仓库直接取同一份手册，禁止手工维护另一份包内副本。
 - 用户操作发生变化时用 Windows PowerShell 5.1 跑 `scripts/Test-PortableScripts.ps1`、`scripts/Test-Install-TeamStartMenu.ps1` 和 `scripts/Test-BuildPortable.ps1`，从实际解压包复验受影响的入口和手册。检查复制示例、相对路径及窄屏和打印版。若发布 PDF，从同版 HTML 生成。提交前核对手册与代码差异，验收记录注明软件版本和未验证项。
 - 通讯回归分别记录 Codex 内部、Claude Code 内部、Codex 到 Claude Code、Claude Code 到 Codex。记录消息 ID、路由、原生工具证据、实际收件与消费、失败重试及必要人工操作。模拟和实机会话分栏，禁止提交真实凭据、私密聊天或原生身份文件。
+- 每完成一个功能的开发、验证和本机发布后，自动执行 Git 提交并快进推送 `master` 到全部配置好的远程仓库（`origin` 与 `github`），避免代码遗漏或丢失。提交前必须仅暂存受控改动（禁止纳入 `dist/`、`bin/`、`.claude/` 或未确认的临时文件），并审计暂存 diff 不含真实服务器 IP、团队码/加入码（`agt1:`/`agl1:`/`lan-team.txt`）、私钥或私密数据；仅推 `master`（严禁 `--force`，严禁自动合入或推送 `release` 分支）。
