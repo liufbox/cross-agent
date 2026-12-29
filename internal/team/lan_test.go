@@ -877,15 +877,11 @@ func TestLanAllowlistAndAutoDiscoveryAccessControl(t *testing.T) {
 	}
 	defer s.Close()
 
-	// Create 4 projects:
-	// 1. pLocal: lan_enabled=0 (always hidden)
-	// 2. pOpen: lan_enabled=1, empty allowlist (visible to all active team machines)
-	// 3. pAllow: lan_enabled=1, allowlist=[m-allowed]
-	// 4. pRetired: lan_enabled=1 then retired (always hidden)
+	// Invite-only access control: lan_machines(ACTIVE) alone NEVER grants access;
+	// ONLY lan_peers(ACTIVE) grants access, and REVOKED in either table blocks access.
 	pLocal, _ := lanCreateAndVerify(t, s, "PureLocal", "codex", uid(), "s-1", "loc-c", "", "")
 	pOpen, _ := lanCreateAndVerify(t, s, "TeamOpen", "codex", uid(), "s-2", "open-c", "", "")
 	lanJoinAndVerify(t, s, pOpen, "claude", uid(), "s-2b", "open-w", "", "")
-	pAllow, _ := lanCreateAndVerify(t, s, "Restricted", "codex", uid(), "s-3", "allow-c", "", "")
 	pRetired, _ := lanCreateAndVerify(t, s, "OldCenter", "codex", uid(), "s-4", "ret-c", "", "")
 
 	tok := lanHashToken("join-tok")
@@ -894,7 +890,6 @@ func TestLanAllowlistAndAutoDiscoveryAccessControl(t *testing.T) {
 		loc string
 	}{
 		{pOpen, "loc-open"},
-		{pAllow, "loc-allow"},
 		{pRetired, "loc-ret"},
 	} {
 		if _, err := s.EnableLanSharing(p.id, p.loc, tok); err != nil {
@@ -905,20 +900,18 @@ func TestLanAllowlistAndAutoDiscoveryAccessControl(t *testing.T) {
 		t.Fatalf("retire %s: %v", pRetired, err)
 	}
 
-	// Register machines:
-	// - m-allowed: ACTIVE team machine, allowlisted on pAllow
-	// - m-other: ACTIVE team machine, NOT on pAllow
-	// - m-revoked-team: ACTIVE peer on pOpen, then REVOKED in lan_machines
-	// - m-revoked-peer: ACTIVE team machine, REVOKED peer on pOpen
 	for _, m := range []LanMachine{
-		{MachineID: "m-allowed", MachineName: "Allowed", State: "ACTIVE", IP: "10.0.0.1", Port: 46172},
-		{MachineID: "m-other", MachineName: "Other", State: "ACTIVE", IP: "10.0.0.2", Port: 46172},
+		{MachineID: "m-invited", MachineName: "Invited", State: "ACTIVE", IP: "10.0.0.1", Port: 46172},
+		{MachineID: "m-uninvited", MachineName: "Uninvited", State: "ACTIVE", IP: "10.0.0.2", Port: 46172},
 		{MachineID: "m-revoked-team", MachineName: "BadTeam", State: "ACTIVE", IP: "10.0.0.3", Port: 46172},
 		{MachineID: "m-revoked-peer", MachineName: "BadPeer", State: "ACTIVE", IP: "10.0.0.4", Port: 46172},
 	} {
 		if err := s.UpsertLanMachine(m); err != nil {
 			t.Fatalf("UpsertLanMachine %s: %v", m.MachineID, err)
 		}
+	}
+	if _, _, err := s.AttachLanPeer(pOpen, "m-invited", "Invited", []byte{1}, tok); err != nil {
+		t.Fatal(err)
 	}
 	if _, _, err := s.AttachLanPeer(pOpen, "m-revoked-team", "BadTeam", []byte{1}, tok); err != nil {
 		t.Fatal(err)
@@ -933,15 +926,6 @@ func TestLanAllowlistAndAutoDiscoveryAccessControl(t *testing.T) {
 		t.Fatal(err)
 	}
 
-	// Allowlist dedup/lowercase/sort.
-	if err := s.SetProjectAllowlist(pAllow, []string{"M-ALLOWED", "  ", "m-allowed"}); err != nil {
-		t.Fatalf("SetProjectAllowlist: %v", err)
-	}
-	al, err := s.GetProjectAllowlist(pAllow)
-	if err != nil || len(al) != 1 || al[0] != "m-allowed" {
-		t.Fatalf("GetProjectAllowlist = %+v, err=%v", al, err)
-	}
-
 	cases := []struct {
 		name      string
 		project   string
@@ -950,15 +934,13 @@ func TestLanAllowlistAndAutoDiscoveryAccessControl(t *testing.T) {
 	}{
 		{"empty machineID", pOpen, "", false},
 		{"unknown machine", pOpen, "m-unknown", false},
-		{"pure local hidden", pLocal, "m-allowed", false},
-		{"retired blocked", pRetired, "m-allowed", false},
-		{"open visible to allowed", pOpen, "m-allowed", true},
-		{"open visible to other", pOpen, "m-other", true},
-		{"allowlist allows listed", pAllow, "M-ALLOWED", true},
-		{"allowlist blocks unlisted", pAllow, "m-other", false},
+		{"pure local hidden", pLocal, "m-invited", false},
+		{"retired blocked", pRetired, "m-invited", false},
+		{"invited peer allowed", pOpen, "m-invited", true},
+		{"invited peer case-insensitive", pOpen, "M-INVITED", true},
+		{"uninvited active team machine blocked", pOpen, "m-uninvited", false},
 		{"revoked team machine blocked even with active peer", pOpen, "m-revoked-team", false},
 		{"revoked project peer blocked even if team active", pOpen, "m-revoked-peer", false},
-		{"revoked team machine blocked on allow", pAllow, "m-revoked-team", false},
 	}
 	for _, tc := range cases {
 		got, err := s.CanMachineAccessProject(tc.project, tc.machineID)
@@ -970,42 +952,16 @@ func TestLanAllowlistAndAutoDiscoveryAccessControl(t *testing.T) {
 		}
 	}
 
-	// Verify ListDiscoverableLanProjects for each role.
-	sumAllowed, err := s.ListDiscoverableLanProjects("M-ALLOWED")
-	if err != nil {
-		t.Fatalf("ListDiscoverableLanProjects(m-allowed): %v", err)
+	// ListDiscoverableLanProjects returns ONLY projects where machineID is an ACTIVE peer.
+	sumInvited, err := s.ListDiscoverableLanProjects("M-INVITED")
+	if err != nil || len(sumInvited) != 1 || sumInvited[0].Project != pOpen {
+		t.Fatalf("expected only pOpen for m-invited, got %+v err=%v", sumInvited, err)
 	}
-	if len(sumAllowed) != 2 {
-		t.Fatalf("expected 2 projects for m-allowed, got %+v", sumAllowed)
-	}
-	byID := make(map[string]LanProjectSummary)
-	for _, sum := range sumAllowed {
-		byID[sum.Project] = sum
-	}
-	if byID[pOpen].MemberCount != 2 || byID[pOpen].HasAllowlist || byID[pOpen].Locator != "loc-open" || byID[pOpen].Name != "TeamOpen" {
-		t.Fatalf("unexpected pOpen summary: %+v", byID[pOpen])
-	}
-	if byID[pAllow].MemberCount != 1 || !byID[pAllow].HasAllowlist || byID[pAllow].Locator != "loc-allow" {
-		t.Fatalf("unexpected pAllow summary: %+v", byID[pAllow])
-	}
-
-	sumOther, err := s.ListDiscoverableLanProjects("m-other")
-	if err != nil || len(sumOther) != 1 || sumOther[0].Project != pOpen {
-		t.Fatalf("expected only pOpen for m-other, got %+v err=%v", sumOther, err)
-	}
-	for _, blocked := range []string{"m-revoked-team", "m-revoked-peer", ""} {
+	for _, blocked := range []string{"m-uninvited", "m-revoked-team", "m-revoked-peer", ""} {
 		sums, err := s.ListDiscoverableLanProjects(blocked)
 		if err != nil || len(sums) != 0 {
 			t.Fatalf("expected 0 discoverable projects for %q, got %+v err=%v", blocked, sums, err)
 		}
-	}
-
-	// Clearing allowlist opens pAllow to all active team machines.
-	if err := s.SetProjectAllowlist(pAllow, nil); err != nil {
-		t.Fatalf("clear allowlist: %v", err)
-	}
-	if ok, err := s.CanMachineAccessProject(pAllow, "m-other"); err != nil || !ok {
-		t.Fatalf("expected pAllow open after clearing allowlist, ok=%v err=%v", ok, err)
 	}
 }
 
@@ -1119,21 +1075,18 @@ func TestLanSecurityAndProtocolRegressions(t *testing.T) {
 		if _, err := s.EnableLanSharing(pid, "loc-sec", tok); err != nil {
 			t.Fatal(err)
 		}
-		// Attach active peer first, then restrict allowlist excluding it.
+		// Attach active peer via valid join token; invite-only ignores legacy allowlist.
 		if _, _, err := s.AttachLanPeer(pid, "m-active-peer", "Peer1", []byte{1}, tok); err != nil {
 			t.Fatal(err)
 		}
-		if err := s.SetProjectAllowlist(pid, []string{"m-only-allowed"}); err != nil {
-			t.Fatal(err)
+		if ok, err := s.CanMachineAccessProject(pid, "m-active-peer"); err != nil || !ok {
+			t.Fatalf("expected attached active peer allowed, got ok=%v err=%v", ok, err)
 		}
-		if ok, err := s.CanMachineAccessProject(pid, "m-active-peer"); err != nil || ok {
-			t.Fatalf("expected active peer excluded by allowlist, got ok=%v err=%v", ok, err)
-		}
-		if _, _, err := s.AttachLanPeer(pid, "m-unlisted", "Unlisted", []byte{2}, tok); err == nil {
-			t.Fatal("expected non-allowlisted machine to be rejected on attach")
+		if _, _, err := s.AttachLanPeer(pid, "m-bad-tok", "BadTok", []byte{2}, lanHashToken("wrong")); err == nil {
+			t.Fatal("expected wrong join token to be rejected on attach")
 		}
 		if _, _, err := s.AttachLanPeer(pid, "m-only-allowed", "Allowed", []byte{3}, tok); err != nil {
-			t.Fatalf("allowlisted machine attach failed: %v", err)
+			t.Fatalf("valid-token machine attach failed: %v", err)
 		}
 		// Revoke peer and verify re-attach refused.
 		if err := s.RevokeLanPeer(pid, "m-only-allowed"); err != nil {
@@ -1153,9 +1106,6 @@ func TestLanSecurityAndProtocolRegressions(t *testing.T) {
 		revs, err := s.ListLanMachineRevocations()
 		if err != nil || len(revs) != 1 || revs[0] != "m-agl1-only" {
 			t.Fatalf("ListLanMachineRevocations = %+v err=%v", revs, err)
-		}
-		if err := s.SetProjectAllowlist(pid, nil); err != nil {
-			t.Fatal(err)
 		}
 		if _, _, err := s.AttachLanPeer(pid, "m-agl1-only", "Bad", []byte{4}, tok); err == nil || !strings.Contains(err.Error(), "revoked") {
 			t.Fatalf("expected revoked team tombstone attach error, got: %v", err)
@@ -2020,5 +1970,121 @@ func TestUpdateLanPeerMachineNameSkipsRedundantWrite(t *testing.T) {
 	}
 	if after != before {
 		t.Fatalf("expected steady-state UpdateLanPeerMachineName to skip write (before=%d after=%d)", before, after)
+	}
+}
+
+func TestLanSmoothUpgradeMigration(t *testing.T) {
+	dbPath := filepath.Join(t.TempDir(), "upgrade.db")
+	s, err := Open(dbPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	pid, _ := lanCreateAndVerify(t, s, "LegacyShared", "codex", uid(), "s-1", "master", "", "")
+	if _, err := s.EnableLanSharing(pid, "loc-legacy", lanHashToken("legacy-tok")); err != nil {
+		t.Fatal(err)
+	}
+	// Seed legacy lan_team_config + lan_machines + active/departed remote members WITHOUT lan_peers rows.
+	if err := s.SaveLanTeamConfig(LanTeamConfig{
+		TeamName:     "OldTeam",
+		TeamKey:      strings.Repeat("a", 64),
+		TeamSecret:   strings.Repeat("b", 64),
+		DirectoryURL: "http://192.0.2.50:18670",
+		MachineName:  "LegacyHost",
+		LanPort:      46172,
+	}); err != nil {
+		t.Fatal(err)
+	}
+	for _, m := range []LanMachine{
+		{MachineID: "m-active-member", MachineName: "PeerActive", State: "ACTIVE", IP: "10.0.0.10", Port: 0},
+		{MachineID: "m-excluded", MachineName: "PeerExcluded", State: "ACTIVE", IP: "10.0.0.11", Port: 0},
+		{MachineID: "m-revoked", MachineName: "PeerRevoked", State: "REVOKED", IP: "10.0.0.12", Port: 0},
+		{MachineID: "m-never-joined", MachineName: "PeerDiscoveredOnly", State: "ACTIVE", IP: "10.0.0.13", Port: 0},
+	} {
+		if err := s.UpsertLanMachine(m); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if _, err := s.db.Exec(`INSERT INTO lan_project_allowlist(project,machine_id) VALUES(?,?)`, pid, "m-active-member"); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := s.db.Exec(`INSERT INTO lan_project_allowlist(project,machine_id) VALUES(?,?)`, pid, "m-revoked"); err != nil {
+		t.Fatal(err)
+	}
+	// Insert remote members directly to simulate old team-discovery join with no lan_peers row.
+	if _, err := s.db.Exec(`INSERT INTO members(id,project,platform,native,alias,role,state,secret,machine_id,machine_name) VALUES
+		('mem-act', ?, 'claude', 'n-act', 'act', 'dev', 'READY', 'sec1', 'm-active-member', 'PeerActive'),
+		('mem-exc', ?, 'claude', 'n-exc', 'exc', 'dev', 'READY', 'sec2', 'm-excluded', 'PeerExcluded'),
+		('mem-rev', ?, 'claude', 'n-rev', 'rev', 'dev', 'READY', 'sec3', 'm-revoked', 'PeerRevoked')`,
+		pid, pid, pid); err != nil {
+		t.Fatal(err)
+	}
+	// Clear directory_url in lan_local_profile to simulate pre-upgrade DB.
+	if _, err := s.db.Exec(`UPDATE lan_local_profile SET directory_url='' WHERE id=1`); err != nil {
+		t.Fatal(err)
+	}
+	if err := s.Close(); err != nil {
+		t.Fatal(err)
+	}
+
+	// Reopen simulates in-place binary upgrade.
+	s2, err := Open(dbPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer s2.Close()
+
+	dirURL, err := s2.GetLocalDirectoryURL()
+	if err != nil || dirURL != "http://192.0.2.50:18670" {
+		t.Fatalf("expected migrated directory_url, got %q err=%v", dirURL, err)
+	}
+	if ok, err := s2.CanMachineAccessProject(pid, "m-active-member"); err != nil || !ok {
+		t.Fatalf("expected active allowed remote member backfilled into lan_peers, got ok=%v err=%v", ok, err)
+	}
+	for _, denied := range []string{"m-excluded", "m-revoked", "m-never-joined"} {
+		if ok, err := s2.CanMachineAccessProject(pid, denied); err != nil || ok {
+			t.Fatalf("expected %s denied after migration, got ok=%v err=%v", denied, ok, err)
+		}
+	}
+}
+
+func TestLanClearLanTokenAndPreserveLocator(t *testing.T) {
+	s, err := Open(filepath.Join(t.TempDir(), "token.db"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer s.Close()
+	pid, _ := lanCreateAndVerify(t, s, "TokenProj", "codex", uid(), "s-1", "master", "", "")
+	tok1 := lanHashToken("tok-1")
+	cfg1, err := s.EnableLanSharing(pid, "loc-original", tok1)
+	if err != nil || cfg1.Locator != "loc-original" || !cfg1.HasJoinToken {
+		t.Fatalf("EnableLanSharing: %+v err=%v", cfg1, err)
+	}
+	// Re-enabling preserves existing locator!
+	cfg2, err := s.EnableLanSharing(pid, "loc-should-not-replace", tok1)
+	if err != nil || cfg2.Locator != "loc-original" {
+		t.Fatalf("expected preserved locator loc-original, got %+v err=%v", cfg2, err)
+	}
+	if _, _, err := s.AttachLanPeer(pid, "m-existing", "Existing", []byte{1}, tok1); err != nil {
+		t.Fatal(err)
+	}
+	// ClearLanToken revokes invite code without kicking existing peer.
+	cleared, err := s.ClearLanToken(pid)
+	if err != nil || cleared.HasJoinToken {
+		t.Fatalf("ClearLanToken: %+v err=%v", cleared, err)
+	}
+	if ok, err := s.CanMachineAccessProject(pid, "m-existing"); err != nil || !ok {
+		t.Fatalf("existing peer must stay active after ClearLanToken, got ok=%v err=%v", ok, err)
+	}
+	if _, _, err := s.AttachLanPeer(pid, "m-new", "New", []byte{2}, tok1); err == nil {
+		t.Fatal("revoked invite token must reject new attach")
+	}
+	// Rotating token issues a new usable invite code while keeping locator intact.
+	tok2 := lanHashToken("tok-2")
+	rot, err := s.RotateLanToken(pid, tok2)
+	if err != nil || !rot.HasJoinToken || rot.Locator != "loc-original" {
+		t.Fatalf("RotateLanToken: %+v err=%v", rot, err)
+	}
+	if _, _, err := s.AttachLanPeer(pid, "m-new", "New", []byte{2}, tok2); err != nil {
+		t.Fatalf("new token attach failed: %v", err)
 	}
 }

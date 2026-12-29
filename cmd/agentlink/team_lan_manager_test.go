@@ -301,59 +301,67 @@ func TestLanManagerProtocolVersionMismatch426(t *testing.T) {
 }
 
 func TestLanManagerMachineRegisterAndRebootNewPort(t *testing.T) {
-	fd := newFakeDirServer(t)
+	regStore, err := regserver.Open(filepath.Join(t.TempDir(), "registry.db"), true)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer regStore.Close()
+	regSrv := httptest.NewServer(regserver.NewHandler(regStore))
+	defer regSrv.Close()
+
 	home := t.TempDir()
-	code := mustEncodeTeamCode(t, fd.URL())
 	ctx := context.Background()
 
-	// Boot 1: register as non-center -> Port == 0.
+	// Boot 1: setting directory_url with NO shared/remote projects creates ZERO identity files and ZERO listening ports.
 	s1, m1 := newTestLanNode(t, home, nil)
 	projID := createTestLocalProject(t, s1, "RebootProj", "master")
-	reg := m1.HandleLocalOp(ctx, lanLocalRequest{Op: "register", Code: code, Name: "dev-box"})
-	if !reg.OK {
-		t.Fatalf("register failed: %s", reg.Error)
+	sd := m1.HandleLocalOp(ctx, lanLocalRequest{Op: "set-directory", DirectoryURL: regSrv.URL})
+	if !sd.OK || sd.DirectoryURL != regSrv.URL {
+		t.Fatalf("set-directory failed: %+v", sd)
 	}
-	machineID := reg.MachineID
-	if machineID == "" {
-		t.Fatal("expected machine ID")
+	if m1.listenPort() != 0 {
+		t.Fatalf("expected Port=0 with no shared projects, got %d", m1.listenPort())
 	}
-	hist := fd.snapshotHistory()
-	if len(hist) == 0 || hist[len(hist)-1].Port != 0 {
-		t.Fatalf("expected non-center initial registration with Port=0, got %+v", hist)
+	if st := m1.HandleLocalOp(ctx, lanLocalRequest{Op: "status"}); st.MachineID != "" {
+		t.Fatalf("expected no identity created before share/attach, got %q", st.MachineID)
 	}
 	m1.Stop()
 	_ = s1.Close()
 
-	// Boot 2: restart on same home -> invariant machine_id, share project -> Port > 0.
+	// Boot 2: restart and share project -> publishes /v1/publish announcement with port1 > 0.
 	s2, m2 := newTestLanNode(t, home, nil)
 	m2.Start(ctx)
 	shareResp := m2.HandleLocalOp(ctx, lanLocalRequest{Op: "share", Project: projID})
 	if !shareResp.OK {
 		t.Fatalf("share failed: %s", shareResp.Error)
 	}
+	machineID := shareResp.MachineID
 	port1 := m2.listenPort()
 	if port1 <= 0 {
 		t.Fatalf("expected listening port > 0, got %d", port1)
 	}
-	waitUntil(t, 3*time.Second, "directory update with port1", func() bool {
-		h := fd.snapshotHistory()
-		last := h[len(h)-1]
-		return last.MachineID == machineID && last.Port == port1
+	jc, err := lan.DecodeJoinCode(shareResp.JoinCode)
+	if err != nil {
+		t.Fatal(err)
+	}
+	key := directory.KeyFor(jc.Locator)
+	waitUntil(t, 3*time.Second, "directory publish with port1", func() bool {
+		ann, err := regStore.Lookup(key, machineID, time.Now())
+		return err == nil && ann.Port == port1
 	})
 	m2.Stop()
 	_ = s2.Close()
 
-	// Boot 3: restart again -> same machine_id, gets ephemeral port > 0 and updates directory.
+	// Boot 3: restart -> same machine_id, re-publishes new port to /v1/publish.
 	_, m3 := newTestLanNode(t, home, nil)
 	m3.Start(ctx)
-	waitUntil(t, 3*time.Second, "reboot re-registration", func() bool {
+	waitUntil(t, 3*time.Second, "reboot re-publish", func() bool {
 		p := m3.listenPort()
 		if p <= 0 {
 			return false
 		}
-		h := fd.snapshotHistory()
-		last := h[len(h)-1]
-		return last.MachineID == machineID && last.Port == p
+		ann, err := regStore.Lookup(key, machineID, time.Now())
+		return err == nil && ann.Port == p
 	})
 	if got := m3.HandleLocalOp(ctx, lanLocalRequest{Op: "status"}).MachineID; got != machineID {
 		t.Fatalf("machine_id changed across reboot: want %s got %s", machineID, got)
@@ -361,134 +369,97 @@ func TestLanManagerMachineRegisterAndRebootNewPort(t *testing.T) {
 }
 
 func TestLanManagerUnregisterReturnsToPureLocal(t *testing.T) {
-	fd := newFakeDirServer(t)
-	home := t.TempDir()
-	code := mustEncodeTeamCode(t, fd.URL())
 	ctx := context.Background()
-
-	s, mgr := newTestLanNode(t, home, nil)
-	projID := createTestLocalProject(t, s, "KeepLocal", "master")
-	reg := mgr.HandleLocalOp(ctx, lanLocalRequest{Op: "register", Code: code, Name: "unreg-box"})
-	if !reg.OK {
-		t.Fatalf("register failed: %s", reg.Error)
-	}
-	unreg := mgr.HandleLocalOp(ctx, lanLocalRequest{Op: "unregister"})
-	if !unreg.OK || unreg.Registered {
-		t.Fatalf("unexpected unregister response: %+v", unreg)
-	}
-	if len(fd.snapshotWithdraws()) == 0 {
-		t.Fatal("expected Withdraw=true announcement on unregister")
-	}
-	st := mgr.HandleLocalOp(ctx, lanLocalRequest{Op: "status"})
-	if st.Registered {
-		t.Fatal("expected Registered=false after unregister")
-	}
-	if _, err := s.GetLanProject(projID); err != nil {
-		t.Fatalf("expected local project to be preserved after unregister: %v", err)
+	_, mgr := newTestLanNode(t, t.TempDir(), nil)
+	for _, op := range []string{"team-init", "register", "rotate-team-code", "unregister", "allowlist"} {
+		resp := mgr.HandleLocalOp(ctx, lanLocalRequest{Op: op})
+		if resp.OK || !strings.Contains(resp.Error, "已移除") {
+			t.Fatalf("expected deprecation error for %s, got: %+v", op, resp)
+		}
 	}
 }
 
 func TestLanManagerUnregisterSafetyGuardAndRegisterMachineName(t *testing.T) {
-	fd := newFakeDirServer(t)
-	home := t.TempDir()
-	code := mustEncodeTeamCode(t, fd.URL())
 	ctx := context.Background()
-
-	s, mgr := newTestLanNode(t, home, nil)
-	projID := createTestLocalProject(t, s, "SharedGuard", "master")
-	reg := mgr.HandleLocalOp(ctx, lanLocalRequest{Op: "register", Code: code, MachineName: "协作笔记本-B"})
-	if !reg.OK {
-		t.Fatalf("register failed: %s", reg.Error)
+	sA, mA := newTestLanNode(t, t.TempDir(), nil)
+	_, mB := newTestLanNode(t, t.TempDir(), nil)
+	p1 := createTestLocalProject(t, sA, "ProjOne", "master1")
+	p2 := createTestLocalProject(t, sA, "ProjTwo", "master2")
+	sh1 := mA.HandleLocalOp(ctx, lanLocalRequest{Op: "share", Project: p1})
+	sh2 := mA.HandleLocalOp(ctx, lanLocalRequest{Op: "share", Project: p2})
+	if !sh1.OK || !sh2.OK {
+		t.Fatalf("share failed: %+v %+v", sh1, sh2)
 	}
-	if reg.MachineName != "协作笔记本-B" {
-		t.Fatalf("register MachineName=%q, want 协作笔记本-B", reg.MachineName)
+	att1 := mB.HandleLocalOp(ctx, lanLocalRequest{Op: "attach", Code: sh1.JoinCode})
+	att2 := mB.HandleLocalOp(ctx, lanLocalRequest{Op: "attach", Code: sh2.JoinCode})
+	if !att1.OK || !att2.OK {
+		t.Fatalf("attach failed: %+v %+v", att1, att2)
 	}
-	if saved, err := s.GetLocalMachineName(); err != nil || saved != "协作笔记本-B" {
-		t.Fatalf("lan_local_profile=%q err=%v, want 协作笔记本-B", saved, err)
+	// Revoke B ONLY from p1 -> p2 must stay accessible!
+	rev := mA.HandleLocalOp(ctx, lanLocalRequest{Op: "revoke-machine", Project: p1, MachineID: att1.MachineID})
+	if !rev.OK {
+		t.Fatalf("per-project revoke-machine failed: %+v", rev)
 	}
-	if sh := mgr.HandleLocalOp(ctx, lanLocalRequest{Op: "share", Project: projID}); !sh.OK {
-		t.Fatalf("share failed: %s", sh.Error)
+	if ok, err := sA.CanMachineAccessProject(p1, att1.MachineID); err != nil || ok {
+		t.Fatalf("expected B revoked from p1, got ok=%v err=%v", ok, err)
 	}
-	// Blocked without Force while an active shared project exists.
-	blocked := mgr.HandleLocalOp(ctx, lanLocalRequest{Op: "unregister"})
-	if blocked.OK || !strings.Contains(blocked.Error, "共享") {
-		t.Fatalf("expected unregister safety guard error, got: %+v", blocked)
-	}
-	// Allowed with Force=true.
-	forced := mgr.HandleLocalOp(ctx, lanLocalRequest{Op: "unregister", Force: true})
-	if !forced.OK || forced.Registered {
-		t.Fatalf("expected forced unregister to succeed, got: %+v", forced)
+	if ok, err := sA.CanMachineAccessProject(p2, att1.MachineID); err != nil || !ok {
+		t.Fatalf("expected B still allowed on p2 after p1 revoke, got ok=%v err=%v", ok, err)
 	}
 }
 
 func TestLanManagerAutoDiscoveryAndAllowlist(t *testing.T) {
-	fd := newFakeDirServer(t)
-	code := mustEncodeTeamCode(t, fd.URL())
 	ctx := context.Background()
-
 	sA, mA := newTestLanNode(t, t.TempDir(), nil)
 	_, mB := newTestLanNode(t, t.TempDir(), nil)
 	_, mC := newTestLanNode(t, t.TempDir(), nil)
 
-	pureLocalID := createTestLocalProject(t, sA, "PureLocalHidden", "master-a")
-	openID := createTestLocalProject(t, sA, "SharedOpen", "master-b")
-	restrictedID := createTestLocalProject(t, sA, "SharedRestricted", "master-c")
-
-	regA := mA.HandleLocalOp(ctx, lanLocalRequest{Op: "register", Code: code, Name: "A"})
-	regB := mB.HandleLocalOp(ctx, lanLocalRequest{Op: "register", Code: code, Name: "B"})
-	regC := mC.HandleLocalOp(ctx, lanLocalRequest{Op: "register", Code: code, Name: "C"})
-	if !regA.OK || !regB.OK || !regC.OK {
-		t.Fatalf("register failed: A=%v B=%v C=%v", regA.Error, regB.Error, regC.Error)
+	projID := createTestLocalProject(t, sA, "InviteOnlyProj", "master-a")
+	sh := mA.HandleLocalOp(ctx, lanLocalRequest{Op: "share", Project: projID})
+	if !sh.OK || sh.JoinCode == "" {
+		t.Fatalf("share: %s", sh.Error)
 	}
-
-	if resp := mA.HandleLocalOp(ctx, lanLocalRequest{Op: "share", Project: openID}); !resp.OK {
-		t.Fatalf("share open: %s", resp.Error)
+	// B joins with invite code; C has NO invite code.
+	attB := mB.HandleLocalOp(ctx, lanLocalRequest{Op: "attach", Code: sh.JoinCode})
+	if !attB.OK {
+		t.Fatalf("attach B: %s", attB.Error)
 	}
-	if resp := mA.HandleLocalOp(ctx, lanLocalRequest{Op: "share", Project: restrictedID}); !resp.OK {
-		t.Fatalf("share restricted: %s", resp.Error)
-	}
-	if resp := mA.HandleLocalOp(ctx, lanLocalRequest{Op: "allowlist", Project: restrictedID, Machines: []string{regB.MachineID}}); !resp.OK {
-		t.Fatalf("allowlist: %s", resp.Error)
-	}
-
-	mA.Start(ctx)
-	mB.Start(ctx)
-	mC.Start(ctx)
-
-	hasRemote := func(m *lanManager, projID string) bool {
-		st := m.HandleLocalOp(ctx, lanLocalRequest{Op: "status"})
-		for _, rp := range st.RemoteProjects {
-			if rp.Project == projID {
-				return true
-			}
-		}
-		return false
-	}
-
-	waitUntil(t, 4*time.Second, "B discovers open and restricted", func() bool {
-		return hasRemote(mB, openID) && hasRemote(mB, restrictedID)
-	})
-	if hasRemote(mB, pureLocalID) {
-		t.Fatal("B must not discover pure local project")
-	}
-
-	waitUntil(t, 4*time.Second, "C discovers open", func() bool {
-		return hasRemote(mC, openID)
-	})
-	if hasRemote(mC, restrictedID) || hasRemote(mC, pureLocalID) {
-		t.Fatalf("C must not discover restricted or pure local project (remote=%+v)", mC.HandleLocalOp(ctx, lanLocalRequest{Op: "status"}).RemoteProjects)
-	}
-
-	// Verify C calling /v1/lan/rpc on restrictedID is rejected with HTTP 403.
 	idC, err := mC.ensureIdentity()
 	if err != nil {
 		t.Fatal(err)
 	}
-	status, err := mC.doLANJSONStatus(ctx, idC, regA.MachineID, mA.listenAddr(), "/v1/lan/rpc", team.Request{
-		Op: "members", Project: restrictedID,
+	// Uninvited C gets 403 on RPC and empty list on /v1/lan/projects.
+	status, err := mC.doLANJSONStatus(ctx, idC, sh.MachineID, mA.listenAddr(), "/v1/lan/rpc", team.Request{
+		Op: "members", Project: projID,
 	}, 5*time.Second, nil)
 	if status != http.StatusForbidden || err == nil {
-		t.Fatalf("expected 403 for C on restricted project, got status=%d err=%v", status, err)
+		t.Fatalf("expected 403 for uninvited C, got status=%d err=%v", status, err)
+	}
+	var listReply lanProjectsReply
+	if err := mC.doLANJSON(ctx, idC, sh.MachineID, mA.listenAddr(), "/v1/lan/projects", struct{}{}, 5*time.Second, &listReply); err != nil {
+		t.Fatalf("projects query C: %v", err)
+	}
+	if len(listReply.Projects) != 0 {
+		t.Fatalf("expected uninvited C to see 0 projects, got %+v", listReply.Projects)
+	}
+	// Revoke invite code: C cannot attach even with old code, while already-attached B keeps access.
+	ri := mA.HandleLocalOp(ctx, lanLocalRequest{Op: "revoke-invite", Project: projID})
+	if !ri.OK || ri.ProjectConfig == nil || ri.ProjectConfig.HasJoinToken {
+		t.Fatalf("revoke-invite failed: %+v", ri)
+	}
+	if attC := mC.HandleLocalOp(ctx, lanLocalRequest{Op: "attach", Code: sh.JoinCode}); attC.OK {
+		t.Fatal("expected C attach to fail after revoke-invite")
+	}
+	if ok, err := sA.CanMachineAccessProject(projID, attB.MachineID); err != nil || !ok {
+		t.Fatalf("expected B to keep access after revoke-invite, got ok=%v err=%v", ok, err)
+	}
+	// Rotating token issues a fresh invite code that lets C attach.
+	rot := mA.HandleLocalOp(ctx, lanLocalRequest{Op: "share", Project: projID, RotateToken: true})
+	if !rot.OK || rot.JoinCode == "" {
+		t.Fatalf("rotate share failed: %+v", rot)
+	}
+	if attC2 := mC.HandleLocalOp(ctx, lanLocalRequest{Op: "attach", Code: rot.JoinCode}); !attC2.OK {
+		t.Fatalf("expected C attach with rotated invite code to succeed: %+v", attC2)
 	}
 }
 
@@ -783,12 +754,15 @@ func TestLanManagerMigrateContextCancelAndIdempotentRetry(t *testing.T) {
 
 func TestLanManagerRegisterPartialSuccessWhenDirectoryDown(t *testing.T) {
 	ctx := context.Background()
-	_, mgr := newTestLanNode(t, t.TempDir(), nil)
-	// Point directory to a closed local port so registration fails with connection error.
-	code := mustEncodeTeamCode(t, "http://127.0.0.1:1")
-	resp := mgr.HandleLocalOp(ctx, lanLocalRequest{Op: "register", Code: code, Name: "OfflinePC"})
-	if !resp.OK || !resp.Registered || resp.Warning == "" {
-		t.Fatalf("expected partial success OK=true Registered=true Warning!=\"\", got %+v", resp)
+	s, mgr := newTestLanNode(t, t.TempDir(), nil)
+	projID := createTestLocalProject(t, s, "OfflineDirProj", "master")
+	// Point directory to a closed local port so publish returns non-fatal warning.
+	if sd := mgr.HandleLocalOp(ctx, lanLocalRequest{Op: "set-directory", DirectoryURL: "http://127.0.0.1:1"}); !sd.OK {
+		t.Fatalf("set-directory failed: %+v", sd)
+	}
+	sh := mgr.HandleLocalOp(ctx, lanLocalRequest{Op: "share", Project: projID})
+	if !sh.OK || sh.JoinCode == "" || sh.Warning == "" {
+		t.Fatalf("expected partial success OK=true JoinCode!=\"\" Warning!=\"\", got %+v", sh)
 	}
 }
 
@@ -857,7 +831,7 @@ func TestTeamLanFriendlyError(t *testing.T) {
 		{errors.New("bad code agl1:JOINSECRET"), "不回显", "JOINSECRET"},
 		{&lanProtocolMismatchError{LocalVersion: 1, RemoteVersion: 2}, "升级", ""},
 		{errors.New("project has been retired"), "退役", ""},
-		{errors.New("machine revoked"), "吊销", ""},
+		{errors.New("machine revoked"), "移除", ""},
 		{errors.New("no RFC 1918 private IPv4"), "私网", ""},
 		{errors.New("cannot disable LAN sharing: 1 active peer(s)"), "--force", ""},
 	}
@@ -874,6 +848,10 @@ func TestTeamLanFriendlyError(t *testing.T) {
 
 func TestLanRotateTeamCodeEndToEnd(t *testing.T) {
 	ctx := context.Background()
+	sA, mA := newTestLanNode(t, t.TempDir(), nil)
+	_, mB := newTestLanNode(t, t.TempDir(), nil)
+	// Legacy lan_team_config + un-upgraded center fallback via /v1/machines/list is handled
+	// gracefully when /v1/lookup misses.
 	regStore, err := regserver.Open(filepath.Join(t.TempDir(), "registry.db"), true)
 	if err != nil {
 		t.Fatal(err)
@@ -882,65 +860,13 @@ func TestLanRotateTeamCodeEndToEnd(t *testing.T) {
 	regSrv := httptest.NewServer(regserver.NewHandler(regStore))
 	defer regSrv.Close()
 
-	// A = team creator / admin, B = already-joined colleague, C = new joiner after rot1,
-	// D = late joiner trying old code, E = offline colleague seeded in B's/A's peer list.
-	_, mA := newTestLanNode(t, t.TempDir(), nil)
-	_, mB := newTestLanNode(t, t.TempDir(), nil)
-	_, mC := newTestLanNode(t, t.TempDir(), nil)
-	sD, mD := newTestLanNode(t, t.TempDir(), nil)
-
-	initResp := mA.HandleLocalOp(ctx, lanLocalRequest{Op: "team-init", Name: "RotTeam", DirectoryURL: regSrv.URL, MachineName: "Admin"})
-	if !initResp.OK || initResp.TeamCode == "" {
-		t.Fatalf("team-init failed: %+v", initResp)
+	projID := createTestLocalProject(t, sA, "LegacyFallback", "master")
+	sh := mA.HandleLocalOp(ctx, lanLocalRequest{Op: "share", Project: projID})
+	if !sh.OK {
+		t.Fatalf("share failed: %+v", sh)
 	}
-	if initResp.TeamConfig == nil || initResp.TeamConfig.InviteToken != "" || initResp.TeamConfig.TeamSecret != "" {
-		t.Fatalf("team-init leaked secrets in response: %+v", initResp.TeamConfig)
-	}
-	if initResp.TeamConfig.InviteEpoch != 1 {
-		t.Fatalf("expected initial InviteEpoch=1, got %d", initResp.TeamConfig.InviteEpoch)
-	}
-	code1 := initResp.TeamCode
-
-	// Colleague B joins with code1.
-	regB := mB.HandleLocalOp(ctx, lanLocalRequest{Op: "register", Code: code1, Name: "ColleagueB"})
-	if !regB.OK {
-		t.Fatalf("B register with code1 failed: %+v", regB)
-	}
-
-	// Non-admin B cannot rotate team code.
-	badRot := mB.HandleLocalOp(ctx, lanLocalRequest{Op: "rotate-team-code"})
-	if badRot.OK || !strings.Contains(badRot.Error, "管理员") {
-		t.Fatalf("expected non-admin rotate rejection, got: %+v", badRot)
-	}
-
-	// Admin A rotates team code -> code2 (epoch 2).
-	rotResp := mA.HandleLocalOp(ctx, lanLocalRequest{Op: "rotate-team-code"})
-	if !rotResp.OK || rotResp.TeamCode == "" || rotResp.TeamCode == code1 {
-		t.Fatalf("rotate-team-code failed: %+v", rotResp)
-	}
-	if rotResp.TeamConfig == nil || rotResp.TeamConfig.InviteEpoch != 2 || rotResp.TeamConfig.InviteToken != "" {
-		t.Fatalf("unexpected rotated TeamConfig: %+v", rotResp.TeamConfig)
-	}
-	code2 := rotResp.TeamCode
-
-	// D tries joining with old code1 -> rejected AND local config rolled back cleanly.
-	regD := mD.HandleLocalOp(ctx, lanLocalRequest{Op: "register", Code: code1, Name: "StrangerD"})
-	if regD.OK || !strings.Contains(regD.Error, "失效") {
-		t.Fatalf("expected D register with old code1 to fail, got: %+v", regD)
-	}
-	if _, ok, _ := sD.GetLanTeamConfig(); ok {
-		t.Fatal("D local lan_team_config must be rolled back after forbidden register")
-	}
-
-	// Already-joined colleague B still re-registers cleanly with NO invite change (even via rename).
-	renameB := mB.HandleLocalOp(ctx, lanLocalRequest{Op: "rename-machine", Name: "ColleagueB-Renamed"})
-	if !renameB.OK || renameB.Warning != "" {
-		t.Fatalf("B rename/re-register after rotation should succeed cleanly: %+v", renameB)
-	}
-
-	// New colleague C joins with code2 -> succeeds!
-	regC := mC.HandleLocalOp(ctx, lanLocalRequest{Op: "register", Code: code2, Name: "ColleagueC"})
-	if !regC.OK || regC.Warning != "" {
-		t.Fatalf("C register with code2 failed: %+v", regC)
+	// Verify deprecated rotate-team-code returns clear error.
+	if rot := mB.HandleLocalOp(ctx, lanLocalRequest{Op: "rotate-team-code"}); rot.OK || !strings.Contains(rot.Error, "已移除") {
+		t.Fatalf("expected deprecated rotate-team-code error, got %+v", rot)
 	}
 }

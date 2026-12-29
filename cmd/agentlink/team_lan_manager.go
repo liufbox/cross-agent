@@ -241,11 +241,6 @@ func (m *lanManager) peekIdentity() *lan.Identity {
 }
 
 func (m *lanManager) hasLanActivity() (bool, error) {
-	if _, ok, err := m.store.GetLanTeamConfig(); err != nil {
-		return false, err
-	} else if ok {
-		return true, nil
-	}
 	if shared, err := m.store.ListLanSharedProjects(); err != nil {
 		return false, err
 	} else if len(shared) > 0 {
@@ -495,13 +490,12 @@ func (m *lanManager) syncOnce(ctx context.Context) {
 	if err == nil {
 		if len(shared) > 0 {
 			_ = m.ensureListener()
+			if dirURL := m.localDirectoryURL(); dirURL != "" {
+				_ = m.publishSharedProjects(ctx, dirURL, shared)
+			}
 		} else {
 			m.stopListener()
 		}
-	}
-
-	if cfg, ok, err := m.store.GetLanTeamConfig(); err == nil && ok && cfg.DirectoryURL != "" {
-		_ = m.registerAndDiscover(ctx, cfg)
 	}
 
 	remote, err := m.store.ListRemoteProjects()
@@ -543,12 +537,118 @@ func (m *lanManager) reconcilePumps(ctx context.Context, remote []team.RemotePro
 	m.mu.Unlock()
 }
 
-func (m *lanManager) detectAnnouncementIP(port int) (string, error) {
-	dirURL := ""
-	if cfg, ok, err := m.store.GetLanTeamConfig(); err == nil && ok {
-		dirURL = cfg.DirectoryURL
+func (m *lanManager) localDirectoryURL() string {
+	urlStr, err := m.store.GetLocalDirectoryURL()
+	if err != nil {
+		return ""
 	}
-	return m.detectAnnouncementIPFor(port, dirURL)
+	return strings.TrimSpace(urlStr)
+}
+
+func (m *lanManager) packageRegistryURL() string {
+	exe, err := os.Executable()
+	if err != nil {
+		return ""
+	}
+	exeDir := filepath.Dir(exe)
+	candidates := []string{
+		filepath.Join(exeDir, "registry-server.txt"),
+		filepath.Join(exeDir, "..", "..", "registry-server.txt"),
+	}
+	for _, p := range candidates {
+		data, err := readTeamLanSafeFile(p, 4096)
+		if err != nil {
+			continue
+		}
+		raw := strings.TrimSpace(string(data))
+		if raw == "" {
+			continue
+		}
+		if err := directory.ValidateBaseURL(raw); err == nil {
+			return raw
+		}
+	}
+	return ""
+}
+
+func (m *lanManager) publishSharedProjects(ctx context.Context, dirURL string, shared []team.LanProjectConfig) error {
+	dirURL = strings.TrimSpace(dirURL)
+	if dirURL == "" || len(shared) == 0 {
+		return nil
+	}
+	m.regMu.Lock()
+	defer m.regMu.Unlock()
+	id, err := m.ensureIdentity()
+	if err != nil {
+		return err
+	}
+	port := m.listenPort()
+	if port <= 0 {
+		return errors.New("LAN listener port is not active")
+	}
+	ip, err := m.detectAnnouncementIPFor(port, dirURL)
+	if err != nil {
+		return err
+	}
+	client, err := directory.NewClient(dirURL, lanDirTimeout)
+	if err != nil {
+		return err
+	}
+	defer client.Close()
+	now := m.now()
+	loopback := lanLoopbackMode()
+	var firstErr error
+	for _, sp := range shared {
+		if ctx.Err() != nil {
+			return ctx.Err()
+		}
+		loc := strings.TrimSpace(sp.Locator)
+		if loc == "" {
+			continue
+		}
+		ann, err := directory.Sign(id.PrivKey, directory.KeyFor(loc), ip, port, now, false, loopback)
+		if err != nil {
+			if firstErr == nil {
+				firstErr = err
+			}
+			continue
+		}
+		if err := client.Publish(ctx, ann); err != nil && firstErr == nil {
+			firstErr = err
+		}
+	}
+	return firstErr
+}
+
+func (m *lanManager) withdrawSharedProject(ctx context.Context, locator string) {
+	loc := strings.TrimSpace(locator)
+	if loc == "" {
+		return
+	}
+	dirURL := m.localDirectoryURL()
+	if dirURL == "" {
+		return
+	}
+	id := m.peekIdentity()
+	if id == nil {
+		return
+	}
+	client, err := directory.NewClient(dirURL, lanDirTimeout)
+	if err != nil {
+		return
+	}
+	defer client.Close()
+	ann, err := directory.Sign(id.PrivKey, directory.KeyFor(loc), "", 0, m.now(), true, lanLoopbackMode())
+	if err != nil {
+		return
+	}
+	pCtx, cancel := context.WithTimeout(ctx, lanDirTimeout)
+	defer cancel()
+	_ = client.Publish(pCtx, ann)
+}
+
+func (m *lanManager) detectAnnouncementIP(port int) (string, error) {
+	return m.detectAnnouncementIPFor(port, m.localDirectoryURL())
 }
 
 func isVirtualAdapterName(name string) bool {
@@ -1450,9 +1550,11 @@ func (m *lanManager) handleLANMigratePull(w http.ResponseWriter, r *http.Request
 	if f, ok := w.(http.Flusher); ok {
 		f.Flush()
 	}
-	// Stop listener and re-register cleanly only after response has been written
+	// Stop listener and withdraw announcement only after response has been written
 	// and flushed so we never abort the snapshot payload mid-body.
+	locator := cfg.Locator
 	go func() {
+		m.withdrawSharedProject(context.Background(), locator)
 		m.stopListenerIfIdle()
 		m.wakeSync()
 	}()
@@ -1565,22 +1667,52 @@ func (m *lanManager) candidateAddrs(rp team.RemoteProject) []string {
 	return out
 }
 
-func (m *lanManager) refreshFromDirectoryOnce(ctx context.Context, id *lan.Identity, dirURL string) error {
+func (m *lanManager) refreshRemoteProjectAddrOnce(ctx context.Context, id *lan.Identity, rp team.RemoteProject, persist bool) (string, error) {
+	dirURL := strings.TrimSpace(rp.DirectoryURL)
 	if dirURL == "" {
-		if cfg, ok, err := m.store.GetLanTeamConfig(); err == nil && ok {
-			dirURL = cfg.DirectoryURL
-		}
+		dirURL = m.localDirectoryURL()
 	}
-	cfg, ok, err := m.store.GetLanTeamConfig()
-	if err != nil || !ok || dirURL == "" {
-		return errors.New("directory is not configured")
+	if dirURL == "" {
+		return "", errors.New("directory is not configured")
 	}
 	client, err := directory.NewClient(dirURL, lanDirTimeout)
 	if err != nil {
-		return err
+		return "", err
 	}
 	defer client.Close()
-	return m.refreshMachines(ctx, client, id, cfg.TeamKey, m.now(), lanLoopbackMode())
+	if strings.TrimSpace(rp.Locator) != "" && strings.TrimSpace(rp.CenterPin) != "" {
+		ann, err := client.Lookup(ctx, directory.KeyFor(strings.TrimSpace(rp.Locator)), strings.ToLower(strings.TrimSpace(rp.CenterPin)), lanLoopbackMode())
+		if err == nil && ann.IP != "" && ann.Port > 0 {
+			freshAddr := net.JoinHostPort(ann.IP, strconv.Itoa(ann.Port))
+			if persist && rp.Project != "" {
+				_ = m.store.UpdateRemoteProjectStatus(rp.Project, mergeAddrFront(rp.CenterAddrs, freshAddr), 0, 0, "")
+			}
+			return freshAddr, nil
+		}
+		// Rolling-upgrade fallback: if center hasn't upgraded to /v1/publish yet and
+		// this node still has legacy lan_team_config, fall back once to /v1/machines/list.
+		if cfg, ok, cErr := m.store.GetLanTeamConfig(); cErr == nil && ok && cfg.TeamKey != "" {
+			if rErr := m.refreshMachines(ctx, client, id, cfg.TeamKey, m.now(), lanLoopbackMode()); rErr == nil {
+				if ma, mErr := m.store.GetLanMachine(rp.CenterPin); mErr == nil && ma.IP != "" && ma.Port > 0 && ma.State == "ACTIVE" {
+					freshAddr := net.JoinHostPort(ma.IP, strconv.Itoa(ma.Port))
+					if persist && rp.Project != "" {
+						_ = m.store.UpdateRemoteProjectStatus(rp.Project, mergeAddrFront(rp.CenterAddrs, freshAddr), 0, 0, "")
+					}
+					return freshAddr, nil
+				}
+			}
+		}
+		return "", err
+	}
+	// No locator available; try legacy fallback if configured.
+	if cfg, ok, cErr := m.store.GetLanTeamConfig(); cErr == nil && ok && cfg.TeamKey != "" {
+		if rErr := m.refreshMachines(ctx, client, id, cfg.TeamKey, m.now(), lanLoopbackMode()); rErr == nil {
+			if ma, mErr := m.store.GetLanMachine(rp.CenterPin); mErr == nil && ma.IP != "" && ma.Port > 0 && ma.State == "ACTIVE" {
+				return net.JoinHostPort(ma.IP, strconv.Itoa(ma.Port)), nil
+			}
+		}
+	}
+	return "", errors.New("missing project locator for directory lookup")
 }
 
 func (m *lanManager) callRemoteWithRetry(ctx context.Context, id *lan.Identity, rp team.RemoteProject, path string, reqBody any, timeout time.Duration, out any) error {
@@ -1615,8 +1747,9 @@ func (m *lanManager) callRemoteWithRetryLimit(ctx context.Context, id *lan.Ident
 		}
 	}
 	if len(addrs) == 0 || isLanConnectionFailure(lastErr) {
-		if err := m.refreshFromDirectoryOnce(ctx, id, rp.DirectoryURL); err == nil {
-			for _, addr := range m.candidateAddrs(rp) {
+		if freshAddr, err := m.refreshRemoteProjectAddrOnce(ctx, id, rp, true); err == nil {
+			retryAddrs := mergeAddrFront(m.candidateAddrs(rp), freshAddr)
+			for _, addr := range retryAddrs {
 				_, _, err := m.doLANJSONStatusLimitHeaders(ctx, id, rp.CenterPin, addr, path, reqBody, timeout, maxBytes, out)
 				if err == nil {
 					nowUnix := m.now().Unix()
@@ -1830,8 +1963,8 @@ func (m *lanManager) pullBackupOnce(ctx context.Context, project string) (string
 		return false
 	}
 	if !tryAddrs(addrs) {
-		if err := m.refreshFromDirectoryOnce(ctx, id, rp.DirectoryURL); err == nil {
-			tryAddrs(m.candidateAddrs(rp))
+		if freshAddr, err := m.refreshRemoteProjectAddrOnce(ctx, id, rp, true); err == nil {
+			tryAddrs(mergeAddrFront(m.candidateAddrs(rp), freshAddr))
 		}
 	}
 	if lastErr != nil {
@@ -1881,24 +2014,18 @@ func (m *lanManager) HandleLocalOp(ctx context.Context, req lanLocalRequest) lan
 			RemoteProjectSnapshot: snap,
 			LanProtocolVersion:    lanProtocolVersion,
 		}
-	case "team-init":
-		return m.opTeamInit(ctx, req)
+	case "team-init", "register", "rotate-team-code", "unregister", "allowlist":
+		return lanLocalResponse{Error: "新版已移除团队码（agt1:）、自动发现与白名单机制。请使用中心注册服务器设置（set-directory）与项目托管机生成的 agl1: 项目邀请码（share / revoke-invite / attach）。"}
 	case "rename-machine":
 		return m.opRenameMachine(ctx, req)
 	case "set-directory":
 		return m.opSetDirectory(ctx, req)
-	case "rotate-team-code":
-		return m.opRotateTeamCode(ctx, req)
-	case "register":
-		return m.opRegister(ctx, req)
-	case "unregister":
-		return m.opUnregister(ctx, req)
 	case "share":
-		return m.opShare(req)
+		return m.opShare(ctx, req)
+	case "revoke-invite":
+		return m.opRevokeInvite(req)
 	case "unshare":
-		return m.opUnshare(req)
-	case "allowlist":
-		return m.opAllowlist(req)
+		return m.opUnshare(ctx, req)
 	case "attach":
 		return m.opAttach(ctx, req)
 	case "detach":
@@ -1920,29 +2047,28 @@ func (m *lanManager) HandleLocalOp(ctx context.Context, req lanLocalRequest) lan
 
 func (m *lanManager) opStatus() lanLocalResponse {
 	resp := lanLocalResponse{
-		OK:                 true,
-		MachineName:        m.defaultMachineName(),
-		ListenAddr:         m.listenAddr(),
-		LanProtocolVersion: lanProtocolVersion,
+		OK:                  true,
+		MachineName:         m.defaultMachineName(),
+		ListenAddr:          m.listenAddr(),
+		DirectoryURL:        m.localDirectoryURL(),
+		PackageDirectoryURL: m.packageRegistryURL(),
+		LanProtocolVersion:  lanProtocolVersion,
 	}
 	if id := m.peekIdentity(); id != nil {
 		resp.MachineID = id.MachineID
 	}
-	if cfg, ok, err := m.store.GetLanTeamConfig(); err == nil && ok {
-		resp.Registered = true
-		resp.TeamConfig = redactTeamConfig(cfg)
-	}
 	if shared, err := m.store.ListLanSharedProjects(); err == nil {
 		for i := range shared {
+			shared[i].HasJoinToken = shared[i].TokenHash != ""
 			shared[i].TokenHash = ""
-			if al, alErr := m.store.GetProjectAllowlist(shared[i].Project); alErr == nil && len(al) > 0 {
-				shared[i].Allowlist = al
+			if peers, pErr := m.store.ListLanPeers(shared[i].Project); pErr == nil && len(peers) > 0 {
+				for j := range peers {
+					peers[j].PublicKey = nil
+				}
+				shared[i].Peers = peers
 			}
 		}
 		resp.SharedProjects = shared
-	}
-	if machines, err := m.store.ListLanMachines(); err == nil {
-		resp.TeamMachines = machines
 	}
 	if remote, err := m.store.ListRemoteProjects(); err == nil {
 		for i := range remote {
@@ -2100,65 +2226,43 @@ func (m *lanManager) opRenameMachine(ctx context.Context, req lanLocalRequest) l
 	if err != nil {
 		return lanLocalResponse{Error: err.Error()}
 	}
-	cfg, registered, _ := m.store.GetLanTeamConfig()
-	var warning string
-	if registered && cfg.DirectoryURL != "" {
-		if err := m.registerAndDiscover(ctx, cfg); err != nil {
-			warning = "已保存本机名称，但暂无法同步到注册服务器，后台将自动重试。"
-		} else if refreshed, ok, err := m.store.GetLanTeamConfig(); err == nil && ok {
-			cfg = refreshed
-		}
-	}
 	m.notifyRemoteCentersMachineName(ctx, saved)
 	m.wakeSync()
-	resp := lanLocalResponse{
+	return lanLocalResponse{
 		OK:                 true,
-		Registered:         registered,
-		Warning:            warning,
 		MachineID:          localID,
 		MachineName:        saved,
+		DirectoryURL:       m.localDirectoryURL(),
 		LanProtocolVersion: lanProtocolVersion,
 	}
-	if registered {
-		resp.TeamConfig = redactTeamConfig(cfg)
-	}
-	if machines, err := m.store.ListLanMachines(); err == nil {
-		resp.TeamMachines = machines
-	}
-	return resp
 }
 
 func (m *lanManager) opSetDirectory(ctx context.Context, req lanLocalRequest) lanLocalResponse {
-	_, ok, err := m.store.GetLanTeamConfig()
-	if err != nil {
-		return lanLocalResponse{Error: err.Error()}
-	}
-	if !ok {
-		return lanLocalResponse{Error: "本机尚未加入或创建团队，请先创建团队或粘贴 agt1: 团队码注册。"}
-	}
 	dirURL := strings.TrimSpace(req.DirectoryURL)
+	if req.FromPackage {
+		pkgURL := m.packageRegistryURL()
+		if pkgURL == "" {
+			return lanLocalResponse{Error: "未在安装包目录检测到有效的 registry-server.txt，请手动输入中心注册服务器地址。"}
+		}
+		dirURL = pkgURL
+	}
 	if dirURL != "" {
 		if err := directory.ValidateBaseURL(dirURL); err != nil {
 			return lanLocalResponse{Error: "中心注册服务器地址格式无效：" + err.Error()}
 		}
 	}
-	updated, err := m.store.UpdateLanTeamDirectoryURL(dirURL)
+	saved, err := m.store.SaveLocalDirectoryURL(dirURL)
 	if err != nil {
 		return lanLocalResponse{Error: err.Error()}
 	}
-	code, _ := lan.EncodeTeamCode(lan.TeamCode{
-		Version:      lan.TeamCodeVersion,
-		TeamName:     updated.TeamName,
-		TeamSecret:   updated.TeamSecret,
-		InviteToken:  updated.InviteToken,
-		DirectoryURL: updated.DirectoryURL,
-	})
 	var warning string
-	if dirURL != "" {
-		if err := m.registerAndDiscover(ctx, updated); err != nil {
-			warning = "已保存中心注册服务器地址，但暂无法连接注册服务器，后台将自动重试。"
-		} else if refreshed, ok, err := m.store.GetLanTeamConfig(); err == nil && ok {
-			updated = refreshed
+	if saved != "" {
+		if shared, sErr := m.store.ListLanSharedProjects(); sErr == nil && len(shared) > 0 {
+			if m.listenPort() > 0 {
+				if err := m.publishSharedProjects(ctx, saved, shared); err != nil {
+					warning = "已保存中心注册服务器地址，但暂无法发布共享项目地址到服务器，后台将自动重试。"
+				}
+			}
 		}
 	}
 	m.wakeSync()
@@ -2166,20 +2270,14 @@ func (m *lanManager) opSetDirectory(ctx context.Context, req lanLocalRequest) la
 	if id := m.peekIdentity(); id != nil {
 		localID = id.MachineID
 	}
-	resp := lanLocalResponse{
+	return lanLocalResponse{
 		OK:                 true,
-		Registered:         true,
 		Warning:            warning,
 		MachineID:          localID,
 		MachineName:        m.defaultMachineName(),
-		TeamCode:           code,
-		TeamConfig:         redactTeamConfig(updated),
+		DirectoryURL:       saved,
 		LanProtocolVersion: lanProtocolVersion,
 	}
-	if machines, err := m.store.ListLanMachines(); err == nil {
-		resp.TeamMachines = machines
-	}
-	return resp
 }
 
 func redactTeamConfig(cfg team.LanTeamConfig) *team.LanTeamConfig {
@@ -2441,7 +2539,7 @@ func (m *lanManager) opUnregister(ctx context.Context, req lanLocalRequest) lanL
 	}
 }
 
-func (m *lanManager) opShare(req lanLocalRequest) lanLocalResponse {
+func (m *lanManager) opShare(ctx context.Context, req lanLocalRequest) lanLocalResponse {
 	project := strings.TrimSpace(req.Project)
 	if project == "" {
 		return lanLocalResponse{Error: "project is required"}
@@ -2473,6 +2571,13 @@ func (m *lanManager) opShare(req lanLocalRequest) lanLocalResponse {
 	if err := m.ensureListener(); err != nil {
 		return lanLocalResponse{Error: err.Error()}
 	}
+	dirURL := m.localDirectoryURL()
+	var warning string
+	if dirURL != "" {
+		if err := m.publishSharedProjects(ctx, dirURL, []team.LanProjectConfig{cfg}); err != nil {
+			warning = "已开启共享并生成项目邀请码，但暂无法发布地址到中心注册服务器（局域网直连仍可用，后台将自动重试）。"
+		}
+	}
 	m.wakeSync()
 
 	port := m.listenPort()
@@ -2485,10 +2590,6 @@ func (m *lanManager) opShare(req lanLocalRequest) lanLocalResponse {
 		for _, ip := range ips {
 			addrs = append(addrs, net.JoinHostPort(ip, strconv.Itoa(port)))
 		}
-	}
-	dirURL := ""
-	if teamCfg, ok, tErr := m.store.GetLanTeamConfig(); tErr == nil && ok {
-		dirURL = teamCfg.DirectoryURL
 	}
 	joinCode, err := lan.EncodeJoinCode(lan.JoinCode{
 		Version:      lan.JoinCodeVersion,
@@ -2504,21 +2605,47 @@ func (m *lanManager) opShare(req lanLocalRequest) lanLocalResponse {
 	if err != nil {
 		return lanLocalResponse{Error: err.Error()}
 	}
+	cfg.HasJoinToken = cfg.TokenHash != ""
 	cfg.TokenHash = ""
 	return lanLocalResponse{
 		OK:                 true,
+		Warning:            warning,
 		MachineID:          id.MachineID,
 		ListenAddr:         m.listenAddr(),
 		JoinCode:           joinCode,
+		DirectoryURL:       dirURL,
 		ProjectConfig:      &cfg,
 		LanProtocolVersion: lanProtocolVersion,
 	}
 }
 
-func (m *lanManager) opUnshare(req lanLocalRequest) lanLocalResponse {
+func (m *lanManager) opRevokeInvite(req lanLocalRequest) lanLocalResponse {
+	project := strings.TrimSpace(req.Project)
+	if project == "" {
+		return lanLocalResponse{Error: "project is required"}
+	}
+	cfg, err := m.store.ClearLanToken(project)
+	if err != nil {
+		return lanLocalResponse{Error: err.Error()}
+	}
+	cfg.HasJoinToken = false
+	cfg.TokenHash = ""
+	return lanLocalResponse{
+		OK:                 true,
+		ProjectConfig:      &cfg,
+		LanProtocolVersion: lanProtocolVersion,
+	}
+}
+
+func (m *lanManager) opUnshare(ctx context.Context, req lanLocalRequest) lanLocalResponse {
+	locator := ""
+	if cfg, err := m.store.GetLanProject(req.Project); err == nil {
+		locator = cfg.Locator
+	}
 	if err := m.store.DisableLanSharing(req.Project, req.Force); err != nil {
 		return lanLocalResponse{Error: err.Error()}
 	}
+	m.withdrawSharedProject(ctx, locator)
 	m.stopListenerIfIdle()
 	m.wakeSync()
 	return lanLocalResponse{OK: true, LanProtocolVersion: lanProtocolVersion}
@@ -2546,13 +2673,17 @@ func (m *lanManager) opAttach(ctx context.Context, req lanLocalRequest) lanLocal
 		MachineName: m.defaultMachineName(),
 	}
 	var reply lanAttachReply
+	dirURL := strings.TrimSpace(jc.DirectoryURL)
+	if dirURL == "" {
+		dirURL = m.localDirectoryURL()
+	}
 	rp := team.RemoteProject{
 		Project:      jc.ProjectID,
 		Name:         jc.ProjectName,
 		Locator:      jc.Locator,
 		CenterPin:    jc.CenterPin,
 		CenterAddrs:  jc.CenterAddrs,
-		DirectoryURL: jc.DirectoryURL,
+		DirectoryURL: dirURL,
 		LanEpoch:     jc.LanEpoch,
 	}
 	var lastErr error
@@ -2572,8 +2703,8 @@ func (m *lanManager) opAttach(ctx context.Context, req lanLocalRequest) lanLocal
 	}
 	usedAddr, done := tryAttach(addrs)
 	if !done {
-		if err := m.refreshFromDirectoryOnce(ctx, id, jc.DirectoryURL); err == nil {
-			usedAddr, _ = tryAttach(m.candidateAddrs(rp))
+		if freshAddr, err := m.refreshRemoteProjectAddrOnce(ctx, id, rp, false); err == nil {
+			usedAddr, _ = tryAttach(mergeAddrFront(m.candidateAddrs(rp), freshAddr))
 		}
 	}
 	if usedAddr == "" {
@@ -2589,7 +2720,7 @@ func (m *lanManager) opAttach(ctx context.Context, req lanLocalRequest) lanLocal
 		Locator:         jc.Locator,
 		CenterPin:       jc.CenterPin,
 		CenterAddrs:     savedAddrs,
-		DirectoryURL:    jc.DirectoryURL,
+		DirectoryURL:    dirURL,
 		LanEpoch:        reply.ProjectConfig.Epoch,
 		JoinToken:       jc.JoinToken,
 		State:           "ATTACHED",
@@ -2725,6 +2856,7 @@ func (m *lanManager) opExport(req lanLocalRequest) lanLocalResponse {
 		return lanLocalResponse{Error: err.Error()}
 	}
 	if req.Retire {
+		m.withdrawSharedProject(context.Background(), snap.Project.LanLocator)
 		m.stopListenerIfIdle()
 		m.wakeSync()
 	}
@@ -2781,14 +2913,16 @@ func (m *lanManager) opRevokeMachine(req lanLocalRequest) lanLocalResponse {
 	if machineID == "" {
 		return lanLocalResponse{Error: "machine_id is required"}
 	}
-	if err := m.store.RevokeLanMachineOrTombstone(machineID); err != nil {
-		return lanLocalResponse{Error: err.Error()}
-	}
 	if proj := strings.TrimSpace(req.Project); proj != "" {
 		if _, err := m.store.RevokeLanPeerOrTombstone(proj, machineID); err != nil {
 			return lanLocalResponse{Error: err.Error()}
 		}
-	} else if shared, err := m.store.ListLanSharedProjects(); err == nil {
+		return lanLocalResponse{OK: true, LanProtocolVersion: lanProtocolVersion}
+	}
+	if err := m.store.RevokeLanMachineOrTombstone(machineID); err != nil {
+		return lanLocalResponse{Error: err.Error()}
+	}
+	if shared, err := m.store.ListLanSharedProjects(); err == nil {
 		for _, p := range shared {
 			if _, err := m.store.RevokeLanPeerOrTombstone(p.Project, machineID); err != nil {
 				return lanLocalResponse{Error: err.Error()}

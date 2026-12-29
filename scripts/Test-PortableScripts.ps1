@@ -223,22 +223,22 @@ try {
     $errDial = Format-AgentLinkLanError 'dial tcp 10.0.0.5:46172: connectex: connection refused'
     if ($errDial -notlike '*拒绝连接*' -and $errDial -notlike '*46172*') { throw "Format-AgentLinkLanError did not translate connection refused: $errDial" }
     $errCode = Format-AgentLinkLanError 'invalid agt1:SECRETTOKEN123456 payload'
-    if ($errCode -like '*SECRETTOKEN123456*' -or $errCode -notlike '*团队码*') { throw "Format-AgentLinkLanError leaked token or failed to translate agt1: error: $errCode" }
+    if ($errCode -like '*SECRETTOKEN123456*' -or $errCode -notlike '*已取消*') { throw "Format-AgentLinkLanError leaked token or failed to translate agt1: error: $errCode" }
     $errRetired = Format-AgentLinkLanError 'project center retired'
     if ($errRetired -notlike '*停止写入*') { throw "Format-AgentLinkLanError did not translate retired: $errRetired" }
     $errProto = Format-AgentLinkLanError 'HTTP 426 Upgrade Required'
     if ($errProto -notlike '*426*') { throw "Format-AgentLinkLanError did not translate 426: $errProto" }
     $errRfc = Format-AgentLinkLanError 'no RFC 1918 address found'
     if ($errRfc -notlike '*私网 IPv4*') { throw "Format-AgentLinkLanError did not translate no RFC 1918: $errRfc" }
-    $lanStatusOutput = (& { Show-AgentLinkLanStatus ([pscustomobject]@{ registered = $false; staged_outbox_count = 3; shared_projects = @(); remote_projects = @(); backups = @() }) } 6>&1 | Out-String)
-    if ($lanStatusOutput -notlike '*staged_outbox_count*' -or $lanStatusOutput -notlike '*3*' -or $lanStatusOutput -notlike '*纯本机模式（未注册远程服务器）*') { throw "Show-AgentLinkLanStatus missing expected fields: $lanStatusOutput" }
+    $lanStatusOutput = (& { Show-AgentLinkLanStatus ([pscustomobject]@{ directory_url = ''; staged_outbox_count = 3; shared_projects = @(); remote_projects = @(); backups = @() }) } 6>&1 | Out-String)
+    if ($lanStatusOutput -notlike '*staged_outbox_count*' -or $lanStatusOutput -notlike '*3*' -or $lanStatusOutput -notlike '*未设置（纯局域网直连）*') { throw "Show-AgentLinkLanStatus missing expected fields: $lanStatusOutput" }
     # Regression: Go omitempty omits empty arrays -> PS 5.1 @($null) must not throw or count as 1.
-    $lanPureOmitted = (& { Show-AgentLinkLanStatus ([pscustomobject]@{ registered = $false }) } 6>&1 | Out-String)
-    if ($lanPureOmitted -notlike '*本机已共享项目：0 个*' -or $lanPureOmitted -notlike '*已发现/挂载远端项目：0 个*') { throw "Show-AgentLinkLanStatus omitted arrays wrong: $lanPureOmitted" }
-    $lanParticipantOmitted = (& { Show-AgentLinkLanStatus ([pscustomobject]@{ registered = $true; team_config = [pscustomobject]@{ team_name = 'T'; directory_url = '' }; remote_projects = @([pscustomobject]@{ project = '11111111-2222-4333-8444-555555555555'; name = 'RemoteProj'; state = 'DISCOVERED' }) }) } 6>&1 | Out-String)
-    if ($lanParticipantOmitted -notlike '*本机已共享项目：0 个*' -or $lanParticipantOmitted -notlike '*已发现/挂载远端项目：1 个*') { throw "Show-AgentLinkLanStatus participant omitted wrong: $lanParticipantOmitted" }
-    $lanCenterOmitted = (& { Show-AgentLinkLanStatus ([pscustomobject]@{ registered = $true; team_config = [pscustomobject]@{ team_name = 'T'; directory_url = '' }; shared_projects = @([pscustomobject]@{ project = '11111111-2222-4333-8444-555555555555'; name = 'CenterProj'; epoch = 1 }) }) } 6>&1 | Out-String)
-    if ($lanCenterOmitted -notlike '*本机已共享项目：1 个*' -or $lanCenterOmitted -notlike '*已发现/挂载远端项目：0 个*') { throw "Show-AgentLinkLanStatus center omitted wrong: $lanCenterOmitted" }
+    $lanPureOmitted = (& { Show-AgentLinkLanStatus ([pscustomobject]@{ directory_url = '' }) } 6>&1 | Out-String)
+    if ($lanPureOmitted -notlike '*本机已共享项目：0 个*' -or $lanPureOmitted -notlike '*已挂载远端项目：0 个*') { throw "Show-AgentLinkLanStatus omitted arrays wrong: $lanPureOmitted" }
+    $lanParticipantOmitted = (& { Show-AgentLinkLanStatus ([pscustomobject]@{ directory_url = 'http://192.0.2.10:18670'; remote_projects = @([pscustomobject]@{ project = '11111111-2222-4333-8444-555555555555'; name = 'RemoteProj'; state = 'ATTACHED' }) }) } 6>&1 | Out-String)
+    if ($lanParticipantOmitted -notlike '*本机已共享项目：0 个*' -or $lanParticipantOmitted -notlike '*已挂载远端项目：1 个*') { throw "Show-AgentLinkLanStatus participant omitted wrong: $lanParticipantOmitted" }
+    $lanCenterOmitted = (& { Show-AgentLinkLanStatus ([pscustomobject]@{ directory_url = ''; shared_projects = @([pscustomobject]@{ project = '11111111-2222-4333-8444-555555555555'; name = 'CenterProj'; epoch = 1; has_join_token = $true; peers = @() }) }) } 6>&1 | Out-String)
+    if ($lanCenterOmitted -notlike '*本机已共享项目：1 个*' -or $lanCenterOmitted -notlike '*邀请码有效*' -or $lanCenterOmitted -notlike '*已挂载远端项目：0 个*') { throw "Show-AgentLinkLanStatus center omitted wrong: $lanCenterOmitted" }
     if ((Clean-AgentLinkPastedCode "  `"<agt1:abc`r`ndef>`"  ") -cne 'agt1:abcdef') { throw 'Clean-AgentLinkPastedCode failed dirty input.' }
     $script:PortableReturnNull = $true
     try {

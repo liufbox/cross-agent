@@ -24,10 +24,12 @@ type LanProjectConfig struct {
 	Enabled      bool     `json:"enabled"`
 	Epoch        int64    `json:"epoch"`
 	Locator      string   `json:"locator"`
-	TokenHash    string   `json:"token_hash,omitempty"`
-	TokenVersion int64    `json:"token_version"`
-	Retired      bool     `json:"retired"`
-	Allowlist    []string `json:"allowlist,omitempty"`
+	TokenHash    string    `json:"token_hash,omitempty"`
+	TokenVersion int64     `json:"token_version"`
+	HasJoinToken bool      `json:"has_join_token"`
+	Retired      bool      `json:"retired"`
+	Allowlist    []string  `json:"allowlist,omitempty"`
+	Peers        []LanPeer `json:"peers,omitempty"`
 }
 
 // LanPeer represents a remote machine authorized to attach to a LAN-shared project.
@@ -625,7 +627,47 @@ CREATE TABLE IF NOT EXISTS lan_backups (
 	if err := ensureColumn(db, "lan_team_config", "invite_epoch", "invite_epoch INTEGER NOT NULL DEFAULT 0"); err != nil {
 		return err
 	}
-	return ensureColumn(db, "lan_outbox", "bypass_tier", "bypass_tier INTEGER NOT NULL DEFAULT 0")
+	if err := ensureColumn(db, "lan_local_profile", "directory_url", "directory_url TEXT NOT NULL DEFAULT ''"); err != nil {
+		return err
+	}
+	if err := ensureColumn(db, "lan_outbox", "bypass_tier", "bypass_tier INTEGER NOT NULL DEFAULT 0"); err != nil {
+		return err
+	}
+	// Smooth upgrade migration: carry legacy lan_team_config.directory_url and machine_name
+	// into lan_local_profile (idempotent, never drops legacy tables).
+	if _, err := db.Exec(`
+INSERT OR IGNORE INTO lan_local_profile(id,machine_name,directory_url,updated_at)
+SELECT 1,machine_name,directory_url,registered_at FROM lan_team_config WHERE id=1;
+UPDATE lan_local_profile
+SET directory_url=(SELECT directory_url FROM lan_team_config WHERE id=1)
+WHERE id=1 AND trim(directory_url)='' AND EXISTS (SELECT 1 FROM lan_team_config WHERE id=1 AND trim(directory_url)<>'');
+UPDATE lan_local_profile
+SET machine_name=(SELECT machine_name FROM lan_team_config WHERE id=1)
+WHERE id=1 AND trim(machine_name)='' AND EXISTS (SELECT 1 FROM lan_team_config WHERE id=1 AND trim(machine_name)<>'');
+INSERT OR IGNORE INTO lan_peers(project,machine_id,machine_name,public_key,state,attached_at,last_seen_at)
+SELECT DISTINCT
+	m.project,
+	lower(trim(m.machine_id)),
+	COALESCE(NULLIF(trim(m.machine_name),''), COALESCE(lm.machine_name,'')),
+	COALESCE(lm.public_key, x''),
+	'ACTIVE',
+	COALESCE(NULLIF(lm.last_seen_at,0), strftime('%s','now')),
+	COALESCE(lm.last_seen_at, 0)
+FROM members m
+JOIN projects p ON p.id=m.project
+LEFT JOIN lan_machines lm ON lower(lm.machine_id)=lower(trim(m.machine_id))
+WHERE p.lan_enabled=1 AND p.lan_retired=0
+	AND trim(m.machine_id)<>''
+	AND m.native NOT LIKE 'retired:%'
+	AND NOT EXISTS (SELECT 1 FROM member_exits x WHERE x.member_id=m.id AND x.state IN ('LEFT','WITHDRAWN'))
+	AND COALESCE(lm.state,'')<>'REVOKED'
+	AND (
+		NOT EXISTS (SELECT 1 FROM lan_project_allowlist al WHERE al.project=m.project)
+		OR EXISTS (SELECT 1 FROM lan_project_allowlist al WHERE al.project=m.project AND lower(al.machine_id)=lower(trim(m.machine_id)))
+	);`); err != nil {
+		return err
+	}
+	return nil
 }
 
 func scanLanProjectConfig(scanner interface{ Scan(...any) error }) (LanProjectConfig, error) {
@@ -639,6 +681,7 @@ func scanLanProjectConfig(scanner interface{ Scan(...any) error }) (LanProjectCo
 	}
 	cfg.Enabled = enabled != 0
 	cfg.Retired = retired != 0
+	cfg.HasJoinToken = cfg.TokenHash != ""
 	return cfg, nil
 }
 
@@ -681,7 +724,7 @@ func (s *Store) EnableLanSharing(project, locator, tokenHash string) (LanProject
 		return LanProjectConfig{}, errors.New("token hash is required to enable LAN sharing")
 	}
 	nextLocator := cfg.Locator
-	if locator != "" {
+	if nextLocator == "" && locator != "" {
 		nextLocator = locator
 	}
 	nextHash := cfg.TokenHash
@@ -723,6 +766,43 @@ func (s *Store) RotateLanToken(project, newTokenHash string) (LanProjectConfig, 
 		return LanProjectConfig{}, errProjectRetired
 	}
 	if _, err := tx.Exec(`UPDATE projects SET lan_token_hash=?, lan_token_version=lan_token_version+1 WHERE id=?`, newTokenHash, project); err != nil {
+		return LanProjectConfig{}, err
+	}
+	updated, err := getLanProjectTx(tx, project)
+	if err != nil {
+		return LanProjectConfig{}, err
+	}
+	if err := tx.Commit(); err != nil {
+		return LanProjectConfig{}, err
+	}
+	return updated, nil
+}
+
+// ClearLanToken revokes the project's active LAN join token without affecting
+// already-attached peers. New machines cannot attach until a new token is generated.
+func (s *Store) ClearLanToken(project string) (LanProjectConfig, error) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	project = strings.TrimSpace(project)
+	if project == "" {
+		return LanProjectConfig{}, errors.New("project is required")
+	}
+	tx, err := s.db.Begin()
+	if err != nil {
+		return LanProjectConfig{}, err
+	}
+	defer tx.Rollback()
+	cfg, err := getLanProjectTx(tx, project)
+	if err != nil {
+		return LanProjectConfig{}, err
+	}
+	if cfg.Retired {
+		return LanProjectConfig{}, errProjectRetired
+	}
+	if !cfg.Enabled {
+		return LanProjectConfig{}, errors.New("LAN sharing is not enabled for this project")
+	}
+	if _, err := tx.Exec(`UPDATE projects SET lan_token_hash='', lan_token_version=lan_token_version+1 WHERE id=?`, project); err != nil {
 		return LanProjectConfig{}, err
 	}
 	updated, err := getLanProjectTx(tx, project)
@@ -850,19 +930,6 @@ func (s *Store) AttachLanPeer(project, machineID, machineName string, pubKey []b
 	}
 	if err != nil && !errors.Is(err, sql.ErrNoRows) {
 		return LanPeer{}, LanProjectConfig{}, err
-	}
-	var allowCount int64
-	if err := tx.QueryRow(`SELECT COUNT(*) FROM lan_project_allowlist WHERE project=?`, project).Scan(&allowCount); err != nil {
-		return LanPeer{}, LanProjectConfig{}, err
-	}
-	if allowCount > 0 {
-		var allowed bool
-		if err := tx.QueryRow(`SELECT EXISTS(SELECT 1 FROM lan_project_allowlist WHERE project=? AND machine_id=?)`, project, machineID).Scan(&allowed); err != nil {
-			return LanPeer{}, LanProjectConfig{}, err
-		}
-		if !allowed {
-			return LanPeer{}, LanProjectConfig{}, errors.New("machine is not in project allowlist")
-		}
 	}
 	now := time.Now().Unix()
 	keyCopy := make([]byte, len(pubKey))
@@ -2318,6 +2385,65 @@ func (s *Store) GetLocalMachineName() (string, error) {
 	return normalizeMachineName(name), nil
 }
 
+// GetLocalDirectoryURL returns the configured central registry server URL,
+// checking lan_local_profile first and falling back to legacy lan_team_config.
+func (s *Store) GetLocalDirectoryURL() (string, error) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	var dirURL string
+	err := s.db.QueryRow(`SELECT directory_url FROM lan_local_profile WHERE id=1`).Scan(&dirURL)
+	if err == nil {
+		if cleaned := strings.TrimSpace(dirURL); cleaned != "" {
+			return cleaned, nil
+		}
+	} else if !errors.Is(err, sql.ErrNoRows) {
+		return "", err
+	}
+	err = s.db.QueryRow(`SELECT directory_url FROM lan_team_config WHERE id=1`).Scan(&dirURL)
+	if errors.Is(err, sql.ErrNoRows) {
+		return "", nil
+	}
+	if err != nil {
+		return "", err
+	}
+	return strings.TrimSpace(dirURL), nil
+}
+
+// SaveLocalDirectoryURL persists the central registry server URL in lan_local_profile.
+// Passing an empty string clears directory_url and also removes any legacy lan_team_config row.
+func (s *Store) SaveLocalDirectoryURL(dirURL string) (string, error) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	cleaned := strings.TrimSpace(dirURL)
+	now := time.Now().Unix()
+	tx, err := s.db.Begin()
+	if err != nil {
+		return "", err
+	}
+	defer tx.Rollback()
+	if _, err := tx.Exec(`
+INSERT INTO lan_local_profile(id,machine_name,directory_url,updated_at)
+VALUES(1,'',?,?)
+ON CONFLICT(id) DO UPDATE SET
+	directory_url=excluded.directory_url,
+	updated_at=excluded.updated_at`, cleaned, now); err != nil {
+		return "", err
+	}
+	if cleaned == "" {
+		if _, err := tx.Exec(`DELETE FROM lan_team_config WHERE id=1`); err != nil {
+			return "", err
+		}
+	} else {
+		if _, err := tx.Exec(`UPDATE lan_team_config SET directory_url=? WHERE id=1`, cleaned); err != nil {
+			return "", err
+		}
+	}
+	if err := tx.Commit(); err != nil {
+		return "", err
+	}
+	return cleaned, nil
+}
+
 // SaveLocalMachineName persists a customized human-readable display name for this
 // machine across lan_local_profile, lan_team_config, local members, and lan_machines.
 func (s *Store) SaveLocalMachineName(name, localMachineID string) (string, error) {
@@ -2825,26 +2951,11 @@ func canMachineAccessProjectQuery(q sqlQueryRower, project, machineID string) (b
 	if machineErr != nil && !errors.Is(machineErr, sql.ErrNoRows) {
 		return false, machineErr
 	}
-	hasMachine := machineErr == nil
-	if hasMachine && machineState == "REVOKED" {
+	if machineErr == nil && machineState == "REVOKED" {
 		return false, nil
 	}
 
-	if (hasPeer && peerState == "ACTIVE") || (hasMachine && machineState == "ACTIVE") {
-		var allowCount int64
-		if err := q.QueryRow(`SELECT COUNT(*) FROM lan_project_allowlist WHERE project=?`, project).Scan(&allowCount); err != nil {
-			return false, err
-		}
-		if allowCount == 0 {
-			return true, nil
-		}
-		var allowed bool
-		if err := q.QueryRow(`SELECT EXISTS(SELECT 1 FROM lan_project_allowlist WHERE project=? AND machine_id=?)`, project, machineID).Scan(&allowed); err != nil {
-			return false, err
-		}
-		return allowed, nil
-	}
-	return false, nil
+	return hasPeer && peerState == "ACTIVE", nil
 }
 
 // CanMachineAccessProject evaluates whether machineID may access a LAN-shared project.

@@ -59,7 +59,7 @@ func DecodeJoinCode(raw string) (JoinCode, error) {
 		return JoinCode{}, errors.New("项目加入码长度超出上限，请确认只粘贴了单个 agl1: 加入码。")
 	}
 	if strings.HasPrefix(s, TeamCodePrefix) {
-		return JoinCode{}, errors.New("你粘贴的是团队入网码（agt1:），这里需要项目加入码（agl1:）；请改用「加入团队（agt1:）」入口。")
+		return JoinCode{}, errors.New("新版已取消团队码（agt1:），请向项目托管机索取 agl1: 项目邀请码后粘贴。")
 	}
 	if !strings.HasPrefix(s, JoinCodePrefix) {
 		return JoinCode{}, errors.New("项目加入码格式不正确：需要以 agl1: 开头，请检查是否复制完整。")

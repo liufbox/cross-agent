@@ -317,24 +317,20 @@ func handleTeamDashboardAPI(w http.ResponseWriter, r *http.Request, apiPath, hom
 		handleDashboardTakeoverPrepare(w, r, home)
 	case "takeover/launch-claude":
 		handleDashboardTakeoverLaunchClaude(w, r, home)
-	case "lan/register":
-		handleDashboardLanRegister(w, r, home)
-	case "lan/unregister":
-		handleDashboardLanUnregister(w, r, home)
-	case "lan/team-init":
-		handleDashboardLanTeamInit(w, r, home)
+	case "lan/register", "lan/unregister", "lan/team-init", "lan/rotate-team-code", "lan/allowlist":
+		writeDashboardJSON(w, http.StatusGone, map[string]any{"ok": false, "error": "新版已移除团队码（agt1:）、自动发现与白名单机制。请使用中心注册服务器设置与项目托管机生成的 agl1: 项目邀请码。"})
 	case "lan/rename-machine":
 		handleDashboardLanRenameMachine(w, r, home)
 	case "lan/set-directory":
 		handleDashboardLanSetDirectory(w, r, home)
-	case "lan/rotate-team-code":
-		handleDashboardLanRotateTeamCode(w, r, home)
 	case "lan/share":
 		handleDashboardLanShare(w, r, home)
+	case "lan/revoke-invite":
+		handleDashboardLanRevokeInvite(w, r, home)
+	case "lan/revoke-machine":
+		handleDashboardLanRevokeMachine(w, r, home)
 	case "lan/unshare":
 		handleDashboardLanUnshare(w, r, home)
-	case "lan/allowlist":
-		handleDashboardLanAllowlist(w, r, home)
 	case "lan/attach":
 		handleDashboardLanAttach(w, r, home)
 	case "lan/detach":
@@ -1743,6 +1739,7 @@ func handleDashboardLanRenameMachine(w http.ResponseWriter, r *http.Request, hom
 func handleDashboardLanSetDirectory(w http.ResponseWriter, r *http.Request, home string) {
 	var req struct {
 		DirectoryURL string `json:"directory_url,omitempty"`
+		FromPackage  bool   `json:"from_package,omitempty"`
 	}
 	if !decodeDashboardJSON(w, r, &req) {
 		return
@@ -1750,6 +1747,57 @@ func handleDashboardLanSetDirectory(w http.ResponseWriter, r *http.Request, home
 	resp, ok := callDashboardLanOp(w, r, home, lanLocalRequest{
 		Op:           "set-directory",
 		DirectoryURL: strings.TrimSpace(req.DirectoryURL),
+		FromPackage:  req.FromPackage,
+	})
+	if !ok {
+		return
+	}
+	writeDashboardJSON(w, http.StatusOK, resp)
+}
+
+func handleDashboardLanRevokeInvite(w http.ResponseWriter, r *http.Request, home string) {
+	var req struct {
+		Project string `json:"project"`
+	}
+	if !decodeDashboardJSON(w, r, &req) {
+		return
+	}
+	if !validDashboardLanProjectID(req.Project) {
+		writeDashboardJSON(w, http.StatusBadRequest, map[string]any{"ok": false, "error": "invalid_project"})
+		return
+	}
+	resp, ok := callDashboardLanOp(w, r, home, lanLocalRequest{
+		Op:      "revoke-invite",
+		Project: strings.TrimSpace(req.Project),
+	})
+	if !ok {
+		return
+	}
+	writeDashboardJSON(w, http.StatusOK, resp)
+}
+
+func handleDashboardLanRevokeMachine(w http.ResponseWriter, r *http.Request, home string) {
+	var req struct {
+		Project   string `json:"project,omitempty"`
+		MachineID string `json:"machine_id"`
+	}
+	if !decodeDashboardJSON(w, r, &req) {
+		return
+	}
+	mid := strings.ToLower(strings.TrimSpace(req.MachineID))
+	if mid == "" {
+		writeDashboardJSON(w, http.StatusBadRequest, map[string]any{"ok": false, "error": "invalid_machine_id"})
+		return
+	}
+	proj := strings.TrimSpace(req.Project)
+	if proj != "" && !validDashboardLanProjectID(proj) {
+		writeDashboardJSON(w, http.StatusBadRequest, map[string]any{"ok": false, "error": "invalid_project"})
+		return
+	}
+	resp, ok := callDashboardLanOp(w, r, home, lanLocalRequest{
+		Op:        "revoke-machine",
+		Project:   proj,
+		MachineID: mid,
 	})
 	if !ok {
 		return

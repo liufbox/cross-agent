@@ -51,12 +51,11 @@ func newTestLanCLI(t *testing.T) (*command, *bytes.Buffer, *bytes.Buffer, *lanLo
 func TestTeamLanCLIHelp(t *testing.T) {
 	expected := []string{
 		"status",
-		"team-init",
-		"register",
-		"unregister",
+		"set-directory",
+		"rename",
 		"share",
+		"revoke-invite",
 		"unshare",
-		"allowlist",
 		"attach",
 		"detach",
 		"backup",
@@ -87,78 +86,15 @@ func TestTeamLanCLIHelp(t *testing.T) {
 }
 
 func TestTeamLanCLIRegister(t *testing.T) {
-	t.Run("rejects --code argv", func(t *testing.T) {
-		cmd, _, _, _, _ := newTestLanCLI(t)
-		err := cmd.teamLan(context.Background(), []string{"register", "--code", "agt1:secret"})
-		if err == nil || !strings.Contains(err.Error(), "--code") {
-			t.Fatalf("expected --code rejection, got %v", err)
-		}
-		err = cmd.teamLan(context.Background(), []string{"register", "--code=agt1:secret"})
-		if err == nil || !strings.Contains(err.Error(), "--code") {
-			t.Fatalf("expected --code= rejection, got %v", err)
-		}
-	})
-
-	t.Run("rejects missing source", func(t *testing.T) {
-		cmd, _, _, _, _ := newTestLanCLI(t)
-		if err := cmd.teamLan(context.Background(), []string{"register"}); err == nil {
-			t.Fatal("expected error when no source flag is provided")
-		}
-	})
-
-	t.Run("rejects multiple sources", func(t *testing.T) {
-		cmd, _, _, _, _ := newTestLanCLI(t)
-		if err := cmd.teamLan(context.Background(), []string{"register", "--code-stdin", "--from-package"}); err == nil {
-			t.Fatal("expected error when multiple source flags are provided")
-		}
-	})
-
-	t.Run("reads code from stdin", func(t *testing.T) {
-		cmd, stdout, _, got, _ := newTestLanCLI(t)
-		teamLanStdin = strings.NewReader("  agt1:test-code-from-stdin\r\n")
-		if err := cmd.teamLan(context.Background(), []string{"register", "--code-stdin", "--name", "DeskPC"}); err != nil {
-			t.Fatalf("register --code-stdin failed: %v", err)
-		}
-		if got.Op != "register" || got.Code != "agt1:test-code-from-stdin" || got.Name != "DeskPC" || got.FromPackage {
-			t.Fatalf("unexpected request: %+v", got)
-		}
-		var out lanLocalResponse
-		if err := json.Unmarshal(stdout.Bytes(), &out); err != nil || !out.OK {
-			t.Fatalf("unexpected output: %s err=%v", stdout.String(), err)
-		}
-	})
-
-	t.Run("rejects oversized stdin", func(t *testing.T) {
-		cmd, _, _, _, _ := newTestLanCLI(t)
-		teamLanStdin = strings.NewReader(strings.Repeat("a", teamLanMaxCodeBytes+1))
-		if err := cmd.teamLan(context.Background(), []string{"register", "--code-stdin"}); err == nil {
-			t.Fatal("expected oversized stdin error")
-		}
-	})
-
-	t.Run("reads code from file", func(t *testing.T) {
-		cmd, _, _, got, _ := newTestLanCLI(t)
-		fp := filepath.Join(t.TempDir(), "team.txt")
-		if err := os.WriteFile(fp, []byte("agt1:file-code\n"), 0600); err != nil {
-			t.Fatal(err)
-		}
-		if err := cmd.teamLan(context.Background(), []string{"register", "--file", fp, "--name", "Laptop"}); err != nil {
-			t.Fatalf("register --file failed: %v", err)
-		}
-		if got.Op != "register" || got.Code != "agt1:file-code" || got.Name != "Laptop" {
-			t.Fatalf("unexpected request: %+v", got)
-		}
-	})
-
-	t.Run("from-package sets flag", func(t *testing.T) {
-		cmd, _, _, got, _ := newTestLanCLI(t)
-		if err := cmd.teamLan(context.Background(), []string{"register", "--from-package"}); err != nil {
-			t.Fatalf("register --from-package failed: %v", err)
-		}
-		if got.Op != "register" || !got.FromPackage || got.Code != "" {
-			t.Fatalf("unexpected request: %+v", got)
-		}
-	})
+	for _, legacy := range []string{"team-init", "register", "rotate-team-code", "unregister", "allowlist"} {
+		t.Run("deprecates "+legacy, func(t *testing.T) {
+			cmd, _, _, _, _ := newTestLanCLI(t)
+			err := cmd.teamLan(context.Background(), []string{legacy})
+			if err == nil || !strings.Contains(err.Error(), "已移除") {
+				t.Fatalf("expected deprecation error for %s, got %v", legacy, err)
+			}
+		})
+	}
 }
 
 func TestTeamLanCLISubcommands(t *testing.T) {
@@ -194,38 +130,24 @@ func TestTeamLanCLISubcommands(t *testing.T) {
 		}
 	})
 
-	t.Run("team-init", func(t *testing.T) {
+	t.Run("set-directory", func(t *testing.T) {
 		cmd, _, _, got, _ := newTestLanCLI(t)
-		if err := cmd.teamLan(context.Background(), []string{"team-init"}); err == nil {
-			t.Fatal("expected missing --name error")
+		if err := cmd.teamLan(context.Background(), []string{"set-directory"}); err == nil {
+			t.Fatal("expected missing flag error")
 		}
-		if err := cmd.teamLan(context.Background(), []string{"team-init", "--name", "Core", "--directory", "https://dir.example"}); err != nil {
-			t.Fatalf("team-init failed: %v", err)
+		if err := cmd.teamLan(context.Background(), []string{"set-directory", "--directory-url", "https://dir.example", "--from-package"}); err == nil {
+			t.Fatal("expected mutual exclusion error")
 		}
-		if got.Op != "team-init" || got.Name != "Core" || got.DirectoryURL != "https://dir.example" {
+		if err := cmd.teamLan(context.Background(), []string{"set-directory", "--directory-url", "https://dir.example"}); err != nil {
+			t.Fatalf("set-directory failed: %v", err)
+		}
+		if got.Op != "set-directory" || got.DirectoryURL != "https://dir.example" || got.FromPackage {
 			t.Fatalf("unexpected request: %+v", got)
 		}
-	})
-
-	t.Run("unregister", func(t *testing.T) {
-		cmd, _, _, got, _ := newTestLanCLI(t)
-		if err := cmd.teamLan(context.Background(), []string{"unregister", "extra"}); err == nil {
-			t.Fatal("expected unexpected positional arg error")
+		if err := cmd.teamLan(context.Background(), []string{"set-directory", "--from-package"}); err != nil {
+			t.Fatalf("set-directory --from-package failed: %v", err)
 		}
-		if err := cmd.teamLan(context.Background(), []string{"unregister"}); err != nil {
-			t.Fatalf("unregister failed: %v", err)
-		}
-		if got.Op != "unregister" {
-			t.Fatalf("unexpected request: %+v", got)
-		}
-	})
-
-	t.Run("rotate-team-code", func(t *testing.T) {
-		cmd, _, _, got, _ := newTestLanCLI(t)
-		if err := cmd.teamLan(context.Background(), []string{"rotate-team-code"}); err != nil {
-			t.Fatalf("rotate-team-code failed: %v", err)
-		}
-		if got.Op != "rotate-team-code" {
+		if got.Op != "set-directory" || !got.FromPackage {
 			t.Fatalf("unexpected request: %+v", got)
 		}
 	})
@@ -240,6 +162,19 @@ func TestTeamLanCLISubcommands(t *testing.T) {
 		}
 	})
 
+	t.Run("revoke-invite", func(t *testing.T) {
+		cmd, _, _, got, _ := newTestLanCLI(t)
+		if err := cmd.teamLan(context.Background(), []string{"revoke-invite"}); err == nil {
+			t.Fatal("expected missing --project error")
+		}
+		if err := cmd.teamLan(context.Background(), []string{"revoke-invite", "--project", "p1"}); err != nil {
+			t.Fatalf("revoke-invite failed: %v", err)
+		}
+		if got.Op != "revoke-invite" || got.Project != "p1" {
+			t.Fatalf("unexpected request: %+v", got)
+		}
+	})
+
 	t.Run("unshare", func(t *testing.T) {
 		cmd, _, _, got, _ := newTestLanCLI(t)
 		if err := cmd.teamLan(context.Background(), []string{"unshare", "--project", "p1", "--force"}); err != nil {
@@ -247,31 +182,6 @@ func TestTeamLanCLISubcommands(t *testing.T) {
 		}
 		if got.Op != "unshare" || got.Project != "p1" || !got.Force {
 			t.Fatalf("unexpected request: %+v", got)
-		}
-	})
-
-	t.Run("allowlist", func(t *testing.T) {
-		cmd, _, _, got, _ := newTestLanCLI(t)
-		if err := cmd.teamLan(context.Background(), []string{"allowlist", "--project", "p1"}); err == nil {
-			t.Fatal("expected error when neither --machines nor --all is given")
-		}
-		if err := cmd.teamLan(context.Background(), []string{"allowlist", "--project", "p1", "--machines", "m1", "--all"}); err == nil {
-			t.Fatal("expected mutual exclusion error")
-		}
-		if err := cmd.teamLan(context.Background(), []string{"allowlist", "--project", "p1", "--machines", "  "}); err == nil {
-			t.Fatal("expected error for empty --machines list")
-		}
-		if err := cmd.teamLan(context.Background(), []string{"allowlist", "--project", "p1", "--machines", "M1, m2,m1"}); err != nil {
-			t.Fatalf("allowlist --machines failed: %v", err)
-		}
-		if got.Op != "allowlist" || got.Project != "p1" || len(got.Machines) != 2 || got.Machines[0] != "m1" || got.Machines[1] != "m2" {
-			t.Fatalf("unexpected request: %+v", got)
-		}
-		if err := cmd.teamLan(context.Background(), []string{"allowlist", "--project", "p1", "--all"}); err != nil {
-			t.Fatalf("allowlist --all failed: %v", err)
-		}
-		if got.Op != "allowlist" || got.Project != "p1" || len(got.Machines) != 0 {
-			t.Fatalf("unexpected --all request: %+v", got)
 		}
 	})
 
@@ -406,12 +316,31 @@ func TestTeamLanCLISubcommands(t *testing.T) {
 		}
 	})
 
+	t.Run("rename", func(t *testing.T) {
+		cmd, _, _, got, _ := newTestLanCLI(t)
+		if err := cmd.teamLan(context.Background(), []string{"rename"}); err == nil {
+			t.Fatal("expected missing --name error")
+		}
+		if err := cmd.teamLan(context.Background(), []string{"rename", "--name", "研发主机-B"}); err != nil {
+			t.Fatalf("rename failed: %v", err)
+		}
+		if got.Op != "rename-machine" || got.MachineName != "研发主机-B" {
+			t.Fatalf("unexpected request: %+v", got)
+		}
+	})
+
 	t.Run("revoke-machine", func(t *testing.T) {
 		cmd, _, _, got, _ := newTestLanCLI(t)
 		if err := cmd.teamLan(context.Background(), []string{"revoke-machine", "--machine", "abc123"}); err != nil {
 			t.Fatalf("revoke-machine failed: %v", err)
 		}
-		if got.Op != "revoke-machine" || got.MachineID != "abc123" {
+		if got.Op != "revoke-machine" || got.MachineID != "abc123" || got.Project != "" {
+			t.Fatalf("unexpected request: %+v", got)
+		}
+		if err := cmd.teamLan(context.Background(), []string{"revoke-machine", "--machine", "m1", "--project", "p1"}); err != nil {
+			t.Fatalf("revoke-machine --project failed: %v", err)
+		}
+		if got.Op != "revoke-machine" || got.MachineID != "m1" || got.Project != "p1" {
 			t.Fatalf("unexpected request: %+v", got)
 		}
 	})
@@ -419,7 +348,7 @@ func TestTeamLanCLISubcommands(t *testing.T) {
 	t.Run("ok=false returns error", func(t *testing.T) {
 		cmd, _, _, _, setResp := newTestLanCLI(t)
 		setResp(lanLocalResponse{OK: false, Error: "boom"}, nil)
-		err := cmd.teamLan(context.Background(), []string{"unregister"})
+		err := cmd.teamLan(context.Background(), []string{"revoke-invite", "--project", "p1"})
 		if err == nil || err.Error() != "boom" {
 			t.Fatalf("expected error boom, got %v", err)
 		}
@@ -537,7 +466,7 @@ func TestTeamLanCLICallLoopback(t *testing.T) {
 
 		var stdout, stderr bytes.Buffer
 		cmd := &command{stdout: &stdout, stderr: &stderr}
-		err := cmd.teamLan(context.Background(), []string{"unregister"})
+		err := cmd.teamLan(context.Background(), []string{"revoke-invite", "--project", "p1"})
 		if err == nil || err.Error() != "denied" {
 			t.Fatalf("expected denied error, got %v", err)
 		}

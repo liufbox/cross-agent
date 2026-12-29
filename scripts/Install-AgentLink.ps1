@@ -225,10 +225,6 @@ function Copy-AgentLinkPackage {
     $exeSrc = Join-Path $srcFull 'bin\team\agentlink.exe'
     $exeDst = Join-Path $dstFull 'bin\team\agentlink.exe'
     Copy-AgentLinkFileWithLockFallback -SourceFile $exeSrc -DestinationFile $exeDst
-    $lanTeamSrc = Join-Path $srcFull 'bin\team\lan-team.txt'
-    if (Test-Path -LiteralPath $lanTeamSrc -PathType Leaf) {
-        Copy-Item -LiteralPath $lanTeamSrc -Destination (Join-Path $dstFull 'bin\team\lan-team.txt') -Force
-    }
 
     $scripts = @(
         'Install-AgentLink.ps1',

@@ -1,8 +1,7 @@
 ﻿param(
     [Parameter(Mandatory)][string]$Exe,
     [Parameter(Mandatory)][string]$OutputPath,
-    [string]$RegistryUrl = '',
-    [string]$LanTeamFile = ''
+    [string]$RegistryUrl = ''
 )
 
 function Resolve-FullPathFromPwd([string]$Path) {
@@ -37,18 +36,6 @@ if ($trimmedRegistryUrl) {
         throw "RegistryUrl must be a valid HTTP(S) URL: $trimmedRegistryUrl"
     }
 }
-$lanTeamContent = ''
-if ($LanTeamFile) {
-    $lanTeamPath = Resolve-FullPathFromPwd $LanTeamFile
-    if (-not (Test-Path -LiteralPath $lanTeamPath -PathType Leaf)) { throw "LanTeamFile not found: $lanTeamPath" }
-    $rawLanTeam = ([System.IO.File]::ReadAllText($lanTeamPath, [System.Text.Encoding]::UTF8)).Trim()
-    if (-not $rawLanTeam) { throw 'LanTeamFile is empty.' }
-    if ($rawLanTeam.Length -gt 8192) { throw 'LanTeamFile exceeds maximum allowed length.' }
-    if ($rawLanTeam.StartsWith('agl1:', [System.StringComparison]::OrdinalIgnoreCase)) { throw 'LanTeamFile must contain an agt1: team code, not an agl1: join code.' }
-    if (-not $rawLanTeam.StartsWith('agt1:', [System.StringComparison]::Ordinal)) { throw 'LanTeamFile must start with agt1: prefix.' }
-    if ($rawLanTeam -match '[\s\r\n]') { throw 'LanTeamFile must not contain internal whitespace or newlines.' }
-    $lanTeamContent = $rawLanTeam
-}
 $outputDir = Split-Path -Parent $zipPath
 if (-not (Test-Path -LiteralPath $outputDir -PathType Container)) { [void][System.IO.Directory]::CreateDirectory($outputDir) }
 $stage = Join-Path $outputDir ('.agentlink-portable-' + [guid]::NewGuid().ToString('N'))
@@ -80,9 +67,6 @@ try {
     foreach ($doc in $requiredDocs) { Copy-Item -LiteralPath (Join-Path $repoRoot "docs\$doc") -Destination (Join-Path $stage 'docs') }
     if ($trimmedRegistryUrl) {
         [System.IO.File]::WriteAllText((Join-Path $stage 'registry-server.txt'), ($trimmedRegistryUrl + [Environment]::NewLine), (New-Object System.Text.UTF8Encoding($false)))
-    }
-    if ($lanTeamContent) {
-        [System.IO.File]::WriteAllText((Join-Path $stage 'bin\team\lan-team.txt'), ($lanTeamContent + [Environment]::NewLine), (New-Object System.Text.UTF8Encoding($false)))
     }
     $files = @(Get-ChildItem -LiteralPath $stage -Recurse -File | Sort-Object FullName)
     $lines = foreach ($file in $files) {

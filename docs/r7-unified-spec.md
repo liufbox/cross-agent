@@ -296,3 +296,27 @@ R7 单引擎架构与 R6.8（二级控制组、主动瘦身换班、批量收件
 - **数据分离与兼容**：在 `agt1:` 载荷新增可选 `invite_token`（`omitempty`），注册服务器通过可选请求头 `X-AgentLink-Invite` 校验新机入队口令，保持 `MachineAnnouncement` 线协议与 `lan_protocol_version = 1` 不变。
 - **持久成员与平滑升级**：`regserver` 新增 `team_members` 与 `team_invites` 表，启动时自动从既有 `machines WHERE withdraw=0` 迁移活跃成员；轮换接口 `POST /v1/machines/rotate-invite` 支持客户端上传 `KeepMembers`（本机 + 本地 `ACTIVE` `lan_machines` + 本地共享项目 `ACTIVE` `lan_peers`，去重上限 64），确保离线同事也不受影响。
 - **入口**：看板跨机设置弹窗「更换团队码」、菜单 `18 → 8`、`agentlink team lan rotate-team-code`。旧团队码对新机器立即失效（403 并自动回滚本地 `lan_team_config`），已加入同事（含旧版客户端与离线重启）继续无感续期。
+
+## 12. R7.1 极简重构：废除团队码，统一注册服务 + 托管机项目邀请码（当前权威）
+
+> 本节优先于前文第 1–11 节关于 `agt1:` 团队码、`lan-team.txt`、自动发现、`lan_project_allowlist` 与 `rotate-team-code` 的描述。
+
+### 12.1 变更原因与收益
+
+- 旧版同时维护 `agt1:` 团队码与 `agl1:` 项目加入码，并叠加 `team_members` / `team_invites` / `KeepMembers` / `lan_project_allowlist` 多租户补丁，复杂度高且与“必须由项目托管机发起邀请码才可加入项目”的协作边界冲突。
+- **极简两层模型**：
+  1. **中心注册服务 = 纯地址簿（零团队、零升级要求）**：所有电脑按需配置同一个 `directory_url`（保存在 `lan_local_profile.directory_url`，支持包内 `registry-server.txt` 一键读取 `--from-package`）。共享了项目的中心机调用既有 `POST /v1/publish` 上报签名的 `locator → IP:Port`，受邀参与机直连失败时调用既有 `POST /v1/lookup` 刷新中心新 IP（**已部署的 `agentlink-registry` 零停机、零升级**）。
+  2. **项目接入 = 仅限托管机（中心机）签发 `agl1:` 项目邀请码**：
+     - 取消自动发现（`POST /v1/lan/projects` 仅返回已获准的 `lan_peers(ACTIVE)` 项目）与 `lan_project_allowlist`；`lan_peers(ACTIVE)` 即为唯一项目级准入表。
+     - 邀请码默认**长期有效，可随时作废或重新生成**：`team lan share --project <UUID>` 开启共享并生成邀请码；`--rotate-token` 重新生成并使旧码作废；`team lan revoke-invite --project <UUID>` 清空 `lan_token_hash` 作废当前邀请码（不影响已接入机器）；`team lan revoke-machine --project <UUID> --machine <id>` 仅从该项目移除指定机器（不影响其他项目）。
+     - 取消 `team-init`、`register`、`rotate-team-code`、`unregister`、`allowlist` 与 `lan-team.txt` 打包入口（CLI 与看板 API 返回明确中文停用提示）。
+     - 非中心机全程 **0 入站端口**；仅配置 `directory_url` 但无共享/远端/备份项目时 **0 外联请求、0 端口**；菜单 2 统一加入提示保持不变。
+
+### 12.2 平滑原地升级（保持 `lan_protocol_version = 1`）
+
+- **设备身份与数据库原样保留**：覆盖升级保留 `team.db` 与 `machine-id.{key,pem}`，不重建库、不断开现有会话。
+- **幂等自动迁移**（`initLanSchema`）：
+  - 若 `lan_team_config` 存在旧记录，自动将 `directory_url` 与 `machine_name` 继承至 `lan_local_profile`。
+  - 对每个共享且未退役项目，自动将 `members` 中未退出/未退役且未被 `REVOKED` 或旧 `lan_project_allowlist` 排除的活跃远端 `machine_id` 补录进 `lan_peers(state='ACTIVE')`（`INSERT OR IGNORE` 绝不覆盖既有 `REVOKED` 墓碑）。
+- **滚动升级兼容**：若参与机尚保留旧 `lan_team_config` 且 `/v1/lookup` 未命中（中心机尚未升级到 `/v1/publish`），自动回退一次 `/v1/machines/list` 刷新中心地址。
+- **缺陷顺带修复**：`EnableLanSharing` 保留已有非空 `lan_locator`，防止重新共享时破坏参与机 `/v1/lookup` 续连；`opRevokeMachine --project` 改为仅项目级撤销，避免误踢其他项目。

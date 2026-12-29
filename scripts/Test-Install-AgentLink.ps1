@@ -35,7 +35,6 @@ try {
     }
     foreach ($rel in @(
         'bin\team\agentlink.exe',
-        'bin\team\lan-team.txt',
         'Start-AgentLink.ps1',
         'Start-AgentLink.cmd',
         '一键安装.cmd',
@@ -55,7 +54,7 @@ try {
     }
     $copyRes = Copy-AgentLinkPackage -SourceRoot $src -TargetRoot $dst
     if ($copyRes.InPlace) { throw 'Expected copy install, got in-place.' }
-    foreach ($mustExist in @('bin\team\agentlink.exe', 'bin\team\lan-team.txt', 'Start-AgentLink.ps1', 'Start-AgentLink.cmd', '一键安装.cmd', '安装到开始菜单.cmd', '使用手册.html', 'registry-server.txt', 'scripts\Install-AgentLink.ps1', 'scripts\Install-TeamStartMenu.ps1', 'docs\team.md')) {
+    foreach ($mustExist in @('bin\team\agentlink.exe', 'Start-AgentLink.ps1', 'Start-AgentLink.cmd', '一键安装.cmd', '安装到开始菜单.cmd', '使用手册.html', 'registry-server.txt', 'scripts\Install-AgentLink.ps1', 'scripts\Install-TeamStartMenu.ps1', 'docs\team.md')) {
         if (-not (Test-Path -LiteralPath (Join-Path $dst $mustExist) -PathType Leaf)) {
             throw "Copy-AgentLinkPackage missed required file: $mustExist"
         }

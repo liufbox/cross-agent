@@ -103,7 +103,7 @@ func TestJoinCodeValidationAndSecretRedaction(t *testing.T) {
 	if _, err := DecodeJoinCode("<agt1:" + secret + ">"); err == nil {
 		t.Fatal("expected swapped prefix error")
 	} else {
-		if !strings.Contains(err.Error(), "团队入网码（agt1:）") || !strings.Contains(err.Error(), "项目加入码（agl1:）") {
+		if !strings.Contains(err.Error(), "已取消团队码（agt1:）") || !strings.Contains(err.Error(), "agl1: 项目邀请码") {
 			t.Fatalf("unexpected swapped prefix error: %v", err)
 		}
 		if strings.Contains(err.Error(), secret) {

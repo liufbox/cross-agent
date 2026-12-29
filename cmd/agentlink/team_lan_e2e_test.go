@@ -16,6 +16,7 @@ import (
 	"time"
 
 	"agentlink/internal/directory"
+	"agentlink/internal/lan"
 	"agentlink/internal/regserver"
 	"agentlink/internal/team"
 )
@@ -613,13 +614,11 @@ func TestLanE2EMachineRegistrationAndRebootIPChange(t *testing.T) {
 	nodeA.start(t, false)
 	nodeB.start(t, false)
 
-	initResp := nodeA.lanCall(t, lanLocalRequest{Op: "team-init", Name: "E2ETeam", DirectoryURL: regSrv.URL})
-	if !initResp.OK || !strings.HasPrefix(initResp.TeamCode, "agt1:") {
-		t.Fatalf("team-init failed: %+v", initResp)
+	if sd := nodeA.lanCall(t, lanLocalRequest{Op: "set-directory", DirectoryURL: regSrv.URL}); !sd.OK {
+		t.Fatalf("set-directory A failed: %+v", sd)
 	}
-	regB := nodeB.lanCall(t, lanLocalRequest{Op: "register", Code: initResp.TeamCode, Name: "PC-B"})
-	if !regB.OK || regB.MachineID == "" {
-		t.Fatalf("register B failed: %+v", regB)
+	if sd := nodeB.lanCall(t, lanLocalRequest{Op: "set-directory", DirectoryURL: regSrv.URL}); !sd.OK {
+		t.Fatalf("set-directory B failed: %+v", sd)
 	}
 
 	// On A: create SharedProj (with pre-existing member + task T-001) and SecretLocal.
@@ -631,65 +630,52 @@ func TestLanE2EMachineRegistrationAndRebootIPChange(t *testing.T) {
 	}
 	_ = joinAndVerifyCodex(t, nodeA, rec, "create", "SecretLocal", "11111111-1111-4111-8111-111111112002", "secret-master", "private")
 
-	// Share only SharedProj.
+	// Share only SharedProj and attach B using the invite code.
 	shareResp := nodeA.lanCall(t, lanLocalRequest{Op: "share", Project: sharedMaster.project})
-	if !shareResp.OK || shareResp.ListenAddr == "" {
+	if !shareResp.OK || shareResp.ListenAddr == "" || !strings.HasPrefix(shareResp.JoinCode, "agl1:") {
 		t.Fatalf("share SharedProj failed: %+v", shareResp)
+	}
+	jc, err := lan.DecodeJoinCode(shareResp.JoinCode)
+	if err != nil {
+		t.Fatal(err)
 	}
 	machineIDA := shareResp.MachineID
 	port1 := e2ePortFromAddr(t, shareResp.ListenAddr)
-
-	// Verify B auto-discovers SharedProj and does NOT see SecretLocal.
-	waitUntil(t, 8*time.Second, "B auto-discovers SharedProj", func() bool {
-		st := nodeB.lanStatus(t)
-		foundShared := false
-		for _, rp := range st.RemoteProjects {
-			if rp.Project == sharedMaster.project {
-				foundShared = true
-			}
-			if rp.Name == "SecretLocal" {
-				t.Fatalf("B must never discover unshared SecretLocal: %+v", st.RemoteProjects)
-			}
-		}
-		return foundShared
-	})
+	if att := nodeB.lanCall(t, lanLocalRequest{Op: "attach", Code: shareResp.JoinCode}); !att.OK {
+		t.Fatalf("attach B failed: %+v", att)
+	}
 
 	// Stop A completely and restart on a brand-new loopback port.
 	nodeA.stop(t)
 	nodeA.start(t, true)
 
-	// Verify A preserves machine_id and re-registers its new port in regserver.
+	// Verify A preserves machine_id and re-publishes its new port via /v1/publish.
 	stA2 := nodeA.lanStatus(t)
 	if stA2.MachineID != machineIDA {
 		t.Fatalf("machine_id changed after reboot: want %s got %s", machineIDA, stA2.MachineID)
 	}
+	pubKey := directory.KeyFor(jc.Locator)
 	var port2 int
-	waitUntil(t, 8*time.Second, "A listens and re-registers new port", func() bool {
+	waitUntil(t, 8*time.Second, "A listens and re-publishes new port", func() bool {
 		st := nodeA.lanStatus(t)
 		if st.ListenAddr == "" {
 			return false
 		}
 		p := e2ePortFromAddr(t, st.ListenAddr)
-		machines, err := regStore.ListMachines(st.TeamConfig.TeamKey, time.Now())
+		ann, err := regStore.Lookup(pubKey, machineIDA, time.Now())
 		if err != nil {
 			return false
 		}
-		for _, m := range machines {
-			if m.MachineID == machineIDA && m.Port == p {
-				port2 = p
-				return true
-			}
+		if ann.Port == p {
+			port2 = p
+			return true
 		}
 		return false
 	})
 	_ = port1
 	_ = port2
-	// Verify regserver holds A's updated announcement.
-	if stA2.TeamConfig == nil {
-		t.Fatalf("A lost TeamConfig after reboot")
-	}
 
-	// Join B codex to SharedProj without any manual address update; B auto-rediscovers new port.
+	// Join B codex to SharedProj without any manual address update; B resolves new port via /v1/lookup.
 	bCodex := joinAndVerifyCodex(t, nodeB, rec, "join", sharedMaster.project, "22222222-2222-4222-8222-222222222001", "b-codex", "worker")
 
 	memResp := nodeB.call(t, bCodex.req("members"))
@@ -713,9 +699,10 @@ func TestLanE2EMachineRegistrationAndRebootIPChange(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	list, err := dirClient.ListMachines(context.Background(), stA2.TeamConfig.TeamKey, time.Now(), true)
-	if err != nil || len(list) < 2 {
-		t.Fatalf("directory ListMachines expected >=2 machines, got len=%d err=%v", len(list), err)
+	defer dirClient.Close()
+	ann, err := dirClient.Lookup(context.Background(), pubKey, machineIDA, true)
+	if err != nil || ann.Port != port2 {
+		t.Fatalf("directory Lookup expected port %d, got ann=%+v err=%v", port2, ann, err)
 	}
 }
 
@@ -731,29 +718,19 @@ func TestLanE2ECrossMachineThreeAgentsAndR67Parity(t *testing.T) {
 	sidecarA := nodeA.writeSidecarKey(t)
 	sidecarB := nodeB.writeSidecarKey(t)
 
-	initResp := nodeA.lanCall(t, lanLocalRequest{Op: "team-init", Name: "ParityTeam", DirectoryURL: regSrv.URL})
-	if !initResp.OK {
-		t.Fatalf("team-init failed: %+v", initResp)
-	}
-	regB := nodeB.lanCall(t, lanLocalRequest{Op: "register", Code: initResp.TeamCode, Name: "PeerB"})
-	if !regB.OK {
-		t.Fatalf("register B failed: %+v", regB)
+	if sd := nodeA.lanCall(t, lanLocalRequest{Op: "set-directory", DirectoryURL: regSrv.URL}); !sd.OK {
+		t.Fatalf("set-directory A failed: %+v", sd)
 	}
 
-	// Create and share SharedProj on A.
+	// Create and share SharedProj on A, attach B via invite code.
 	aCodex := joinAndVerifyCodex(t, nodeA, rec, "create", "SharedProj", "11111111-1111-4111-8111-111111113001", "a-master", "lead")
 	shareResp := nodeA.lanCall(t, lanLocalRequest{Op: "share", Project: aCodex.project})
 	if !shareResp.OK {
 		t.Fatalf("share failed: %+v", shareResp)
 	}
-	waitUntil(t, 8*time.Second, "B discovers SharedProj", func() bool {
-		for _, rp := range nodeB.lanStatus(t).RemoteProjects {
-			if rp.Project == aCodex.project {
-				return true
-			}
-		}
-		return false
-	})
+	if att := nodeB.lanCall(t, lanLocalRequest{Op: "attach", Code: shareResp.JoinCode}); !att.OK {
+		t.Fatalf("attach B failed: %+v", att)
+	}
 
 	// Join & verify remaining 5 sessions (A: Claude + AGY; B: Codex + Claude + AGY).
 	aCodex2 := joinAndVerifyCodex(t, nodeA, rec, "join", aCodex.project, "11111111-1111-4111-8111-111111113002", "a-codex2", "helper")
@@ -913,28 +890,19 @@ func TestLanE2EOfflineOutboxReconciliation(t *testing.T) {
 	nodeA.start(t, false)
 	nodeB.start(t, false)
 
-	initResp := nodeA.lanCall(t, lanLocalRequest{Op: "team-init", Name: "OutboxTeam", DirectoryURL: regSrv.URL})
-	if !initResp.OK {
-		t.Fatalf("team-init failed: %+v", initResp)
-	}
-	regB := nodeB.lanCall(t, lanLocalRequest{Op: "register", Code: initResp.TeamCode, Name: "OutboxB"})
-	if !regB.OK {
-		t.Fatalf("register B failed: %+v", regB)
+	if sd := nodeA.lanCall(t, lanLocalRequest{Op: "set-directory", DirectoryURL: regSrv.URL}); !sd.OK {
+		t.Fatalf("set-directory A failed: %+v", sd)
 	}
 
 	aClaude := joinAndVerifyCodex(t, nodeA, rec, "create", "SharedProj", "11111111-1111-4111-8111-111111114001", "a-master", "lead")
 	aRecv := joinAndVerifyClaude(t, nodeA, aClaude.project, "11111111-1111-4111-8111-111111114002", "a-claude", "dev")
-	if sh := nodeA.lanCall(t, lanLocalRequest{Op: "share", Project: aClaude.project}); !sh.OK {
+	sh := nodeA.lanCall(t, lanLocalRequest{Op: "share", Project: aClaude.project})
+	if !sh.OK {
 		t.Fatalf("share failed: %+v", sh)
 	}
-	waitUntil(t, 8*time.Second, "B discovers SharedProj", func() bool {
-		for _, rp := range nodeB.lanStatus(t).RemoteProjects {
-			if rp.Project == aClaude.project {
-				return true
-			}
-		}
-		return false
-	})
+	if att := nodeB.lanCall(t, lanLocalRequest{Op: "attach", Code: sh.JoinCode}); !att.OK {
+		t.Fatalf("attach B failed: %+v", att)
+	}
 	bCodex := joinAndVerifyCodex(t, nodeB, rec, "join", aClaude.project, "22222222-2222-4222-8222-222222224001", "b-codex", "worker")
 
 	// Stop Center A completely.
@@ -1056,13 +1024,8 @@ func TestLanE2EStandbyPullBackupAndOnlineMigration(t *testing.T) {
 	nodeA.start(t, false)
 	nodeB.start(t, false)
 
-	initResp := nodeA.lanCall(t, lanLocalRequest{Op: "team-init", Name: "MigrateTeam", DirectoryURL: regSrv.URL})
-	if !initResp.OK {
-		t.Fatalf("team-init failed: %+v", initResp)
-	}
-	regB := nodeB.lanCall(t, lanLocalRequest{Op: "register", Code: initResp.TeamCode, Name: "StandbyB"})
-	if !regB.OK {
-		t.Fatalf("register B failed: %+v", regB)
+	if sd := nodeA.lanCall(t, lanLocalRequest{Op: "set-directory", DirectoryURL: regSrv.URL}); !sd.OK {
+		t.Fatalf("set-directory A failed: %+v", sd)
 	}
 
 	aMaster := joinAndVerifyCodex(t, nodeA, rec, "create", "SharedProj", "11111111-1111-4111-8111-111111115001", "a-master", "lead")
@@ -1071,14 +1034,9 @@ func TestLanE2EStandbyPullBackupAndOnlineMigration(t *testing.T) {
 	if !sh.OK {
 		t.Fatalf("share failed: %+v", sh)
 	}
-	waitUntil(t, 8*time.Second, "B discovers SharedProj", func() bool {
-		for _, rp := range nodeB.lanStatus(t).RemoteProjects {
-			if rp.Project == aMaster.project {
-				return true
-			}
-		}
-		return false
-	})
+	if att := nodeB.lanCall(t, lanLocalRequest{Op: "attach", Code: sh.JoinCode}); !att.OK {
+		t.Fatalf("attach B failed: %+v", att)
+	}
 
 	bCodex := joinAndVerifyCodex(t, nodeB, rec, "join", aMaster.project, "22222222-2222-4222-8222-222222225001", "b-codex", "worker")
 
@@ -1177,13 +1135,8 @@ func TestLanE2E_R68HostOnlyBlockingAndTwoTierBypass(t *testing.T) {
 	nodeB := newE2ENode(t, "peer-b-r68")
 	nodeA.start(t, false)
 	nodeB.start(t, false)
-	init := nodeA.lanCall(t, lanLocalRequest{Op: "team-init", Name: "R68Team", DirectoryURL: reg.URL})
-	if !init.OK {
-		t.Fatalf("team-init failed: %+v", init)
-	}
-	regB := nodeB.lanCall(t, lanLocalRequest{Op: "register", Code: init.TeamCode, Name: "PC-B"})
-	if !regB.OK {
-		t.Fatalf("register B failed: %+v", regB)
+	if sd := nodeA.lanCall(t, lanLocalRequest{Op: "set-directory", DirectoryURL: reg.URL}); !sd.OK {
+		t.Fatalf("set-directory A failed: %+v", sd)
 	}
 
 	aMaster := joinAndVerifyCodex(t, nodeA, rec, "create", "R68Proj", "11111111-1111-4111-8111-111111116801", "master", "master")
@@ -1350,20 +1303,17 @@ func TestLanE2E_RenamePropagationAndSetDirectory(t *testing.T) {
 		return false
 	})
 
-	// team-init without directory, then set-directory updates config and returns refreshed agt1: team code.
-	init := nodeA.lanCall(t, lanLocalRequest{Op: "team-init", Name: "SetDirTeam", MachineName: "研发主机-A"})
-	if !init.OK {
-		t.Fatalf("team-init failed: %+v", init)
-	}
+	// set-directory saves and clears directory_url without any team code.
 	setDir := nodeA.lanCall(t, lanLocalRequest{Op: "set-directory", DirectoryURL: reg.URL})
-	if !setDir.OK || setDir.TeamConfig == nil || setDir.TeamConfig.DirectoryURL != reg.URL {
+	if !setDir.OK || setDir.DirectoryURL != reg.URL {
 		t.Fatalf("set-directory failed: %+v", setDir)
-	}
-	if !strings.HasPrefix(setDir.TeamCode, "agt1:") {
-		t.Fatalf("expected refreshed agt1: team_code, got %q", setDir.TeamCode)
 	}
 	if setDir.Warning != "" {
 		t.Fatalf("unexpected warning from reachable loopback registry: %q", setDir.Warning)
+	}
+	clearDir := nodeA.lanCall(t, lanLocalRequest{Op: "set-directory", DirectoryURL: ""})
+	if !clearDir.OK || clearDir.DirectoryURL != "" {
+		t.Fatalf("clear set-directory failed: %+v", clearDir)
 	}
 }
 
@@ -1467,18 +1417,22 @@ func TestLanE2E_CenterMigrationNormalizesLocalMembersAndAllowlist(t *testing.T) 
 	}
 	stA := nodeA.lanStatus(t)
 	stB := nodeB.lanStatus(t)
-	if al := nodeA.lanCall(t, lanLocalRequest{Op: "allowlist", Project: aMaster.project, Machines: []string{stB.MachineID}}); !al.OK {
-		t.Fatalf("allowlist failed: %+v", al)
-	}
-	// opStatus must return the configured allowlist for UI checkboxes.
-	foundAL := false
+	// opStatus must return the attached peer in SharedProjects[].Peers (without exposing PublicKey).
+	foundPeer := false
 	for _, sp := range nodeA.lanStatus(t).SharedProjects {
-		if sp.Project == aMaster.project && len(sp.Allowlist) == 1 && sp.Allowlist[0] == stB.MachineID {
-			foundAL = true
+		if sp.Project == aMaster.project {
+			if !sp.HasJoinToken {
+				t.Fatalf("expected HasJoinToken=true on shared project, got %+v", sp)
+			}
+			for _, peer := range sp.Peers {
+				if peer.MachineID == stB.MachineID && peer.State == "ACTIVE" && len(peer.PublicKey) == 0 {
+					foundPeer = true
+				}
+			}
 		}
 	}
-	if !foundAL {
-		t.Fatalf("expected SharedProjects allowlist in status response, got %+v", nodeA.lanStatus(t).SharedProjects)
+	if !foundPeer {
+		t.Fatalf("expected active peer B in SharedProjects[].Peers (with redacted PublicKey), got %+v", nodeA.lanStatus(t).SharedProjects)
 	}
 
 	bDev := joinAndVerifyClaude(t, nodeB, aMaster.project, "22222222-2222-4222-8222-222222229901", "b-dev", "dev")

@@ -232,32 +232,30 @@ blockquote,.note{margin:12px 0;padding:13px 17px;background:#eaf5f2;border-left:
 </section>
 <section id="lan-plan"><header><span>AgentLink Team　/　扩展能力</span><span>09　局域网多机协作</span></header>
 <h2>局域网多机协作（可选）</h2>
-<p>跨机协作直接扩展在同一套 <code>AgentLink Team</code> 程序、数据库和看板之上。不配置远程注册服务器时保持纯本机运行；按需注册后可让办公网内多台电脑共享项目并协同作业。完整设计见仓库 <code>docs/r7-unified-spec.md</code>。</p>
-<div class="note"><b>当前验收边界</b>　本节功能已完成单元测试、双进程模拟与 PowerShell 5.1 脚本验证。<b>真实两台物理办公电脑跨机实测、防火墙现场核验与生产服务器升级部署</b>尚列为待现场验证项；启用跨机生产协作前须先完成双机隔离复验。</div>
+<p>跨机协作直接扩展在同一套 <code>AgentLink Team</code> 程序、数据库和看板之上。<b>不再使用团队码（<code>agt1:</code>）或自动发现</b>：所有协作电脑按需配置同一个中心注册服务器（只做地址簿），只有<b>项目托管机（中心机）</b>发起 <code>agl1:</code> 项目邀请码后，其他电脑才能加入该项目。完整设计见仓库 <code>docs/r7-unified-spec.md</code>。</p>
+<div class="note"><b>当前验收边界</b>　本节功能已完成单元测试、双进程模拟与 PowerShell 5.1 脚本验证。<b>真实两台物理办公电脑跨机实测与防火墙现场核验</b>尚列为待现场验证项；启用跨机生产协作前须先完成双机隔离复验。</div>
 <h3>1. 默认纯本机模式（零外联）</h3>
 <ul>
-<li>安装后若不指定远程注册服务器，AgentLink 仅协调本机多个 Agent：<b>零外联请求、零设备身份文件、零入站端口、零防火墙弹窗</b>。</li>
-<li><b>单机 / 集群自动切换界面</b>：未注册团队且无共享或远端项目时自动处于<b>单机模式</b>，看板自动隐藏<code>全部项目 / 本机已参与</code>筛选条、项目角色角标、<code>按机器</code>视图与每行机器名徽章，右上角收轻为低调的<b>「启用跨机协作」</b>入口（弹窗仅保留加入/创建团队，单项目 <code>agl1:</code> 直连折进底部折叠区）。即使已注册团队，只要当前尚无共享或远端项目，侧边栏也保持简洁；一旦出现跨机项目即按项目自动展开。</li>
-<li>纯本地项目（<code>lan_enabled = 0</code>）严格留在本机，对团队内其他机器完全不可见。</li>
-<li>随时可在菜单 <kbd>18</kbd> 或执行 <code>team lan unregister</code> 退回纯本机模式，已有的本机项目和历史消息全部保留。若本机仍有正在共享的中心项目或待补交暂存消息，看板与 CLI 会默认拦截并提示先停止共享/等待补交（避免误断队友连接；确认强制退出可加 <code>--force</code>）。</li>
+<li>安装后若不开启项目共享也不接入远端项目，AgentLink 仅协调本机多个 Agent：<b>零外联请求、零设备身份文件、零入站端口、零防火墙弹窗</b>。</li>
+<li><b>单机 / 集群自动切换界面</b>：未配置中心注册服务器且无共享或远端项目时自动处于<b>单机模式</b>，看板自动隐藏<code>全部项目 / 本机已参与</code>筛选条、项目角色角标、<code>按机器</code>视图与每行机器名徽章，右上角收轻为<b>「启用跨机协作」</b>入口。配置中心注册服务器或出现跨机项目后自动展开跨机管理。</li>
+<li>纯本地项目（<code>lan_enabled = 0</code>）严格留在本机，对任何其他机器完全不可见。</li>
 </ul>
-<h3>2. 机器级一次性注册（与项目无关）</h3>
+<h3>2. 中心注册服务器（可选，无需团队码）</h3>
 <ul>
-<li>每台电脑只需注册 <b>1 次</b>：可在看板右上角<b>「启用跨机协作」</b>（已启用集群后显示<b>「跨机协作 · 机器名」</b>）弹窗直接配置中心注册服务器（<code>directory_url</code>）、创建团队或粘贴 <code>agt1:</code> 团队码；也可在菜单 <kbd>18</kbd> 或经 stdin 执行 <code>team lan register --code-stdin</code>。若使用含 <code>lan-team.txt</code> 的团队便携包，也须由用户显式确认后执行 <code>team lan register --from-package</code>（绝不静默自动注册）。</li>
-<li><b>自定义机器显示名与中心服务器地址</b>：看板跨机设置弹窗的<b>「本机显示名」</b>已统一为顶部单一输入框（未注册时填写后，加入已有团队或创建跨机团队都会自动使用该名称；注册后点击<b>「保存名称」</b>即时同步），也可在「按机器」视图点击<b>修改本机名称</b>或通过 CLI <code>team lan rename --name "显示名"</code> 修改；保存后会立即更新本机看板，并同步到中心注册服务器与已连接的对端电脑，所有视图均以该人工名称标识会话所在机器。已注册机器如需变更或清空中心注册服务器地址，可在同一弹窗的<b>中心注册服务器（Directory URL）</b>栏保存并重新注册（或执行 <code>team lan set-directory --directory-url "URL"</code>），成功后会自动生成含新地址的 <code>agt1:</code> 团队码。</li>
-<li>设备默认显示名取 OS 主机名/用户名，无需填写建档表单。首次启用自动生成持久密钥对 <code>machine-id.{key,pem}</code>，其 SPKI SHA-256 即为 <code>machine_id</code>。重启、DHCP 换 IP 或覆盖升级后自动重签重注册且 <code>machine_id</code> 不变。</li>
-<li>公网 Linux 注册服务（<code>TCP 18670</code>，<code>cmd/agentlink-registry</code>）仅保存签名的 <code>MachineAnnouncement</code> 用于地址发现与机器注册，不保存项目名、任务、消息或凭据；业务消息、任务与控制请求全部在办公网内网经 mTLS 直连传输，不出内网。</li>
-<li><b>安全边界</b>　团队码 <code>agt1:</code>、<code>lan-team.txt</code> 与兜底加入码 <code>agl1:</code> 严禁作为命令行参数传递，也不得粘贴给大模型或写入共享文档。</li>
+<li>在看板右上角<b>「启用跨机协作」</b>（集群模式下显示<b>「跨机协作 · 机器名」</b>）弹窗，或菜单 <kbd>18</kbd> → <kbd>2</kbd> / CLI <code>team lan set-directory --directory-url "URL"</code> 填写同一个中心注册服务器地址（留空表示清空，仅靠邀请码局域网直连）。若便携包附带 <code>registry-server.txt</code>，可一键点击<b>「读取安装包地址」</b>或执行 <code>team lan set-directory --from-package</code>（绝不静默外联）。</li>
+<li><b>自定义机器显示名</b>：在同一弹窗顶部的<b>「本机显示名」</b>栏修改并点击<b>「保存名称」</b>（或菜单 <kbd>18</kbd> → <kbd>6</kbd> / <code>team lan rename --name "显示名"</code>）；默认取 OS 主机名。</li>
+<li>首次开启共享或加入远端项目时自动生成持久密钥对 <code>machine-id.{key,pem}</code>，其 SPKI SHA-256 即为 <code>machine_id</code>。重启、DHCP 换 IP 或覆盖升级后中心机自动重签上报（<code>POST /v1/publish</code>），参与机直连失败后自动查询最新地址（<code>POST /v1/lookup</code>），<b>现有公网注册服务无需升级</b>。</li>
+<li>注册服务仅保存签名的 <code>locator → IP:Port</code> 地址记录，不保存项目名、任务、消息或凭据；业务消息、任务与控制请求全部在办公网内网经 mTLS 直连传输，不出内网。</li>
+<li><b>安全边界</b>　项目邀请码 <code>agl1:</code> 严禁作为命令行参数传递，也不得粘贴给大模型或写入共享文档。</li>
 </ul>
-<h3>3. 中心机一键共享与自动发现</h3>
+<h3>3. 项目托管机发邀请码与参与机接入</h3>
 <table><thead><tr><th>角色</th><th>你要做什么</th><th>端口与防火墙</th><th>说明</th></tr></thead><tbody>
-<tr><th>中心机（共享项目方）</th><td>在看板点击「共享给团队」或执行 <code>team lan share --project 项目UUID</code>。在看板「跨机协作与中心服务器设置」弹窗的<b>可见机器范围（白名单）</b>勾选允许访问的机器（或执行 <code>team lan allowlist --project 项目UUID --machines id1,id2</code>，<code>--all</code> 恢复全团队可见）。</td><td>仅中心机开放 <code>TCP 46172</code></td><td>取消共享用 <code>team lan unshare --project 项目UUID</code>。只有该项目的权威账本留在本机 <code>team.db</code>。</td></tr>
-<tr><th>参与机（发现与接入）</th><td>已注册后自动发现共享项目，左侧项目卡片直接标出<b>本机</b> / <b>中心</b> / <b>参与</b> / <b>未加入</b>角标，并支持切换<b>全部项目</b> / <b>本机已参与</b>筛选。</td><td><b>0 入站端口 / 0 防火墙弹窗</b></td><td>通过出站 mTLS 长轮询（带 <code>known_ids</code> 去重退避与连接池复用）领取待投递指针，不维护分叉业务副本。</td></tr>
-<tr><th>无目录服务兜底</th><td>中心机生成一次性 <code>agl1:</code> 加入码；参与机在菜单 <kbd>18</kbd> 或执行 <code>team lan attach --code-stdin</code>（或 <code>--file</code>）接入。</td><td>非中心机保持 0 入站端口</td><td>接入成功后自动复制菜单 <kbd>2</kbd> 通用加入提示。</td></tr>
+<tr><th>托管机（中心机）</th><td>在看板点击<b>「开启跨机共享并生成项目邀请码」</b>，或菜单 <kbd>18</kbd> → <kbd>3</kbd> / <code>team lan share --project 项目UUID</code>。邀请码<b>长期有效，可随时作废或重新生成</b>：<code>team lan share --project 项目UUID --rotate-token</code>（旧码作废）、<code>team lan revoke-invite --project 项目UUID</code>（仅作废邀请码，不影响已接入机器）、<code>team lan revoke-machine --project 项目UUID --machine machine_id</code>（仅从该项目移除指定机器）、<code>team lan unshare --project 项目UUID</code>（停止共享）。</td><td>仅托管机开放 <code>TCP 46172</code></td><td>只有项目的权威账本留在本机 <code>team.db</code>。只有持有有效邀请码并经验证的机器能接入该项目。</td></tr>
+<tr><th>参与机（凭邀请码加入）</th><td>在看板「加入其他机器的项目」粘贴 <code>agl1:</code> 邀请码，或菜单 <kbd>18</kbd> → <kbd>4</kbd> / <code>team lan attach --code-stdin</code>（或 <code>--file</code>）。接入后自动复制菜单 <kbd>2</kbd> 统一加入提示，左侧项目卡片显示<b>本机</b> / <b>中心</b> / <b>参与</b> / <b>未加入</b>角标。</td><td><b>0 入站端口 / 0 防火墙弹窗</b></td><td>通过出站 mTLS 长轮询（带 <code>known_ids</code> 去重退避与连接池复用）领取待投递指针，不维护分叉业务副本。</td></tr>
 </tbody></table>
 <h3>4. 三端统一按需加入</h3>
 <ul>
-<li>Codex、Claude Code 与 Antigravity 在中心机和参与机上继续使用菜单 <kbd>2</kbd> 生成的<b>同一条无凭证提示</b>（不含 IP、端口、入网码或令牌），每个想加入的会话粘贴 <b>1 次</b>。</li>
+<li>Codex、Claude Code 与 Antigravity 在中心机和参与机上继续使用菜单 <kbd>2</kbd> 生成的<b>同一条无凭证提示</b>（不含 IP、端口、邀请码或令牌），每个想加入的会话粘贴 <b>1 次</b>。</li>
 <li>同一台电脑上不同会话可分别加入不同项目，未加入会话保持纯本地，互不干扰。</li>
 <li>路由自动判定：同机同平台保持 <code>native</code> 原生直达；跨机同平台（Codex↔Codex、Claude↔Claude）及非 AGY 跨平台走 <code>center</code>；目标为 Antigravity（同机或跨机）统一走 <code>agy_sidecar</code>。</li>
 </ul>
@@ -267,18 +265,18 @@ blockquote,.note{margin:12px 0;padding:13px 17px;background:#eaf5f2;border-left:
 <li>完整支持 R6.8 二级控制组（<code>groups</code>、<code>@group:&lt;id&gt;</code>、<code>two_tier</code> 路由与 <code>--bypass-tier</code>）、主动瘦身换班（<code>handoff-brief</code> 与 <code>session-rotate</code>）以及批量收件/签收（<code>inbox_batch</code> / <code>ack_batch</code>）。分组变更、模式切换、瘦身换班授权与历史 UNKNOWN 批量结清等 <code>admin-*</code> 操作仅限中心机本机执行（参与机看板会隐藏或提示回中心机操作，但仍可使用「复制入组提示」和组内「+ 新增 Claude」）。</li>
 <li>中心离线时，参与机自动将可幂等写操作写入本地 <code>lan_outbox</code>（含 <code>ref</code> 与 <code>bypass_tier</code>）并返回 <code>STAGED_OFFLINE</code> 与 <code>request_id</code>；恢复连通后按原编号自动幂等补交，不丢失、不阻塞纯本地项目。投递结果不明仍遵守 <code>UNKNOWN</code> 规则，不自动重发、不换路。</li>
 <li><b>跨机会话职责交接（3 层分层交接）</b>：在中心机授权「瘦身换班」后，参与机看板会自动出现<b>待接班</b>提示条与<b>本机复制接班提示</b> / <b>本机新开 Claude 接班</b>按钮（自动使用接班机本机路径，无需手工改路径）。交接通过中心机事务原子过户身份、分组、任务与未结消息，并附带 ≤ 8 KiB 结构化 <code>handoff_brief</code>（代码与长文档走 Git 分支与相对路径引用，严禁跨机传旧会话大日志；跨机故障接管会自动剥离旧机本机绝对路径并附兜底简报）。</li>
-<li><b>在线 1 步迁移</b>：中心迁移（A → B）会自动把新中心 B 的原有成员归一为本机成员（保留本机进程探测与原生路由），并自动将旧中心 A 补录为活跃对端（若启用白名单且 A 有存活成员则自动保留访问权限），A 上原会话无感连回新中心。</li>
+<li><b>在线 1 步迁移</b>：中心迁移（A → B）会自动把新中心 B 的原有成员归一为本机成员（保留本机进程探测与原生路由），并自动将旧中心 A 补录为活跃对端（<code>lan_peers</code>），A 上原会话无感连回新中心。</li>
 </ul>
-<h3>6. 简化容灾、迁移与升级</h3>
+<h3>6. 简化容灾、迁移与平滑升级</h3>
 <table><thead><tr><th>场景</th><th>操作入口</th><th>行为与保护</th></tr></thead><tbody>
-<tr><th>可选 Pull 热备</th><td>看板 1 个热备开关，或 <code>team lan backup --project 项目UUID --on</code>（关闭 <code>--off</code>，立即拉取 <code>--now</code>）</td><td><b>0 入站端口</b>。每 10 分钟仅在中心版本变化时拉取只读快照，不做自动主备切换或脑裂仲裁。快照完整包含 18 张表（含 <code>groups</code> 与 <code>session_handoff_briefs</code>）。</td></tr>
-<tr><th>在线 1 步迁移</th><td>目标参与机执行 <code>team lan migrate --project 项目UUID</code>（或看板迁移入口）</td><td>旧中心在本地弹窗确认后，同一事务置 <code>lan_retired=1</code> 锁定旧中心并传出快照；新中心递增 <code>lan_epoch+1</code> 接管。</td></tr>
+<tr><th>可选 Pull 热备</th><td>看板 1 个热备开关，菜单 <kbd>18</kbd> → <kbd>5</kbd>，或 <code>team lan backup --project 项目UUID --on</code>（关闭 <code>--off</code>，立即拉取 <code>--now</code>）</td><td><b>0 入站端口</b>。每 10 分钟仅在中心版本变化时拉取只读快照，不做自动主备切换或脑裂仲裁。快照完整包含 18 张表（含 <code>groups</code> 与 <code>session_handoff_briefs</code>）。</td></tr>
+<tr><th>在线 1 步迁移</th><td>目标参与机执行 <code>team lan migrate --project 项目UUID</code>（或看板迁移入口 / 菜单 <kbd>18</kbd> → <kbd>5</kbd>）</td><td>旧中心在本地弹窗确认后，同一事务置 <code>lan_retired=1</code> 锁定旧中心并传出快照；新中心递增 <code>lan_epoch+1</code> 接管。</td></tr>
 <tr><th>离线迁移兜底</th><td>旧中心 <code>team lan export --project 项目UUID --out 文件 [--retire]</code>；新中心 <code>team lan import --in 文件 [--activate]</code></td><td>无在线通道时用于带外迁移并递增 <code>lan_epoch</code>。快照含敏感运行状态，仅管理员本地保管，禁止提交仓库。</td></tr>
 <tr><th>中心健康但主控失联</th><td>在中心机本机执行 <code>team main</code></td><td>受本机 <code>main-admin.key</code> 与 Windows 弹窗确认保护，将主控重授给其他已验证的 <code>READY</code> 成员。</td></tr>
-<tr><th>协议检查与升级</th><td>替换程序前核对包内 <code>SHA256SUMS.txt</code> 并备份数据目录</td><td>跨机协议为 <code>lan_protocol_version = 1</code>（与单机协议 3 独立），不兼容时拒绝写入并提示升级。采用受控手工覆盖升级，<b>保留 <code>team.db</code> 与 <code>machine-id.{key,pem}</code></b>，无需重新入网。</td></tr>
+<tr><th>协议检查与平滑升级</th><td>替换程序前核对包内 <code>SHA256SUMS.txt</code> 并备份数据目录</td><td>跨机协议保持 <code>lan_protocol_version = 1</code>（与单机协议 3 独立）。覆盖升级保留 <code>team.db</code> 与 <code>machine-id.{key,pem}</code>，自动继承旧版 <code>directory_url</code> 并把已加入项目的活跃远端机器补录进 <code>lan_peers</code>，现有会话无需重贴邀请码；公网 <code>agentlink-registry</code> 无需升级。</td></tr>
 </tbody></table>
-<p>常用排查命令：<code>team lan status [--project 项目UUID]</code> 查看本机注册状态、共享项目、<code>lan_outbox</code> 暂存计数与热备状态；修改本机显示名用 <code>team lan rename --name "名称"</code>；变更或清空中心注册服务器用 <code>team lan set-directory --directory-url "URL"</code>；<b>更换团队码（旧码作废、不影响已加入同事）</b>可在看板右上角弹窗点击<b>「更换团队码」</b>、菜单 <kbd>18</kbd> → <kbd>8</kbd> 或执行 <code>team lan rotate-team-code</code>（需中心注册服务器 <code>agentlink-registry</code> 已同步升级，已加入的同事包括离线重启后均无需重贴新码）；退出团队或吊销失联设备可使用 <code>team lan unregister</code> 与 <code>team lan revoke-machine --machine machine_id</code>。</p>
-<p>若在其他电脑上由 AI 助手辅助部署与接入，可直接让 AI 阅读便携包根目录的 <code>AI使用说明.md</code>（含面向 AI 的一键自动安装速查、非交互命令与安全红线；若包内附带可选的 <code>registry-server.txt</code>，仅含中心注册服务器地址而不含团队密钥，AI 可在用户确认后自动读取；内部私密团队包还可能附带 <code>bin\team\lan-team.txt</code>，仅限团队内部私密分发、禁止入库，AI 可在用户确认后通过 <code>--from-package</code> 完成注册且不读取或回显文件内容，注册后即可删除该明文文件；仍遵守不在对话框粘贴 <code>agt1:</code> / <code>agl1:</code> 明文的约定）。</p>
+<p>常用排查命令：<code>team lan status [--project 项目UUID]</code> 查看本机中心注册服务器配置、共享项目（含邀请码有效/作废状态及已接入机器）、<code>lan_outbox</code> 暂存计数与热备状态；修改本机显示名用 <code>team lan rename --name "名称"</code>；变更或清空中心注册服务器用 <code>team lan set-directory --directory-url "URL"</code>（或 <code>--from-package</code>）；重新生成或作废项目邀请码用 <code>team lan share --project 项目UUID --rotate-token</code> 与 <code>team lan revoke-invite --project 项目UUID</code>；从单个项目移除某台机器用 <code>team lan revoke-machine --project 项目UUID --machine machine_id</code>。</p>
+<p>若在其他电脑上由 AI 助手辅助部署与接入，可直接让 AI 阅读便携包根目录的 <code>AI使用说明.md</code>（含面向 AI 的一键自动安装速查、非交互命令与安全红线；若包内附带可选的 <code>registry-server.txt</code>，仅含中心注册服务器地址而不含任何密钥，AI 可在用户确认后通过 <code>--from-package</code> 读取；仍遵守不在对话框粘贴 <code>agl1:</code> 邀请码明文的约定）。</p>
 </section></article></main>
 <script>
 for(const box of document.querySelectorAll('.prompt')){

@@ -27,26 +27,22 @@ const teamLanUsage = `usage: agentlink team lan <subcommand> [flags]
 
 Subcommands:
   status         [--project <UUID>]
-  team-init      --name "<Team>" [--directory <url>] [--machine-name "<MachineName>"]
-  register       (--code-stdin | --file <path> | --from-package) [--name "<MachineName>"]
+  set-directory  (--directory-url "<url>" | --from-package)
   rename         --name "<MachineName>"
-  set-directory    --directory-url "<url>"
-  rotate-team-code
-  unregister       [--force]
   share          --project <UUID> [--rotate-token]
+  revoke-invite  --project <UUID>
   unshare        --project <UUID> [--force]
-  allowlist      --project <UUID> (--machines id1,id2 | --all)
   attach         (--code-stdin | --file <path>)
   detach         --project <UUID>
   backup         --project <UUID> (--on | --off | --now | --status)
   migrate        --project <UUID>
   export         --project <UUID> --out <file> [--retire]
   import         --in <file> [--activate]
-  revoke-machine --machine <machine_id>
+  revoke-machine --machine <machine_id> [--project <UUID>]
 
 Security:
-  Secrets (team codes and join codes) are never accepted as command-line arguments.
-  Pass them via --code-stdin, --file <path>, or (for register) --from-package.`
+  Secrets (project invite codes) are never accepted as command-line arguments.
+  Pass them via --code-stdin or --file <path>.`
 
 var (
 	teamLanCallCLI           = teamLanCall
@@ -55,15 +51,11 @@ var (
 
 func isTeamLanAdminOp(op string) bool {
 	switch op {
-	case "team-init",
-		"register",
-		"rename-machine",
+	case "rename-machine",
 		"set-directory",
-		"rotate-team-code",
-		"unregister",
 		"share",
+		"revoke-invite",
 		"unshare",
-		"allowlist",
 		"attach",
 		"detach",
 		"backup",
@@ -79,7 +71,7 @@ func isTeamLanAdminOp(op string) bool {
 
 func isTeamLanInitOp(op string) bool {
 	switch op {
-	case "team-init", "register", "attach", "import":
+	case "set-directory", "rename-machine", "attach", "import":
 		return true
 	default:
 		return false
@@ -241,25 +233,6 @@ func (c *command) teamLan(ctx context.Context, args []string) error {
 			filterProj = p
 		}
 
-	case "team-init":
-		fs := newTeamLanFlagSet(sub, errOut)
-		name := fs.String("name", "", "team display name")
-		dirURL := fs.String("directory", "", "optional directory service URL")
-		machineName := fs.String("machine-name", "", "optional display name for this machine")
-		if err := parseTeamLanFlags(fs, rest); err != nil {
-			return err
-		}
-		teamName := strings.TrimSpace(*name)
-		if teamName == "" {
-			return errors.New("team lan team-init requires --name")
-		}
-		req = lanLocalRequest{
-			Op:           "team-init",
-			Name:         teamName,
-			DirectoryURL: strings.TrimSpace(*dirURL),
-			MachineName:  strings.TrimSpace(*machineName),
-		}
-
 	case "rename":
 		fs := newTeamLanFlagSet(sub, errOut)
 		machineName := fs.String("name", "", "new display name for this machine")
@@ -276,9 +249,13 @@ func (c *command) teamLan(ctx context.Context, args []string) error {
 			MachineName: clean,
 		}
 
+	case "team-init", "register", "rotate-team-code", "unregister", "allowlist":
+		return errors.New("新版已移除团队码（agt1:）、自动发现与白名单机制。请改用 set-directory 配置中心注册服务器，并由项目托管机通过 share / revoke-invite 管理 agl1: 项目邀请码。")
+
 	case "set-directory":
 		fs := newTeamLanFlagSet(sub, errOut)
 		dirURL := fs.String("directory-url", "", "center registry server URL (empty string clears it)")
+		fromPackage := fs.Bool("from-package", false, "read registry-server.txt from package directory")
 		if err := parseTeamLanFlags(fs, rest); err != nil {
 			return err
 		}
@@ -288,71 +265,17 @@ func (c *command) teamLan(ctx context.Context, args []string) error {
 				dirSet = true
 			}
 		})
-		if !dirSet {
-			return errors.New("team lan set-directory requires --directory-url")
+		if dirSet && *fromPackage {
+			return errors.New("team lan set-directory --directory-url and --from-package are mutually exclusive")
+		}
+		if !dirSet && !*fromPackage {
+			return errors.New("team lan set-directory requires --directory-url or --from-package")
 		}
 		req = lanLocalRequest{
 			Op:           "set-directory",
 			DirectoryURL: strings.TrimSpace(*dirURL),
+			FromPackage:  *fromPackage,
 		}
-
-	case "rotate-team-code":
-		fs := newTeamLanFlagSet(sub, errOut)
-		if err := parseTeamLanFlags(fs, rest); err != nil {
-			return err
-		}
-		req = lanLocalRequest{Op: "rotate-team-code"}
-
-	case "register":
-		if hasForbiddenLanCodeArg(rest) {
-			return errors.New("team lan register does not accept --code on the command line; use --code-stdin, --file, or --from-package")
-		}
-		fs := newTeamLanFlagSet(sub, errOut)
-		codeStdin := fs.Bool("code-stdin", false, "read team code from stdin")
-		filePath := fs.String("file", "", "read team code from file")
-		fromPackage := fs.Bool("from-package", false, "read lan-team.txt from package directory")
-		machineName := fs.String("name", "", "display name for this machine")
-		if err := parseTeamLanFlags(fs, rest); err != nil {
-			return err
-		}
-		fileSet := false
-		fs.Visit(func(f *flag.Flag) {
-			if f.Name == "file" {
-				fileSet = true
-			}
-		})
-		sources := boolToInt(*codeStdin) + boolToInt(fileSet) + boolToInt(*fromPackage)
-		if sources == 0 {
-			return errors.New("team lan register requires exactly one of --code-stdin, --file, or --from-package")
-		}
-		if sources > 1 {
-			return errors.New("team lan register accepts only one of --code-stdin, --file, or --from-package")
-		}
-		req = lanLocalRequest{Op: "register", Name: strings.TrimSpace(*machineName)}
-		switch {
-		case *codeStdin:
-			code, err := readTeamLanCodeStdin(teamLanStdin)
-			if err != nil {
-				return err
-			}
-			req.Code = code
-		case fileSet:
-			code, err := readTeamLanCodeFile(strings.TrimSpace(*filePath))
-			if err != nil {
-				return err
-			}
-			req.Code = code
-		case *fromPackage:
-			req.FromPackage = true
-		}
-
-	case "unregister":
-		fs := newTeamLanFlagSet(sub, errOut)
-		force := fs.Bool("force", false, "force unregister even when shared projects or staged messages exist")
-		if err := parseTeamLanFlags(fs, rest); err != nil {
-			return err
-		}
-		req = lanLocalRequest{Op: "unregister", Force: *force}
 
 	case "share":
 		fs := newTeamLanFlagSet(sub, errOut)
@@ -367,6 +290,18 @@ func (c *command) teamLan(ctx context.Context, args []string) error {
 		}
 		req = lanLocalRequest{Op: "share", Project: p, RotateToken: *rotateToken}
 
+	case "revoke-invite":
+		fs := newTeamLanFlagSet(sub, errOut)
+		project := fs.String("project", "", "project UUID")
+		if err := parseTeamLanFlags(fs, rest); err != nil {
+			return err
+		}
+		p := strings.TrimSpace(*project)
+		if p == "" {
+			return errors.New("team lan revoke-invite requires --project")
+		}
+		req = lanLocalRequest{Op: "revoke-invite", Project: p}
+
 	case "unshare":
 		fs := newTeamLanFlagSet(sub, errOut)
 		project := fs.String("project", "", "project UUID")
@@ -379,48 +314,6 @@ func (c *command) teamLan(ctx context.Context, args []string) error {
 			return errors.New("team lan unshare requires --project")
 		}
 		req = lanLocalRequest{Op: "unshare", Project: p, Force: *force}
-
-	case "allowlist":
-		fs := newTeamLanFlagSet(sub, errOut)
-		project := fs.String("project", "", "project UUID")
-		machines := fs.String("machines", "", "comma-separated machine IDs")
-		all := fs.Bool("all", false, "allow all team machines")
-		if err := parseTeamLanFlags(fs, rest); err != nil {
-			return err
-		}
-		p := strings.TrimSpace(*project)
-		if p == "" {
-			return errors.New("team lan allowlist requires --project")
-		}
-		machinesSet := false
-		allSet := false
-		fs.Visit(func(f *flag.Flag) {
-			switch f.Name {
-			case "machines":
-				machinesSet = true
-			case "all":
-				allSet = true
-			}
-		})
-		if machinesSet && allSet {
-			return errors.New("team lan allowlist --machines and --all are mutually exclusive")
-		}
-		if !machinesSet && !allSet {
-			return errors.New("team lan allowlist requires either --machines or --all")
-		}
-		if allSet && !*all {
-			return errors.New("team lan allowlist --all cannot be set to false; use --machines instead")
-		}
-		req = lanLocalRequest{Op: "allowlist", Project: p}
-		if machinesSet {
-			parsed := parseMachineIDList(*machines)
-			if len(parsed) == 0 {
-				return errors.New("team lan allowlist --machines requires at least one machine ID (use --all to allow every machine)")
-			}
-			req.Machines = parsed
-		} else {
-			req.Machines = []string{}
-		}
 
 	case "attach":
 		if hasForbiddenLanCodeArg(rest) {
@@ -572,6 +465,7 @@ func (c *command) teamLan(ctx context.Context, args []string) error {
 	case "revoke-machine":
 		fs := newTeamLanFlagSet(sub, errOut)
 		machineID := fs.String("machine", "", "machine ID to revoke")
+		project := fs.String("project", "", "optional project UUID to revoke only within that project")
 		if err := parseTeamLanFlags(fs, rest); err != nil {
 			return err
 		}
@@ -579,7 +473,7 @@ func (c *command) teamLan(ctx context.Context, args []string) error {
 		if id == "" {
 			return errors.New("team lan revoke-machine requires --machine")
 		}
-		req = lanLocalRequest{Op: "revoke-machine", MachineID: id}
+		req = lanLocalRequest{Op: "revoke-machine", Project: strings.TrimSpace(*project), MachineID: id}
 
 	default:
 		return fmt.Errorf("unknown team lan subcommand %q\n%s", sub, teamLanUsage)

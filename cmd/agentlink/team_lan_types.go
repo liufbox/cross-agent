@@ -51,6 +51,8 @@ type lanLocalResponse struct {
 	TeamCode           string                  `json:"team_code,omitempty"`
 	JoinCode           string                  `json:"join_code,omitempty"`
 	BackupPath         string                  `json:"backup_path,omitempty"`
+	DirectoryURL       string                  `json:"directory_url,omitempty"`
+	PackageDirectoryURL string                 `json:"package_directory_url,omitempty"`
 	LanProtocolVersion int                     `json:"lan_protocol_version,omitempty"`
 	Registered         bool                    `json:"registered"`
 	TeamConfig         *team.LanTeamConfig     `json:"team_config,omitempty"`
@@ -144,9 +146,9 @@ func teamLanFriendlyError(err error) string {
 		case http.StatusUpgradeRequired:
 			return "局域网协议版本不兼容，请将相关机器升级到同一版本后再试。"
 		case http.StatusForbidden:
-			return "本机无权访问该项目，或加入凭证已失效/被吊销。请确认白名单配置或重新获取加入码。"
+			return "本机无权访问该项目，或项目邀请码已失效/被作废。请向项目托管机索取最新 agl1: 项目邀请码。"
 		case http.StatusUnauthorized:
-			return "机器身份证书校验失败，请确认设备已正确加入同一团队。"
+			return "机器身份证书校验失败，请确认设备证书未损坏并重新粘贴项目邀请码。"
 		case http.StatusRequestEntityTooLarge:
 			return "项目快照体积超出上限（64 MiB），请清理历史消息或改用离线导出导入。"
 		}
@@ -159,7 +161,7 @@ func teamLanFriendlyError(err error) string {
 	case strings.Contains(low, "upgrade_required") || strings.Contains(low, "protocol version mismatch") || strings.Contains(low, "426"):
 		return "局域网协议版本不兼容，请将相关机器升级到同一版本后再试。"
 	case strings.Contains(low, "revoked"):
-		return "该机器或凭证已被吊销，请联系团队主控重新授权。"
+		return "该机器或邀请码已被移除/作废，请联系项目托管机重新发起邀请。"
 	case strings.Contains(low, "retired"):
 		return "该项目已迁移并在旧中心机退役，只读历史仍可查看，请连接到新中心机继续协作。"
 	case strings.Contains(low, "cannot disable lan sharing"):
@@ -175,7 +177,7 @@ func teamLanFriendlyError(err error) string {
 	case strings.Contains(low, "eof"):
 		return "连接被远端提前中断，请确认对方服务正在运行后重试。"
 	case strings.Contains(low, "403") || strings.Contains(low, "not authorized") || strings.Contains(low, "forbidden"):
-		return "访问被拒绝（403）：请确认本机在项目白名单内且凭证未被吊销。"
+		return "访问被拒绝（403）：请确认本机已通过项目托管机邀请码接入且未被移除。"
 	case strings.Contains(low, "operator denied") || strings.Contains(low, "cancelled") || strings.Contains(low, "canceled"):
 		return "操作已在中心机取消或被拒绝，未发生状态变更。"
 	default:

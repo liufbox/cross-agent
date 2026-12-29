@@ -52,9 +52,9 @@
    }
    Write-Output ("MODE=" + $(if ($isUpgrade) { 'UPGRADE' } else { 'FRESH_INSTALL' }) + " TARGET=$targetDir")
    ```
-2. **先向用户确认 1 句**（严守第一节安全红线：**严禁读取、打印或回显 `bin\team\lan-team.txt` 的内容**）：
+2. **先向用户确认 1 句**（严守第一节安全红线：**严禁在对话中读取、打印或回显任何 `agl1:` 项目邀请码**）：
    - 告知已识别为「新机安装到 `$targetDir`」或「平滑升级既有目录 `$targetDir`（保留 `%APPDATA%\AgentLink\team` 全部项目数据、机器身份与正在运行的 `team channel` 会话）」；
-   - 仅检查 `(Test-Path -LiteralPath (Join-Path $pkg 'bin\team\lan-team.txt') -PathType Leaf)` 是否为 `True`：若存在，确认是否作为**参与机**加入包内预置团队（**0 入站端口、不修改防火墙、不自动加入任何具体项目**），以及是否指定本机显示名（留空默认主机名）；若不存在，按第一节第 3 条确认使用场景。
+   - 仅检查 `(Test-Path -LiteralPath (Join-Path $pkg 'registry-server.txt') -PathType Leaf)` 是否为 `True`：该文件仅含无敏感信息的中心注册服务器地址，若存在，询问用户是否写入本机中心注册服务器配置（**0 入站端口、不修改防火墙、不自动加入任何具体项目**）；若不存在，按第一节第 3 条确认使用场景。
 3. **校验压缩包完整性**：执行第二节第 1 条的 `SHA256SUMS.txt` 校验，确认 `SHA256 check failed count: 0`。
 4. **执行新安装或平滑升级，并拉起新版后台服务**：
    - 若 `$isUpgrade` 为 `True`（平滑升级）：
@@ -76,7 +76,7 @@
          Copy-Item -LiteralPath $dbFile -Destination $bak -Force
      }
      ```
-   - 运行无人值守安装 / 覆盖升级（锁定的旧 `agentlink.exe` 会自动重命名备份后写入新版，同时自动复制包内可选的 `registry-server.txt` 与 `bin\team\lan-team.txt`、更新快捷方式/用户 `PATH`/登录计划任务）：
+   - 运行无人值守安装 / 覆盖升级（锁定的旧 `agentlink.exe` 会自动重命名备份后写入新版，同时自动复制包内可选的 `registry-server.txt`、更新快捷方式/用户 `PATH`/登录计划任务）：
      ```powershell
      powershell -NoProfile -ExecutionPolicy Bypass -File (Join-Path $pkg 'scripts\Install-AgentLink.ps1') -NonInteractive -InstallDir $targetDir
      ```
@@ -90,22 +90,17 @@
      }
      Start-Sleep -Seconds 3
      ```
-5. **检查团队状态、零粘贴入队并验收**：
+5. **检查跨机状态与平滑升级结果**：
    ```powershell
    $exe = Join-Path $targetDir 'bin\team\agentlink.exe'
-   $st = (& $exe team lan status | Out-String) | ConvertFrom-Json
-   # 仅在尚未注册且存在 bin\team\lan-team.txt 且用户已确认时执行注册；已在团队内的老机绝不注销或重复覆盖！
-   if (-not $st.registered -and (Test-Path -LiteralPath (Join-Path $targetDir 'bin\team\lan-team.txt') -PathType Leaf)) {
-       # 如用户指定了本机显示名，在 register 后追加 --name "<显示名>"
-       & $exe team lan register --from-package
-       # 若旧目录后台服务仍在运行导致 --from-package 找不到文件，改用已安装路径（严禁读取文件内容）：
-       # & $exe team lan register --file (Join-Path $targetDir 'bin\team\lan-team.txt')
-       Start-Sleep -Seconds 5
+   # 仅在用户确认需要配置包内中心注册服务器地址时执行（可选，纯地址簿，无团队码）：
+   if (Test-Path -LiteralPath (Join-Path $targetDir 'registry-server.txt') -PathType Leaf) {
+       & $exe team lan set-directory --from-package
    }
    & $exe team lan status
    & $exe team health
    ```
-   向用户汇报：本次是新装还是升级、安装目录、`registered` 是否为 `true`、`team_name`、`listen_addr` 是否为空（0 入站端口）、已发现的中心机与共享项目列表；确认无误后询问用户是否删除解压目录及安装目录下的明文 `bin\team\lan-team.txt`（凭证已持久化到本机数据库与 `machine-id.{key,pem}`，后续重启无需保留该文件）。
+   向用户汇报：本次是新装还是升级、安装目录、`directory_url`、`listen_addr`（未共享项目时应为空，即 0 入站端口）、已共享/已挂载项目列表。老机覆盖升级会自动保留 `team.db` 与 `machine-id.{key,pem}`、自动继承旧版 `directory_url`，并将已加入项目的活跃远端机器补录进 `lan_peers`，现有会话无需重贴邀请码。
 
 ---
 
@@ -122,19 +117,19 @@ $exe = Join-Path $pkg 'bin\team\agentlink.exe'
 
 ### 2. 安全红线（必须严格遵守）
 
-1. **严禁读取或回显入网凭证**：不得使用 `Get-Content` / `cat` / `type` 读取并打印 `lan-team.txt`、`agt1:` 团队码或 `agl1:` 加入码的内容到对话上下文或日志中；不得要求用户把 `agt1:` / `agl1:` 明文粘贴到对话框。
-2. **严禁命令行传码**：绝不使用 `--code` 传团队码或加入码；只允许通过 `--file <路径>`、`--code-stdin` 或 `--from-package` 传递。
-3. **严禁入库**：不得把 `lan-team.txt`、真实服务器地址、快照导出文件、`%APPDATA%\AgentLink` 下的数据文件提交到任何 Git 仓库。
-4. **保护本地数据**：覆盖升级或注销团队时，严禁删除 `%APPDATA%\AgentLink`（必须保留 `team.db` 与 `machine-id.{key,pem}`）。
-5. **先确认再变更**：执行建队、入网、共享项目、设置白名单、中心迁移、吊销机器、退出团队、修改防火墙或安装开始菜单前，必须先向用户确认角色与目标。
+1. **严禁读取或回显邀请码**：不得使用 `Get-Content` / `cat` / `type` 读取并打印 `agl1:` 项目邀请码的内容到对话上下文或日志中；不得要求用户把 `agl1:` 明文粘贴到对话框。
+2. **严禁命令行传码**：绝不使用 `--code` 传邀请码；只允许通过 `--file <路径>` 或 `--code-stdin` 传递。
+3. **严禁入库**：不得把真实服务器地址、邀请码文件、快照导出文件、`%APPDATA%\AgentLink` 下的数据文件提交到任何 Git 仓库。
+4. **保护本地数据**：覆盖升级时，严禁删除 `%APPDATA%\AgentLink`（必须保留 `team.db` 与 `machine-id.{key,pem}`）。
+5. **先确认再变更**：执行配置注册服务器、开启共享、作废邀请码、移除机器、中心迁移或安装开始菜单前，必须先向用户确认角色与目标。
 
 ### 3. 先向用户确认 1 句角色
 
 开始操作前，请先确认用户要在当前电脑上执行哪种场景：
 
 - **场景 A：纯本机多 Agent 协调**（不连接任何远程注册服务器，默认模式）
-- **场景 B：中心机（电脑 A）**（初始化团队、注册本机，并将选定项目共享给团队）
-- **场景 C：参与机 / 热备机（电脑 B）**（一次性注册机器、自动发现共享项目，**0 入站端口**）
+- **场景 B：项目托管机 / 中心机（电脑 A）**（配置可选注册服务器，共享选定项目并生成 `agl1:` 邀请码）
+- **场景 C：参与机 / 热备机（电脑 B）**（粘贴托管机发来的 `agl1:` 项目邀请码接入，**0 入站端口**）
 - **场景 D：覆盖升级、热备迁移或日常排查**
 
 ---
@@ -170,7 +165,7 @@ Write-Output ("SHA256 check failed count: " + $failed)
 & $exe team lan status
 ```
 
-说明：若提示 `team service is not running`，表示本地后台服务尚未启动；后续执行 `Start-AgentLink.cmd` 或 `team create` / `team lan register` 会自动拉起服务。
+说明：若提示 `team service is not running`，表示本地后台服务尚未启动；后续执行 `Start-AgentLink.cmd` 或 `team create` / `team lan set-directory` 会自动拉起服务。
 
 ### 3. 可选：新机一键安装或创建快捷方式（须经用户同意）
 
@@ -180,7 +175,7 @@ Write-Output ("SHA256 check failed count: " + $failed)
 powershell -NoProfile -ExecutionPolicy Bypass -File (Join-Path $pkg 'scripts\Install-AgentLink.ps1') -NonInteractive
 ```
 
-说明：默认安装到 `%LOCALAPPDATA%\AgentLink`，完成后自动将 `bin\team` 加入当前用户 `PATH`（新开终端可直接运行 `agentlink`；当前终端可更新 `$exe = Join-Path $env:LOCALAPPDATA 'AgentLink\bin\team\agentlink.exe'`），且包内若含可选的 `registry-server.txt` 或 `bin\team\lan-team.txt`，安装脚本会自动一并复制到安装目录。若只需为当前解压目录单独创建入口并配置用户 `PATH`，可双击 `安装到开始菜单.cmd`，或在 PowerShell 中运行：
+说明：默认安装到 `%LOCALAPPDATA%\AgentLink`，完成后自动将 `bin\team` 加入当前用户 `PATH`（新开终端可直接运行 `agentlink`；当前终端可更新 `$exe = Join-Path $env:LOCALAPPDATA 'AgentLink\bin\team\agentlink.exe'`），且包内若含可选的 `registry-server.txt`，安装脚本会自动一并复制到安装目录。若只需为当前解压目录单独创建入口并配置用户 `PATH`，可双击 `安装到开始菜单.cmd`，或在 PowerShell 中运行：
 
 ```powershell
 powershell -NoProfile -ExecutionPolicy Bypass -File (Join-Path $pkg 'scripts\Install-TeamStartMenu.ps1') -Pin -Desktop
@@ -188,7 +183,7 @@ powershell -NoProfile -ExecutionPolicy Bypass -File (Join-Path $pkg 'scripts\Ins
 
 ### 4. 检测包内预置的中心注册服务器地址（可选）
 
-便携包根目录可能预置可选文件 `registry-server.txt`（仅包含中心注册服务器地址，例如 `http://<IP>:18670`，**不含**任何 `agt1:` 团队密钥或项目数据）：
+便携包根目录可能预置可选文件 `registry-server.txt`（仅包含中心注册服务器地址，例如 `http://<IP>:18670`，**不含**任何密钥或项目数据）：
 
 ```powershell
 $regFile = Join-Path $pkg 'registry-server.txt'
@@ -196,74 +191,59 @@ $regUrl = if (Test-Path -LiteralPath $regFile -PathType Leaf) { (Get-Content -Li
 ```
 
 - **场景 A（纯本机模式）**：必须继续保持零外联，忽略 `$regUrl`。
-- **场景 B（中心机建队）或 `team lan set-directory`**：若 `$regUrl` 非空，AI 可直接复用该地址向用户确认，无需再让用户手输服务器 IP（仍须先确认团队名与本机角色）。
-- **场景 C（参与机加入已有团队）**：`registry-server.txt` 仅提供注册服务器地址，**不包含** `agt1:` 团队凭证；加入已有团队仍须通过 `lan-team.txt`（`--from-package` / `--file`）或由用户在菜单 `18` / 看板粘贴 `agt1:` 完成。
+- **场景 B（托管机）或场景 C（参与机）**：若 `$regUrl` 非空且用户确认使用跨机协作，可执行 `& $exe team lan set-directory --from-package` 保存该地址；该地址仅用于中心机换 IP 后自动续连（`POST /v1/publish` 与 `POST /v1/lookup`），**不授予任何项目访问权限**。
 
 ---
 
 ## 三、场景 A：纯本机模式（零外联）
 
-用户不打算跨机协作时，**不要**执行 `team lan team-init` 或 `team lan register`。
+用户不打算跨机协作时，**不要**开启项目共享或接入远端项目。
 
 - 直接运行 `Start-AgentLink.cmd` 使用菜单 `1`/`2`/`3`/`4`，或使用 `team create` / `team join` / `team dashboard`。
 - 预期成功标志：
-  - `team lan status` 返回 `"registered": false`；
+  - `shared_projects` 与 `remote_projects` 均为空；
   - `%APPDATA%\AgentLink\team\` 下**不会**生成 `machine-id.key` 与 `machine-id.pem`；
   - **0 个入站监听端口**、**0 个防火墙弹窗**、**0 次外联请求**。
 
 ---
 
-## 四、场景 B：中心机（电脑 A）
+## 四、场景 B：项目托管机 / 中心机（电脑 A）
 
 先向用户确认以下信息（不要自行编造）：
-1. **团队名称**（例如 `DevTeam`）；
-2. **远程注册服务器地址**（格式 `http://<注册服务器IP>:18670`；若 `$pkg\registry-server.txt` 已存在，直接按第二节第 4 条读取 `$regUrl` 并向用户确认，无需再次询问 IP；若无该文件且用户也不指定，则走无目录服务兜底）；
-3. **本机显示名**（可选，留空默认使用 OS 主机名）。
+1. **可选中心注册服务器地址**（格式 `http://<注册服务器IP>:18670`；若 `$pkg\registry-server.txt` 已存在，向用户确认后可直接用 `--from-package`；留空则仅靠邀请码局域网直连）；
+2. **本机显示名**（可选，留空默认使用 OS 主机名）。
 
-### 1. 初始化团队并安全保存团队码（严禁回显 `agt1:` 明文）
-
-```powershell
-$teamName = '<用户提供的团队名>'
-$regUrl = 'http://<用户提供的注册服务器IP>:18670'
-$codeFile = Join-Path $pkg 'lan-team.txt'
-$init = (& $exe team lan team-init --name $teamName --directory $regUrl | Out-String) | ConvertFrom-Json
-if (-not $init.ok -or -not $init.team_code) { throw 'team-init failed' }
-[System.IO.File]::WriteAllText($codeFile, $init.team_code, (New-Object System.Text.UTF8Encoding($false)))
-Write-Output ("ok={0} team={1} machine_id={2} saved_to={3}" -f $init.ok, $init.team_config.team_name, $init.machine_id, $codeFile)
-```
-
-> 安全提醒：上面只输出 `ok`、`team`、`machine_id` 和保存路径，**绝不要把 `$init.team_code` 打印到对话中**。
-
-### 2. 本机一次性注册与日常维护
+### 1. 配置可选中心注册服务器与本机显示名
 
 ```powershell
-& $exe team lan register --file $codeFile
-# 如需自定义显示名，加上 --name "<本机显示名>"
-# 注册前后随时修改本机展示名称（自动同步到注册服务器与已连接中心机）：
-& $exe team lan rename --name "<新显示名>"
-# 变更或清空中心注册服务器地址（成功后会返回新的 agt1: 团队码）：
-& $exe team lan set-directory --directory-url "http://<新地址>:18670"
+& $exe team lan set-directory --directory-url "http://<用户提供的注册服务器IP>:18670"
+# 若包内已带 registry-server.txt：
+# & $exe team lan set-directory --from-package
+# 如需清空中心注册服务器地址：
+# & $exe team lan set-directory --directory-url ""
+# 随时修改本机展示名称：
+& $exe team lan rename --name "<本机显示名>"
 ```
 
-预期：`ok: true`、`registered: true`、`team_config.last_ip` 为本机局域网 IPv4（非 `127.0.0.1`）。
-
-### 3. 共享选定项目并提醒防火墙
+### 2. 共享选定项目并生成项目邀请码（严禁回显 `agl1:` 明文）
 
 1. 若还没有项目，让用户通过 `Start-AgentLink.cmd` 菜单 `1` 创建，或在已获授权的会话中执行 `team create --project "<项目名>"`，取得 `<项目UUID>`。
-2. 共享该项目给团队：
+2. 共享该项目并把邀请码直接写入本地临时文件（绝不要把 `join_code` 打印到对话中）：
 
 ```powershell
-& $exe team lan share --project <项目UUID>
+$inviteFile = Join-Path $pkg 'project-invite.txt'
+$res = (& $exe team lan share --project <项目UUID> | Out-String) | ConvertFrom-Json
+if (-not $res.ok -or -not $res.join_code) { throw 'share failed' }
+[System.IO.File]::WriteAllText($inviteFile, $res.join_code, (New-Object System.Text.UTF8Encoding($false)))
+Write-Output ("ok={0} listen={1} saved_to={2}" -f $res.ok, $res.listen_addr, $inviteFile)
 ```
 
-3. 可选：限制仅指定机器可见（恢复全团队可见用 `--all`）：
-
-```powershell
-& $exe team lan allowlist --project <项目UUID> --machines <machine_id1>,<machine_id2>
-```
-
-4. **防火墙提醒**：仅中心机首次共享时开放 `TCP 46172`。请提醒用户在 Windows 防火墙弹窗中仅勾选**专用网络 / 局域网**允许入站（不要勾选公用网络）。若未弹窗且其他机器连不上，提醒用户确认本机网络配置文件为“专用”并放行入站 `TCP 46172`（仅限专用网络）。
-5. **把团队码交给电脑 B**：告诉用户将 `$pkg\lan-team.txt`（或通过菜单 `18` 复制的 `agt1:` 团队码）通过私密渠道安全传给另一台电脑；传递完成后提醒用户按需删除临时明文文件。
+3. 邀请码**长期有效，可随时作废或重新生成**：
+   - 重新生成（旧码立即作废，已接入机器不受影响）：`& $exe team lan share --project <项目UUID> --rotate-token`
+   - 仅作废当前邀请码（已接入机器不受影响）：`& $exe team lan revoke-invite --project <项目UUID>`
+   - 仅从此项目移除某台机器（不影响其他项目）：`& $exe team lan revoke-machine --project <项目UUID> --machine <machine_id>`
+4. **防火墙提醒**：仅托管机首次共享时开放 `TCP 46172`。请提醒用户在 Windows 防火墙弹窗中仅勾选**专用网络 / 局域网**允许入站（不要勾选公用网络）。
+5. **把邀请码交给电脑 B**：告诉用户将 `$inviteFile`（或通过看板/菜单 `18 → 3` 复制的 `agl1:` 邀请码）通过私密渠道传给对方，传递完成后删除临时文件。
 
 ---
 
@@ -271,42 +251,28 @@ Write-Output ("ok={0} team={1} machine_id={2} saved_to={3}" -f $init.ok, $init.t
 
 > 明确告知用户：参与机和热备机不监听任何入站端口，**无需修改 Windows 防火墙**。
 
-### 1. 一次性机器级注册（三选一，严禁读取/回显文件内容）
+### 1. 可选：配置同一个中心注册服务器地址
 
-- **方式 1（便携包 `bin\team\lan-team.txt` 已存在）**：征得用户确认后执行：
+若包内附带 `registry-server.txt` 或用户提供了注册服务器地址，执行 `& $exe team lan set-directory --from-package`（或 `--directory-url "<URL>"`），用于中心机 DHCP 换 IP 后自动续连。
+
+### 2. 凭项目邀请码接入项目（严禁读取/回显 `agl1:` 明文）
+
+- **方式 1（托管机已发来临时文件）**：**不要**读取该文件内容，直接执行：
   ```powershell
-  & $exe team lan register --from-package
+  & $exe team lan attach --file '<agl1临时文件路径>'
   ```
-- **方式 2（用户已将 `agt1:` 写入本地文件，如 `$pkg\lan-team.txt`）**：**不要**读取该文件内容，直接执行：
-  ```powershell
-  & $exe team lan register --file (Join-Path $pkg 'lan-team.txt')
-  ```
-  注册成功后，询问用户是否删除临时 `lan-team.txt`（以后重启/换 IP 会复用持久 `machine-id.{key,pem}` 自动重注册，不再需要该文件）。
-- **方式 3（纯人工粘贴）**：请用户双击 `Start-AgentLink.cmd` → 进入菜单 `18`，按提示自行粘贴 `agt1:` 团队码完成注册。
+  接入完成后提醒用户删除该临时文件。
+- **方式 2（纯人工粘贴）**：请用户双击 `Start-AgentLink.cmd` → 进入菜单 `18 → 4`（或在看板右上角「跨机协作设置」的「加入其他机器的项目」中），自行粘贴 `agl1:` 项目邀请码完成接入。
 
-### 2. 验证注册与自动发现
-
-等待 3–10 秒后执行：
+### 3. 验证接入状态
 
 ```powershell
 & $exe team lan status
 ```
 
 预期成功标志：
-- `registered: true`；
 - `listen_addr` 为空（确认参与机 **0 入站端口**）；
-- `team_machines` 中能看到中心机（含 `machine_id` 与局域网 IP）；
-- `remote_projects` 中自动出现中心机已共享的项目名称与 `<项目UUID>`（`center_addrs` 指向中心机 `<局域网IP>:46172`）。
-
-### 3. 无注册服务器兜底（`agl1:` 加入码）
-
-仅在没有使用注册服务器时启用：请用户在中心机生成 `agl1:` 加入码并保存到本地临时文件（不要粘进对话框），AI 不读取文件内容，直接执行：
-
-```powershell
-& $exe team lan attach --file '<agl1临时文件路径>'
-```
-
-执行完成后提醒用户删除该临时文件。
+- `remote_projects` 中出现托管机共享的目标项目名称与 `<项目UUID>`。
 
 ### 4. 按需加入会话（三端统一，严格区分平台）
 
@@ -336,16 +302,16 @@ Write-Output ("ok={0} team={1} machine_id={2} saved_to={3}" -f $init.ok, $init.t
 | 查看离队记录（主控/中心） | `& $exe team departures` |
 | 打开本机看板（不自动开浏览器加 `--no-open`） | `& $exe team dashboard` |
 | 修改本机显示名 | `& $exe team lan rename --name "<名称>"` |
-| 变更或清空中心注册服务器地址 | `& $exe team lan set-directory --directory-url "<URL>"` |
-| 更换团队码（旧码作废，不影响已加入同事） | `& $exe team lan rotate-team-code`（需注册服务器 `agentlink-registry` 已同步升级） |
-| 取消共享项目（仅中心机） | `& $exe team lan unshare --project <UUID>` |
-| 退回纯本机模式（存在活跃共享项目或待补交暂存默认拦截，强退加 `--force`） | `& $exe team lan unregister` |
-| 吊销失联设备 | `& $exe team lan revoke-machine --machine <machine_id>` |
+| 变更或清空中心注册服务器地址 | `& $exe team lan set-directory --directory-url "<URL>"`（或 `--from-package`） |
+| 重新生成项目邀请码（旧码作废，已接入机器不受影响） | `& $exe team lan share --project <UUID> --rotate-token` |
+| 作废当前项目邀请码（已接入机器不受影响） | `& $exe team lan revoke-invite --project <UUID>` |
+| 取消共享项目（仅托管机） | `& $exe team lan unshare --project <UUID>` |
+| 从单个项目移除某台机器（不指定 `--project` 为全局吊销） | `& $exe team lan revoke-machine --project <UUID> --machine <machine_id>` |
 
 ### 2. 离线暂存与重启恢复
 
 - 中心机暂时离线时，参与机执行 `team send` 会自动写入本地 `lan_outbox` 并返回 `STAGED_OFFLINE` 与 `request_id`（可在 `team lan status` 的 `staged_outbox_count` 查看）。中心机恢复后按原编号自动幂等补发，**不要重复发件**。
-- 机器重启或 DHCP 变更 IP 后，AgentLink 自动用同一 `machine_id` 向注册服务器更新地址，无需重新粘贴 `agt1:`。
+- 机器重启或 DHCP 变更 IP 后，托管机自动调用 `/v1/publish` 更新地址，参与机直连失败后调用 `/v1/lookup` 自动追上新 IP，无需重新粘贴 `agl1:`。
 - 若出现 `UNKNOWN` 投递结果，遵守原约定：**不自动重发、不换路**，先按原 ID 查询状态。
 
 ### 3. 热备 Pull（0 端口）与中心迁移
@@ -378,8 +344,8 @@ Write-Output ("ok={0} team={1} machine_id={2} saved_to={3}" -f $init.ok, $init.t
 
 | 现象 / 报错 | 原因与处理 |
 |---|---|
-| 提示粘贴了 `agl1:` 而不是 `agt1:`（或相反） | 团队注册码（`agt1:`）用于机器注册 `register`；加入码（`agl1:`）用于兜底项目接入 `attach`，不要混用。 |
-| 参与机一直连不上中心机 `46172` | 检查是否同一局域网、中心机网络配置文件是否为“专用”、中心机防火墙是否放行 `TCP 46172` 入站；确认 `team lan status` 中 `center_addrs` IP 是否最新。 |
+| 提示已取消 `agt1:` 团队码 | 新版已废除团队码，请向项目托管机索取 `agl1:` 项目邀请码并通过 `team lan attach` 接入。 |
+| 参与机一直连不上托管机 `46172` | 检查是否同一局域网、托管机网络配置文件是否为“专用”、托管机防火墙是否放行 `TCP 46172` 入站；确认 `team lan status` 中 `center_addrs` IP 是否最新。 |
 | 提示协议版本不兼容 / HTTP 426 | 两台机器 `lan_protocol_version` 不一致（本版为 `1`），按上面的覆盖升级步骤统一升级。 |
-| `project has been migrated and retired` | 该项目已迁出并在本机退役锁定（只读保护），请切换到新的中心机继续协作。 |
-| `team lan register` 返回 `warning` 称暂无法连注册服务器 | 本地配置已保存，检查网络或注册服务器地址/端口 `18670` 是否可达，后台会自动重试。 |
+| `project has been migrated and retired` | 该项目已迁出并在本机退役锁定（只读保护），请切换到新的托管机继续协作。 |
+| `team lan share` 或 `set-directory` 返回 `warning` 称暂无法连注册服务器 | 本地配置已保存，局域网直连仍可用；检查网络或注册服务器地址/端口 `18670` 是否可达，后台会自动重试。 |
