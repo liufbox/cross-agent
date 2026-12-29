@@ -259,6 +259,9 @@
     .lan-modal-panel{width:min(640px,100%)}
     .lan-head{display:flex;align-items:center;justify-content:space-between;gap:10px;margin-bottom:10px}
     .lan-head h3{margin:0;font-size:15px;color:#1e3f3a}
+    .lan-tabs{display:flex;gap:6px;margin:0 0 12px;border-bottom:1px solid #e1e8e2;padding-bottom:8px;flex-wrap:wrap}
+    .lan-tab{border:1px solid #d4ddd6;background:#f7f9f7;color:#3b524c;border-radius:7px;padding:6px 11px;font-size:12px;font-weight:600;cursor:pointer}
+    .lan-tab[aria-selected=true]{background:#1f5e4b;color:#fff;border-color:#1f5e4b}
     .lan-status-card{padding:10px 12px;border:1px solid #d7e4dc;border-radius:8px;background:#f3f8f4;margin-bottom:12px;font-size:12px;color:#244841}
     .lan-status-card.local{border-color:#e0e2da;background:#f7f7f2;color:#4d5b57}
     .lan-status-card small{display:block;margin-top:4px;color:#64746d;font-size:11px;line-height:1.5}
@@ -301,9 +304,6 @@
     .pending-rotation-item{display:flex;align-items:center;justify-content:space-between;gap:10px;flex-wrap:wrap}
     .pending-rotation-actions{display:inline-flex;gap:7px;flex-wrap:wrap}
     .rotate-pending-pill{display:inline-block;margin-left:5px;border-radius:4px;background:#fff1d6;color:#7c4a12;border:1px solid #e6c68a;padding:1px 5px;font-size:10px;font-weight:600;vertical-align:middle}
-    .lan-allowlist-box{margin-top:10px;padding:9px 10px;border:1px solid #dbe4dd;border-radius:7px;background:#f8faf8;font-size:12px}
-    .lan-allowlist-box label{display:flex;align-items:center;gap:6px;margin:4px 0;font-size:11.5px;color:#2e423e}
-    .lan-allowlist-peers{margin:6px 0 6px 18px;display:flex;flex-direction:column;gap:2px}
   </style>
 </head>
 <body>
@@ -3009,6 +3009,11 @@
     function openLanModal(focusField=''){
       state.lanModalOpen=true;
       state.lanConfirm=null;
+      if(focusField==='rename'||focusField==='directory'){
+        state.lanTab='settings';
+      }else{
+        state.lanTab=activeProject()?'project':'join';
+      }
       renderLanModal(true);
       if(focusField==='rename'){
         setTimeout(()=>{try{const inp=$('#lan-rename-input');if(inp){inp.focus();inp.select()}}catch{}},0);
@@ -3083,62 +3088,130 @@
       }
       panel.append(statusCard);
 
-      const setupSec=el('section','lan-section');
-      setupSec.append(el('h4','','本机显示名与中心注册服务器'));
-      const renameRow=el('div','lan-inline-row');
-      const renameInput=el('input');renameInput.type='text';renameInput.id='lan-rename-input';renameInput.maxLength=64;renameInput.value=lan?.machine_name||'';renameInput.placeholder='例如：研发主机-A / 办公台式机';
-      const renameBtn=el('button','ctrl-btn','保存名称');renameBtn.type='button';renameBtn.disabled=unavailable;
-      const submitRename=async()=>{
-        const nextName=renameInput.value.trim();
-        if(!nextName){showCtrlToast('请输入机器名称。','warn');return}
-        renameBtn.disabled=true;
-        const {data}=await postControlAPI('lan/rename-machine',{name:nextName});
-        if(!data.ok){renameBtn.disabled=false;showCtrlToast(data.error||'修改机器名称失败。','err');return}
-        if(data.warning){showCtrlToast(data.warning,'warn')}else{showCtrlToast(`已更新本机名称为「${data.machine_name||nextName}」。`,'ok')}
-        await refresh();
-        renderLanModal(true);
-      };
-      renameBtn.addEventListener('click',submitRename);
-      renameInput.addEventListener('keydown',ev=>{if(ev.key==='Enter'&&!ev.isComposing&&!renameBtn.disabled){ev.preventDefault();submitRename()}});
-      renameRow.append(renameInput,renameBtn);
-      setupSec.append(renameRow);
-
-      setupSec.append(el('p','detection-note','所有协作电脑填写同一个中心注册服务器地址，用于中心机换 IP 后自动续连；留空则仅靠邀请码局域网直连。不共享项目时零外联、零端口。'));
-      const dirRow=el('div','lan-inline-row');
-      const dirEdit=el('input');dirEdit.type='text';dirEdit.id='lan-dir-input';dirEdit.value=curDirUrl;dirEdit.placeholder='例如：http://192.168.1.10:18670 或 https://...';
-      const dirSaveBtn=el('button','ctrl-btn primary','保存地址');dirSaveBtn.type='button';dirSaveBtn.disabled=unavailable;
-      const saveDir=async(payload,emptyMsg)=>{
-        dirSaveBtn.disabled=true;
-        const {data}=await postControlAPI('lan/set-directory',payload);
-        if(!data.ok){dirSaveBtn.disabled=false;showCtrlToast(data.error||'保存中心注册服务器地址失败。','err');return}
-        if(data.warning){showCtrlToast(data.warning,'warn')}else{showCtrlToast(emptyMsg||(payload.directory_url||payload.from_package?'已保存中心注册服务器地址。':'已清空中心注册服务器地址（保留局域网直连）。'),'ok')}
-        await refresh();
-        renderLanModal(true);
-      };
-      dirSaveBtn.addEventListener('click',()=>saveDir({directory_url:dirEdit.value.trim()}));
-      dirEdit.addEventListener('keydown',ev=>{if(ev.key==='Enter'&&!ev.isComposing&&!dirSaveBtn.disabled){ev.preventDefault();saveDir({directory_url:dirEdit.value.trim()})}});
-      dirRow.append(dirEdit,dirSaveBtn);
-      if(curDirUrl){
-        const clearDirBtn=el('button','ctrl-btn','清空地址');clearDirBtn.type='button';clearDirBtn.disabled=unavailable;
-        clearDirBtn.addEventListener('click',()=>saveDir({directory_url:''}));
-        dirRow.append(clearDirBtn);
-      }
-      if(pkgDirUrl&&pkgDirUrl!==curDirUrl){
-        const pkgDirBtn=el('button','ctrl-btn','读取安装包地址');pkgDirBtn.type='button';pkgDirBtn.disabled=unavailable;
-        pkgDirBtn.addEventListener('click',()=>saveDir({from_package:true},'已从安装包 registry-server.txt 读取并保存中心注册服务器地址。'));
-        dirRow.append(pkgDirBtn);
-      }
-      setupSec.append(dirRow);
-      panel.append(setupSec);
-
-      appendLanCodeBox(panel);
-
       const p=activeProject();
+      const activeTab=(state.lanTab==='join'||state.lanTab==='settings')?state.lanTab:'project';
+      const tabBar=el('div','lan-tabs');tabBar.setAttribute('role','tablist');tabBar.setAttribute('aria-label','跨机协作操作分类');
+      const tabs=[
+        {id:'project',label:p&&p.lan_role==='participant'?'当前项目设置':'邀请别人加入'},
+        {id:'join',label:'接入别人的项目'},
+        {id:'settings',label:'本机与服务器'},
+      ];
+      for(const t of tabs){
+        const tb=el('button','lan-tab',t.label);
+        tb.type='button';
+        tb.setAttribute('role','tab');
+        tb.setAttribute('aria-selected',String(activeTab===t.id));
+        tb.addEventListener('click',()=>{
+          if(state.lanTab===t.id)return;
+          state.lanTab=t.id;
+          state.lanConfirm=null;
+          renderLanModal(true);
+        });
+        tabBar.append(tb);
+      }
+      panel.append(tabBar);
+
+      if(activeTab==='settings'){
+        const setupSec=el('section','lan-section');
+        setupSec.style.borderTop='0';setupSec.style.paddingTop='0';setupSec.style.marginTop='0';
+        setupSec.append(el('h4','','本机显示名'));
+        const renameRow=el('div','lan-inline-row');
+        const renameInput=el('input');renameInput.type='text';renameInput.id='lan-rename-input';renameInput.maxLength=64;renameInput.value=lan?.machine_name||'';renameInput.placeholder='例如：研发主机-A / 办公台式机';
+        const renameBtn=el('button','ctrl-btn','保存名称');renameBtn.type='button';renameBtn.disabled=unavailable;
+        const submitRename=async()=>{
+          const nextName=renameInput.value.trim();
+          if(!nextName){showCtrlToast('请输入机器名称。','warn');return}
+          renameBtn.disabled=true;
+          const {data}=await postControlAPI('lan/rename-machine',{name:nextName});
+          if(!data.ok){renameBtn.disabled=false;showCtrlToast(data.error||'修改机器名称失败。','err');return}
+          if(data.warning){showCtrlToast(data.warning,'warn')}else{showCtrlToast(`已更新本机名称为「${data.machine_name||nextName}」。`,'ok')}
+          await refresh();
+          renderLanModal(true);
+        };
+        renameBtn.addEventListener('click',submitRename);
+        renameInput.addEventListener('keydown',ev=>{if(ev.key==='Enter'&&!ev.isComposing&&!renameBtn.disabled){ev.preventDefault();submitRename()}});
+        renameRow.append(renameInput,renameBtn);
+        setupSec.append(renameRow);
+
+        const dirHead=el('h4','','中心注册服务器（可选）');dirHead.style.marginTop='14px';
+        setupSec.append(dirHead);
+        setupSec.append(el('p','detection-note','所有协作电脑填写同一个地址，用于中心机换 IP 后自动续连；留空则仅靠邀请码局域网直连。不共享项目时零外联、零端口。'));
+        const dirRow=el('div','lan-inline-row');
+        const dirEdit=el('input');dirEdit.type='text';dirEdit.id='lan-dir-input';dirEdit.value=curDirUrl;dirEdit.placeholder='例如：http://192.168.1.10:18670 或 https://...';
+        const dirSaveBtn=el('button','ctrl-btn primary','保存地址');dirSaveBtn.type='button';dirSaveBtn.disabled=unavailable;
+        const saveDir=async(payload,emptyMsg)=>{
+          dirSaveBtn.disabled=true;
+          const {data}=await postControlAPI('lan/set-directory',payload);
+          if(!data.ok){dirSaveBtn.disabled=false;showCtrlToast(data.error||'保存中心注册服务器地址失败。','err');return}
+          if(data.warning){showCtrlToast(data.warning,'warn')}else{showCtrlToast(emptyMsg||(payload.directory_url||payload.from_package?'已保存中心注册服务器地址。':'已清空中心注册服务器地址（保留局域网直连）。'),'ok')}
+          await refresh();
+          renderLanModal(true);
+        };
+        dirSaveBtn.addEventListener('click',()=>saveDir({directory_url:dirEdit.value.trim()}));
+        dirEdit.addEventListener('keydown',ev=>{if(ev.key==='Enter'&&!ev.isComposing&&!dirSaveBtn.disabled){ev.preventDefault();saveDir({directory_url:dirEdit.value.trim()})}});
+        dirRow.append(dirEdit,dirSaveBtn);
+        if(curDirUrl){
+          const clearDirBtn=el('button','ctrl-btn','清空地址');clearDirBtn.type='button';clearDirBtn.disabled=unavailable;
+          clearDirBtn.addEventListener('click',()=>saveDir({directory_url:''}));
+          dirRow.append(clearDirBtn);
+        }
+        if(pkgDirUrl&&pkgDirUrl!==curDirUrl){
+          const pkgDirBtn=el('button','ctrl-btn','读取安装包地址');pkgDirBtn.type='button';pkgDirBtn.disabled=unavailable;
+          pkgDirBtn.addEventListener('click',()=>saveDir({from_package:true},'已从安装包 registry-server.txt 读取并保存中心注册服务器地址。'));
+          dirRow.append(pkgDirBtn);
+        }
+        setupSec.append(dirRow);
+        panel.append(setupSec);
+        return;
+      }
+
+      if(activeTab==='join'){
+        const attachSec=el('section','lan-section');
+        attachSec.style.borderTop='0';attachSec.style.paddingTop='0';attachSec.style.marginTop='0';
+        attachSec.append(el('h4','','把同事电脑上的项目接入本机'));
+        attachSec.append(el('p','detection-note','当其他人在他的电脑上建好项目并发来 agl1: 邀请码时，粘贴到下方；接入后该项目会出现在左侧列表，随后用菜单 2 把本机会话加入即可。'));
+        const attachInput=el('textarea','lan-textarea');attachInput.placeholder='粘贴同事发来的 agl1: 项目邀请码';
+        const attachActions=el('div','ctrl-actions');
+        const attachBtn=el('button','ctrl-btn primary','接入对方项目');attachBtn.type='button';attachBtn.disabled=unavailable;
+        attachBtn.addEventListener('click',async()=>{
+          const code=attachInput.value.trim();
+          if(!code){showCtrlToast('请先粘贴 agl1: 项目邀请码。','warn');return}
+          attachBtn.disabled=true;
+          const {data}=await postControlAPI('lan/attach',{code});
+          attachInput.value='';
+          if(!data.ok){attachBtn.disabled=false;showCtrlToast(data.error||'接入对方项目失败。','err');return}
+          if(data.join_prompt){
+            let copied=false;
+            try{if(navigator.clipboard?.writeText){await navigator.clipboard.writeText(data.join_prompt);copied=true}}catch{}
+            state.lanCodeBox={title:'已接入对方项目 · 菜单 2 加入提示',text:data.join_prompt,note:copied?'已自动复制到剪贴板，请直接粘贴到目标会话发送。':'剪贴板受限，请手动复制下方加入提示。'};
+            showCtrlToast(copied?'已接入对方项目，并自动复制加入提示。':'已接入对方项目，请在下方复制加入提示。','ok');
+          }else{
+            showCtrlToast('已接入对方项目。','ok');
+          }
+          await refresh();
+          renderLanModal(true);
+        });
+        attachActions.append(attachBtn);
+        attachSec.append(attachInput,attachActions);
+        panel.append(attachSec);
+        appendLanCodeBox(panel);
+        return;
+      }
+
+      if(!p){
+        const emptySec=el('section','lan-section');
+        emptySec.style.borderTop='0';emptySec.style.paddingTop='0';emptySec.style.marginTop='0';
+        emptySec.append(el('p','detection-note','当前未选中项目。请先在左侧选择一个项目再邀请别人加入，或切换到「接入别人的项目」粘贴同事发来的邀请码。'));
+        panel.append(emptySec);
+        return;
+      }
       if(p){
         const pSec=el('section','lan-section');
+        pSec.style.borderTop='0';pSec.style.paddingTop='0';pSec.style.marginTop='0';
         const ri=lanRoleInfo(p);
         const centerLabel=p.center_machine_name?` · 托管机：${p.center_machine_name}`:'';
-        pSec.append(el('h4','',`当前项目：${p.name||shortId(p.project)}${ri?`（${ri.label}）`:''}${centerLabel}`));
+        const headingText=p.lan_role==='participant'?`当前项目：${p.name||shortId(p.project)}${ri?`（${ri.label}）`:''}${centerLabel}`:`把其他电脑拉进当前项目「${p.name||shortId(p.project)}」`;
+        pSec.append(el('h4','',headingText));
         const pActions=el('div','ctrl-actions');
         if(p.lan_retired){
           pSec.append(el('p','detection-note','此项目托管中心已迁移至其他机器，当前节点已停写。'));
@@ -3224,7 +3297,7 @@
           const sharedProj=(Array.isArray(lan?.shared_projects)?lan.shared_projects:[]).find(sp=>String(sp.project||'').toLowerCase()===String(p.project||'').toLowerCase())||null;
           const hasToken=!!sharedProj?.has_join_token;
           pSec.append(el('p','detection-note',hasToken?'当前邀请码状态：长期有效（可随时作废或重新生成，只有项目托管机能发起邀请码）。':'当前邀请码状态：已作废（新机器无法加入，已接入机器不受影响）。'));
-          const rotateBtn=el('button','ctrl-btn primary','重新生成邀请码（旧码作废）');rotateBtn.type='button';rotateBtn.disabled=unavailable;
+          const rotateBtn=el('button','ctrl-btn primary','生成新邀请码（旧码作废）');rotateBtn.type='button';rotateBtn.disabled=unavailable;
           rotateBtn.addEventListener('click',()=>{
             state.lanConfirm={action:'rotate',project:p.project};
             renderLanModal(true);
@@ -3386,35 +3459,9 @@
           pActions.append(shareBtn);
           pSec.append(el('p','detection-note','默认项目仅在本机可见。点击开启共享后仅本机监听 TCP 46172，并生成只有收到邀请码的机器才能加入的 agl1: 项目邀请码。'),pActions);
         }
+        appendLanCodeBox(pSec);
         panel.append(pSec);
       }
-
-      const attachSec=el('section','lan-section');
-      attachSec.append(el('h4','','加入其他机器的项目（粘贴 agl1: 项目邀请码）'));
-      const attachInput=el('textarea','lan-textarea');attachInput.placeholder='粘贴项目托管机发来的 agl1: 项目邀请码';
-      const attachActions=el('div','ctrl-actions');
-      const attachBtn=el('button','ctrl-btn primary','加入该项目');attachBtn.type='button';attachBtn.disabled=unavailable;
-      attachBtn.addEventListener('click',async()=>{
-        const code=attachInput.value.trim();
-        if(!code){showCtrlToast('请先粘贴 agl1: 项目邀请码。','warn');return}
-        attachBtn.disabled=true;
-        const {data}=await postControlAPI('lan/attach',{code});
-        attachInput.value='';
-        if(!data.ok){attachBtn.disabled=false;showCtrlToast(data.error||'加入远程项目失败。','err');return}
-        if(data.join_prompt){
-          let copied=false;
-          try{if(navigator.clipboard?.writeText){await navigator.clipboard.writeText(data.join_prompt);copied=true}}catch{}
-          state.lanCodeBox={title:'已接入远程项目 · 菜单 2 加入提示',text:data.join_prompt,note:copied?'已自动复制到剪贴板，请直接粘贴到目标会话发送。':'剪贴板受限，请手动复制下方加入提示。'};
-          showCtrlToast(copied?'已接入远程项目，并自动复制加入提示。':'已接入远程项目，请在下方复制加入提示。','ok');
-        }else{
-          showCtrlToast('已接入远程项目。','ok');
-        }
-        await refresh();
-        renderLanModal(true);
-      });
-      attachActions.append(attachBtn);
-      attachSec.append(attachInput,attachActions);
-      panel.append(attachSec);
     }
     function render(){const snap=state.snapshot;const hasProjects=!!snap?.projects?.length;projectOptions();const p=activeProject();const lanBtn=$('#lan-btn');const cluster=isClusterMode(snap);if(lanBtn){lanBtn.classList.toggle('lan-btn-active',cluster);lanBtn.classList.toggle('lan-btn-subtle',!cluster);const lanLabel=lanBtn.querySelector('span');if(lanLabel){const lName=String(snap?.lan?.machine_name||'').trim();lanLabel.textContent=cluster?`跨机协作 · ${lName||'本机'}`:'启用跨机协作'}}const errorBanner=$('#error-banner');errorBanner.classList.toggle('show',!!state.error);errorBanner.replaceChildren();if(state.error){const retryNote=state.retryCount>0&&state.lastRetryAt?` 已重试 ${safeCount(state.retryCount)} 次（${new Date(state.lastRetryAt).toLocaleTimeString('zh-CN',{hour:'2-digit',minute:'2-digit',second:'2-digit'})}），仍无法连接当前端口；若看板已关闭或换端口，请从开始菜单重开「AgentLink 项目看板」，重启后点此按钮即可自动重连。`:'';errorBanner.append(document.createTextNode(`${state.error}${state.lastSuccess?' 当前为上次成功快照。':''} 仅看板本地进程已退出或连接中断，不影响底层服务与现役会话；请在启动器菜单 9 重新打开看板；看板不会自动启动服务。也可从开始菜单/桌面打开「AgentLink 项目看板」（看板 24 小时无访问后会自动退出，断开期间新增/恢复/移出按钮将置灰）。${retryNote} `));const retryBtn=el('button','ctrl-btn',state.loading?'重连中…':'重试连接');retryBtn.type='button';retryBtn.disabled=!!state.loading;retryBtn.addEventListener('click',()=>{retryBtn.disabled=true;retryBtn.textContent='重连中…';refresh(true)});errorBanner.append(retryBtn)}const freshness=renderFreshness();const serviceOK=!!snap&&hasProjects&&snap.service_ok&&!state.error&&freshness==='fresh';const watchOK=!!snap&&hasProjects&&snap.watch_ok&&!state.error&&freshness==='fresh';$('#service-dot').className='dot '+(serviceOK?'ok':snap?'warn':'');$('#service-label').textContent=state.error?'连接失败':!snap?'服务未知':freshness!=='fresh'?(freshness==='stale'?'快照过期':'时间待核实'):!hasProjects?'暂无项目':snap.service_ok?'服务正常':'服务不可用';$('#watch-dot').className='dot '+(watchOK?'ok':snap?'warn':'');$('#watch-label').textContent=state.error?'监控状态未知':!snap?'监控未知':freshness!=='fresh'?(freshness==='stale'?'快照过期':'时间待核实'):!hasProjects?'暂无数据':snap.watch_ok?'监控正常':snap.service_ok?'监控未就绪':'监控不可用';$('#project-title').textContent=p?.name||'团队总览';const subEl=$('#project-subtitle');subEl.textContent=p?`${p.members?.length||0} 个会话 · 名册 v${safeCount(p.version)}`:snap?(hasProjects?'请选择一个项目查看统计':'本地目录中暂无项目'):'正在读取本地状态…';subEl.title=p&&Number(p.main_epoch)>0?`主控代次 ${safeCount(p.main_epoch)}`:'';const lanBadge=$('#project-lan-badge');if(lanBadge){const ri=hasCrossMachineProjects(snap)?lanRoleInfo(p):null;lanBadge.hidden=!ri;if(ri){lanBadge.className='lan-badge '+ri.cls;lanBadge.textContent=ri.label}}const lanEpoch=$('#project-lan-epoch');if(lanEpoch){lanEpoch.hidden=!(p&&p.lan_enabled);if(p&&p.lan_enabled)lanEpoch.textContent=`跨机代次 ${safeCount(p.lan_epoch)}`}const id=$('#project-id');id.hidden=!p;id.textContent=p?`项目 ${shortId(p.project)}`:'';updateMetrics(p);renderServiceAndProjectBars(p);renderChanges(p);renderCommunications(p);renderMembers(p);renderTasks(p);const issues=$('#issues');issues.replaceChildren();const alertItems=(snap?.issues||[]).map(issueMessage);if(p){if(Number(p.unknown)>0&&freshness==='fresh'){
         const activeTargets=[];
