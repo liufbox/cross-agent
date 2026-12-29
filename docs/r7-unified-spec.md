@@ -320,3 +320,4 @@ R7 单引擎架构与 R6.8（二级控制组、主动瘦身换班、批量收件
   - 对每个共享且未退役项目，自动将 `members` 中未退出/未退役且未被 `REVOKED` 或旧 `lan_project_allowlist` 排除的活跃远端 `machine_id` 补录进 `lan_peers(state='ACTIVE')`（`INSERT OR IGNORE` 绝不覆盖既有 `REVOKED` 墓碑）。
 - **滚动升级兼容**：若参与机尚保留旧 `lan_team_config` 且 `/v1/lookup` 未命中（中心机尚未升级到 `/v1/publish`），自动回退一次 `/v1/machines/list` 刷新中心地址。
 - **缺陷顺带修复**：`EnableLanSharing` 保留已有非空 `lan_locator`，防止重新共享时破坏参与机 `/v1/lookup` 续连；`opRevokeMachine --project` 改为仅项目级撤销，避免误踢其他项目。
+- **2 分钟空闲心跳与在线状态列**：空闲长轮询 `lanDefaultPollMS` / `lanMaxPollTimeoutMS` 与 `lanDefaultSyncInterval` 调整为 `120s`（`lanPollHTTPTimeout = 135s`、`IdleTimeout`/`IdleConnTimeout = 150s`），`last_seen_at` / `last_connected_at` 写盘节流调整为 `90s`（空机器名也刷新 `last_seen_at` 且不覆盖既有名称）；托管机看板「已接入本项目的机器」表拆分为「权限」（`已接入`/`已移除`）与「连接状态」（`≤240s` 显示绿色 `在线`，否则 `离线 · XX 前` 或 `从未连接`），对端关机不丢授权、重启自动连回。

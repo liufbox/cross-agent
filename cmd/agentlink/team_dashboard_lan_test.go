@@ -415,7 +415,7 @@ func TestDashboardHTMLStaticGuards(t *testing.T) {
 		}
 	}
 
-	for _, want := range []string{"本地项目", "重新生成邀请码（旧码作废）", "作废当前邀请码", "开启跨机共享并生成项目邀请码", "加入其他机器的项目", "中心电脑暂时离线，正在自动重连", "staged_outbox_count", "view-machine-btn", "lan/rename-machine", "lan/set-directory", "lan/revoke-invite", "lan/revoke-machine", "按机器", "project-filter-joined", "session-rotate/local-prompt", "hasCrossMachineProjects", "isClusterMode", "isProjectMultiMachine", "启用跨机协作"} {
+	for _, want := range []string{"本地项目", "重新生成邀请码（旧码作废）", "作废当前邀请码", "开启跨机共享并生成项目邀请码", "加入其他机器的项目", "连接状态", "从未连接", "中心电脑暂时离线，正在自动重连", "staged_outbox_count", "view-machine-btn", "lan/rename-machine", "lan/set-directory", "lan/revoke-invite", "lan/revoke-machine", "按机器", "project-filter-joined", "session-rotate/local-prompt", "hasCrossMachineProjects", "isClusterMode", "isProjectMultiMachine", "启用跨机协作"} {
 		if !strings.Contains(html, want) {
 			t.Fatalf("dashboard.html missing required UX copy %q", want)
 		}

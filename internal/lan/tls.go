@@ -97,7 +97,7 @@ func NewTransport(id *Identity, expectedCenterPin string) *http.Transport {
 	transport := http.DefaultTransport.(*http.Transport).Clone()
 	transport.MaxIdleConns = 8
 	transport.MaxIdleConnsPerHost = 4
-	transport.IdleConnTimeout = 30 * time.Second
+	transport.IdleConnTimeout = 150 * time.Second
 	transport.TLSClientConfig = ClientTLSConfig(id, expectedCenterPin)
 	return transport
 }

@@ -3298,21 +3298,38 @@
             }
           );
 
+          const peerConnStatus=(peer)=>{
+            if(String(peer?.state||'').toUpperCase()!=='ACTIVE')return {online:false,text:'—'};
+            const seen=Number(peer?.last_seen_at||0);
+            if(!seen)return {online:false,text:'从未连接'};
+            const nowSec=Number(state.snapshot?.now||0)||Math.floor(Date.now()/1000);
+            const age=Math.max(0,nowSec-seen);
+            if(age<=240)return {online:true,text:age<60?'在线 · 刚刚':`在线 · ${Math.floor(age/60)} 分钟前`};
+            const dur=age<3600?`${Math.floor(age/60)} 分钟前`:(age<86400?`${Math.floor(age/3600)} 小时前`:`${Math.floor(age/86400)} 天前`);
+            return {online:false,text:`离线 · ${dur}`};
+          };
           const peers=Array.isArray(sharedProj?.peers)?sharedProj.peers:[];
           const peerBox=el('div','lan-section');
           peerBox.append(el('h4','',`已接入本项目的机器（${peers.length} 台）`));
+          peerBox.append(el('p','detection-note','关机或断网不会清除已接入权限，重启后自动连回；空闲心跳约每 2 分钟刷新（4 分钟内有通信显示在线）。'));
           if(!peers.length){
             peerBox.append(el('p','detection-note','暂无其他机器通过邀请码接入此项目。'));
           }else{
             const wrap=el('div','lan-scroll');
             const tbl=el('table','lan-peer-list');
             const thd=el('thead');const htr=el('tr');
-            for(const col of ['机器名','短 ID','状态','操作'])htr.append(el('th','',col));
+            for(const col of ['机器名','短 ID','权限','连接状态','操作'])htr.append(el('th','',col));
             thd.append(htr);tbl.append(thd);
             const tb=el('tbody');
             for(const peer of peers){
               const pid=String(peer.machine_id||'').toLowerCase();
               const isActive=String(peer.state||'').toUpperCase()==='ACTIVE';
+              const conn=peerConnStatus(peer);
+              const connTd=el('td','');
+              const connSpan=el('span','',conn.text);
+              connSpan.style.color=conn.online?'#1f6f4a':'#6b7280';
+              if(conn.online)connSpan.style.fontWeight='600';
+              connTd.append(connSpan);
               const tr=el('tr');
               const opTd=el('td');
               if(isActive&&pid){
@@ -3325,7 +3342,7 @@
               }else{
                 opTd.textContent='—';
               }
-              tr.append(el('td','',peer.machine_name||'未命名'),el('td','num',shortMachineId(pid)||'—'),el('td','',isActive?'已接入':'已移除'),opTd);
+              tr.append(el('td','',peer.machine_name||'未命名'),el('td','num',shortMachineId(pid)||'—'),el('td','',isActive?'已接入':'已移除'),connTd,opTd);
               tb.append(tr);
             }
             tbl.append(tb);wrap.append(tbl);peerBox.append(wrap);

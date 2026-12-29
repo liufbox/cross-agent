@@ -2551,26 +2551,36 @@ func (s *Store) UpdateLanTeamInvite(inviteToken string, inviteEpoch int64) (LanT
 }
 
 // UpdateLanPeerMachineName propagates a peer's updated human-readable machine name
-// into lan_peers, members, and lan_machines while avoiding redundant SQLite writes
-// during steady-state polling.
+// into lan_peers, members, and lan_machines and refreshes last_seen_at with a 90s
+// throttle to avoid redundant SQLite writes during steady-state 2-minute polling.
+// When machineName is empty, only lan_peers.last_seen_at is refreshed.
 func (s *Store) UpdateLanPeerMachineName(project, machineID, machineName string) error {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	project = strings.TrimSpace(project)
 	machineID = normalizeMachineID(machineID)
 	machineName = normalizeMachineName(machineName)
-	if machineID == "" || machineName == "" {
+	if machineID == "" {
 		return nil
 	}
 	now := time.Now().Unix()
+	const seenThrottleSec = int64(90)
 	if project != "" {
 		var curName string
 		var curSeen int64
 		if err := s.db.QueryRow(`SELECT machine_name, last_seen_at FROM lan_peers WHERE project=? AND lower(machine_id)=?`, project, machineID).Scan(&curName, &curSeen); err == nil {
-			if curName == machineName && now-curSeen < 60 {
+			if (machineName == "" || curName == machineName) && now-curSeen < seenThrottleSec {
 				return nil
 			}
 		}
+	}
+	if machineName == "" {
+		if project != "" {
+			_, err := s.db.Exec(`UPDATE lan_peers SET last_seen_at=? WHERE project=? AND lower(machine_id)=? AND last_seen_at<?`, now, project, machineID, now-(seenThrottleSec-1))
+			return err
+		}
+		_, err := s.db.Exec(`UPDATE lan_peers SET last_seen_at=? WHERE lower(machine_id)=? AND last_seen_at<?`, now, machineID, now-(seenThrottleSec-1))
+		return err
 	}
 	tx, err := s.db.Begin()
 	if err != nil {
@@ -2578,14 +2588,14 @@ func (s *Store) UpdateLanPeerMachineName(project, machineID, machineName string)
 	}
 	defer tx.Rollback()
 	if project != "" {
-		if _, err := tx.Exec(`UPDATE lan_peers SET machine_name=?, last_seen_at=? WHERE project=? AND lower(machine_id)=? AND (machine_name<>? OR last_seen_at<?)`, machineName, now, project, machineID, machineName, now-59); err != nil {
+		if _, err := tx.Exec(`UPDATE lan_peers SET machine_name=?, last_seen_at=? WHERE project=? AND lower(machine_id)=? AND (machine_name<>? OR last_seen_at<?)`, machineName, now, project, machineID, machineName, now-(seenThrottleSec-1)); err != nil {
 			return err
 		}
 		if _, err := tx.Exec(`UPDATE members SET machine_name=? WHERE project=? AND lower(machine_id)=? AND machine_name<>?`, machineName, project, machineID, machineName); err != nil {
 			return err
 		}
 	} else {
-		if _, err := tx.Exec(`UPDATE lan_peers SET machine_name=?, last_seen_at=? WHERE lower(machine_id)=? AND (machine_name<>? OR last_seen_at<?)`, machineName, now, machineID, machineName, now-59); err != nil {
+		if _, err := tx.Exec(`UPDATE lan_peers SET machine_name=?, last_seen_at=? WHERE lower(machine_id)=? AND (machine_name<>? OR last_seen_at<?)`, machineName, now, machineID, machineName, now-(seenThrottleSec-1)); err != nil {
 			return err
 		}
 		if _, err := tx.Exec(`UPDATE members SET machine_name=? WHERE lower(machine_id)=? AND machine_name<>?`, machineName, machineID, machineName); err != nil {

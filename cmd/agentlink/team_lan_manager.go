@@ -31,12 +31,12 @@ import (
 
 const (
 	lanMaxBodyBytes        = 4 << 20
-	lanDefaultSyncInterval = 60 * time.Second
+	lanDefaultSyncInterval = 120 * time.Second
 	lanDefaultBackupPeriod = 10 * time.Minute
-	lanMaxPollTimeoutMS    = 15000
-	lanDefaultPollMS       = 15000
+	lanMaxPollTimeoutMS    = 120000
+	lanDefaultPollMS       = 120000
 	lanRPCTimeout          = 10 * time.Second
-	lanPollHTTPTimeout     = 25 * time.Second
+	lanPollHTTPTimeout     = 135 * time.Second
 	lanBackupHTTPTimeout   = 30 * time.Second
 	lanDirTimeout          = 5 * time.Second
 	lanMaxMachineNameRunes = 64
@@ -291,7 +291,7 @@ func (m *lanManager) ensureListener() error {
 	srv := &http.Server{
 		Handler:           m.lanHandler(),
 		ReadHeaderTimeout: 10 * time.Second,
-		IdleTimeout:       60 * time.Second,
+		IdleTimeout:       150 * time.Second,
 	}
 	m.ln = ln
 	m.srv = srv
@@ -1235,10 +1235,13 @@ func (m *lanManager) handleLANRPC(w http.ResponseWriter, r *http.Request) {
 	if clean := sanitizeLanMachineName(req.MachineName); clean != "" {
 		req.MachineName = clean
 		_ = m.store.UpdateLanPeerMachineName(req.Project, peerID, clean)
-	} else if name := m.lookupPeerMachineName(req.Project, peerID); name != "" {
-		req.MachineName = name
 	} else {
-		req.MachineName = ""
+		_ = m.store.UpdateLanPeerMachineName(req.Project, peerID, "")
+		if name := m.lookupPeerMachineName(req.Project, peerID); name != "" {
+			req.MachineName = name
+		} else {
+			req.MachineName = ""
+		}
 	}
 	if m.cb.localHandle == nil {
 		writeLANJSON(w, http.StatusNotImplemented, map[string]any{"error": "local RPC handler unavailable"})
@@ -1307,9 +1310,8 @@ func (m *lanManager) handleLANPollDispatch(w http.ResponseWriter, r *http.Reques
 		writeLANJSON(w, http.StatusForbidden, map[string]any{"error": "machine is not authorized for this project"})
 		return
 	}
-	if clean := sanitizeLanMachineName(req.MachineName); clean != "" {
-		_ = m.store.UpdateLanPeerMachineName(req.Project, peerID, clean)
-	}
+	cleanName := sanitizeLanMachineName(req.MachineName)
+	_ = m.store.UpdateLanPeerMachineName(req.Project, peerID, cleanName)
 	timeoutMS := req.TimeoutMS
 	if timeoutMS <= 0 {
 		timeoutMS = lanDefaultPollMS
@@ -1375,9 +1377,8 @@ func (m *lanManager) handleLANSnapshot(w http.ResponseWriter, r *http.Request) {
 		writeLANJSON(w, http.StatusNotImplemented, map[string]any{"error": "snapshot reader unavailable"})
 		return
 	}
-	if clean := sanitizeLanMachineName(req.MachineName); clean != "" {
-		_ = m.store.UpdateLanPeerMachineName(req.Project, peerID, clean)
-	}
+	cleanName := sanitizeLanMachineName(req.MachineName)
+	_ = m.store.UpdateLanPeerMachineName(req.Project, peerID, cleanName)
 	snap, err := m.cb.readLocalSnapshot(r.Context(), req.Project)
 	if err != nil {
 		writeLANJSON(w, http.StatusBadRequest, map[string]any{"error": err.Error()})
@@ -1726,7 +1727,7 @@ func (m *lanManager) shouldUpdateRemoteConnected(rp team.RemoteProject, activeAd
 	if len(rp.CenterAddrs) == 0 || rp.CenterAddrs[0] != activeAddr {
 		return true
 	}
-	return nowUnix-rp.LastConnectedAt >= 30
+	return nowUnix-rp.LastConnectedAt >= 90
 }
 
 func (m *lanManager) callRemoteWithRetryLimit(ctx context.Context, id *lan.Identity, rp team.RemoteProject, path string, reqBody any, timeout time.Duration, maxBytes int64, out any) error {

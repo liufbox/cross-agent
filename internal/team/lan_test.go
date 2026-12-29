@@ -1971,6 +1971,33 @@ func TestUpdateLanPeerMachineNameSkipsRedundantWrite(t *testing.T) {
 	if after != before {
 		t.Fatalf("expected steady-state UpdateLanPeerMachineName to skip write (before=%d after=%d)", before, after)
 	}
+	// Empty machineName refreshes last_seen_at after the 90s throttle without clobbering machine_name.
+	oldSeen := time.Now().Unix() - 120
+	if _, err := s.db.Exec(`UPDATE lan_peers SET last_seen_at=? WHERE project=? AND machine_id=?`, oldSeen, pid, peerID); err != nil {
+		t.Fatal(err)
+	}
+	if err := s.UpdateLanPeerMachineName(pid, peerID, ""); err != nil {
+		t.Fatal(err)
+	}
+	var refreshedName string
+	var refreshedSeen int64
+	if err := s.db.QueryRow(`SELECT machine_name, last_seen_at FROM lan_peers WHERE project=? AND machine_id=?`, pid, peerID).Scan(&refreshedName, &refreshedSeen); err != nil {
+		t.Fatal(err)
+	}
+	if refreshedName != "StablePC" || refreshedSeen <= oldSeen {
+		t.Fatalf("expected empty-name refresh to preserve name and bump last_seen_at, got name=%q seen=%d (old=%d)", refreshedName, refreshedSeen, oldSeen)
+	}
+	// Immediate second empty-name call within 90s is throttled.
+	if err := s.UpdateLanPeerMachineName(pid, peerID, ""); err != nil {
+		t.Fatal(err)
+	}
+	var throttledSeen int64
+	if err := s.db.QueryRow(`SELECT last_seen_at FROM lan_peers WHERE project=? AND machine_id=?`, pid, peerID).Scan(&throttledSeen); err != nil {
+		t.Fatal(err)
+	}
+	if throttledSeen != refreshedSeen {
+		t.Fatalf("expected empty-name refresh within 90s to be throttled (got %d want %d)", throttledSeen, refreshedSeen)
+	}
 }
 
 func TestLanSmoothUpgradeMigration(t *testing.T) {
