@@ -802,17 +802,20 @@
       return {from,to:target,main};
     }
     function detectionKey(p,pair){return `${p.project}|${p.version}|${pair.main.alias}|${pair.from.alias}|${pair.to.alias}`}
+    function detectionSameMachine(from,to){return String(from?.machine_id||'').trim().toLowerCase()===String(to?.machine_id||'').trim().toLowerCase();}
+    function detectionRouteKind(from,to){if(detectionSameMachine(from,to)&&from?.platform===to?.platform)return 'native';if(to?.platform==='antigravity')return 'agy_sidecar';return 'center';}
     function createDetectionRound(p,pair){
       const at=Math.floor(Date.now()/1000),code=d1Uuid();
       return {
         key:detectionKey(p,pair),created:at,expires:at+900,expiresMono:monoNow()+900,code,
         requestId:`${at}-${d1Uuid()}`,replyId:`${at}-${d1Uuid()}`,copyStatus:'',
         project:p.project,version:Number(p.version),main:pair.main.alias,
-        from:pair.from.alias,to:pair.to.alias,fromPlatform:pair.from.platform,toPlatform:pair.to.platform
+        from:pair.from.alias,to:pair.to.alias,fromPlatform:pair.from.platform,toPlatform:pair.to.platform,
+        sameMachine:detectionSameMachine(pair.from,pair.to)
       };
     }
     function detectionPrompt(round){
-      const samePlatform=round.fromPlatform===round.toPlatform;
+      const samePlatform=!!round.sameMachine&&round.fromPlatform===round.toPlatform;
       const toolPreflight=samePlatform?'同机同 Agent 会话一律直接使用本平台原生通知方式，不走 agentlink team send；仅核验对方原生工具与目标地址可用，不可用时停止本轮，不得改走 AgentLink。':'本轮由 AgentLink 派发，发给 Antigravity 走 agy_sidecar，其他跨平台走 center，不使用发送端原生工具。';
       const receiverToolPreflight=samePlatform?'同机同 Agent 接收方回复 PONG 同样直接使用本平台原生通知方式，不走 agentlink team send；不可用时不创建 PONG，不改走 AgentLink。':'本轮由 AgentLink 派发，发给 Antigravity 走 agy_sidecar，其他跨平台走 center，不使用发送端原生工具。';
       const routeEvidence=samePlatform?'同机同 Agent 直达核对客户端原生通知调用及对方实际收件记录；不走 agentlink team send，也不要求 AgentLink ACK。':'center 和 agy_sidecar 核对 QUEUED 与后续状态，不把 QUEUED 当收件。';
@@ -995,7 +998,8 @@
       }
       if(pair){
         const displayName=target=>sessionNameDisplay(target).title||memberLabel(target);
-        const route=pair.to.platform==='antigravity'?'预计经 Antigravity Sidecar':pair.from.platform===pair.to.platform?'预计原生通讯':'预计跨平台消息中心';
+        const routeKind=detectionRouteKind(pair.from,pair.to);
+        const route=routeKind==='native'?'预计原生通讯':routeKind==='agy_sidecar'?'预计经 Antigravity Sidecar':pair.from.platform===pair.to.platform?'预计跨机消息中心':'预计跨平台消息中心';
         section.append(el('p','detection-note',`${displayName(pair.from)}（${memberLabel(pair.from)}）→ ${displayName(pair.to)}（${memberLabel(pair.to)}）。${route}；预计两条普通消息，可能消耗双方模型额度。请在发起人原生会话执行；本看板不代发。`));
         const key=detectionKey(p,pair);
         if(state.d1Round&&state.d1Round.key!==key)state.d1Round=null;

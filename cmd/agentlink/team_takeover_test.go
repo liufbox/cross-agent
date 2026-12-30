@@ -2,6 +2,7 @@ package main
 
 import (
 	"context"
+	"errors"
 	"os"
 	"path/filepath"
 	"strings"
@@ -429,6 +430,34 @@ func TestCheckOwnerRunningAGYRecentContactAndExplicitTakeoverFlags(t *testing.T)
 	// safeTeamReason preserves TAKEOVER_LEASE_RELEASED.
 	if got := safeTeamReason("TAKEOVER_LEASE_RELEASED"); got != "TAKEOVER_LEASE_RELEASED" {
 		t.Fatalf("safeTeamReason(TAKEOVER_LEASE_RELEASED) = %q, want TAKEOVER_LEASE_RELEASED", got)
+	}
+
+	// Unknown/unregistered platform defaults to fail-closed (running=true).
+	if running, detail := d.checkOwnerRunning(projectID, "u1", "mystery_agent", "nat-u1"); !running || !strings.Contains(detail, "takeover-escalate") {
+		t.Fatalf("expected unknown platform checkOwnerRunning fail-closed, got running=%v detail=%q", running, detail)
+	}
+}
+
+func TestDashboardRotateUnknownPlatformFallsBack(t *testing.T) {
+	home := t.TempDir()
+	s, err := team.Open(filepath.Join(home, "team.db"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer s.Close()
+	m, err := s.Do(team.Request{Op: "create", Project: "RotFallback", Platform: "codex", Native: "codex-rf-1", Secret: "s1", Alias: "master"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := s.Do(team.Request{Op: "verify", Project: m.Project, Platform: "codex", Native: "codex-rf-1", Secret: "s1", Challenge: m.Challenge}); err != nil {
+		t.Fatal(err)
+	}
+	// Verify isLivenessLookupNotFound distinguishes not-found vs unexpected DB error.
+	if !isLivenessLookupNotFound(errors.New("invalid project or @alias")) {
+		t.Fatal("expected invalid project or @alias treated as not-found")
+	}
+	if isLivenessLookupNotFound(errors.New("disk I/O error")) {
+		t.Fatal("expected disk I/O error NOT treated as not-found (fail-closed)")
 	}
 }
 

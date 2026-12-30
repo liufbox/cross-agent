@@ -4,6 +4,7 @@ import (
 	"bufio"
 	"context"
 	"crypto/sha256"
+	"database/sql"
 	"encoding/json"
 	"errors"
 	"flag"
@@ -216,6 +217,17 @@ func (d *teamDispatch) notifyLanIfMutated(op string, err error) {
 	if err == nil && d.lan != nil && isLanMutatingOp(op) {
 		d.lan.notifyRemoteWaiters()
 	}
+}
+
+func isLivenessLookupNotFound(err error) bool {
+	if err == nil {
+		return false
+	}
+	if errors.Is(err, sql.ErrNoRows) {
+		return true
+	}
+	msg := err.Error()
+	return msg == "invalid project or @alias" || msg == "invalid message ID"
 }
 
 func isHostOnlyOp(op string) bool {
@@ -1009,7 +1021,12 @@ func (d *teamDispatch) handleLocal(ctx context.Context, r team.Request) (resp te
 	case "admin-session-takeover-preview":
 		response, err := d.s.AdminSessionTakeoverPreview(r.Project, r.Target)
 		if err == nil && response.SessionTakeoverPreview != nil && response.SessionTakeoverPreview.BlockReason != "ALREADY_OWNER" {
-			if _, ownerAlias, ownerPlatform, ownerNative, _, bErr := d.s.MemberBindingByAlias(response.Project, response.SessionTakeoverPreview.FromAlias); bErr == nil {
+			_, ownerAlias, ownerPlatform, ownerNative, _, bErr := d.s.MemberBindingByAlias(response.Project, response.SessionTakeoverPreview.FromAlias)
+			if bErr != nil && !isLivenessLookupNotFound(bErr) {
+				response.SessionTakeoverPreview.CanTakeover = false
+				response.SessionTakeoverPreview.BlockReason = "LIVENESS_LOOKUP_FAILED: " + bErr.Error()
+				response.SessionTakeoverPreview.CanReleaseAttemptedLease = false
+			} else if bErr == nil {
 				if running, detail := d.checkOwnerRunning(response.Project, ownerAlias, ownerPlatform, ownerNative); running {
 					response.SessionTakeoverPreview.CanTakeover = false
 					response.SessionTakeoverPreview.BlockReason = "OWNER_STILL_RUNNING: " + detail
@@ -1019,7 +1036,11 @@ func (d *teamDispatch) handleLocal(ctx context.Context, r team.Request) (resp te
 		}
 		return response, err
 	case "admin-session-takeover-authorize":
-		if _, ownerAlias, ownerPlatform, ownerNative, _, bErr := d.s.MemberBindingByAlias(r.Project, r.Target); bErr == nil {
+		_, ownerAlias, ownerPlatform, ownerNative, _, bErr := d.s.MemberBindingByAlias(r.Project, r.Target)
+		if bErr != nil && !isLivenessLookupNotFound(bErr) {
+			return team.Response{}, fmt.Errorf("cannot verify previous session liveness: %w", bErr)
+		}
+		if bErr == nil {
 			if running, detail := d.checkOwnerRunning(r.Project, ownerAlias, ownerPlatform, ownerNative); running {
 				return team.Response{}, fmt.Errorf("cannot authorize session takeover: previous session @%s is still running (%s)", ownerAlias, detail)
 			}
@@ -1032,7 +1053,12 @@ func (d *teamDispatch) handleLocal(ctx context.Context, r team.Request) (resp te
 	case "admin-session-rotate-preview":
 		response, err := d.s.AdminSessionRotatePreview(r.Project, r.Target)
 		if err == nil && response.SessionTakeoverPreview != nil && response.SessionTakeoverPreview.BlockReason != "ALREADY_OWNER" {
-			if _, ownerAlias, ownerPlatform, ownerNative, _, bErr := d.s.MemberBindingByAlias(response.Project, response.SessionTakeoverPreview.FromAlias); bErr == nil {
+			_, ownerAlias, ownerPlatform, ownerNative, _, bErr := d.s.MemberBindingByAlias(response.Project, response.SessionTakeoverPreview.FromAlias)
+			if bErr != nil && !isLivenessLookupNotFound(bErr) {
+				response.SessionTakeoverPreview.CanTakeover = false
+				response.SessionTakeoverPreview.BlockReason = "LIVENESS_LOOKUP_FAILED: " + bErr.Error()
+				response.SessionTakeoverPreview.CanReleaseAttemptedLease = false
+			} else if bErr == nil {
 				if running, detail := d.checkOwnerRunning(response.Project, ownerAlias, ownerPlatform, ownerNative); running {
 					response.SessionTakeoverPreview.CanTakeover = false
 					response.SessionTakeoverPreview.BlockReason = "OWNER_STILL_RUNNING: " + detail
@@ -1042,7 +1068,11 @@ func (d *teamDispatch) handleLocal(ctx context.Context, r team.Request) (resp te
 		}
 		return response, err
 	case "admin-session-rotate-authorize":
-		if _, ownerAlias, ownerPlatform, ownerNative, _, bErr := d.s.MemberBindingByAlias(r.Project, r.Target); bErr == nil {
+		_, ownerAlias, ownerPlatform, ownerNative, _, bErr := d.s.MemberBindingByAlias(r.Project, r.Target)
+		if bErr != nil && !isLivenessLookupNotFound(bErr) {
+			return team.Response{}, fmt.Errorf("cannot verify previous session liveness: %w", bErr)
+		}
+		if bErr == nil {
 			if running, detail := d.checkOwnerRunning(r.Project, ownerAlias, ownerPlatform, ownerNative); running {
 				return team.Response{}, fmt.Errorf("cannot authorize session rotation: previous session @%s is still running (%s)", ownerAlias, detail)
 			}
@@ -1064,18 +1094,22 @@ func (d *teamDispatch) handleLocal(ctx context.Context, r team.Request) (resp te
 			checkProj := r.Project
 			crossProjectMismatch := false
 			if r.Platform != "" && r.Native != "" && r.AdminSecret == "" {
-				if who, wErr := d.s.Do(team.Request{Op: "whoami", Platform: r.Platform, Native: r.Native, Secret: r.Secret}); wErr == nil {
-					if checkProj != "" && checkProj != who.Project {
-						crossProjectMismatch = true
-					} else {
-						checkProj = who.Project
-					}
+				who, wErr := d.s.Do(team.Request{Op: "whoami", Platform: r.Platform, Native: r.Native, Secret: r.Secret})
+				if wErr != nil {
+					return team.Response{}, fmt.Errorf("cannot verify caller identity for takeover liveness check: %w", wErr)
+				}
+				if checkProj != "" && checkProj != who.Project {
+					crossProjectMismatch = true
 				} else {
-					checkProj = ""
+					checkProj = who.Project
 				}
 			}
 			if !crossProjectMismatch && checkProj != "" {
-				if _, ownerAlias, ownerPlatform, ownerNative, _, _, bErr := d.s.MessageOwnerBinding(checkProj, r.ID); bErr == nil {
+				_, ownerAlias, ownerPlatform, ownerNative, _, _, bErr := d.s.MessageOwnerBinding(checkProj, r.ID)
+				if bErr != nil && !isLivenessLookupNotFound(bErr) {
+					return team.Response{}, fmt.Errorf("cannot verify original owner liveness: %w", bErr)
+				}
+				if bErr == nil {
 					if running, detail := d.checkOwnerRunning(checkProj, ownerAlias, ownerPlatform, ownerNative); running {
 						return team.Response{}, fmt.Errorf("original agent @%s is still running (%s); concurrent takeover blocked", ownerAlias, detail)
 					}
@@ -1085,9 +1119,11 @@ func (d *teamDispatch) handleLocal(ctx context.Context, r team.Request) (resp te
 		if r.Op == "session-takeover-authorize" || r.Op == "session-takeover" || r.Op == "session-rotate" {
 			checkProj := r.Project
 			if checkProj == "" && r.Platform != "" && r.Native != "" {
-				if who, wErr := d.s.Do(team.Request{Op: "whoami", Platform: r.Platform, Native: r.Native, Secret: r.Secret}); wErr == nil {
-					checkProj = who.Project
+				who, wErr := d.s.Do(team.Request{Op: "whoami", Platform: r.Platform, Native: r.Native, Secret: r.Secret})
+				if wErr != nil {
+					return team.Response{}, fmt.Errorf("cannot verify caller identity for session takeover liveness check: %w", wErr)
 				}
+				checkProj = who.Project
 			}
 			fromRef := r.Target
 			if r.Op == "session-takeover-authorize" {
@@ -1098,7 +1134,11 @@ func (d *teamDispatch) handleLocal(ctx context.Context, r team.Request) (resp te
 				}
 			}
 			if checkProj != "" && fromRef != "" {
-				if _, ownerAlias, ownerPlatform, ownerNative, _, bErr := d.s.MemberBindingByAlias(checkProj, fromRef); bErr == nil {
+				_, ownerAlias, ownerPlatform, ownerNative, _, bErr := d.s.MemberBindingByAlias(checkProj, fromRef)
+				if bErr != nil && !isLivenessLookupNotFound(bErr) {
+					return team.Response{}, fmt.Errorf("cannot verify original session liveness: %w", bErr)
+				}
+				if bErr == nil {
 					if running, detail := d.checkOwnerRunning(checkProj, ownerAlias, ownerPlatform, ownerNative); running {
 						return team.Response{}, fmt.Errorf("original agent @%s is still running (%s); concurrent session takeover blocked", ownerAlias, detail)
 					}
@@ -1108,7 +1148,11 @@ func (d *teamDispatch) handleLocal(ctx context.Context, r team.Request) (resp te
 		response, err := d.s.Do(r)
 		if err == nil {
 			if r.Op == "takeover-preview" && response.TakeoverPreview != nil && response.TakeoverPreview.CanTakeover {
-				if _, ownerAlias, ownerPlatform, ownerNative, _, _, bErr := d.s.MessageOwnerBinding(response.Project, r.ID); bErr == nil {
+				_, ownerAlias, ownerPlatform, ownerNative, _, _, bErr := d.s.MessageOwnerBinding(response.Project, r.ID)
+				if bErr != nil && !isLivenessLookupNotFound(bErr) {
+					response.TakeoverPreview.CanTakeover = false
+					response.TakeoverPreview.BlockReason = "LIVENESS_LOOKUP_FAILED"
+				} else if bErr == nil {
 					if running, _ := d.checkOwnerRunning(response.Project, ownerAlias, ownerPlatform, ownerNative); running {
 						response.TakeoverPreview.CanTakeover = false
 						response.TakeoverPreview.BlockReason = "ORIGINAL_AGENT_RUNNING"
@@ -1116,7 +1160,12 @@ func (d *teamDispatch) handleLocal(ctx context.Context, r team.Request) (resp te
 				}
 			}
 			if r.Op == "session-takeover-preview" && response.SessionTakeoverPreview != nil && response.SessionTakeoverPreview.BlockReason != "ALREADY_OWNER" {
-				if _, ownerAlias, ownerPlatform, ownerNative, _, bErr := d.s.MemberBindingByAlias(response.Project, response.SessionTakeoverPreview.FromAlias); bErr == nil {
+				_, ownerAlias, ownerPlatform, ownerNative, _, bErr := d.s.MemberBindingByAlias(response.Project, response.SessionTakeoverPreview.FromAlias)
+				if bErr != nil && !isLivenessLookupNotFound(bErr) {
+					response.SessionTakeoverPreview.CanTakeover = false
+					response.SessionTakeoverPreview.BlockReason = "LIVENESS_LOOKUP_FAILED: " + bErr.Error()
+					response.SessionTakeoverPreview.CanReleaseAttemptedLease = false
+				} else if bErr == nil {
 					if running, detail := d.checkOwnerRunning(response.Project, ownerAlias, ownerPlatform, ownerNative); running {
 						response.SessionTakeoverPreview.CanTakeover = false
 						response.SessionTakeoverPreview.BlockReason = "OWNER_STILL_RUNNING: " + detail

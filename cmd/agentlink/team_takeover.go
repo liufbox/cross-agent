@@ -351,6 +351,8 @@ func (d *teamDispatch) checkOwnerRunning(project, alias, platform, native string
 			rem := window - age
 			return true, fmt.Sprintf("antigravity session contacted service %ds ago (cooldown %ds remaining)", age, rem)
 		}
+	default:
+		return true, fmt.Sprintf("platform %q has no liveness probe; verify session manually or use takeover-escalate", platform)
 	}
 	return false, ""
 }

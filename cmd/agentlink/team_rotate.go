@@ -221,7 +221,9 @@ func handleDashboardSessionRotateNotifyBrief(w http.ResponseWriter, r *http.Requ
 		return
 	}
 	online := false
-	if targetMember.MachineID != "" {
+	if !team.IsKnownPlatform(targetMember.Platform) {
+		online = false
+	} else if targetMember.MachineID != "" {
 		online = targetMember.State == "READY" && !targetMember.Handoff
 	} else {
 		switch strings.ToLower(targetMember.Platform) {
@@ -231,6 +233,8 @@ func handleDashboardSessionRotateNotifyBrief(w http.ResponseWriter, r *http.Requ
 			online = snap.PresenceOK && (targetMember.SessionStatus == "IDLE" || targetMember.SessionStatus == "BUSY" || targetMember.SessionStatus == "DELIVERING")
 		case "codex":
 			online = targetMember.State == "READY" && !targetMember.Handoff
+		default:
+			online = false
 		}
 	}
 	if !online {

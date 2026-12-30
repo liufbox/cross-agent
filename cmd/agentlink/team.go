@@ -181,7 +181,7 @@ func teamIdentity(home, platform, native string) (team.Request, error) {
 }
 
 func teamCredentialPath(home, platform, native string) (string, error) {
-	if platform != "codex" && platform != "claude" && platform != "antigravity" {
+	if !team.IsKnownPlatform(platform) {
 		return "", errors.New("unsupported Team platform")
 	}
 	if !uuidPattern.MatchString(native) {
@@ -1694,12 +1694,7 @@ func printTeamRecovery(w io.Writer, response team.Response) error {
 }
 
 func safeTeamReason(reason string) string {
-	switch reason {
-	case "AGY_CALL_UNKNOWN", "SERVICE_RESTART", "TAKEOVER_LEASE_RELEASED", "CODEX_QUEUE_TIMEOUT", "CODEX_QUEUE_FAILED", "CLAUDE_CHANNEL_FAILED", "ACK_TIMEOUT", "CLAIM_TIMEOUT", "SENDER_REPORTED_UNKNOWN", "CENTER_REPORTED_UNKNOWN", "MODEL_REFUSAL", "RESPONSE_BLOCKED", "SESSION_INTERRUPTED", "AGENT_CRASHED", "PROCESS_EXITED", "CONTEXT_ERROR", "QUOTA_EXHAUSTED":
-		return reason
-	default:
-		return "UNKNOWN"
-	}
+	return team.SafeMailReason(reason)
 }
 
 func agyPullRecoveryGuidance(id string) string {
@@ -1774,12 +1769,7 @@ func (c *command) teamDiagnosticCallPrint(ctx context.Context, req team.Request)
 }
 
 func safeTeamDeliveryMethod(method string) string {
-	switch method {
-	case "codex_thread", "codex_queue", "claude_send", "claude_channel", "agy_sidecar", "agy_pull":
-		return method
-	default:
-		return ""
-	}
+	return team.SafeMailDeliveryMethod(method)
 }
 
 func (c *command) teamDiagnosticIdentity() (team.Request, error) {

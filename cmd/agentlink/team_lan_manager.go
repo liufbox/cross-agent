@@ -1073,31 +1073,33 @@ func (m *lanManager) flushOutboxForProject(ctx context.Context, project string) 
 		}
 		route := "center"
 		targetID := strings.TrimSpace(item.TargetID)
-		if targetID == "" {
-			resolved, err := m.ProxyRPC(ctx, project, team.Request{
-				Op:         "resolve",
-				Project:    item.Project,
-				Platform:   item.SenderPlatform,
-				Native:     item.SenderNative,
-				Secret:     item.SenderSecret,
-				Target:     item.Target,
-				Ref:        item.Ref,
-				TaskID:     item.TaskID,
-				BypassTier: item.BypassTier,
-			})
-			if err != nil {
-				if isPermanentOutboxError(err) {
-					_ = m.store.MarkOutboxFailed(item.RequestID, err.Error())
-					continue
-				}
-				return
+		resolved, err := m.ProxyRPC(ctx, project, team.Request{
+			Op:         "resolve",
+			Project:    item.Project,
+			Platform:   item.SenderPlatform,
+			Native:     item.SenderNative,
+			Secret:     item.SenderSecret,
+			Target:     item.Target,
+			Ref:        item.Ref,
+			TaskID:     item.TaskID,
+			BypassTier: item.BypassTier,
+		})
+		if err != nil {
+			if isPermanentOutboxError(err) {
+				_ = m.store.MarkOutboxFailed(item.RequestID, err.Error())
+				continue
 			}
-			if resolved.Route != "" {
-				route = resolved.Route
-			}
-			if resolved.Target != "" {
-				targetID = resolved.Target
-			}
+			return
+		}
+		if targetID != "" && resolved.Target != "" && resolved.Target != targetID {
+			_ = m.store.MarkOutboxFailed(item.RequestID, "resolved target changed since offline staging")
+			continue
+		}
+		if resolved.Route != "" {
+			route = resolved.Route
+		}
+		if targetID == "" && resolved.Target != "" {
+			targetID = resolved.Target
 		}
 		sendResp, err := m.ProxyRPC(ctx, project, team.Request{
 			Op:         "send",

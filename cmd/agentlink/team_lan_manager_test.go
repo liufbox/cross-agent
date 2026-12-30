@@ -3,6 +3,7 @@ package main
 import (
 	"bytes"
 	"context"
+	"database/sql"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -868,5 +869,103 @@ func TestLanRotateTeamCodeEndToEnd(t *testing.T) {
 	// Verify deprecated rotate-team-code returns clear error.
 	if rot := mB.HandleLocalOp(ctx, lanLocalRequest{Op: "rotate-team-code"}); rot.OK || !strings.Contains(rot.Error, "已移除") {
 		t.Fatalf("expected deprecated rotate-team-code error, got %+v", rot)
+	}
+}
+
+func TestFlushOutboxResolvesAGYRouteEvenWithTargetID(t *testing.T) {
+	ctx := context.Background()
+	sA, mA := newTestLanNode(t, t.TempDir(), nil)
+	bDir := t.TempDir()
+	sB, mB := newTestLanNode(t, bDir, nil)
+
+	projID := createTestLocalProject(t, sA, "OutboxAGY", "master")
+	agyNative := "11111111-2222-4333-8444-555555555555"
+	joinAGY, err := sA.Do(team.Request{Op: "join", Project: projID, Platform: "antigravity", Native: agyNative, Secret: "s-agy", Alias: "agy1"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	ptr, err := sA.BeginAGYChallenge(joinAGY.Self.ID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	chInbox, err := sA.Do(team.Request{Op: "inbox", Project: projID, Platform: "antigravity", Native: agyNative, Secret: "s-agy", ID: ptr})
+	if err != nil || chInbox.Challenge == "" {
+		t.Fatalf("agy inbox challenge failed: resp=%+v err=%v", chInbox, err)
+	}
+	if _, err := sA.Do(team.Request{Op: "verify", Project: projID, Platform: "antigravity", Native: agyNative, Secret: "s-agy", Challenge: chInbox.Challenge}); err != nil {
+		t.Fatal(err)
+	}
+	sh := mA.HandleLocalOp(ctx, lanLocalRequest{Op: "share", Project: projID})
+	if !sh.OK {
+		t.Fatalf("share failed: %+v", sh)
+	}
+	if att := mB.HandleLocalOp(ctx, lanLocalRequest{Op: "attach", Code: sh.JoinCode}); !att.OK {
+		t.Fatalf("attach failed: %+v", att)
+	}
+	// Join & verify sender codex on node B through mB.ProxyRPC so it belongs to peer B.
+	codexNative := "codex-outbox-sender"
+	joinCX, err := mB.ProxyRPC(ctx, projID, team.Request{Op: "join", Project: projID, Platform: "codex", Native: codexNative, Secret: "s-cx", Alias: "cx1"})
+	if err != nil {
+		t.Fatalf("remote join cx1: %v", err)
+	}
+	if _, err := mB.ProxyRPC(ctx, projID, team.Request{Op: "verify", Project: projID, Platform: "codex", Native: codexNative, Secret: "s-cx", Challenge: joinCX.Challenge}); err != nil {
+		t.Fatalf("remote verify cx1: %v", err)
+	}
+	// Resolve AGY target ID once via B, then stage with TargetID already populated.
+	res, err := mB.ProxyRPC(ctx, projID, team.Request{Op: "resolve", Project: projID, Platform: "codex", Native: codexNative, Secret: "s-cx", Target: "@agy1"})
+	if err != nil || res.Route != "agy_sidecar" {
+		t.Fatalf("resolve AGY = %+v err=%v", res, err)
+	}
+	reqID := fmt.Sprintf("%d-outbox-agy-1", time.Now().Unix())
+	if _, err := sB.StageOutbox(team.OutboxItem{
+		RequestID: reqID, Project: projID,
+		SenderPlatform: "codex", SenderNative: codexNative, SenderSecret: "s-cx",
+		Target: "@agy1", TargetID: res.Target, Text: "offline to agy", MsgType: "task",
+	}); err != nil {
+		t.Fatal(err)
+	}
+	// Also stage a mismatched TargetID item -> must be marked FAILED and not stop flushing subsequent items.
+	driftID := fmt.Sprintf("%d-outbox-drift-1", time.Now().Unix())
+	if _, err := sB.StageOutbox(team.OutboxItem{
+		RequestID: driftID, Project: projID,
+		SenderPlatform: "codex", SenderNative: codexNative, SenderSecret: "s-cx",
+		Target: "@agy1", TargetID: "00000000-0000-4000-8000-000000000099", Text: "drifted", MsgType: "task",
+	}); err != nil {
+		t.Fatal(err)
+	}
+	mB.flushOutboxForProject(ctx, projID)
+	staged, err := sB.ListStagedOutbox(projID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(staged) != 0 {
+		t.Fatalf("expected all outbox items processed, still staged: %+v", staged)
+	}
+	db, err := sql.Open("sqlite", filepath.Join(bDir, "team.db"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer db.Close()
+	type outRow struct {
+		state, lastErr string
+	}
+	byID := make(map[string]outRow)
+	rows, err := db.Query(`SELECT request_id, state, last_error FROM lan_outbox WHERE project=?`, projID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer rows.Close()
+	for rows.Next() {
+		var rid, st, le string
+		if err := rows.Scan(&rid, &st, &le); err != nil {
+			t.Fatal(err)
+		}
+		byID[rid] = outRow{state: st, lastErr: le}
+	}
+	if byID[reqID].state != "SUBMITTED" {
+		t.Fatalf("AGY outbox item state=%s err=%q, want SUBMITTED", byID[reqID].state, byID[reqID].lastErr)
+	}
+	if byID[driftID].state != "FAILED" || !strings.Contains(byID[driftID].lastErr, "changed") {
+		t.Fatalf("drifted outbox item state=%s err=%q, want FAILED with target changed", byID[driftID].state, byID[driftID].lastErr)
 	}
 }

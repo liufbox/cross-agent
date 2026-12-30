@@ -653,7 +653,7 @@ var safeAlias = regexp.MustCompile(`^[a-z0-9]+(?:-[a-z0-9]+)*$`)
 
 func normalizeRegistration(r Request, creating bool) (Request, error) {
 	r.Platform = strings.ToLower(strings.TrimSpace(r.Platform))
-	if r.Platform != "codex" && r.Platform != "claude" && r.Platform != "antigravity" {
+	if !IsKnownPlatform(r.Platform) {
 		return Request{}, errors.New("unsupported platform")
 	}
 	r.Native = strings.TrimSpace(r.Native)
@@ -665,6 +665,9 @@ func normalizeRegistration(r Request, creating bool) (Request, error) {
 	}
 	if uuidNative.MatchString(r.Native) {
 		r.Native = strings.ToLower(r.Native)
+	}
+	if err := validatePlatformNativeID(r.Platform, r.Native); err != nil {
+		return Request{}, err
 	}
 	if r.Secret == "" || len(r.Secret) > maxSecretBytes {
 		return Request{}, errors.New("invalid member secret")
@@ -1417,28 +1420,7 @@ func (s *Store) IsRetiredSecret(platform, secret string) bool {
 }
 
 func peerFor(r Request) (string, error) {
-	switch r.Platform {
-	case "antigravity":
-		if !uuidNative.MatchString(r.Native) || r.Peer != "" {
-			return "", errors.New("Antigravity requires a conversation UUID and no peer override")
-		}
-		return "", nil
-	case "codex":
-		return r.Native, nil
-	case "claude":
-		if r.Peer == "" {
-			return "", nil
-		}
-		if !safeClaudePeer.MatchString(r.Peer) {
-			return "", errors.New("invalid Claude peer name")
-		}
-		if strings.HasPrefix(strings.ToLower(r.Peer), "al-") && r.Peer != claudePeerForNative(r.Native) {
-			return "", errors.New("peer does not match native identity")
-		}
-		return r.Peer, nil
-	default:
-		return "", errors.New("unsupported platform")
-	}
+	return validatePlatformPeer(r)
 }
 
 func existingSecret(db *sql.DB, id string) (string, error) {

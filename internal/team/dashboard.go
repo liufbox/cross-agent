@@ -176,8 +176,25 @@ var dashboardDirections = []DashboardDirection{
 	{Key: "claude_to_codex", From: "claude", To: "codex"},
 }
 
+func sqlStringList(items []string) string {
+	quoted := make([]string, len(items))
+	for i, item := range items {
+		quoted[i] = "'" + strings.ReplaceAll(item, "'", "''") + "'"
+	}
+	return strings.Join(quoted, ",")
+}
+
+func buildDashboardCommunicationsSQL(duplicateExpression string) string {
+	platforms := sqlStringList(RegisteredPlatformIDs())
+	methods := sqlStringList(AllAllowedDeliveryMethods())
+	q := strings.ReplaceAll(dashboardCommunicationsSQL, "{{duplicate_acks}}", duplicateExpression)
+	q = strings.ReplaceAll(q, "{{platforms}}", platforms)
+	q = strings.ReplaceAll(q, "{{delivery_methods}}", methods)
+	return q
+}
+
 const dashboardCommunicationsSQL = `
-SELECT a.platform,b.platform,CASE WHEN x.delivery_method IN ('codex_thread','codex_queue','claude_send','claude_channel','agy_sidecar','agy_pull') THEN x.delivery_method ELSE 'unknown' END,
+SELECT a.platform,b.platform,CASE WHEN x.delivery_method IN ({{delivery_methods}}) THEN x.delivery_method ELSE 'unknown' END,
        COUNT(*),
        SUM(CASE WHEN x.unknown_at>0 OR x.state='UNKNOWN' THEN 1 ELSE 0 END),
        SUM(CASE WHEN x.state='UNKNOWN' AND x.consumed_at=0 THEN 1 ELSE 0 END),
@@ -204,8 +221,8 @@ FROM mail_messages x INDEXED BY mail_project_created
 JOIN members a ON a.id=x.sender_id AND a.project=x.project
 JOIN members b ON b.id=x.target_id AND b.project=x.project
 WHERE x.project=? AND x.created_at>=? AND x.created_at<=?
-  AND a.platform IN ('codex','claude','antigravity') AND b.platform IN ('codex','claude','antigravity')
-GROUP BY a.platform,b.platform,CASE WHEN x.delivery_method IN ('codex_thread','codex_queue','claude_send','claude_channel','agy_sidecar','agy_pull') THEN x.delivery_method ELSE 'unknown' END`
+  AND a.platform IN ({{platforms}}) AND b.platform IN ({{platforms}})
+GROUP BY a.platform,b.platform,CASE WHEN x.delivery_method IN ({{delivery_methods}}) THEN x.delivery_method ELSE 'unknown' END`
 
 // AGYObservationFile matches the private observer record without publishing a native ID.
 func AGYObservationFile(project, conversation string) string {
@@ -895,7 +912,7 @@ func dashboardCommunications(ctx context.Context, db *sql.Tx, p *DashboardProjec
 	if duplicateAcksAvailable {
 		duplicateExpression = "CASE WHEN x.duplicate_acks>0 THEN x.duplicate_acks ELSE 0 END"
 	}
-	query := strings.ReplaceAll(dashboardCommunicationsSQL, "{{duplicate_acks}}", duplicateExpression)
+	query := buildDashboardCommunicationsSQL(duplicateExpression)
 	rows, err := db.QueryContext(context.Background(), query, now-300, now-300, p.Project, cutoff, now)
 	if err != nil {
 		return err
@@ -919,7 +936,7 @@ func dashboardCommunications(ctx context.Context, db *sql.Tx, p *DashboardProjec
 		}
 		direction, ok := index[from+"/"+to]
 		if !ok {
-			if from != "antigravity" && to != "antigravity" {
+			if !IsKnownPlatform(from) || !IsKnownPlatform(to) {
 				continue
 			}
 			direction = len(p.Communications.Directions)

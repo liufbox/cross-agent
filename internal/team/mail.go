@@ -413,12 +413,7 @@ func (s *Store) mailDiagnostic(r Request, me Member) (Response, error) {
 }
 
 func safeMailDeliveryMethod(method string) string {
-	switch method {
-	case "codex_thread", "codex_queue", "claude_send", "claude_channel", "agy_sidecar", "agy_pull":
-		return method
-	default:
-		return ""
-	}
+	return SafeMailDeliveryMethod(method)
 }
 
 func (s *Store) mailRecover(r Request, me Member) (Response, error) {
@@ -757,18 +752,11 @@ func (s *Store) mailResolve(r Request, me Member) (Response, error) {
 	if err := checkTwoTierRoute(s.db, me.Project, me, target, hasValidRef, r.BypassTier); err != nil {
 		return Response{}, err
 	}
-	sameMachine := strings.EqualFold(me.MachineID, target.MachineID)
-	if sameMachine && strings.EqualFold(target.Platform, me.Platform) {
-		targetNative := ""
-		if strings.EqualFold(me.Platform, "antigravity") {
-			_ = s.db.QueryRow(`SELECT native FROM members WHERE project=? AND id=?`, me.Project, target.ID).Scan(&targetNative)
-		}
-		return Response{}, samePlatformNativeError(me.Platform, target.Alias, target.Peer, targetNative)
+	route, err := decideMailRoute(s.db, me, target)
+	if err != nil {
+		return Response{}, err
 	}
-	route, peer := "center", ""
-	if strings.EqualFold(target.Platform, "antigravity") {
-		route = "agy_sidecar"
-	}
+	peer := ""
 	return Response{Project: me.Project, Target: target.ID, Route: route, Peer: peer, NativeBody: false, Self: self}, nil
 }
 
@@ -796,28 +784,7 @@ func FormatSamePlatformNativeMessage(platform, alias, peer, native string) strin
 			targetLabel = "target"
 		}
 	}
-	switch cleanPlatform {
-	case "codex":
-		if peer != "" {
-			return fmt.Sprintf("same-machine same-agent communication (codex -> %s) must use native Codex messaging (send_message_to_thread, threadId=%s) directly instead of agentlink team send", targetLabel, peer)
-		}
-		return fmt.Sprintf("same-machine same-agent communication (codex -> %s) must use native Codex messaging directly instead of agentlink team send", targetLabel)
-	case "claude":
-		if peer != "" {
-			return fmt.Sprintf("same-machine same-agent communication (claude -> %s) must use native Claude messaging (ListAgents / SendMessage, peer=%s) directly instead of agentlink team send", targetLabel, peer)
-		}
-		return fmt.Sprintf("same-machine same-agent communication (claude -> %s) must use native Claude messaging directly instead of agentlink team send", targetLabel)
-	case "antigravity":
-		if native != "" {
-			return fmt.Sprintf("same-machine same-agent communication (antigravity -> %s) must use native Antigravity messaging (send_message, conversation_id=%s) directly instead of agentlink team send", targetLabel, native)
-		}
-		return fmt.Sprintf("same-machine same-agent communication (antigravity -> %s) must use native Antigravity messaging directly instead of agentlink team send", targetLabel)
-	default:
-		if cleanPlatform == "" {
-			cleanPlatform = "same-agent"
-		}
-		return fmt.Sprintf("same-machine same-agent communication (%s -> %s) must use native messaging directly instead of agentlink team send", cleanPlatform, targetLabel)
-	}
+	return formatSamePlatformNativeError(cleanPlatform, targetLabel, peer, native)
 }
 
 func samePlatformNativeError(platform, alias, peer, native string) error {
@@ -848,12 +815,31 @@ func normalizeDynamicMasterAddress(address string) (string, error) {
 }
 
 func knownMailPlatform(platform string) bool {
-	switch strings.ToLower(platform) {
-	case "codex", "claude", "antigravity":
-		return true
-	default:
-		return false
+	return IsKnownPlatform(platform)
+}
+
+type rowQuerier interface {
+	QueryRow(query string, args ...any) *sql.Row
+}
+
+func decideMailRoute(q rowQuerier, me, target Member) (string, error) {
+	senderSpec, ok := LookupPlatform(me.Platform)
+	if !ok {
+		return "", errors.New("unrecognized sender platform")
 	}
+	targetSpec, ok := LookupPlatform(target.Platform)
+	if !ok {
+		return "", errors.New("unrecognized target platform")
+	}
+	sameMachine := strings.EqualFold(me.MachineID, target.MachineID)
+	if sameMachine && strings.EqualFold(target.Platform, me.Platform) && senderSpec.SameMachineNativeBypass {
+		targetNative := ""
+		if strings.EqualFold(me.Platform, "antigravity") {
+			_ = q.QueryRow(`SELECT native FROM members WHERE project=? AND id=?`, me.Project, target.ID).Scan(&targetNative)
+		}
+		return "", samePlatformNativeError(me.Platform, target.Alias, target.Peer, targetNative)
+	}
+	return targetSpec.DefaultRoute, nil
 }
 
 func mailSend(tx *sql.Tx, r Request, me Member, now int64) (Response, error) {
@@ -949,20 +935,12 @@ func mailSend(tx *sql.Tx, r Request, me Member, now int64) (Response, error) {
 	if err := checkTwoTierRoute(tx, me.Project, me, target, hasValidRef, r.BypassTier); err != nil {
 		return Response{}, err
 	}
-	sameMachine := strings.EqualFold(me.MachineID, target.MachineID)
-	if sameMachine && strings.EqualFold(target.Platform, me.Platform) {
-		targetNative := ""
-		if strings.EqualFold(me.Platform, "antigravity") {
-			_ = tx.QueryRow(`SELECT native FROM members WHERE project=? AND id=?`, me.Project, target.ID).Scan(&targetNative)
-		}
-		return Response{}, samePlatformNativeError(me.Platform, target.Alias, target.Peer, targetNative)
+	route, err := decideMailRoute(tx, me, target)
+	if err != nil {
+		return Response{}, err
 	}
 	if r.Query != "" && r.Query != target.ID {
 		return Response{}, errors.New("resolved target changed; resolve the address again")
-	}
-	route := "center"
-	if strings.EqualFold(target.Platform, "antigravity") {
-		route = "agy_sidecar"
 	}
 	if r.Route != route {
 		return Response{}, errors.New("route does not match target platform; resolve the address again")
@@ -1362,14 +1340,11 @@ func boolInt(v bool) int {
 }
 
 func mailCenterDeliveryMethod(platform string) string {
-	switch strings.ToLower(platform) {
-	case "codex":
-		return "codex_queue"
-	case "claude":
-		return "claude_channel"
-	default:
+	spec, ok := LookupPlatform(platform)
+	if !ok {
 		return ""
 	}
+	return spec.DefaultCenterDeliveryMethod
 }
 
 func mailNext(tx *sql.Tx, me Member, now int64) (Response, error) {
@@ -1378,8 +1353,8 @@ func mailNext(tx *sql.Tx, me Member, now int64) (Response, error) {
 	} else if paused {
 		return Response{Project: me.Project}, nil
 	}
-	var id string
-	err := tx.QueryRow(`SELECT id FROM mail_messages WHERE project=? AND target_id=? AND route='center' AND state='QUEUED' AND consumed_at=0 ORDER BY seq LIMIT 1`, me.Project, me.ID).Scan(&id)
+	var id, storedMethod string
+	err := tx.QueryRow(`SELECT id,delivery_method FROM mail_messages WHERE project=? AND target_id=? AND route='center' AND state='QUEUED' AND consumed_at=0 ORDER BY seq LIMIT 1`, me.Project, me.ID).Scan(&id, &storedMethod)
 	if errors.Is(err, sql.ErrNoRows) {
 		return Response{Project: me.Project}, nil
 	}
@@ -1394,12 +1369,17 @@ func mailNext(tx *sql.Tx, me Member, now int64) (Response, error) {
 	if err != nil {
 		return Response{}, err
 	}
+	eventMethod := storedMethod
+	if eventMethod == "" {
+		eventMethod = deliveryMethod
+	}
+	msg.DeliveryMethod = eventMethod
 	var projectName string
 	_ = tx.QueryRow(`SELECT name FROM projects WHERE id=?`, me.Project).Scan(&projectName)
 	if err := recordMailEventTx(tx, MailEvent{
 		MessageID: id, Project: me.Project, From: msg.From, To: msg.To,
 		Event: "CLAIMED", FromState: "QUEUED", ToState: "CLAIMED",
-		DeliveryMethod: deliveryMethod, BodyDigest: msg.BodyDigest, At: now,
+		DeliveryMethod: eventMethod, BodyDigest: msg.BodyDigest, At: now,
 	}); err != nil {
 		return Response{}, err
 	}
@@ -1558,7 +1538,7 @@ func mailResult(tx *sql.Tx, r Request, me Member, now int64) error {
 	if project != me.Project || (route == "native" && sender != me.ID) || (route == "center" && target != me.ID) {
 		return errors.New("member is not authorized to report this delivery")
 	}
-	if callMS >= 0 && !((route == "center" && (deliveryMethod == "codex_queue" || deliveryMethod == "claude_channel")) || (route == "native" && me.Platform == "codex" && deliveryMethod == "codex_queue")) {
+	if callMS >= 0 && !((route == "center" && isMeasuredCenterMethod(me.Platform, deliveryMethod)) || (route == "native" && isMeasuredNativeMethod(me.Platform, deliveryMethod))) {
 		return errors.New("call_ms is only supported for measured queue or channel delivery paths")
 	}
 	reason, unknownFrom := "", state
@@ -1629,10 +1609,7 @@ func mailResult(tx *sql.Tx, r Request, me Member, now int64) error {
 }
 
 func mailAttemptLeaseSeconds(deliveryMethod string) int64 {
-	if deliveryMethod == "codex_queue" || deliveryMethod == "claude_channel" {
-		return 600
-	}
-	return 300
+	return lookupAttemptLeaseSeconds(deliveryMethod)
 }
 
 func mailUnknownReason(input, route, sender, target string, me Member) (string, error) {
@@ -1653,20 +1630,30 @@ func mailUnknownReason(input, route, sender, target string, me Member) (string, 
 		if route != "center" || target != me.ID {
 			return "", errors.New("unknown reason is not valid for this reporter and route")
 		}
-	case "CODEX_QUEUE_TIMEOUT", "CODEX_QUEUE_FAILED":
-		if me.Platform != "codex" || !((route == "native" && sender == me.ID) || (route == "center" && target == me.ID)) {
-			return "", errors.New("unknown reason is not valid for this reporter and route")
-		}
-	case "CLAUDE_CHANNEL_FAILED":
-		if route != "center" || target != me.ID || me.Platform != "claude" {
-			return "", errors.New("unknown reason is not valid for this reporter and route")
-		}
 	case "MODEL_REFUSAL", "RESPONSE_BLOCKED", "SESSION_INTERRUPTED", "AGENT_CRASHED":
 		if !((route == "native" && sender == me.ID) || (route == "center" && target == me.ID)) {
 			return "", errors.New("unknown reason is not valid for this reporter and route")
 		}
 	default:
-		return "", errors.New("unknown reason is not supported")
+		platformID, spec, ok := lookupPlatformUnknownReason(reason)
+		if !ok {
+			return "", errors.New("unknown reason is not supported")
+		}
+		if !strings.EqualFold(me.Platform, platformID) || !routeAllowed(spec.Routes, route) {
+			return "", errors.New("unknown reason is not valid for this reporter and route")
+		}
+		switch spec.ReporterRule {
+		case "target":
+			if target != me.ID {
+				return "", errors.New("unknown reason is not valid for this reporter and route")
+			}
+		case "sender_or_target":
+			if !((route == "native" && sender == me.ID) || (route == "center" && target == me.ID)) {
+				return "", errors.New("unknown reason is not valid for this reporter and route")
+			}
+		default:
+			return "", errors.New("unknown reason is not valid for this reporter and route")
+		}
 	}
 	return reason, nil
 }
@@ -1713,7 +1700,7 @@ func mailResultRetry(tx *sql.Tx, r Request, me Member, now int64) error {
 	if project != me.Project || route != "center" || target != me.ID || sender == me.ID {
 		return errors.New("only the actual center recipient may retry this result")
 	}
-	if callMS >= 0 && deliveryMethod != "codex_queue" && deliveryMethod != "claude_channel" {
+	if callMS >= 0 && !isMeasuredCenterMethod(me.Platform, deliveryMethod) {
 		return errors.New("call_ms is only supported for measured center delivery paths")
 	}
 	if state != "CLAIMED" || consumedAt != 0 || claimedAt <= 0 || claimedAt > r.ResultAt || r.ResultAt > now || claimUntil <= now {
@@ -2385,11 +2372,10 @@ func anomalyFromReason(reason string) string {
 	switch reason {
 	case "MODEL_REFUSAL", "RESPONSE_BLOCKED", "SESSION_INTERRUPTED", "AGENT_CRASHED", "ACK_TIMEOUT", "CLAIM_TIMEOUT", "SERVICE_RESTART":
 		return reason
-	case "CODEX_QUEUE_TIMEOUT":
-		return "DELIVERY_TIMEOUT"
-	case "CODEX_QUEUE_FAILED", "CLAUDE_CHANNEL_FAILED":
-		return "DELIVERY_FAILED"
 	default:
+		if _, spec, ok := lookupPlatformUnknownReason(reason); ok && spec.AnomalyKind != "" {
+			return spec.AnomalyKind
+		}
 		return ""
 	}
 }

@@ -1543,8 +1543,8 @@ func (s *Store) AdminGroupNotify(r Request) (Response, error) {
 			return Response{}, qErr
 		}
 		route := "center"
-		if platform == "antigravity" {
-			route = "agy_sidecar"
+		if spec, ok := LookupPlatform(platform); ok && spec.DefaultRoute != "" {
+			route = spec.DefaultRoute
 		}
 		var existingID string
 		var existingSeq int64

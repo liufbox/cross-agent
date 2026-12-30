@@ -10,6 +10,8 @@ import (
 	"sort"
 	"strings"
 	"time"
+
+	"agentlink/internal/team"
 )
 
 const (
@@ -19,7 +21,6 @@ const (
 
 var (
 	lanNativeIDPattern = regexp.MustCompile(`^[a-z0-9][a-z0-9._-]{0,127}$`)
-	lanBindingOrder    = []string{"codex", "claude", "antigravity"}
 )
 
 type lanSessionBinding struct {
@@ -31,7 +32,7 @@ type lanSessionBinding struct {
 
 func normalizeLanPlatform(platform string) (string, error) {
 	normalized := strings.ToLower(strings.TrimSpace(platform))
-	if !validPlatform(normalized) {
+	if !team.IsKnownPlatform(normalized) {
 		return "", fmt.Errorf("invalid LAN binding platform %q", platform)
 	}
 	return normalized, nil
@@ -286,7 +287,7 @@ func listLanSessionBindingsForProject(home, project string) ([]lanSessionBinding
 	}
 
 	var result []lanSessionBinding
-	for _, platform := range lanBindingOrder {
+	for _, platform := range team.RegisteredPlatformIDs() {
 		platformDir := filepath.Join(rootDir, platform)
 		exists, err := checkLanBindingDirIfExists(platformDir)
 		if err != nil {

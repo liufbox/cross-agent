@@ -94,12 +94,12 @@ R7 统一方案在既有 R6.7 单机正式版之上直接扩展同网段/跨办�
 | --- | --- | --- | --- | --- | --- | --- |
 | **Codex** | `native` | `center` | `center` | `center` | `agy_sidecar` | `agy_sidecar` |
 | **Claude Code** | `center` | `center` | `native` | `center` | `agy_sidecar` | `agy_sidecar` |
-| **Antigravity** | `center` | `center` | `center` | `center` | `agy_sidecar` | `agy_sidecar` |
+| **Antigravity** | `center` | `center` | `center` | `center` | `native` | `agy_sidecar` |
 
 ### 3.1 路由语义
 
-1. **目标为 Antigravity（同机或跨机）**：统一走 `agy_sidecar`。信件在中心 `team.db` 持久化排队；目标机本地 Sidecar 投递（严格遵守活动代次、新鲜顶层 `fullyIdle` `Stop`、单在途租期与 `busy-notify` 规则）或由该 AGY 根会话通过 `team pull` 主动领取队首。
-2. **同机同平台（Codex→Codex、Claude→Claude）**：保持 `native` 原生直达，业务正文不经中心中转；仅登记信封、状态与回执以支持诊断和按 ID 恢复。
+1. **同机同平台（含 Codex→Codex、Claude→Claude、Antigravity→Antigravity）**：先按原生直达策略拦截 `team send` 并引导使用客户端原生通知，业务正文不经中心中转。
+2. **跨机或跨平台目标为 Antigravity**：统一走 `agy_sidecar`。信件在中心 `team.db` 持久化排队；目标机本地 Sidecar 投递（严格遵守活动代次、新鲜顶层 `fullyIdle` `Stop`、单在途租期与 `busy-notify` 规则）或由该 AGY 根会话通过 `team pull` 主动领取队首。
 3. **跨机同平台（A Codex→B Codex、A Claude→B Claude）与全部跨平台（非 AGY）**：统一走 `center`。信件在中心 `team.db` 持久化；目标参与机（`Port = 0`，无入站端口）通过**主动出站 mTLS 长轮询** `POST /v1/lan/poll-dispatch` 拉取待投递指针（仅指针与元数据，不含正文/凭据/原生 ID），由目标机本地适配器投递至本机 Codex 队列或 Claude Channel，再由收件会话凭原 ID 取件、ACK 与消费。
 4. **单机多项目隔离**：路由判定始终限定在消息所属的 `project_id` 内；同一台 PC 上不同会话可加入不同项目，跨项目消息严格拒绝；`lan_enabled = 0` 的纯本地项目不产生任何跨机路由。
 

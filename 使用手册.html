@@ -257,7 +257,7 @@ blockquote,.note{margin:12px 0;padding:13px 17px;background:#eaf5f2;border-left:
 <ul>
 <li>Codex、Claude Code 与 Antigravity 在中心机和参与机上继续使用菜单 <kbd>2</kbd> 生成的<b>同一条无凭证提示</b>（不含 IP、端口、邀请码或令牌），每个想加入的会话粘贴 <b>1 次</b>。</li>
 <li>同一台电脑上不同会话可分别加入不同项目，未加入会话保持纯本地，互不干扰。</li>
-<li>路由自动判定：同机同平台保持 <code>native</code> 原生直达；跨机同平台（Codex↔Codex、Claude↔Claude）及非 AGY 跨平台走 <code>center</code>；目标为 Antigravity（同机或跨机）统一走 <code>agy_sidecar</code>。</li>
+<li>路由自动判定：同机同平台（含 Codex、Claude、Antigravity）保持原生直达；跨机同平台及非 AGY 跨平台走 <code>center</code>；跨机或跨平台发往 Antigravity 走 <code>agy_sidecar</code>。</li>
 </ul>
 <h3>5. 完整继承 R6.7 / R6.8 协作能力</h3>
 <ul>

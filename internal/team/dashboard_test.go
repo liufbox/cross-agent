@@ -332,7 +332,7 @@ func TestDashboardAggregateQueryPlansUseMailIndexes(t *testing.T) {
 		{"member active aggregate", strings.ReplaceAll(dashboardMemberActiveSQL, "{{recent_ack_timeouts}}", "CASE WHEN state='UNKNOWN' AND unknown_reason='ACK_TIMEOUT' AND unknown_at>0 AND unknown_at>=? THEN 1 ELSE 0 END"), []any{now - 120, now, now - 86400, "p"}, "mail_status_active"},
 		{"health active aggregate", healthActiveCountsSQL, []any{now - 120, now, "p"}, "mail_status_active"},
 		{"bounded activity aggregate", dashboardActivitySQL, []any{cutoff, now, receiptMin, receiptMax, cutoff, now, cutoff, now, receiptMin, receiptMax, cutoff, now}, "mail_status_active"},
-		{"bounded communications aggregate", strings.ReplaceAll(dashboardCommunicationsSQL, "{{duplicate_acks}}", "0"), []any{now - 300, now - 300, "p", now - int64((24 * time.Hour).Seconds()), now}, "mail_project_created"},
+		{"bounded communications aggregate", buildDashboardCommunicationsSQL("0"), []any{now - 300, now - 300, "p", now - int64((24 * time.Hour).Seconds()), now}, "mail_project_created"},
 	}
 	for _, check := range checks {
 		t.Run(check.name, func(t *testing.T) {

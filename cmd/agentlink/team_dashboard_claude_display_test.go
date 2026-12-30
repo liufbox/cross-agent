@@ -178,8 +178,10 @@ func TestTeamDashboardR66MemberAnomalyAndDetectionContract(t *testing.T) {
 		`function detectionPair(p,target)`,
 		`function createDetectionRound(p,pair)`,
 		`requestId`, `replyId`, `expires:at+900`,
+		`function detectionSameMachine(from,to)`,
+		`function detectionRouteKind(from,to)`,
 		`function detectionPrompt(round)`,
-		`const samePlatform=round.fromPlatform===round.toPlatform;`, `同机同 Agent 会话一律直接使用本平台原生通知方式，不走 agentlink team send`, `同机同 Agent 直达核对客户端原生通知调用`,
+		`const samePlatform=!!round.sameMachine&&round.fromPlatform===round.toPlatform;`, `同机同 Agent 会话一律直接使用本平台原生通知方式，不走 agentlink team send`, `同机同 Agent 直达核对客户端原生通知调用`,
 		`roster_version=${round.version}`, `expiresMono:monoNow()+900`, `function roundExpired(round)`,
 		`d1Rounds:new Map()`, `state.d1Rounds.get(key)||null`, `state.d1Rounds.set(key,current)`, `state.d1Rounds.delete(key)`,
 		`本机工作记录检查规则：发送前先查本地工作记录`, `禁止拿 request_id 或 planned_reply_request_id 运行 team status`,
@@ -433,5 +435,27 @@ func TestDashboardBatchConsumeAndHistoricalCloseoutContracts(t *testing.T) {
 	}
 	if strings.Contains(source, "innerHTML") {
 		t.Fatal("dashboard.html must not use innerHTML")
+	}
+}
+
+func TestDashboardDetectionMachineOwnershipContract(t *testing.T) {
+	html, err := os.ReadFile("dashboard.html")
+	if err != nil {
+		t.Fatal(err)
+	}
+	source := string(html)
+	for _, want := range []string{
+		"function detectionSameMachine(from,to)",
+		"function detectionRouteKind(from,to)",
+		"sameMachine:detectionSameMachine(pair.from,pair.to)",
+		"const samePlatform=!!round.sameMachine&&round.fromPlatform===round.toPlatform;",
+		"预计跨机消息中心",
+		"预计跨平台消息中心",
+		"预计经 Antigravity Sidecar",
+		"预计原生通讯",
+	} {
+		if !strings.Contains(source, want) {
+			t.Errorf("dashboard.html missing %q", want)
+		}
 	}
 }
