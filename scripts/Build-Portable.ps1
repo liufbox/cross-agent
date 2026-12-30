@@ -47,6 +47,10 @@ try {
     foreach ($doc in $requiredDocs) {
         if (-not (Test-Path -LiteralPath (Join-Path $repoRoot "docs\$doc") -PathType Leaf)) { throw "Required package documentation is missing: docs\$doc" }
     }
+    $requiredImages = @('01-dashboard-overview.png','02-tasks-and-detail.png','03-lan-modal-share.png','04-lan-modal-join.png')
+    foreach ($img in $requiredImages) {
+        if (-not (Test-Path -LiteralPath (Join-Path $repoRoot "docs\images\$img") -PathType Leaf)) { throw "Required manual screenshot is missing: docs\images\$img" }
+    }
     $manualPath = Join-Path $repoRoot '使用手册.html'
     if (-not (Test-Path -LiteralPath $manualPath -PathType Leaf)) { throw 'Required package documentation is missing: 使用手册.html' }
     $aiGuidePath = Join-Path $repoRoot 'AI使用说明.md'
@@ -54,6 +58,7 @@ try {
     $null = New-Item -ItemType Directory -Path (Join-Path $stage 'bin\team') -Force
     $null = New-Item -ItemType Directory -Path (Join-Path $stage 'scripts') -Force
     $null = New-Item -ItemType Directory -Path (Join-Path $stage 'docs') -Force
+    $null = New-Item -ItemType Directory -Path (Join-Path $stage 'docs\images') -Force
     Copy-Item -LiteralPath $exePath -Destination (Join-Path $stage 'bin\team\agentlink.exe')
     Copy-Item -LiteralPath (Join-Path $repoRoot 'Start-AgentLink.ps1') -Destination $stage
     Copy-Item -LiteralPath (Join-Path $repoRoot 'Start-AgentLink.cmd') -Destination $stage
@@ -65,6 +70,7 @@ try {
         Copy-Item -LiteralPath (Join-Path $PSScriptRoot $script) -Destination (Join-Path $stage 'scripts')
     }
     foreach ($doc in $requiredDocs) { Copy-Item -LiteralPath (Join-Path $repoRoot "docs\$doc") -Destination (Join-Path $stage 'docs') }
+    foreach ($img in $requiredImages) { Copy-Item -LiteralPath (Join-Path $repoRoot "docs\images\$img") -Destination (Join-Path $stage 'docs\images') }
     if ($trimmedRegistryUrl) {
         [System.IO.File]::WriteAllText((Join-Path $stage 'registry-server.txt'), ($trimmedRegistryUrl + [Environment]::NewLine), (New-Object System.Text.UTF8Encoding($false)))
     }

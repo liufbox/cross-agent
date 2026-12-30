@@ -253,6 +253,17 @@ function Copy-AgentLinkPackage {
         }
     }
 
+    $srcImages = Join-Path $srcFull 'docs\images'
+    if (Test-Path -LiteralPath $srcImages -PathType Container) {
+        $dstImages = Join-Path $dstFull 'docs\images'
+        if (-not (Test-Path -LiteralPath $dstImages -PathType Container)) {
+            [void][System.IO.Directory]::CreateDirectory($dstImages)
+        }
+        foreach ($imgFile in @(Get-ChildItem -LiteralPath $srcImages -Filter '*.png' -File)) {
+            Copy-Item -LiteralPath $imgFile.FullName -Destination (Join-Path $dstImages $imgFile.Name) -Force
+        }
+    }
+
     Get-ChildItem -LiteralPath $dstFull -Recurse -File -ErrorAction SilentlyContinue | Unblock-File -ErrorAction SilentlyContinue
     return [pscustomobject]@{ TargetRoot = $dstFull; InPlace = $false }
 }

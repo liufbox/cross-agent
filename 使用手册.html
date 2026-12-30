@@ -14,15 +14,74 @@ ul,ol{padding-left:1.45em;margin:5px 0 12px}li{margin:5px 0}li::marker{font-weig
 table{width:100%;border-collapse:collapse;margin:12px 0 16px;font-size:15px;line-height:1.6}th,td{text-align:left;vertical-align:top;border-bottom:1px solid #dbe4e4;padding:8px}thead{background:#edf4f3}tbody th{color:#006957;min-width:5.3em}
 code,kbd{font-family:Consolas,"Microsoft YaHei",monospace;font-size:.94em;overflow-wrap:anywhere}code{color:#155869}kbd{color:#fff;background:#006957;padding:2px 6px;border-radius:4px;white-space:nowrap}
 blockquote,.note{margin:12px 0;padding:13px 17px;background:#eaf5f2;border-left:3px solid #007463;border-radius:2px}.note{background:#fff4df;border-color:#c38025;color:#624110}small{color:#516972}button{background:#fff;color:#006957;padding:6px 12px;border:1px solid #8eaca6;border-radius:6px;cursor:pointer;margin:6px 0}button:hover{background:#eaf5f2}.prompt button{display:block}.prompt span{display:block}.index tbody th{min-width:0}.index td:nth-child(2){width:43%}
-@media(max-width:800px){main{display:block;width:calc(100% - 18px);margin:10px auto}aside{position:static;padding:10px}nav{display:grid;grid-template-columns:1fr 1fr;margin-top:6px;font-size:14px}section{padding:20px 16px}h1{font-size:26px}h2{font-size:23px}table{font-size:14px}th,td{padding:6px 4px}tbody th{min-width:4.4em}}
+.cards,.scene-grid{display:grid;grid-template-columns:1fr 1fr;gap:12px;margin:12px 0 16px}.card{background:#f5f9f8;border:1px solid #d7e5e2;border-radius:8px;padding:12px 14px;break-inside:avoid}.card strong{display:block;color:#006957;font-size:15.5px;margin-bottom:4px}.card p{margin:0;font-size:14.5px;line-height:1.58;color:#2c464f}.scene-card{background:#fafcfb;border:1px solid #dbe4e4;border-left:3px solid #006957;border-radius:6px;padding:11px 14px;break-inside:avoid}.scene-card strong{display:block;color:#102f36;font-size:15px;margin-bottom:3px}.scene-card p{margin:0;font-size:14.2px;line-height:1.55;color:#334e57}.flow-svg{width:100%;height:auto;display:block;margin:12px 0 16px;break-inside:avoid}figure{margin:14px 0 20px;break-inside:avoid}figure img{width:100%;max-width:100%;height:auto;display:block;border:1px solid #d7e3e2;border-radius:8px;box-shadow:0 2px 10px #1231;background:#fff}figcaption{margin-top:6px;font-size:13.8px;line-height:1.5;color:#4a636b}
+@media(max-width:800px){main{display:block;width:calc(100% - 18px);margin:10px auto}aside{position:static;padding:10px}nav{display:grid;grid-template-columns:1fr 1fr;margin-top:6px;font-size:14px}section{padding:20px 16px}h1{font-size:26px}h2{font-size:23px}table{font-size:14px}th,td{padding:6px 4px}tbody th{min-width:4.4em}.cards,.scene-grid{grid-template-columns:1fr}}
 @page{size:A4;margin:14mm 15mm}
-@media print{html{scroll-behavior:auto}body{background:white;font-size:10.8pt;line-height:1.46;print-color-adjust:exact;-webkit-print-color-adjust:exact}aside,button,.prompt button{display:none}main{display:block;width:100%;margin:0}section{padding:0;box-shadow:none;border-radius:0;margin:0;break-before:page}section:first-child{break-before:auto}header{font-size:10pt}h1{font-size:23pt}h2{font-size:19pt}h3{font-size:13pt;margin-top:13px}p{margin:5px 0 8px}li{margin:3px 0}th,td{padding:4px}table{font-size:10.2pt;line-height:1.38}tr,blockquote,.note{break-inside:avoid}blockquote,.note{padding:9px 12px}a{color:inherit;text-decoration:none}.index{font-size:10pt}#status{font-size:10.4pt;line-height:1.38}#status h3{margin:9px 0 4px}#status ul,#status ol{margin-block:6px}#status table{font-size:10pt;line-height:1.32}}
+@media print{html{scroll-behavior:auto}body{background:white;font-size:10.8pt;line-height:1.46;print-color-adjust:exact;-webkit-print-color-adjust:exact}aside,button,.prompt button{display:none}main{display:block;width:100%;margin:0}section{padding:0;box-shadow:none;border-radius:0;margin:0;break-before:page}section:first-child{break-before:auto}header{font-size:10pt}h1{font-size:23pt}h2{font-size:19pt}h3{font-size:13pt;margin-top:13px}p{margin:5px 0 8px}li{margin:3px 0}th,td{padding:4px}table{font-size:10.2pt;line-height:1.38}tr,blockquote,.note,.card,.scene-card,figure{break-inside:avoid}blockquote,.note{padding:9px 12px}a{color:inherit;text-decoration:none}.index{font-size:10pt}#status{font-size:10.4pt;line-height:1.38}#status h3{margin:9px 0 4px}#status ul,#status ol{margin-block:6px}#status table{font-size:10pt;line-height:1.32}figure img{max-height:105mm;width:auto;max-width:100%;margin:0 auto;box-shadow:none}.cards,.scene-grid{gap:8px;margin:8px 0 10px}.card,.scene-card{padding:8px 10px}.card p,.scene-card p{font-size:9.6pt;line-height:1.4}}
 @media print{#join,#roles,#change,#recover{font-size:10pt;line-height:1.32}#join h3,#roles h3,#change h3,#recover h3{margin:7px 0 3px}#join p,#roles p,#change p,#recover p{margin:3px 0 4px}#join li,#roles li,#change li,#recover li{margin:1px 0}#join{font-size:9.6pt;line-height:1.26}#join h3{margin:5px 0 2px}#join p{margin:2px 0 3px}#join ol{margin-block:3px}}
 </style></head><body><main>
 <aside><strong>AgentLink Team</strong><br><small>Windows x64 · R6.8 / R7 / R7.1<br>2026-12-30 · 单机 + 可选局域网</small>
-<nav aria-label="章节"><a href="#start">01　安装与准备</a><a href="#join">02　建项与多会话加入</a><a href="#roles">03　分工与联系同事</a><a href="#change">04　派工与规格变更</a><a href="#finish">05　交付验收与收尾</a><a href="#recover">06　换人及恢复</a><a href="#status">07　看板与排障</a><a href="#menu">08　菜单速查与维护</a><a href="#lan-plan">09　局域网多机协作</a></nav>
+<nav aria-label="章节"><a href="#overview">00　快速看懂与场景</a><a href="#start">01　安装与准备</a><a href="#join">02　建项与多会话加入</a><a href="#roles">03　分工与联系同事</a><a href="#change">04　派工与规格变更</a><a href="#finish">05　交付验收与收尾</a><a href="#recover">06　换人及恢复</a><a href="#status">07　看板与排障</a><a href="#menu">08　菜单速查与维护</a><a href="#lan-plan">09　局域网多机协作</a></nav>
 <button type="button" onclick="window.print()">打印或另存 PDF</button></aside>
 <article>
+<section id="overview"><header><span>AgentLink Team　/　入门导览</span><span>00　快速看懂与场景</span></header>
+<h1>AgentLink Team 是什么？解决什么问题？</h1>
+<p>如果你同时开着多个 <b>Codex</b>、<b>Claude Code</b> 和 <b>Antigravity</b> 窗口一起做项目，AgentLink Team 就是把它们编成一支<b>有分工、有任务账本、有统一看板、还能跨电脑协作</b>的小团队。无需离开你熟悉的原生客户端，也不用一直充当“人肉复制粘贴传话筒”。</p>
+<h3>它解决的 4 个核心痛点</h3>
+<div class="cards">
+<div class="card"><strong>告别“人肉传话筒”</strong><p>跨平台会话之间直接发消息、派工、交交付物和同步变更，不再靠人来回复制粘贴。同机同平台继续走原生直达。</p></div>
+<div class="card"><strong>告别任务撞车与自写自验</strong><p>轻量任务账本记录负责人、前置依赖、状态和独立验收人（系统强制禁止开发者自验），主控与组长分工一目了然。</p></div>
+<div class="card"><strong>告别长会话变卡 / 崩溃丢现场</strong><p>日志变大时一键「瘦身换班」（只带 ≤ 8 KiB 简报和未结任务过户给新窗口）；异常中断或限流后一键「复制接管」跨端续做。</p></div>
+<div class="card"><strong>告别多机协作复杂配置</strong><p>默认纯本机零外联运行。需要跨电脑联调时，托管机点一次生成 <code>agl1:</code> 项目邀请码，参与机 0 入站端口、0 防火墙弹窗即可加入。</p></div>
+</div>
+<h3>4 个典型使用场景</h3>
+<div class="scene-grid">
+<div class="scene-card"><strong>场景 1 · 单机多端分工</strong><p>1 个 Codex 主控拆需求、Codex 写后端接口、Claude Code 跑测试与独立验收、Antigravity 调前端页面，职责各归各位。</p></div>
+<div class="scene-card"><strong>场景 2 · 大项目按模块二级分组</strong><p>会话超过 4–5 个后建二级组（如后端组、测试验收组），由组长管本组任务与汇报，总控只盯关键里程碑与跨组协调。</p></div>
+<div class="scene-card"><strong>场景 3 · 长会话瘦身换班 / 故障抢救</strong><p>跑了几个小时上下文膨胀时做「瘦身换班」；某端崩溃、断网或触发回复拦截时，点「复制接管」粘贴给任意新会话继续。</p></div>
+<div class="scene-card"><strong>场景 4 · 办公网双机 / 多机联调</strong><p>电脑 A 托管项目并共享，电脑 B 凭邀请码接入。两台电脑的会话共用同一个名册、任务账本与实时看板，断网消息自动暂存补交。</p></div>
+</div>
+<h3>3 步上手流程图</h3>
+<svg class="flow-svg" viewBox="0 0 860 154" role="img" aria-label="三步上手流程：第 1 步一键安装，第 2 步菜单 1 建项目与菜单 2 粘一次加入，第 3 步菜单 9 打开看板协作">
+<rect x="6" y="14" width="246" height="126" rx="12" fill="#eaf5f2" stroke="#006957" stroke-width="1.8"/>
+<circle cx="36" cy="42" r="14" fill="#006957"/><text x="36" y="47" text-anchor="middle" fill="#fff" font-size="14" font-weight="700">1</text>
+<text x="60" y="47" fill="#102f36" font-size="16" font-weight="700">解压并安装一次</text>
+<text x="24" y="76" fill="#2b4a52" font-size="13.5">双击 一键安装.cmd（免管理员）</text>
+<text x="24" y="99" fill="#46636b" font-size="12.5">自动配好菜单、桌面看板、PATH</text>
+<text x="24" y="120" fill="#46636b" font-size="12.5">默认纯本机运行，零外联、零端口</text>
+<path d="M262 77 L294 77 M286 69 L295 77 L286 85" fill="none" stroke="#006957" stroke-width="2.4" stroke-linecap="round" stroke-linejoin="round"/>
+<rect x="307" y="14" width="246" height="126" rx="12" fill="#f3f8f7" stroke="#006957" stroke-width="1.8"/>
+<circle cx="337" cy="42" r="14" fill="#006957"/><text x="337" y="47" text-anchor="middle" fill="#fff" font-size="14" font-weight="700">2</text>
+<text x="361" y="47" fill="#102f36" font-size="16" font-weight="700">建项目 · 会话各粘 1 次</text>
+<text x="325" y="76" fill="#2b4a52" font-size="13.5">菜单 1 → 粘给主控建项目</text>
+<text x="325" y="99" fill="#2b4a52" font-size="13.5">菜单 2 → 粘给其他各会话加入</text>
+<text x="325" y="120" fill="#46636b" font-size="12.5">三端共用同一条提示，无凭据</text>
+<path d="M563 77 L595 77 M587 69 L596 77 L587 85" fill="none" stroke="#006957" stroke-width="2.4" stroke-linecap="round" stroke-linejoin="round"/>
+<rect x="608" y="14" width="246" height="126" rx="12" fill="#eaf5f2" stroke="#006957" stroke-width="1.8"/>
+<circle cx="638" cy="42" r="14" fill="#006957"/><text x="638" y="47" text-anchor="middle" fill="#fff" font-size="14" font-weight="700">3</text>
+<text x="662" y="47" fill="#102f36" font-size="16" font-weight="700">菜单 9 看板日常协作</text>
+<text x="626" y="76" fill="#2b4a52" font-size="13.5">看在线状态、分组、任务与告警</text>
+<text x="626" y="99" fill="#46636b" font-size="12.5">一键新增/恢复 Claude、瘦身换班</text>
+<text x="626" y="120" fill="#46636b" font-size="12.5">按需点右上角开启局域网跨机</text>
+</svg>
+<h3>界面实景图解（脱敏演示数据）</h3>
+<figure>
+<img src="docs/images/01-dashboard-overview.png" alt="AgentLink 项目看板全景：左侧项目切换与角色角标，中间二级组树形视图，展示 Codex、Claude Code、Antigravity 三端与远端开发机会话">
+<figcaption><b>图 1 · 看板全景（按二级组树形视图）</b>：左侧切换项目并区分「中心 / 本机」角标；中间一眼看清总控、二级组、组长、本机与远端机徽章（<code>研发主机-A</code> / <code>开发机-B</code>）及在线证据。日志偏大的会话会自动出现温和的琥珀色「建议瘦身换班」标签。</figcaption>
+</figure>
+<figure>
+<img src="docs/images/02-tasks-and-detail.png" alt="AgentLink 轻量任务账本：展示任务编号、状态、前置依赖、负责人与独立验收人">
+<figcaption><b>图 2 · 轻量任务账本与独立验收</b>：展开「任务账本」可按分组、状态、负责人筛选；<code>T-002</code> 处于待验收并标注禁止自验，<code>T-004</code> 自动标出「等待前置：T-002」，前置完成后自动转为可开工。</figcaption>
+</figure>
+<figure>
+<img src="docs/images/03-lan-modal-share.png" alt="跨机协作弹窗邀请别人加入标签页：显示生成新邀请码、作废邀请码、已接入机器权限与在线离线状态">
+<figcaption><b>图 3 · 跨机协作弹窗「邀请别人加入」</b>：右上角打开弹窗后分为 3 个清晰标签页。托管机可在此生成/作废 <code>agl1:</code> 项目邀请码，并分别查看每台已接入机器的<b>权限</b>（已接入）与<b>连接状态</b>（2 分钟空闲心跳刷新，对端关机不丢权限）。</figcaption>
+</figure>
+<figure>
+<img src="docs/images/04-lan-modal-join.png" alt="跨机协作弹窗接入别人的项目标签页：粘贴同事发来的 agl1 项目邀请码接入">
+<figcaption><b>图 4 · 跨机协作弹窗「接入别人的项目」</b>：参与机只需把同事发来的 <code>agl1:</code> 项目邀请码粘贴到输入框点「接入对方项目」，全程 <b>0 入站端口、0 防火墙弹窗</b>；接入后即可用菜单 <kbd>2</kbd> 让本机会话加入该项目。</figcaption>
+</figure>
+</section>
 <section id="start"><header><span>AgentLink Team　/　使用手册</span><span>01　准备</span></header>
 <h1>让多个原生会话一起做项目</h1>
 <p>适用 Windows x64（2026-12-30，R6.8 / R7 / R7.1），覆盖 Codex 桌面线程、Claude Code 终端和 Antigravity 桌面会话。默认纯本机零外联运行，并支持按需启用第 09 节局域网多机协作。你决定谁参与、目标是什么、什么结果可以接受。会话负责查名册、发送消息和执行任务。</p>

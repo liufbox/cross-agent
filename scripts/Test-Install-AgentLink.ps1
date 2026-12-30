@@ -30,7 +30,7 @@ try {
     }
 
     # 3. Package copy & exclusion tests.
-    foreach ($sub in @('bin\team', 'scripts', 'docs')) {
+    foreach ($sub in @('bin\team', 'scripts', 'docs', 'docs\images')) {
         [void][System.IO.Directory]::CreateDirectory((Join-Path $src $sub))
     }
     foreach ($rel in @(
@@ -48,13 +48,14 @@ try {
         'scripts\Install-TeamLogon.ps1',
         'scripts\Install-TeamMonitor.ps1',
         'scripts\Test-ShouldNotCopy.ps1',
-        'docs\team.md'
+        'docs\team.md',
+        'docs\images\01-dashboard-overview.png'
     )) {
         [System.IO.File]::WriteAllText((Join-Path $src $rel), "content:$rel")
     }
     $copyRes = Copy-AgentLinkPackage -SourceRoot $src -TargetRoot $dst
     if ($copyRes.InPlace) { throw 'Expected copy install, got in-place.' }
-    foreach ($mustExist in @('bin\team\agentlink.exe', 'Start-AgentLink.ps1', 'Start-AgentLink.cmd', '一键安装.cmd', '安装到开始菜单.cmd', '使用手册.html', 'registry-server.txt', 'scripts\Install-AgentLink.ps1', 'scripts\Install-TeamStartMenu.ps1', 'docs\team.md')) {
+    foreach ($mustExist in @('bin\team\agentlink.exe', 'Start-AgentLink.ps1', 'Start-AgentLink.cmd', '一键安装.cmd', '安装到开始菜单.cmd', '使用手册.html', 'registry-server.txt', 'scripts\Install-AgentLink.ps1', 'scripts\Install-TeamStartMenu.ps1', 'docs\team.md', 'docs\images\01-dashboard-overview.png')) {
         if (-not (Test-Path -LiteralPath (Join-Path $dst $mustExist) -PathType Leaf)) {
             throw "Copy-AgentLinkPackage missed required file: $mustExist"
         }
