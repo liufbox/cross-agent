@@ -241,6 +241,10 @@ func TestAGYPresenceDoesNotBlockOnBindingMu(t *testing.T) {
 	}); err != nil {
 		t.Fatalf("verify: %v", err)
 	}
+	beforeEvent := time.Now().UnixNano()
+	for time.Now().UnixNano() <= beforeEvent {
+		time.Sleep(2 * time.Millisecond)
+	}
 	if _, err := d.handle(context.Background(), team.Request{
 		Op: "agy-event", Platform: "antigravity",
 		Native: "11111111-1111-4111-8111-111111111111", Secret: "agy-secret",
