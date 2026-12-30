@@ -691,7 +691,7 @@
       $('#change-count').textContent=pending?'待主控确认 '+safeCount(pending)+' 条 · 在主控会话查看 team events':events.length?'近期 '+events.length+' 条 · 已全部确认':'退出历史与未结元数据';
       const guide=$('#departures-guide');guide.hidden=!p?.has_departures;guide.textContent=p?.has_departures?`已退出成员不在上方目录。主控在原会话用 team departures --project ${p.project} 查看退出类型、操作者、当前跟进主控及未结收发元数据；满页按返回 cursor 翻页。历史不开放正文、挑战或原身份收件。`:'';
       list.replaceChildren();
-      const labels={JOINED:'完成验证',HANDOFF:'开始交接',HANDOFF_CANCELLED:'取消交接',LEFT:'退出项目',REMOVED:'主控移除',MAIN_CHANGED:'接任主控',MAIN_SET:'接任主控',GROUP_LEAD_VACATED:'组长空缺',GROUP_LEAD_CHANGED:'组长变更',GROUP_DISBANDED:'小组解散'};
+      const labels={JOINED:'完成验证',HANDOFF:'开始交接',HANDOFF_CANCELLED:'取消交接',LEFT:'退出项目',REMOVED:'主控移除',MAIN_CHANGED:'接任主控',MAIN_SET:'接任主控',ROLE_UPDATED:'主控更新职责',GROUP_LEAD_VACATED:'组长空缺',GROUP_LEAD_CHANGED:'组长变更',GROUP_DISBANDED:'小组解散'};
       for(const event of events){
         const item=el('li');
         item.append(el('time','',localTime(event.at)),el('strong','','@'+event.alias),el('span','',labels[event.kind]||event.kind),el('small','','事件 #'+event.id+' · 名册 v'+event.version));

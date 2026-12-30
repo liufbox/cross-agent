@@ -47,6 +47,9 @@ const teamHelpExamples = `Examples:
   agentlink team status --id <UUID>
   agentlink team status --state UNKNOWN [--cursor <cursor>] [--limit N]
   agentlink team recover [--cursor <sequence>] [--limit 1..16]
+  agentlink team profile --role "<职责>"
+  agentlink team profile --self-only --project <UUID> --alias <alias> --role "<职责>" [--version N]
+  agentlink team profile --project <UUID> --alias <member-alias> --role "<职责>" [--version N]
   agentlink team send --target '@address' --type task|update|review|notification --text "..." [--task T-001] [--scope "..."] [--acceptance "..."] [--ref <UUID>]
     Use --ref only when replying to the original sender.
   agentlink team task create --title "..." [--id T-001] [--owner '@alias'] [--reviewer '@alias'] [--deps T-001,T-002] [--spec-ref "..."] [--summary "..."]
@@ -240,7 +243,7 @@ func (c *command) teamOperation(ctx context.Context, op string, args []string) e
 	cursor := fs.String("cursor", "", "page cursor")
 	limit := fs.Int("limit", 0, "page size")
 	nativeTool := fs.Bool("native-tool", true, "legacy compatibility flag; same-machine same-agent sessions use native messaging directly instead of agentlink team send")
-	version := fs.Int("version", 0, "expected main role version")
+	version := fs.Int("version", 0, "expected project version")
 	confirm := fs.Bool("confirm", false, "explicitly acknowledge one team event (events only)")
 	verifyNow := fs.Bool("verify-now", false, "request an immediate Antigravity validation notification")
 	groupFlag := fs.String("group", "", "optional tier-2 group_id (join only)")
@@ -426,7 +429,7 @@ func (c *command) teamOperation(ctx context.Context, op string, args []string) e
 		return c.teamEvents(ctx, *project, *cursor, *limit, *id)
 	}
 	if op == "profile" {
-		var selfOnlyUsed, projectUsed, aliasUsed bool
+		var selfOnlyUsed, projectUsed, aliasUsed, versionUsed bool
 		var unrelated string
 		fs.Visit(func(f *flag.Flag) {
 			switch f.Name {
@@ -437,6 +440,8 @@ func (c *command) teamOperation(ctx context.Context, op string, args []string) e
 			case "alias":
 				aliasUsed = true
 			case "role":
+			case "version":
+				versionUsed = true
 			default:
 				if unrelated == "" {
 					unrelated = f.Name
@@ -446,9 +451,29 @@ func (c *command) teamOperation(ctx context.Context, op string, args []string) e
 		if unrelated != "" {
 			return fmt.Errorf("team profile does not accept --%s", unrelated)
 		}
+		if versionUsed && *version < 1 {
+			return errors.New("team profile --version must be a positive integer")
+		}
 		if selfOnlyUsed || projectUsed || aliasUsed {
-			if !selfOnlyUsed || !*selfOnly || !projectUsed || !aliasUsed || !uuidPattern.MatchString(*project) || strings.TrimSpace(*project) != *project || !teamProfileAliasPattern.MatchString(*alias) || *alias == "master" {
-				return errors.New("scoped team profile requires --self-only --project <UUID> --alias <exact personal alias>; dynamic master aliases are not allowed")
+			if selfOnlyUsed && !*selfOnly {
+				return errors.New("team profile --self-only cannot be false; omit --self-only only when @master updates a project member with --project <UUID> --alias <exact personal alias>")
+			}
+			if selfOnlyUsed {
+				if !projectUsed || !aliasUsed {
+					return errors.New("scoped self-only team profile requires --self-only --project <UUID> --alias <exact personal alias>")
+				}
+			} else if !projectUsed || !aliasUsed {
+				return errors.New("scoped team profile requires both --project <UUID> and --alias <exact personal alias> (add --self-only to update only your own role)")
+			}
+			if !uuidPattern.MatchString(*project) || strings.TrimSpace(*project) != *project {
+				return errors.New("team profile --project must be a valid project UUID")
+			}
+			trimmedAlias := strings.TrimPrefix(strings.TrimSpace(*alias), "@")
+			if strings.EqualFold(trimmedAlias, "master") || strings.HasPrefix(strings.ToLower(trimmedAlias), "group:") {
+				return errors.New("team profile --alias must be an exact personal alias; dynamic aliases (@master / @group:...) are not allowed")
+			}
+			if !teamProfileAliasPattern.MatchString(*alias) {
+				return errors.New("team profile --alias must be an exact personal alias without @ (lowercase letters, digits, hyphens)")
 			}
 			if strings.TrimSpace(*role) == "" {
 				return errors.New("team profile requires a nonblank --role")
@@ -457,7 +482,15 @@ func (c *command) teamOperation(ctx context.Context, op string, args []string) e
 			if err != nil {
 				return err
 			}
-			req.Op, req.Project, req.Alias, req.Role = "profile-bound", strings.ToLower(*project), *alias, *role
+			if selfOnlyUsed {
+				req.Op = "profile-bound"
+			} else {
+				req.Op = "profile-member"
+			}
+			req.Project, req.Alias, req.Role = strings.ToLower(*project), *alias, *role
+			if versionUsed {
+				req.Limit = *version
+			}
 			return c.teamCallPrint(ctx, req)
 		}
 	}
@@ -502,6 +535,9 @@ func (c *command) teamOperation(ctx context.Context, op string, args []string) e
 			return errors.New("team profile requires a nonblank --role")
 		}
 		req.Role = *role
+		if *version > 0 {
+			req.Limit = *version
+		}
 	case "inbox":
 		req.Cursor, req.Limit = *cursor, *limit
 		if *id != "" {
@@ -1800,7 +1836,7 @@ func (c *command) teamCallPrint(ctx context.Context, req team.Request) error {
 	}
 	if cwd, wdErr := os.Getwd(); wdErr == nil {
 		switch req.Op {
-		case "whoami", "profile", "profile-bound":
+		case "whoami", "profile", "profile-bound", "profile-member":
 			recordTeamWorkspace(home, response.Project, req.Platform, req.Native, cwd)
 		}
 	}
@@ -1859,7 +1895,11 @@ func (c *command) teamCallPrint(ctx context.Context, req team.Request) error {
 		response.MasterHint = teamMasterHint(response)
 	}
 	if !pending {
-		enrichTeamResponseSessionNames(ctx, home, &response, "", "")
+		targetID, targetAddr := "", ""
+		if req.Op == "profile-member" && len(response.Members) == 1 {
+			targetID, targetAddr = response.Members[0].ID, response.Target
+		}
+		enrichTeamResponseSessionNames(ctx, home, &response, targetID, targetAddr)
 	}
 	if req.Op == "ack" {
 		if response.ID != req.ID {

@@ -1461,3 +1461,122 @@ func TestLanE2E_CenterMigrationNormalizesLocalMembersAndAllowlist(t *testing.T) 
 		t.Fatalf("expected old Center A allowed on new Center B after migration, got ok=%v err=%v", ok, err)
 	}
 }
+
+func TestLanE2EProfileSelfAndMasterRoleUpdate(t *testing.T) {
+	setLanE2EEnv(t)
+	rec := newE2ECodexRecorder(t)
+
+	nodeA := newE2ENode(t, "prof-a")
+	nodeB := newE2ENode(t, "prof-b")
+	nodeA.start(t, false)
+	nodeB.start(t, false)
+
+	aMaster := joinAndVerifyCodex(t, nodeA, rec, "create", "ProfProj", "11111111-1111-4111-8111-11111111aa01", "a-master", "coordinator")
+	share := nodeA.lanCall(t, lanLocalRequest{Op: "share", Project: aMaster.project})
+	if !share.OK {
+		t.Fatalf("share failed: %+v", share)
+	}
+	if att := nodeB.lanCall(t, lanLocalRequest{Op: "attach", Code: share.JoinCode}); !att.OK {
+		t.Fatalf("attach B failed: %+v", att)
+	}
+	bWorker := joinAndVerifyCodex(t, nodeB, rec, "join", aMaster.project, "22222222-2222-4222-8222-22222222aa01", "member-43", "")
+
+	// 1. Participant executes profile-bound (--self-only) with uppercase project UUID and matching version.
+	whoB := nodeB.call(t, bWorker.req("whoami"))
+	selfReq := bWorker.req("profile-bound")
+	selfReq.Project = strings.ToUpper(aMaster.project)
+	selfReq.Alias = bWorker.alias
+	selfReq.Role = "Mac 端核心开发"
+	selfReq.Limit = int(whoB.Version)
+	selfRes := nodeB.call(t, selfReq)
+	if selfRes.Self.Role != "Mac 端核心开发" || selfRes.Version != whoB.Version+1 {
+		t.Fatalf("remote profile-bound failed: %+v", selfRes)
+	}
+	// Verify visible from host nodeA.
+	memA := nodeA.call(t, aMaster.req("members"))
+	found := false
+	for _, m := range memA.Members {
+		if m.Alias == bWorker.alias && m.Role == "Mac 端核心开发" && m.RoleSource == "explicit" {
+			found = true
+		}
+	}
+	if !found {
+		t.Fatalf("host roster did not reflect remote profile-bound update: %+v", memA.Members)
+	}
+
+	// 2. Participant forgets --self-only for own alias -> clear error (not HTTP 400).
+	missSelf := bWorker.req("profile-member")
+	missSelf.Alias = bWorker.alias
+	missSelf.Role = "Should Fail"
+	if _, err := nodeB.callErr(missSelf); err == nil || !strings.Contains(err.Error(), "requires --self-only") || strings.Contains(err.Error(), "HTTP 400") {
+		t.Fatalf("expected clear self-only error, got %v", err)
+	}
+
+	// 3. Participant tries to update master's role -> clear master-only error.
+	notMaster := bWorker.req("profile-member")
+	notMaster.Alias = aMaster.alias
+	notMaster.Role = "Hijack"
+	if _, err := nodeB.callErr(notMaster); err == nil || !strings.Contains(err.Error(), "only the current READY project @master") {
+		t.Fatalf("expected clear master-only error, got %v", err)
+	}
+
+	// 4. Participant sends wrong project UUID -> clear scope mismatch error (not HTTP 400).
+	wrongProj := bWorker.req("profile-bound")
+	wrongProj.Project = "99999999-9999-4999-8999-999999999999"
+	wrongProj.Alias = bWorker.alias
+	wrongProj.Role = "Wrong Proj"
+	if _, err := nodeB.callErr(wrongProj); err == nil || !strings.Contains(err.Error(), "does not match the authenticated member") || strings.Contains(err.Error(), "HTTP 400") {
+		t.Fatalf("expected clear scope mismatch error, got %v", err)
+	}
+
+	// 5. Host @master updates remote @member-43 with stale version (fails) and exact version (succeeds).
+	staleMaster := aMaster.req("profile-member")
+	staleMaster.Alias = bWorker.alias
+	staleMaster.Role = "跨机联调负责人"
+	staleMaster.Limit = int(selfRes.Version - 1)
+	if _, err := nodeA.callErr(staleMaster); err == nil || !strings.Contains(err.Error(), "directory changed") {
+		t.Fatalf("expected stale version error, got %v", err)
+	}
+	masterUpd := staleMaster
+	masterUpd.Limit = int(selfRes.Version)
+	masterRes := nodeA.call(t, masterUpd)
+	if masterRes.Target != "@"+bWorker.alias || len(masterRes.Members) != 1 || masterRes.Members[0].Role != "跨机联调负责人" {
+		t.Fatalf("master profile-member failed: %+v", masterRes)
+	}
+	// Verify immediately visible on participant nodeB whoami/members.
+	whoB2 := nodeB.call(t, bWorker.req("whoami"))
+	if whoB2.Self.Role != "跨机联调负责人" || whoB2.Version != masterRes.Version {
+		t.Fatalf("participant did not see master role update: %+v", whoB2)
+	}
+	// Verify ROLE_UPDATED event logged on host.
+	sA, err := team.Open(filepath.Join(nodeA.home, "team.db"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer sA.Close()
+	evResp, err := sA.Do(team.Request{Op: "events", Project: aMaster.project, Platform: aMaster.platform, Native: aMaster.native, Secret: aMaster.secret})
+	if err != nil {
+		t.Fatal(err)
+	}
+	hasRoleEv := false
+	for _, ev := range evResp.Events {
+		if ev.Kind == "ROLE_UPDATED" && ev.Alias == bWorker.alias {
+			hasRoleEv = true
+		}
+	}
+	if !hasRoleEv {
+		t.Fatalf("expected ROLE_UPDATED event in host member_events: %+v", evResp.Events)
+	}
+
+	// 6. Transfer master to remote @member-43 -> remote master can update host member's role over LAN.
+	if _, err := sA.SetMain(aMaster.project, "@"+bWorker.alias, masterRes.Version); err != nil {
+		t.Fatal(err)
+	}
+	remoteMasterUpd := bWorker.req("profile-member")
+	remoteMasterUpd.Alias = aMaster.alias
+	remoteMasterUpd.Role = "原主控顾问"
+	rmRes := nodeB.call(t, remoteMasterUpd)
+	if rmRes.Target != "@"+aMaster.alias || len(rmRes.Members) != 1 || rmRes.Members[0].Role != "原主控顾问" {
+		t.Fatalf("remote master profile-member failed: %+v", rmRes)
+	}
+}

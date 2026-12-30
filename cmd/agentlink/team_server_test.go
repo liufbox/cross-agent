@@ -1159,3 +1159,40 @@ func TestTeamServerExpandedErrorCodesRoundTrip(t *testing.T) {
 		}
 	})
 }
+
+func TestTeamProfileAndLANErrorMappings(t *testing.T) {
+	cases := []struct {
+		err      error
+		wantCode string
+		wantSub  string
+	}{
+		{errors.New(`unsupported mail operation "profile-member"`), "unsupported_operation", "does not support this operation"},
+		{errors.New(`unsupported task operation "future-op"`), "unsupported_operation", "does not support this operation"},
+		{errors.New("unknown group operation"), "unsupported_operation", "does not support this operation"},
+		{errors.New("operation is restricted to host admin"), "host_only_operation", "restricted to the project host"},
+		{errors.New("machine is not authorized for this project"), "machine_unauthorized", "not authorized for the remote project"},
+		{errors.New("authentication failed: machine ownership mismatch"), "machine_ownership_mismatch", "different machine"},
+		{errors.New("authentication failed: remote request cannot impersonate local member"), "machine_ownership_mismatch", "different machine"},
+		{errors.New("profile project and alias are required"), "profile_scope_required", "requires both --project"},
+		{errors.New("profile scope does not match authenticated member"), "profile_scope_mismatch", "does not match the authenticated member"},
+		{errors.New("profile target alias must be an exact personal alias"), "profile_invalid_alias", "exact personal alias without @"},
+		{errors.New("profile role exceeds 256 characters"), "profile_role_too_long", "256-character limit"},
+		{errors.New("profile is too long"), "profile_role_too_long", "256-character limit"},
+		{errors.New("profile role cannot be empty"), "profile_role_empty", "cannot be empty"},
+		{errors.New("profile is too long or empty"), "profile_role_empty", "cannot be empty"},
+		{errors.New("scoped self profile update requires --self-only"), "profile_self_only_required", "requires --self-only"},
+		{errors.New("only the current project master may update another member's role"), "profile_master_only", "only the current READY project @master"},
+		{errors.New("target member is in handoff"), "member_in_handoff", "handoff"},
+		{errors.New("authentication failed"), "request_rejected", "team service returned HTTP 400"},
+	}
+	for _, tc := range cases {
+		got := publicTeamErrorCode(tc.err)
+		if got != tc.wantCode {
+			t.Errorf("publicTeamErrorCode(%q) = %q, want %q", tc.err, got, tc.wantCode)
+		}
+		clientErr := teamHTTPStatusError(http.StatusBadRequest, []byte(`{"error":"`+got+`"}`))
+		if clientErr == nil || !strings.Contains(clientErr.Error(), tc.wantSub) {
+			t.Errorf("teamHTTPStatusError(%q) = %v, want substring %q", got, clientErr, tc.wantSub)
+		}
+	}
+}

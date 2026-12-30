@@ -240,7 +240,7 @@ func (s *Store) Do(r Request) (Response, error) {
 	}
 	if err == nil && r.Op != "events" && r.Op != "leave" && r.Platform != "" && r.Native != "" {
 		switch r.Op {
-		case "whoami", "members", "find", "profile", "profile-bound", "verify", "status", "inbox", "mail-inbox-batch", "ack", "mail-ack-batch", "checkpoint", "takeover", "takeover-authorize", "takeover-escalate", "session-takeover", "session-takeover-authorize", "handoff-brief", "session-rotate", "send", "consume", "task-create", "task-update", "task-accept", "task-list", "task-show", "task-tracker", "group-create", "group-update", "group-delete", "group-disband", "group-list", "group-lead", "group-assign", "project-tier":
+		case "whoami", "members", "find", "profile", "profile-bound", "profile-member", "verify", "status", "inbox", "mail-inbox-batch", "ack", "mail-ack-batch", "checkpoint", "takeover", "takeover-authorize", "takeover-escalate", "session-takeover", "session-takeover-authorize", "handoff-brief", "session-rotate", "send", "consume", "task-create", "task-update", "task-accept", "task-list", "task-show", "task-tracker", "group-create", "group-update", "group-delete", "group-disband", "group-list", "group-lead", "group-assign", "project-tier":
 			var mainProject string
 			var mainEpoch int64
 			e := s.db.QueryRow(`SELECT p.id,p.main_epoch FROM members m JOIN projects p ON p.id=m.project
@@ -316,7 +316,7 @@ func (s *Store) do(r Request) (Response, error) {
 			return Response{}, err
 		}
 		return s.events(r, me)
-	case "whoami", "members", "find", "profile", "profile-bound":
+	case "whoami", "members", "find", "profile", "profile-bound", "profile-member":
 		me, err := s.authenticate(r)
 		if err != nil {
 			return Response{}, err
@@ -1007,7 +1007,7 @@ func (s *Store) directory(r Request, me Member) (Response, error) {
 		return Response{}, err
 	}
 	out.Name = name
-	if r.Op == "whoami" || r.Op == "profile" || r.Op == "profile-bound" {
+	if r.Op == "whoami" || r.Op == "profile" || r.Op == "profile-bound" || r.Op == "profile-member" {
 		out.Self = applyRoleProjection(out.Self)
 		if r.Op == "profile" || r.Op == "profile-bound" {
 			if me.State != "READY" {
@@ -1023,14 +1023,24 @@ func (s *Store) directory(r Request, me Member) (Response, error) {
 				return Response{}, errors.New("profile scope does not match authenticated member")
 			}
 			role, err := cleanField(r.Role, maxRoleRunes, false)
-			if err != nil || role == "" {
-				return Response{}, errors.New("profile is too long or empty")
+			if err != nil {
+				return Response{}, errors.New("profile role exceeds 256 characters")
+			}
+			if role == "" {
+				return Response{}, errors.New("profile role cannot be empty")
 			}
 			tx, err := s.db.Begin()
 			if err != nil {
 				return Response{}, err
 			}
 			defer tx.Rollback()
+			var currentVersion int64
+			if err := tx.QueryRow(`SELECT version FROM projects WHERE id=?`, me.Project).Scan(&currentVersion); err != nil {
+				return Response{}, err
+			}
+			if r.Limit > 0 && currentVersion != int64(r.Limit) {
+				return Response{}, errors.New("stale project version")
+			}
 			var raw string
 			if err := tx.QueryRow(`SELECT role FROM members WHERE id=?`, me.ID).Scan(&raw); err != nil {
 				return Response{}, err
@@ -1040,14 +1050,19 @@ func (s *Store) directory(r Request, me Member) (Response, error) {
 				if err := tx.Commit(); err != nil {
 					return Response{}, err
 				}
+				out.Version = currentVersion
 				return out, nil
 			}
 			var roleAt int64
 			if err := tx.QueryRow(`UPDATE members SET role=?,role_updated_at=unixepoch() WHERE id=? RETURNING role_updated_at`, role, me.ID).Scan(&roleAt); err != nil {
 				return Response{}, err
 			}
-			if _, err := tx.Exec(`UPDATE projects SET version=version+1 WHERE id=?`, me.Project); err != nil {
+			res, err := tx.Exec(`UPDATE projects SET version=version+1 WHERE id=? AND version=?`, me.Project, currentVersion)
+			if err != nil {
 				return Response{}, err
+			}
+			if n, _ := res.RowsAffected(); n != 1 {
+				return Response{}, errors.New("stale project version")
 			}
 			if err := tx.Commit(); err != nil {
 				return Response{}, err
@@ -1056,7 +1071,123 @@ func (s *Store) directory(r Request, me Member) (Response, error) {
 			out.Self.RoleSource = ""
 			out.Self.RoleUpdatedAt = roleAt
 			out.Self = applyRoleProjection(out.Self)
-			out.Version++
+			out.Version = currentVersion + 1
+		}
+		if r.Op == "profile-member" {
+			if me.State != "READY" {
+				return Response{}, errors.New("member is not READY")
+			}
+			if r.Project == "" || r.Alias == "" {
+				return Response{}, errors.New("profile project and alias are required")
+			}
+			if r.Project != me.Project {
+				return Response{}, errors.New("profile scope does not match authenticated member")
+			}
+			if strings.TrimSpace(r.Alias) != r.Alias || strings.Contains(r.Alias, "@") || !safeAlias.MatchString(r.Alias) || r.Alias == "master" {
+				return Response{}, errors.New("profile target alias must be an exact personal alias")
+			}
+			if !me.Main {
+				if r.Alias == me.Alias {
+					return Response{}, errors.New("scoped self profile update requires --self-only")
+				}
+				return Response{}, errors.New("only the current project master may update another member's role")
+			}
+			role, err := cleanField(r.Role, maxRoleRunes, false)
+			if err != nil {
+				return Response{}, errors.New("profile role exceeds 256 characters")
+			}
+			if role == "" {
+				return Response{}, errors.New("profile role cannot be empty")
+			}
+			tx, err := s.db.Begin()
+			if err != nil {
+				return Response{}, err
+			}
+			defer tx.Rollback()
+			var currentVersion int64
+			var currentMain string
+			if err := tx.QueryRow(`SELECT version,main_id FROM projects WHERE id=?`, me.Project).Scan(&currentVersion, &currentMain); err != nil {
+				return Response{}, err
+			}
+			if currentMain != me.ID {
+				return Response{}, errors.New("only the current project master may update another member's role")
+			}
+			if r.Limit > 0 && currentVersion != int64(r.Limit) {
+				return Response{}, errors.New("stale project version")
+			}
+			var target Member
+			err = tx.QueryRow(`SELECT id,project,platform,alias,role,peer,state,role_updated_at,task_tracker,group_id,machine_id,machine_name FROM members WHERE project=? AND alias=? AND native NOT LIKE 'retired:%'`, me.Project, r.Alias).
+				Scan(&target.ID, &target.Project, &target.Platform, &target.Alias, &target.Role, &target.Peer, &target.State, &target.RoleUpdatedAt, &target.TaskTracker, &target.GroupID, &target.MachineID, &target.MachineName)
+			if errors.Is(err, sql.ErrNoRows) {
+				return Response{}, errors.New("target member not found")
+			}
+			if err != nil {
+				return Response{}, err
+			}
+			exitState, err := lifecycleStateTx(tx, target.ID)
+			if err != nil {
+				return Response{}, err
+			}
+			if exitState == "LEFT" || exitState == "WITHDRAWN" {
+				return Response{}, errors.New("target member not found")
+			}
+			if exitState == "HANDOFF" {
+				return Response{}, errors.New("target member is in handoff")
+			}
+			if target.State != "READY" {
+				return Response{}, errors.New("target not found or not READY")
+			}
+			target.Main = target.ID == currentMain
+			old, _ := cleanField(target.Role, maxRoleRunes, false)
+			if equivalentRoleInput(old, role) {
+				if err := tx.Commit(); err != nil {
+					return Response{}, err
+				}
+				target = applyRoleProjection(target)
+				if target.ID == me.ID {
+					out.Self = publicMember(target)
+				}
+				return Response{
+					Project: me.Project,
+					Name:    name,
+					Version: currentVersion,
+					Target:  "@" + target.Alias,
+					Self:    out.Self,
+					Members: []Member{publicMember(target)},
+				}, nil
+			}
+			var roleAt int64
+			if err := tx.QueryRow(`UPDATE members SET role=?,role_updated_at=unixepoch() WHERE id=? AND project=? RETURNING role_updated_at`, role, target.ID, me.Project).Scan(&roleAt); err != nil {
+				return Response{}, err
+			}
+			res, err := tx.Exec(`UPDATE projects SET version=version+1 WHERE id=? AND version=?`, me.Project, currentVersion)
+			if err != nil {
+				return Response{}, err
+			}
+			if n, _ := res.RowsAffected(); n != 1 {
+				return Response{}, errors.New("stale project version")
+			}
+			if _, err := tx.Exec(`INSERT INTO member_events(project,member_id,kind,alias,at,version) VALUES(?,?,'ROLE_UPDATED',?,unixepoch(),?)`, me.Project, target.ID, target.Alias, currentVersion+1); err != nil {
+				return Response{}, err
+			}
+			if err := tx.Commit(); err != nil {
+				return Response{}, err
+			}
+			target.Role = role
+			target.RoleSource = ""
+			target.RoleUpdatedAt = roleAt
+			target = applyRoleProjection(target)
+			if target.ID == me.ID {
+				out.Self = publicMember(target)
+			}
+			return Response{
+				Project: me.Project,
+				Name:    name,
+				Version: currentVersion + 1,
+				Target:  "@" + target.Alias,
+				Self:    out.Self,
+				Members: []Member{publicMember(target)},
+			}, nil
 		}
 		if r.Op == "whoami" && me.State == "READY" {
 			if sum, sumErr := taskSummaryForMemberTx(s.db, me.Project, me); sumErr == nil && sum != nil {

@@ -299,13 +299,19 @@ func (d *teamDispatch) remoteProjectForRequest(ctx context.Context, r team.Reque
 		return team.RemoteProject{}, false, nil
 	}
 	if r.Project != "" {
-		if uuidPattern.MatchString(r.Project) {
-			if cfg, err := d.s.GetLanProject(r.Project); err == nil && !cfg.Retired {
+		proj := strings.ToLower(strings.TrimSpace(r.Project))
+		if uuidPattern.MatchString(proj) {
+			if cfg, err := d.s.GetLanProject(proj); err == nil && !cfg.Retired {
 				return team.RemoteProject{}, false, nil
 			}
-			rp, err := d.s.GetRemoteProject(r.Project)
+			rp, err := d.s.GetRemoteProject(proj)
 			if err == nil {
 				return rp, true, nil
+			}
+			if r.Platform != "" && r.Native != "" && (r.Op == "profile-bound" || r.Op == "profile-member") {
+				if boundProj, ok, bErr := d.remoteBinding(r.Platform, r.Native); bErr == nil && ok && !strings.EqualFold(boundProj, proj) {
+					return team.RemoteProject{}, false, errors.New("profile scope does not match authenticated member")
+				}
 			}
 			return team.RemoteProject{}, false, nil
 		}
@@ -1313,7 +1319,7 @@ func (d *teamDispatch) handleLocal(ctx context.Context, r team.Request) (resp te
 
 func clientPresenceOperation(op string) bool {
 	switch op {
-	case "whoami", "members", "find", "profile", "profile-bound", "inbox", "mail-inbox-batch", "mail-ack-batch", "handoff-brief", "session-rotate", "status", "task-create", "task-update", "task-accept", "task-list", "task-show", "task-tracker", "group-create", "group-update", "group-delete", "group-disband", "group-list", "group-lead", "group-assign", "project-tier":
+	case "whoami", "members", "find", "profile", "profile-bound", "profile-member", "inbox", "mail-inbox-batch", "mail-ack-batch", "handoff-brief", "session-rotate", "status", "task-create", "task-update", "task-accept", "task-list", "task-show", "task-tracker", "group-create", "group-update", "group-delete", "group-disband", "group-list", "group-lead", "group-assign", "project-tier":
 		return true
 	default:
 		return false

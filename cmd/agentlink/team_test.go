@@ -245,6 +245,71 @@ func TestTeamProfileBoundRequiresEveryExplicitScopeFlag(t *testing.T) {
 	}
 }
 
+func TestTeamProfileMemberMasterCLIAndDistinctErrors(t *testing.T) {
+	const nativeID = "123e4567-e89b-42d3-a456-426614174121"
+	const projectID = "123e4567-e89b-42d3-a456-426614174122"
+	home := t.TempDir()
+	path, _ := teamCredentialPath(home, "claude", nativeID)
+	if err := writePrivateFile(path, []byte(`{"secret":"profile-secret"}`)); err != nil {
+		t.Fatal(err)
+	}
+	var got []team.Request
+	withTeamCLIFakes(t, home, func(_ context.Context, _ string, req team.Request) (team.Response, error) {
+		got = append(got, req)
+		return team.Response{State: "READY", Project: projectID, Target: "@" + req.Alias, Members: []team.Member{{Alias: req.Alias, Role: req.Role}}}, nil
+	})
+	c := command{stdout: &strings.Builder{}, stderr: &strings.Builder{}, getenv: func(key string) string {
+		if key == "CLAUDE_CODE_SESSION_ID" {
+			return nativeID
+		}
+		return ""
+	}}
+
+	// Scoped self-only with --version.
+	if err := c.run(context.Background(), []string{"team", "profile", "--self-only", "--project", strings.ToUpper(projectID), "--alias", "my-alias", "--role", "Self", "--version", "5"}); err != nil {
+		t.Fatalf("self-only with --version failed: %v", err)
+	}
+	// Master scoped member update without --self-only.
+	if err := c.run(context.Background(), []string{"team", "profile", "--project", projectID, "--alias", "member-43", "--role", "Backend", "--version", "7"}); err != nil {
+		t.Fatalf("profile-member failed: %v", err)
+	}
+	if len(got) != 2 {
+		t.Fatalf("expected 2 service calls, got %d", len(got))
+	}
+	if got[0].Op != "profile-bound" || got[0].Project != projectID || got[0].Alias != "my-alias" || got[0].Limit != 5 {
+		t.Fatalf("unexpected profile-bound req: %#v", got[0])
+	}
+	if got[1].Op != "profile-member" || got[1].Project != projectID || got[1].Alias != "member-43" || got[1].Role != "Backend" || got[1].Limit != 7 {
+		t.Fatalf("unexpected profile-member req: %#v", got[1])
+	}
+
+	// Distinct, non-misleading validation errors (must not call service).
+	for _, tc := range []struct {
+		args []string
+		want string
+	}{
+		{[]string{"team", "profile", "--self-only=false", "--project", projectID, "--alias", "member-43", "--role", "x"}, "--self-only cannot be false"},
+		{[]string{"team", "profile", "--self-only", "--project", projectID, "--role", "x"}, "scoped self-only team profile requires"},
+		{[]string{"team", "profile", "--project", projectID, "--role", "x"}, "both --project <UUID> and --alias"},
+		{[]string{"team", "profile", "--project", "not-a-uuid", "--alias", "member-43", "--role", "x"}, "valid project UUID"},
+		{[]string{"team", "profile", "--project", projectID, "--alias", "master", "--role", "x"}, "dynamic aliases"},
+		{[]string{"team", "profile", "--project", projectID, "--alias", "@master", "--role", "x"}, "dynamic aliases"},
+		{[]string{"team", "profile", "--project", projectID, "--alias", "@group:g1", "--role", "x"}, "dynamic aliases"},
+		{[]string{"team", "profile", "--project", projectID, "--alias", "@member-43", "--role", "x"}, "without @"},
+		{[]string{"team", "profile", "--project", projectID, "--alias", "member-43", "--role", "   "}, "nonblank --role"},
+		{[]string{"team", "profile", "--project", projectID, "--alias", "member-43", "--role", "x", "--version", "0"}, "positive integer"},
+		{[]string{"team", "profile", "--project", projectID, "--alias", "member-43", "--role", "x", "--target", "other"}, "does not accept --target"},
+	} {
+		err := c.run(context.Background(), tc.args)
+		if err == nil || !strings.Contains(err.Error(), tc.want) {
+			t.Errorf("args %v: got %v, want substring %q", tc.args, err, tc.want)
+		}
+	}
+	if len(got) != 2 {
+		t.Fatalf("invalid CLI args reached service: %d", len(got))
+	}
+}
+
 func TestTeamProfileWithoutScopeKeepsLegacyOperation(t *testing.T) {
 	const nativeID = "123e4567-e89b-42d3-a456-426614174113"
 	home := t.TempDir()

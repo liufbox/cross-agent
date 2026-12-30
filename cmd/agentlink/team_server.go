@@ -479,6 +479,28 @@ func teamHTTPStatusError(status int, body []byte) error {
 			return errors.New("only the original sender may close this notification")
 		case "close_unknown_invalid_state":
 			return errors.New("only UNKNOWN notifications can be closed")
+		case "unsupported_operation":
+			return errors.New("remote host or team service does not support this operation; upgrade and restart team serve on both machines")
+		case "host_only_operation":
+			return errors.New("this operation is restricted to the project host machine")
+		case "machine_unauthorized":
+			return errors.New("this machine is not authorized for the remote project; re-attach the project invite code")
+		case "machine_ownership_mismatch":
+			return errors.New("member binding belongs to a different machine and cannot be updated from this host")
+		case "profile_scope_required":
+			return errors.New("scoped team profile requires both --project <UUID> and --alias <exact personal alias>")
+		case "profile_scope_mismatch":
+			return errors.New("profile --project or --alias does not match the authenticated member; run team whoami to verify")
+		case "profile_invalid_alias":
+			return errors.New("profile --alias must be an exact personal alias without @; dynamic aliases are not allowed")
+		case "profile_role_too_long":
+			return errors.New("profile --role exceeds the 256-character limit; shorten the role description and retry")
+		case "profile_role_empty":
+			return errors.New("profile --role cannot be empty")
+		case "profile_self_only_required":
+			return errors.New("updating your own role with --project/--alias requires --self-only")
+		case "profile_master_only":
+			return errors.New("only the current READY project @master may update another member's role; ordinary members must use --self-only for their own role")
 		case "too_large":
 			return errors.New("request payload exceeds service limit")
 		case "unauthorized":
@@ -1186,7 +1208,32 @@ func publicTeamErrorCode(err error) string {
 	if strings.Contains(message, "is not READY (state=") {
 		return "member_not_ready"
 	}
+	if strings.HasPrefix(message, "unsupported mail operation ") || strings.HasPrefix(message, "unsupported task operation ") || message == "unknown group operation" {
+		return "unsupported_operation"
+	}
 	switch err.Error() {
+	case "operation is restricted to host admin":
+		return "host_only_operation"
+	case "machine is not authorized for this project":
+		return "machine_unauthorized"
+	case "authentication failed: machine ownership mismatch", "authentication failed: remote request cannot impersonate local member":
+		return "machine_ownership_mismatch"
+	case "profile project and alias are required":
+		return "profile_scope_required"
+	case "profile scope does not match authenticated member":
+		return "profile_scope_mismatch"
+	case "profile target alias must be an exact personal alias":
+		return "profile_invalid_alias"
+	case "profile role exceeds 256 characters", "profile is too long":
+		return "profile_role_too_long"
+	case "profile role cannot be empty", "profile is too long or empty":
+		return "profile_role_empty"
+	case "scoped self profile update requires --self-only":
+		return "profile_self_only_required"
+	case "only the current project master may update another member's role":
+		return "profile_master_only"
+	case "target member is in handoff":
+		return "member_in_handoff"
 	case "superseded Sidecar instance", "superseded Sidecar attempt":
 		return "sidecar_superseded"
 	case agyBusyScheduleStop:

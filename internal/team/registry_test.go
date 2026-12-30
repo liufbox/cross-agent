@@ -327,6 +327,139 @@ func TestRegistryRoleProjectionAndBoundProfileIdempotency(t *testing.T) {
 	}
 }
 
+func TestProfileMemberMasterRoleUpdateAndCAS(t *testing.T) {
+	s, err := Open(filepath.Join(t.TempDir(), "agentlink.db"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer s.Close()
+
+	p1 := registryCreate(t, s, "ProfileMaster", "codex", "pm-master", "master-secret")
+	p2 := registryCreate(t, s, "OtherProj", "codex", "p2-master", "p2-secret")
+
+	joinReady := func(proj, platform, native, secret, alias string) Response {
+		j, err := s.Do(Request{Op: "join", Project: proj, Platform: platform, Native: native, Secret: secret, Alias: alias})
+		if err != nil {
+			t.Fatal(err)
+		}
+		v, err := s.Do(Request{Op: "verify", Project: proj, Platform: platform, Native: native, Secret: secret, Challenge: j.Challenge})
+		if err != nil {
+			t.Fatal(err)
+		}
+		return v
+	}
+	w1 := joinReady(p1.Project, "claude", "pm-worker-1", "w1-secret", "member-43")
+	w2 := joinReady(p1.Project, "claude", "pm-worker-2", "w2-secret", "worker-2")
+	_ = joinReady(p2.Project, "claude", "p2-worker", "p2w-secret", "other-member")
+
+	// Pending member in p1.
+	pending, err := s.Do(Request{Op: "join", Project: p1.Project, Platform: "claude", Native: "pm-pending", Secret: "pend-secret", Alias: "pend-1"})
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	// Non-master with own alias -> must require --self-only.
+	if _, err := s.Do(Request{Op: "profile-member", Project: p1.Project, Alias: "member-43", Role: "New Role", Platform: "claude", Native: "pm-worker-1", Secret: "w1-secret"}); err == nil || err.Error() != "scoped self profile update requires --self-only" {
+		t.Fatalf("expected self-only required error, got %v", err)
+	}
+	// Non-master with another member's alias -> master only.
+	if _, err := s.Do(Request{Op: "profile-member", Project: p1.Project, Alias: "worker-2", Role: "New Role", Platform: "claude", Native: "pm-worker-1", Secret: "w1-secret"}); err == nil || err.Error() != "only the current project master may update another member's role" {
+		t.Fatalf("expected master-only error, got %v", err)
+	}
+	// Self profile-bound CAS rejects stale version.
+	if _, err := s.Do(Request{Op: "profile-bound", Project: p1.Project, Alias: "member-43", Role: "Self Role", Limit: int(pending.Version - 1), Platform: "claude", Native: "pm-worker-1", Secret: "w1-secret"}); err == nil || err.Error() != "stale project version" {
+		t.Fatalf("expected stale version on profile-bound, got %v", err)
+	}
+	// Self profile-bound succeeds with matching version.
+	selfUpdated, err := s.Do(Request{Op: "profile-bound", Project: p1.Project, Alias: "member-43", Role: "Self Role", Limit: int(pending.Version), Platform: "claude", Native: "pm-worker-1", Secret: "w1-secret"})
+	if err != nil || selfUpdated.Self.Role != "Self Role" || selfUpdated.Version != pending.Version+1 {
+		t.Fatalf("profile-bound with CAS failed: %#v err=%v", selfUpdated, err)
+	}
+
+	// Master updates member-43 with stale version -> rejected.
+	if _, err := s.Do(Request{Op: "profile-member", Project: p1.Project, Alias: "member-43", Role: "Frontend Owner", Limit: int(selfUpdated.Version - 1), Platform: "codex", Native: "pm-master", Secret: "master-secret"}); err == nil || err.Error() != "stale project version" {
+		t.Fatalf("expected stale version on profile-member, got %v", err)
+	}
+	// Master updates member-43 with matching version -> succeeds and logs ROLE_UPDATED.
+	updated, err := s.Do(Request{Op: "profile-member", Project: p1.Project, Alias: "member-43", Role: "Frontend Owner", Limit: int(selfUpdated.Version), Platform: "codex", Native: "pm-master", Secret: "master-secret"})
+	if err != nil {
+		t.Fatalf("profile-member failed: %v", err)
+	}
+	if updated.Version != selfUpdated.Version+1 || updated.Target != "@member-43" || updated.Self.Alias != p1.Self.Alias || len(updated.Members) != 1 || updated.Members[0].Role != "Frontend Owner" || updated.Members[0].RoleSource != "explicit" || updated.Members[0].RoleUpdatedAt == 0 {
+		t.Fatalf("unexpected profile-member response: %#v", updated)
+	}
+	if updated.MainEpoch != 1 || updated.PendingEvents == 0 {
+		t.Fatalf("expected master hint epoch/events populated: %#v", updated)
+	}
+	var evCount int
+	if err := s.db.QueryRow(`SELECT COUNT(*) FROM member_events WHERE project=? AND member_id=? AND kind='ROLE_UPDATED' AND alias='member-43' AND version=?`, p1.Project, w1.Self.ID, updated.Version).Scan(&evCount); err != nil || evCount != 1 {
+		t.Fatalf("expected 1 ROLE_UPDATED event, got %d err=%v", evCount, err)
+	}
+
+	// Duplicate/equivalent role submission is a no-op (no version bump, no duplicate event).
+	dup, err := s.Do(Request{Op: "profile-member", Project: p1.Project, Alias: "member-43", Role: "Frontend   Owner", Platform: "codex", Native: "pm-master", Secret: "master-secret"})
+	if err != nil || dup.Version != updated.Version || dup.Members[0].RoleUpdatedAt != updated.Members[0].RoleUpdatedAt {
+		t.Fatalf("duplicate profile-member changed metadata: %#v err=%v", dup, err)
+	}
+	if err := s.db.QueryRow(`SELECT COUNT(*) FROM member_events WHERE project=? AND kind='ROLE_UPDATED'`, p1.Project).Scan(&evCount); err != nil || evCount != 1 {
+		t.Fatalf("duplicate profile-member emitted extra ROLE_UPDATED event: %d err=%v", evCount, err)
+	}
+
+	// Dynamic aliases, oversized role, empty role, pending target, cross-project target.
+	for _, tc := range []struct {
+		alias string
+		role  string
+		want  string
+	}{
+		{"master", "Role", "profile target alias must be an exact personal alias"},
+		{"@member-43", "Role", "profile target alias must be an exact personal alias"},
+		{"member-43", strings.Repeat("a", 257), "profile role exceeds 256 characters"},
+		{"member-43", "   ", "profile role cannot be empty"},
+		{"pend-1", "Role", "target not found or not READY"},
+		{"other-member", "Role", "target member not found"},
+	} {
+		_, err := s.Do(Request{Op: "profile-member", Project: p1.Project, Alias: tc.alias, Role: tc.role, Platform: "codex", Native: "pm-master", Secret: "master-secret"})
+		if err == nil || err.Error() != tc.want {
+			t.Errorf("profile-member alias=%q len=%d: got %v, want %q", tc.alias, len(tc.role), err, tc.want)
+		}
+	}
+
+	// Target in HANDOFF is rejected.
+	if _, err := s.Do(Request{Op: "leave", State: "begin", Project: p1.Project, ID: w2.Self.ID, Limit: int(updated.Version), Platform: "claude", Native: "pm-worker-2", Secret: "w2-secret"}); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := s.Do(Request{Op: "profile-member", Project: p1.Project, Alias: "worker-2", Role: "New", Platform: "codex", Native: "pm-master", Secret: "master-secret"}); err == nil || err.Error() != "target member is in handoff" {
+		t.Fatalf("expected target member is in handoff, got %v", err)
+	}
+	// Finish leaving -> target not found.
+	curVer, _ := s.version(p1.Project)
+	if _, err := s.Do(Request{Op: "leave", State: "finish", Project: p1.Project, ID: w2.Self.ID, Limit: int(curVer), Platform: "claude", Native: "pm-worker-2", Secret: "w2-secret"}); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := s.Do(Request{Op: "profile-member", Project: p1.Project, Alias: "worker-2", Role: "New", Platform: "codex", Native: "pm-master", Secret: "master-secret"}); err == nil || err.Error() != "target member not found" {
+		t.Fatalf("expected target member not found after leave, got %v", err)
+	}
+
+	// Transfer main to member-43 -> former master is rejected, new master can update former master.
+	curVer, _ = s.version(p1.Project)
+	if _, err := s.SetMain(p1.Project, "@member-43", curVer); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := s.Do(Request{Op: "profile-member", Project: p1.Project, Alias: "member-43", Role: "Blocked", Platform: "codex", Native: "pm-master", Secret: "master-secret"}); err == nil || err.Error() != "only the current project master may update another member's role" {
+		t.Fatalf("former master must be rejected: %v", err)
+	}
+	if _, err := s.Do(Request{Op: "profile-member", Project: p1.Project, Alias: p1.Self.Alias, Role: "Advisor", Platform: "claude", Native: "pm-worker-1", Secret: "w1-secret"}); err != nil {
+		t.Fatalf("new master failed to update former master: %v", err)
+	}
+	// Master in HANDOFF is rejected (simulated via member_exits since leave begin requires main transfer first).
+	if _, err := s.db.Exec(`INSERT INTO member_exits(member_id,project,state,started_at,ended_at,version,exit_kind) VALUES(?,?,'HANDOFF',unixepoch(),0,1,'SELF')`, w1.Self.ID, p1.Project); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := s.Do(Request{Op: "profile-member", Project: p1.Project, Alias: p1.Self.Alias, Role: "Blocked", Platform: "claude", Native: "pm-worker-1", Secret: "w1-secret"}); err == nil || err.Error() != "member is not READY" {
+		t.Fatalf("HANDOFF master must be rejected: %v", err)
+	}
+}
+
 func TestRegistryConcurrentCreateAndJoinReuseChallenges(t *testing.T) {
 	s, err := Open(filepath.Join(t.TempDir(), "agentlink.db"))
 	if err != nil {

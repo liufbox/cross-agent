@@ -142,7 +142,7 @@ blockquote,.note{margin:12px 0;padding:13px 17px;background:#eaf5f2;border-left:
 <h3>把下面这段交给主控</h3>
 <blockquote class="prompt"><span>请查看本项目全部成员、平台、职责和接收状态。按已有分工协调每个成员更新本人的职责名片，写清“职责 | 负责模块 | 任务号”。列出每项任务的规格确认人、开发人、交付接收人、验收人及依赖；同名或缺失时请告诉我。将确认后的分工记入项目任务清单。各成员可直接联系，不用你转发。</span></blockquote>
 <h3>成员实际怎样找人</h3>
-<p>会话用 <code>team members</code> 查看项目名册，用 <code>team profile --role</code> 更新自己的职责。<code>team find --query PM</code> 按名称、别名、职责和平台搜索候选。核对完整任务号、范围和状态，DF-02 不等于 DF-020。名册变动时重新查询。</p>
+<p>会话用 <code>team members</code> 查看项目名册。已验证成员（含本机及跨机参与端）可用 <code>team profile --role "&lt;职责&gt;"</code> 或 <code>team profile --self-only --project &lt;项目UUID&gt; --alias &lt;个人别名&gt; --role "&lt;职责&gt;" [--version N]</code> 更新本人职责；当前 <code>READY</code> 项目主控（<code>@master</code>）也可直接用 <code>team profile --project &lt;项目UUID&gt; --alias &lt;成员别名&gt; --role "&lt;职责&gt;" [--version N]</code> 更新同项目已验证成员的职责（禁止动态别名，支持 <code>--version</code> CAS，并写入 <code>ROLE_UPDATED</code> 审计事件）。跨机成员职责更新需中心机与参与端 <code>team serve</code> 均为新版；旧服务会安全拒绝并提示升级。<code>team find --query PM</code> 按名称、别名、职责和平台搜索候选。核对完整任务号、范围和状态，DF-02 不等于 DF-020。名册变动时重新查询。</p>
 <p>若同一角色多人，按负责范围选择。多人共同受影响时分别通知；需要唯一决定人却查到多个候选时，请主控协调。本人名片不自动赋予验收、审批或发布权限。主控看名册的主控标识，不能仅看职责里是否有“主控”二字。</p>
 <div class="note"><b>本版边界</b>　当前由会话理解任务清单和分工文字，程序校验地址与通道。项目已提供轻量任务账本与前置依赖可开工动态计算（见第 6 页）；自动计算全部代码影响范围、一次批量广播通知和企业级审批状态流转尚未在本版提供。请保留项目自己的任务清单和决定记录。</div>
 </section>

@@ -103,7 +103,7 @@
 
 ## 按任务和职责找人
 
-项目成员用 `team members` 读取同一份名册，按地址联系，不需要人工维护另一份名单。主控标记来自名册的 `main`，与业务职责分开。工作转交或范围变化时，由本人用 `team profile --role` 更新分工。多个同平台会话应各自登记职责。
+项目成员用 `team members` 读取同一份名册，按地址联系，不需要人工维护另一份名单。主控标记来自名册的 `main`，与业务职责分开。工作转交或范围变化时，由本人用 `team profile --role` 或 `team profile --self-only --project <项目UUID> --alias <个人别名> --role "<职责>" [--version N]` 更新分工；当前 `READY` 项目 `@master` 也可通过 `team profile --project <项目UUID> --alias <成员别名> --role "<职责>" [--version N]` 更新同项目活跃成员分工（禁止动态别名，支持 `--version` CAS，并写入 `ROLE_UPDATED` 审计事件）。多个同平台会话应各自登记职责。
 
 [本机看板](monitor.md)及本地项目名册提供原生会话名称和来源。成员可以重名，也可以改名。职责更新后刷新即可，无需退组。任务交接和主控移交各自执行。
 
@@ -132,7 +132,7 @@
 
 1. 由原会话执行 `team whoami`，核对返回的项目 UUID、自己的个人别名、READY 状态和 `role_source`。项目不符、身份未验证、正在交接、已退组或旧服务缺少来源字段时停止。确认使用本次安装的新版程序和服务。
 2. 根据用户明确的分工和本项目上下文填写职责。接手、交付、范围变更、移交前都应核对。缺少依据时保留已有职责。仅在用户明确要求重置时填写“待分配”。重新加入不能替代职责修改。
-3. 本人使用 `team profile --self-only --project <项目UUID> --alias <个人别名> --role '规格确认 | 订单 | DF-02'`。个人别名不带 @，不可填动态地址 master。用 `team whoami` 和 `team members` 核对分工、版本和地址。职责更新后，其他成员用 `team find --query DF-02` 即可找到本人。版本变化时，正在操作主控或交接的会话应重新检查名册。
+3. 本人使用 `team profile --self-only --project <项目UUID> --alias <个人别名> --role '规格确认 | 订单 | DF-02'`（可选 `--version N`）；跨机参与端同样走受验的 `profile-bound` 路由更新本人职责。若需由当前 `READY` 项目 `@master` 统一调整分工，可省略 `--self-only` 执行 `team profile --project <项目UUID> --alias <成员别名> --role '规格确认 | 订单 | DF-02'`（可选 `--version N`，写入 `ROLE_UPDATED` 审计事件）。个人别名不带 `@`，不可填动态地址 `master` 或 `@group:...`。若提示未传 `--self-only`、无权修改他人或远端服务不支持该操作，按报错区分处理（旧服务须先升级并重启 `team serve`）。用 `team whoami` 和 `team members` 核对分工、版本和地址。职责更新后，其他成员用 `team find --query DF-02` 即可找到目标成员。版本变化时，正在操作主控或交接的会话应重新检查名册。
 
 主控无个人分工时按身份显示默认协调职责。移交后，新主控自己的分工优先，旧主控保留个人分工。程序不会扫描聊天或把待办内容直接写入名册。已登记的分工由原会话更新，看板仅提供提示和核对。旧客户端和服务均应先升级，不能去掉保护参数重试。
 
@@ -166,6 +166,10 @@ $exe = (Resolve-Path ./bin/team/agentlink.exe).Path
 & $exe team members
 & $exe team find --query '订单'
 & $exe team profile --role '订单接口及取消流程，负责 orders 目录'
+# 或显式自更新（本机/跨机参与端通用，支持可选 --version N）：
+# & $exe team profile --self-only --project <UUID> --alias <个人别名> --role '订单接口及取消流程'
+# 或由当前 READY 主控 @master 代改同项目成员职责（写入 ROLE_UPDATED 审计事件）：
+# & $exe team profile --project <UUID> --alias <成员别名> --role '订单接口及取消流程' --version <N>
 # 仅限跨 Agent（例如发往其他平台的 @store）；同机同 Agent 请直接用客户端原生通知方式
 & $exe team send --target '@store' --text '请确认预占失败后的库存是否不变。'
 & $exe team inbox --limit 10
