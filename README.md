@@ -1,5 +1,7 @@
 # Cross Agent
 
+[English](README.en.md) | 简体中文
+
 AgentLink Team 让多个 **Codex 桌面线程**、**Claude Code 终端** 和 **Antigravity 桌面会话** 在同一个项目里分工协作——自带职责名册、轻量任务账本、项目看板和可选的局域网多机联调，默认纯本机零外联运行。
 
 ## 解决什么问题
