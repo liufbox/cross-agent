@@ -10,6 +10,11 @@ on:
         description: 'Release tag to build and publish (e.g. v0.7.1)'
         required: true
         type: string
+      dry_run:
+        description: 'Build and test only without publishing release'
+        required: false
+        type: boolean
+        default: false
 
 permissions:
   contents: write
@@ -45,6 +50,12 @@ jobs:
       - name: Run Go unit tests
         run: |
           $ErrorActionPreference = 'Stop'
+          $longTmp = Join-Path $env:RUNNER_TEMP 'go-tmp'
+          if (-not (Test-Path -LiteralPath $longTmp -PathType Container)) {
+            [void][System.IO.Directory]::CreateDirectory($longTmp)
+          }
+          $env:TEMP = $longTmp
+          $env:TMP = $longTmp
           go test -p 1 -count=1 ./internal/... ./cmd/agentlink
           if ($LASTEXITCODE -ne 0) { throw "go test failed ($LASTEXITCODE)" }
 
@@ -122,6 +133,7 @@ jobs:
           [System.IO.File]::WriteAllText((Join-Path 'dist' 'release-notes.md'), $notes, (New-Object System.Text.UTF8Encoding($false)))
 
       - name: Publish GitHub Release
+        if: ${{ inputs.dry_run != true }}
         env:
           GH_TOKEN: ${{ github.token }}
           REL_TAG: ${{ steps.build.outputs.tag }}
@@ -143,6 +155,7 @@ jobs:
           }
 
       - name: Sync release to Gitee (optional)
+        if: ${{ inputs.dry_run != true }}
         env:
           GITEE_TOKEN: ${{ secrets.GITEE_TOKEN }}
           REL_TAG: ${{ steps.build.outputs.tag }}

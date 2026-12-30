@@ -20,6 +20,12 @@ func TestInspectLocalClaudeSessionHandlesMissingAndStaleRecord(t *testing.T) {
 	sessionID := "aaaaaaaa-bbbb-4ccc-8ddd-eeeeeeeeeeee"
 
 	// Missing record.
+	resetCache := func() {
+		claudeSessionDirCacheMu.Lock()
+		claudeSessionDirCache = claudeSessionDirCacheEntry{}
+		claudeSessionDirCacheMu.Unlock()
+	}
+	resetCache()
 	info := inspectLocalClaudeSession(sessionID)
 	if info.Running || info.Cwd != "" || info.Ambiguous {
 		t.Fatalf("expected empty info for missing record, got %+v", info)
@@ -35,6 +41,7 @@ func TestInspectLocalClaudeSessionHandlesMissingAndStaleRecord(t *testing.T) {
 	if err := os.WriteFile(filepath.Join(sessionsDir, "99999999.json"), rec, 0600); err != nil {
 		t.Fatal(err)
 	}
+	resetCache()
 	info = inspectLocalClaudeSession(sessionID)
 	if info.Running || info.Cwd != filepath.Clean(workspace) || info.Ambiguous {
 		t.Fatalf("expected stale record with cwd=%q, got %+v", workspace, info)
@@ -50,6 +57,7 @@ func TestInspectLocalClaudeSessionHandlesMissingAndStaleRecord(t *testing.T) {
 	if err := os.WriteFile(filepath.Join(sessionsDir, "99999998.json"), rec2, 0600); err != nil {
 		t.Fatal(err)
 	}
+	resetCache()
 	info = inspectLocalClaudeSession(sessionID)
 	if !info.Ambiguous {
 		t.Fatalf("expected Ambiguous=true for duplicate records, got %+v", info)
