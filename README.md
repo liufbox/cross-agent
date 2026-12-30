@@ -31,7 +31,7 @@ AgentLink Team 让多个 **Codex 桌面线程**、**Claude Code 终端** 和 **A
 
 ## 3 步快速上手
 
-1. **安装一次**：解压便携包并双击 [一键安装.cmd](一键安装.cmd)（免管理员，自动配置开始菜单、桌面看板与用户 `PATH`）。
+1. **安装一次**：从 [GitHub Releases](https://github.com/liufbox/cross-agent/releases/latest) 或 [Gitee 发行版](https://gitee.com/liufbox/cross-agent/releases) 下载 `AgentLink-Team-<版本>-windows-x64.zip`（无需安装 Go），完整解压后双击 [一键安装.cmd](一键安装.cmd)（免管理员，自动配置开始菜单、桌面看板与用户 `PATH`）。
 2. **建项与加入**：菜单 `1` 的提示粘给主控建项目；菜单 `2` 的同一条提示分别粘给其他要加入的会话（每会话 1 次）。
 3. **打开看板**：菜单 `9`（或桌面 **AgentLink 项目看板**）查看成员状态、任务账本、告警与跨机入口。
 
@@ -88,6 +88,14 @@ $exe = (Resolve-Path ./bin/candidate/agentlink.exe).Path
 ./scripts/Build-Portable.ps1 -Exe $exe -OutputPath ./bin/AgentLink-Team-windows-x64.zip
 $exe
 ```
+
+如需构建纯净公开 Release 安装包与 `.sha256` 校验文件（不附带任何私有注册服务器配置），可直接运行：
+
+```powershell
+./scripts/Build-Release.ps1 -Version v0.7.1 -OutputDir ./dist
+```
+
+推送形如 `v*` 的标签至 GitHub 时，`.github/workflows/release.yml` 会自动运行 Go 与 PowerShell 5.1 测试并发布 GitHub Release（配置 `GITEE_TOKEN` Secret 后可同步发布至 Gitee 发行版）。
 
 打开[会话使用指南](docs/team.md)，把创建提示交给主控，把同一份加入提示交给其他成员。原生客户端内的命令示例如下。普通 PowerShell 没有会话身份，不能代替原生会话操作。
 

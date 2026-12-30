@@ -1,0 +1,181 @@
+name: Release
+
+on:
+  push:
+    tags:
+      - 'v*'
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: 'Release tag to build and publish (e.g. v0.7.1)'
+        required: true
+        type: string
+
+permissions:
+  contents: write
+
+defaults:
+  run:
+    shell: powershell
+
+jobs:
+  release-windows-x64:
+    name: Build & Publish Windows x64 Portable Release
+    runs-on: windows-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+
+      - name: Setup Go
+        uses: actions/setup-go@v5
+        with:
+          go-version: '1.25.x'
+          cache: true
+
+      - name: Build agentlink.exe
+        run: |
+          $ErrorActionPreference = 'Stop'
+          if (-not (Test-Path -LiteralPath 'bin\team')) { [void](New-Item -ItemType Directory -Path 'bin\team' -Force) }
+          $env:CGO_ENABLED = '0'
+          go build -trimpath -o bin\team\agentlink.exe .\cmd\agentlink
+          if ($LASTEXITCODE -ne 0) { throw "go build failed ($LASTEXITCODE)" }
+
+      - name: Run Go unit tests
+        run: |
+          $ErrorActionPreference = 'Stop'
+          go test -p 1 -count=1 ./internal/... ./cmd/agentlink
+          if ($LASTEXITCODE -ne 0) { throw "go test failed ($LASTEXITCODE)" }
+
+      - name: Run Windows PowerShell 5.1 regression tests
+        run: |
+          $ErrorActionPreference = 'Stop'
+          foreach ($script in @(
+            '.\scripts\Test-PortableScripts.ps1',
+            '.\scripts\Test-Install-TeamStartMenu.ps1',
+            '.\scripts\Test-Install-AgentLink.ps1',
+            '.\scripts\Test-BuildPortable.ps1'
+          )) {
+            Write-Output "=== Running $script ==="
+            powershell.exe -NoProfile -ExecutionPolicy Bypass -File $script
+            if ($LASTEXITCODE -ne 0) { throw "$script failed ($LASTEXITCODE)" }
+          }
+
+      - name: Resolve release tag and build public portable ZIP
+        id: build
+        env:
+          INPUT_TAG: ${{ inputs.tag }}
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $tag = if (-not [string]::IsNullOrWhiteSpace($env:INPUT_TAG)) { $env:INPUT_TAG.Trim() } else { $env:GITHUB_REF_NAME }
+          if ($tag -notmatch '^v[0-9]+\.[0-9]+\.[0-9]+([.-][0-9A-Za-z.-]+)?$') {
+            throw "Invalid release tag: '$tag'"
+          }
+          powershell.exe -NoProfile -ExecutionPolicy Bypass -File .\scripts\Build-Release.ps1 -Version $tag -Exe .\bin\team\agentlink.exe -OutputDir .\dist -Force
+          if ($LASTEXITCODE -ne 0) { throw "Build-Release.ps1 failed ($LASTEXITCODE)" }
+          $zipName = "AgentLink-Team-$tag-windows-x64.zip"
+          $zipPath = Join-Path 'dist' $zipName
+          $shaPath = "$zipPath.sha256"
+          $sha = ((Get-Content -LiteralPath $shaPath -Raw -Encoding UTF8).Trim() -split '\s+')[0]
+          "tag=$tag" | Out-File -FilePath $env:GITHUB_OUTPUT -Append -Encoding utf8
+          "zip_name=$zipName" | Out-File -FilePath $env:GITHUB_OUTPUT -Append -Encoding utf8
+          "zip_path=$zipPath" | Out-File -FilePath $env:GITHUB_OUTPUT -Append -Encoding utf8
+          "sha_path=$shaPath" | Out-File -FilePath $env:GITHUB_OUTPUT -Append -Encoding utf8
+          "sha256=$sha" | Out-File -FilePath $env:GITHUB_OUTPUT -Append -Encoding utf8
+
+      - name: Generate release notes
+        env:
+          REL_TAG: ${{ steps.build.outputs.tag }}
+          REL_ZIP: ${{ steps.build.outputs.zip_name }}
+          REL_SHA: ${{ steps.build.outputs.sha256 }}
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $lines = @(
+            "## AgentLink Team $($env:REL_TAG) (Windows x64 便携版)",
+            "",
+            "让多个 **Codex 桌面线程**、**Claude Code 终端** 和 **Antigravity 桌面会话** 在同一个项目里分工协作——自带职责名册、轻量任务账本、项目看板和可选的局域网多机联调，默认纯本机零外联运行。",
+            "",
+            "### 下载与快速安装（无需安装 Go）",
+            "1. 下载下方 ``$($env:REL_ZIP)`` 并**完整解压**到固定本地目录；",
+            "2. 双击目录内的 **``一键安装.cmd``**（免管理员，自动配置开始菜单、桌面看板与用户 ``PATH``）；",
+            "3. 打开「AgentLink」菜单：**``1``** 建项、**``2``** 给各会话粘一次加入、**``9``** 打开项目看板；",
+            "4. 图文教程与场景说明见解压后的 ``使用手册.html``（含 ``00 快速看懂与场景``），AI 辅助部署请看 ``AI使用说明.md``。",
+            "",
+            "### 本版主要内容",
+            "- 统一跨平台与跨机协作架构（R6.8 二级控制组与主动瘦身换班 / R7 跨机局域网 / R7.1 静态 ``PlatformSpec`` 注册表）；",
+            "- 跨机极简模型：废除 ``agt1:`` 团队码与白名单，改为统一中心注册服务器（纯地址簿）+ 托管机签发 ``agl1:`` 项目邀请码（参与机 0 入站端口），看板拆分为 3 个标签页并区分「权限」与「2 分钟心跳连接状态」；",
+            "- 提示词去本地化（通过受控 ``runtime-exe.json`` 锁定本机程序）与 ``team health`` 多目录冲突诊断（``EXECUTABLE_MISMATCH``）；",
+            "- ``使用手册.html`` 与 ``README.md`` 新增「解决什么问题 / 使用场景 / 三步流程图」及 4 张脱敏实景截图（随包携带）；",
+            "- 支持主控代改成员职责名卡、跨机 ``profile`` 路由加固与细化错误提示。",
+            "",
+            "### 完整性校验",
+            "- SHA-256（``$($env:REL_ZIP)``）：``$($env:REL_SHA)``",
+            "- 解压后也可对照包内 ``SHA256SUMS.txt`` 校验全部文件。",
+            "- 本公开安装包不含任何真实服务器地址、``registry-server.txt``、邀请码或私人数据。",
+            "",
+            "### 验证边界",
+            "- 已通过 Windows x64 Go 单元测试与全部 4 份 PowerShell 5.1 回归测试；",
+            "- 真实两台物理办公电脑跨机实测、防火墙现场核验与生产注册服务器升级部署仍待现场复验。"
+          )
+          $notes = ($lines -join "`n") + "`n"
+          [System.IO.File]::WriteAllText((Join-Path 'dist' 'release-notes.md'), $notes, (New-Object System.Text.UTF8Encoding($false)))
+
+      - name: Publish GitHub Release
+        env:
+          GH_TOKEN: ${{ github.token }}
+          REL_TAG: ${{ steps.build.outputs.tag }}
+          REL_ZIP_PATH: ${{ steps.build.outputs.zip_path }}
+          REL_SHA_PATH: ${{ steps.build.outputs.sha_path }}
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $exists = $false
+          gh release view $env:REL_TAG --repo $env:GITHUB_REPOSITORY 1>$null 2>$null
+          if ($LASTEXITCODE -eq 0) { $exists = $true }
+          if ($exists) {
+            gh release upload $env:REL_TAG $env:REL_ZIP_PATH $env:REL_SHA_PATH --repo $env:GITHUB_REPOSITORY --clobber
+            if ($LASTEXITCODE -ne 0) { throw "gh release upload failed ($LASTEXITCODE)" }
+            gh release edit $env:REL_TAG --repo $env:GITHUB_REPOSITORY --title "AgentLink Team $env:REL_TAG (Windows x64)" --notes-file dist\release-notes.md
+            if ($LASTEXITCODE -ne 0) { throw "gh release edit failed ($LASTEXITCODE)" }
+          } else {
+            gh release create $env:REL_TAG $env:REL_ZIP_PATH $env:REL_SHA_PATH --repo $env:GITHUB_REPOSITORY --title "AgentLink Team $env:REL_TAG (Windows x64)" --notes-file dist\release-notes.md
+            if ($LASTEXITCODE -ne 0) { throw "gh release create failed ($LASTEXITCODE)" }
+          }
+
+      - name: Sync release to Gitee (optional)
+        env:
+          GITEE_TOKEN: ${{ secrets.GITEE_TOKEN }}
+          REL_TAG: ${{ steps.build.outputs.tag }}
+          REL_ZIP_PATH: ${{ steps.build.outputs.zip_path }}
+          REL_SHA_PATH: ${{ steps.build.outputs.sha_path }}
+        run: |
+          $ErrorActionPreference = 'Stop'
+          if ([string]::IsNullOrWhiteSpace($env:GITEE_TOKEN)) {
+            Write-Output 'GITEE_TOKEN secret is not configured; skipping automatic Gitee release sync.'
+            exit 0
+          }
+          $owner = ($env:GITHUB_REPOSITORY -split '/')[0]
+          $repo = ($env:GITHUB_REPOSITORY -split '/')[1]
+          $bodyText = [System.IO.File]::ReadAllText((Join-Path 'dist' 'release-notes.md'), [System.Text.Encoding]::UTF8)
+          $payload = @{
+            access_token     = $env:GITEE_TOKEN
+            tag_name         = $env:REL_TAG
+            name             = "AgentLink Team $env:REL_TAG (Windows x64)"
+            body             = $bodyText
+            target_commitish = $env:GITHUB_SHA
+          } | ConvertTo-Json -Depth 4
+          $releaseId = ''
+          try {
+            $resp = Invoke-RestMethod -Method Post -Uri "https://gitee.com/api/v5/repos/$owner/$repo/releases" -ContentType 'application/json; charset=utf-8' -Body ([System.Text.Encoding]::UTF8.GetBytes($payload))
+            $releaseId = [string]$resp.id
+          } catch {
+            Write-Output 'Gitee create returned error; checking if release already exists for tag.'
+            $existing = Invoke-RestMethod -Method Get -Uri "https://gitee.com/api/v5/repos/$owner/$repo/releases/tags/$($env:REL_TAG)" -Headers @{ Authorization = "Bearer $($env:GITEE_TOKEN)" }
+            $releaseId = [string]$existing.id
+          }
+          if (-not $releaseId) { throw 'Failed to resolve Gitee release id.' }
+          foreach ($asset in @($env:REL_ZIP_PATH, $env:REL_SHA_PATH)) {
+            curl.exe -sS --fail -X POST "https://gitee.com/api/v5/repos/$owner/$repo/releases/$releaseId/attach_files" -F "access_token=$($env:GITEE_TOKEN)" -F "file=@$asset" | Out-Null
+            if ($LASTEXITCODE -ne 0) { throw "Gitee asset upload failed for $(Split-Path -Leaf $asset)" }
+          }
+          Write-Output "Gitee release synced: $env:REL_TAG (id=$releaseId)"
