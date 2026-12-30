@@ -19,13 +19,13 @@ blockquote,.note{margin:12px 0;padding:13px 17px;background:#eaf5f2;border-left:
 @media print{html{scroll-behavior:auto}body{background:white;font-size:10.8pt;line-height:1.46;print-color-adjust:exact;-webkit-print-color-adjust:exact}aside,button,.prompt button{display:none}main{display:block;width:100%;margin:0}section{padding:0;box-shadow:none;border-radius:0;margin:0;break-before:page}section:first-child{break-before:auto}header{font-size:10pt}h1{font-size:23pt}h2{font-size:19pt}h3{font-size:13pt;margin-top:13px}p{margin:5px 0 8px}li{margin:3px 0}th,td{padding:4px}table{font-size:10.2pt;line-height:1.38}tr,blockquote,.note{break-inside:avoid}blockquote,.note{padding:9px 12px}a{color:inherit;text-decoration:none}.index{font-size:10pt}#status{font-size:10.4pt;line-height:1.38}#status h3{margin:9px 0 4px}#status ul,#status ol{margin-block:6px}#status table{font-size:10pt;line-height:1.32}}
 @media print{#join,#roles,#change,#recover{font-size:10pt;line-height:1.32}#join h3,#roles h3,#change h3,#recover h3{margin:7px 0 3px}#join p,#roles p,#change p,#recover p{margin:3px 0 4px}#join li,#roles li,#change li,#recover li{margin:1px 0}#join{font-size:9.6pt;line-height:1.26}#join h3{margin:5px 0 2px}#join p{margin:2px 0 3px}#join ol{margin-block:3px}}
 </style></head><body><main>
-<aside><strong>AgentLink Team</strong><br><small>Windows x64 · R6.8 / R7<br>2026-12-27 · 单机 + 可选局域网</small>
+<aside><strong>AgentLink Team</strong><br><small>Windows x64 · R6.8 / R7 / R7.1<br>2026-12-30 · 单机 + 可选局域网</small>
 <nav aria-label="章节"><a href="#start">01　安装与准备</a><a href="#join">02　建项与多会话加入</a><a href="#roles">03　分工与联系同事</a><a href="#change">04　派工与规格变更</a><a href="#finish">05　交付验收与收尾</a><a href="#recover">06　换人及恢复</a><a href="#status">07　看板与排障</a><a href="#menu">08　菜单速查与维护</a><a href="#lan-plan">09　局域网多机协作</a></nav>
 <button type="button" onclick="window.print()">打印或另存 PDF</button></aside>
 <article>
 <section id="start"><header><span>AgentLink Team　/　使用手册</span><span>01　准备</span></header>
 <h1>让多个原生会话一起做项目</h1>
-<p>适用 Windows x64（2026-12-27，R6.8 / R7），覆盖 Codex 桌面线程、Claude Code 终端和 Antigravity 桌面会话。默认纯本机零外联运行，并支持按需启用第 09 节局域网多机协作。你决定谁参与、目标是什么、什么结果可以接受。会话负责查名册、发送消息和执行任务。</p>
+<p>适用 Windows x64（2026-12-30，R6.8 / R7 / R7.1），覆盖 Codex 桌面线程、Claude Code 终端和 Antigravity 桌面会话。默认纯本机零外联运行，并支持按需启用第 09 节局域网多机协作。你决定谁参与、目标是什么、什么结果可以接受。会话负责查名册、发送消息和执行任务。</p>
 <blockquote><b>第一次使用只记三个数字</b><br><kbd>1</kbd> 给主控建项目　 <kbd>2</kbd> 给其他会话生成加入提示　 <kbd>9</kbd> 打开看板核对</blockquote>
 <h3>准备原生客户端</h3>
 <table><thead><tr><th>客户端</th><th>你要准备什么</th><th>本版可做什么</th></tr></thead><tbody>
@@ -184,7 +184,7 @@ blockquote,.note{margin:12px 0;padding:13px 17px;background:#eaf5f2;border-left:
 <p>从开始菜单或桌面重开“AgentLink 项目看板”或选 <kbd>9</kbd>。看板通过 <code>dashboard-endpoint.json</code> 持久化本机端口与访问令牌；看板重启后，原浏览器页签只需点击顶部<b>「重试连接」</b>（带加载状态与结果反馈）即可直接恢复，不必每次换新端口导致旧页签失效（仅端口冲突或需重开窗口时再重新打开）。看板首屏直接展示顶部快捷操作栏与会话目录，项目统计默认收起在下方的折叠栏，重开会自动记住上次选择的项目。支持按成员/标题/职责搜索，以及按“在线 / 离线可恢复 / 有异常”快捷筛选。新增 Claude 会话、批量恢复离线、默认参数与移出预览均在居中弹窗中操作（自动刷新不清空草稿；弹窗不再因误点背景遮罩意外关闭，需点击取消/关闭按钮或按 <kbd>Esc</kbd> 关闭），操作反馈以右上角悬浮提示显示。看板所有弹窗、移出预览、在途租约释放确认、跨 Agent 接管/恢复/设为主控提示、任务账本筛选与表格、顶部「需要关注」告警及 Windows 本机确认弹窗均统一展示 <b><code>原始会话名 (@alias)</code></b>，便于人工一眼识别。先看最新采样时间，选项目，再按原生标题和 @地址找人。重名或标题未更新时以地址为准。消息统计只说明收发情况，业务完成看交付。</p>
 <ul><li><b>刷新</b>　前台约 15 秒、后台约 60 秒自动刷新，也可手动刷新。请求超过 10 秒或失败会提示重试。快照超过 120 秒、时间异常时，旧信息不能作为当前状态。成员没出现时先检查筛选和采样时间。看板连续 24 小时无访问会自动退出；断开时顶部会提示并置灰新增/恢复/移出按钮，请从开始菜单“AgentLink 项目看板”或启动器菜单 9 重新打开。</li>
 <li><b>会话与收信</b>　“已验证”指身份。Antigravity 忙时可在授权范围内用 <code>team pull</code> 领一件，勿重发。15 分钟内有活动不保证能立即接任务。Claude 的“近 60 秒有轮询”仅表示接收程序联系过服务。Codex 不提供此轮询。长时间安静、未见信号或通道查询失败都不能证明会话已关闭。</li>
-<li><b>定位异常</b>　菜单 <kbd>6</kbd> 和看板各自采样，顶部告警区分<b>近 24 小时活跃待核对</b>与<b>超过 24 小时历史旧件</b>，避免历史积压掩盖新问题。<code>team health</code> 报告的 <code>CLAUDE_CHANNEL_SUSPECT</code> 与服务端实时通道状态保持一致；当 <code>~/.codex</code> 下的 SQLite 文件达到或超过 256 MB 时，<code>team health</code> 还会附带可选的 <code>codex_storage</code> 存储建议（仅提醒，不自动清理）。超过 256 条异常时仅汇总。单击成员看详情。已收待消费单列，重复确认不表示执行了两次；成员待消费满 5 条时，<code>ack</code> 与 <code>pull</code> 会附带一行清理提醒（可批量执行 <code>team consume --ids</code> 或 MCP <code>consume(ids=[...])</code>，每次最多 16 个 UUID）。服务端对单个 Claude 会话最多允许 2 条在途未签收消息；若在无新会话活动期间连续 2 条 <code>ACK_TIMEOUT</code>，自动触发静默失活熔断（<code>CLAUDE_CHANNEL_SUSPECT</code>），暂停认领并将新消息保留在 <code>QUEUED</code> 中；仅当入站 <code>ack</code> 成功或建立新的 Channel 实例时自动解除并按序投递。Claude 通道在线且没有在途投递、但存在近 24 小时 <code>ACK_TIMEOUT</code> 未核清消息时，新版 Channel（<code>v3</code>）会按 30 分钟冷却（同一队首最多 2 次）推送只读结构化提醒，引导原会话调用只读 MCP 工具 <code>recover_list(state="UNKNOWN")</code> 或 <code>inbox(id="...")</code> 核对（不触发 shell <code>team recover</code>、不改写共享状态、不重发正文）。看板还会通过只读尾部检测自动识别停在人工确认或提问提示（<code>AskUserQuestion</code> / <code>ExitPlanMode</code> / <code>request_user_input</code> / <code>ask_question</code>，不读取也不展示提示正文）的活跃会话，并在顶部「需要关注」横幅和成员行高亮提示，方便直接切换到对应窗口答复而不会误判为通道卡死。</li></ul>
+<li><b>定位异常</b>　菜单 <kbd>6</kbd> 和看板各自采样，顶部告警区分<b>近 24 小时活跃待核对</b>与<b>超过 24 小时历史旧件</b>，避免历史积压掩盖新问题。<code>team health</code> 报告 <code>executable</code> / <code>service_executable</code> / <code>executable_match</code>（多目录路径不一致时报 <code>EXECUTABLE_MISMATCH</code>，兼容缺少 <code>service_executable</code> 的旧服务），其 <code>CLAUDE_CHANNEL_SUSPECT</code> 与服务端实时通道状态保持一致；当 <code>~/.codex</code> 下的 SQLite 文件达到或超过 256 MB 时，<code>team health</code> 还会附带可选的 <code>codex_storage</code> 存储建议（仅提醒，不自动清理）。超过 256 条异常时仅汇总。单击成员看详情。已收待消费单列，重复确认不表示执行了两次；成员待消费满 5 条时，<code>ack</code> 与 <code>pull</code> 会附带一行清理提醒（可批量执行 <code>team consume --ids</code> 或 MCP <code>consume(ids=[...])</code>，每次最多 16 个 UUID）。服务端对单个 Claude 会话最多允许 2 条在途未签收消息；若在无新会话活动期间连续 2 条 <code>ACK_TIMEOUT</code>，自动触发静默失活熔断（<code>CLAUDE_CHANNEL_SUSPECT</code>），暂停认领并将新消息保留在 <code>QUEUED</code> 中；仅当入站 <code>ack</code> 成功或建立新的 Channel 实例时自动解除并按序投递。Claude 通道在线且没有在途投递、但存在近 24 小时 <code>ACK_TIMEOUT</code> 未核清消息时，新版 Channel（<code>v3</code>）会按 30 分钟冷却（同一队首最多 2 次）推送只读结构化提醒，引导原会话调用只读 MCP 工具 <code>recover_list(state="UNKNOWN")</code> 或 <code>inbox(id="...")</code> 核对（不触发 shell <code>team recover</code>、不改写共享状态、不重发正文）。看板还会通过只读尾部检测自动识别停在人工确认或提问提示（<code>AskUserQuestion</code> / <code>ExitPlanMode</code> / <code>request_user_input</code> / <code>ask_question</code>，不读取也不展示提示正文）的活跃会话，并在顶部「需要关注」横幅和成员行高亮提示，方便直接切换到对应窗口答复而不会误判为通道卡死。</li></ul>
 <h3>确认空闲会话能否收发</h3>
 <ol><li>在目标行点<b>检测通讯</b>，核对双方。默认由主控发起。检测主控本人时选另一位已验证成员。仅观察、交接中或待验证成员不可测。</li>
 <li>点<b>复制双向检测提示</b>，在 15 分钟内粘贴给界面指定的<b>发起人原会话</b>并提交一次。失败时手动复制。同一页面再次复制沿用原编号。一次往返产生两条消息，可能消耗双方额度。</li>
@@ -224,7 +224,7 @@ blockquote,.note{margin:12px 0;padding:13px 17px;background:#eaf5f2;border-left:
 <tr data-menu="15"><th>15</th><td>启用当前用户登录时启动监控</td><td>不改变服务自启</td></tr>
 <tr data-menu="16"><th>16</th><td>移除本工具的监控登录项</td><td>不停止正在运行的监控</td></tr>
 <tr data-menu="17"><th>17</th><td>打开操作说明</td><td>离线打开本手册</td></tr>
-<tr data-menu="18"><th>18</th><td>局域网跨机协作（可选，不配置则纯本机运行）</td><td>团队注册、项目共享、自动发现、热备与迁移（可选）</td></tr>
+<tr data-menu="18"><th>18</th><td>局域网跨机协作（可选，不配置则纯本机运行）</td><td>中心注册服务器配置、项目共享与 agl1: 邀请码、热备与迁移（可选）</td></tr>
 <tr data-menu="0"><th>0</th><td>退出</td><td>只关闭菜单，不退组</td></tr>
 </tbody></table>
 <h3>升级、迁移或停用前</h3>
@@ -243,8 +243,8 @@ blockquote,.note{margin:12px 0;padding:13px 17px;background:#eaf5f2;border-left:
 </ul>
 <h3>2. 中心注册服务器（可选，无需团队码）</h3>
 <ul>
-<li>在看板右上角<b>「启用跨机协作」</b>（集群模式下显示<b>「跨机协作 · 机器名」</b>）弹窗，或菜单 <kbd>18</kbd> → <kbd>2</kbd> / CLI <code>team lan set-directory --directory-url "URL"</code> 填写同一个中心注册服务器地址（留空表示清空，仅靠邀请码局域网直连）。若便携包附带 <code>registry-server.txt</code>，可一键点击<b>「读取安装包地址」</b>或执行 <code>team lan set-directory --from-package</code>（绝不静默外联）。</li>
-<li><b>自定义机器显示名</b>：在同一弹窗顶部的<b>「本机显示名」</b>栏修改并点击<b>「保存名称」</b>（或菜单 <kbd>18</kbd> → <kbd>6</kbd> / <code>team lan rename --name "显示名"</code>）；默认取 OS 主机名。</li>
+<li>在看板右上角<b>「启用跨机协作」</b>（集群模式下显示<b>「跨机协作 · 机器名」</b>）打开跨机设置弹窗。弹窗已拆分为 3 个清晰标签页：<b>「邀请别人加入」</b>（当前选中参与项目时显示为<b>「当前项目设置」</b>，用于项目共享、<code>agl1:</code> 邀请码管理、查看已接入机器或热备与迁移）、<b>「接入别人的项目」</b>（粘贴托管机发来的 <code>agl1:</code> 邀请码）、<b>「本机与服务器」</b>（修改本机显示名与配置或清空中心注册服务器地址）。在<b>「本机与服务器」</b>标签页，或菜单 <kbd>18</kbd> → <kbd>2</kbd> / CLI <code>team lan set-directory --directory-url "URL"</code> 填写同一个中心注册服务器地址（留空表示清空，仅靠邀请码局域网直连）。若便携包附带 <code>registry-server.txt</code>，可一键点击<b>「读取安装包地址」</b>或执行 <code>team lan set-directory --from-package</code>（绝不静默外联）。</li>
+<li><b>自定义机器显示名</b>：在<b>「本机与服务器」</b>标签页的<b>「本机显示名」</b>栏修改并点击<b>「保存名称」</b>（或菜单 <kbd>18</kbd> → <kbd>6</kbd> / <code>team lan rename --name "显示名"</code>）；默认取 OS 主机名。</li>
 <li>首次开启共享或加入远端项目时自动生成持久密钥对 <code>machine-id.{key,pem}</code>，其 SPKI SHA-256 即为 <code>machine_id</code>。重启、DHCP 换 IP 或覆盖升级后中心机自动重签上报（<code>POST /v1/publish</code>），参与机直连失败后自动查询最新地址（<code>POST /v1/lookup</code>），<b>现有公网注册服务无需升级</b>。</li>
 <li>注册服务仅保存签名的 <code>locator → IP:Port</code> 地址记录，不保存项目名、任务、消息或凭据；业务消息、任务与控制请求全部在办公网内网经 mTLS 直连传输，不出内网。</li>
 <li><b>安全边界</b>　项目邀请码 <code>agl1:</code> 严禁作为命令行参数传递，也不得粘贴给大模型或写入共享文档。</li>
@@ -252,7 +252,7 @@ blockquote,.note{margin:12px 0;padding:13px 17px;background:#eaf5f2;border-left:
 <h3>3. 项目托管机发邀请码与参与机接入</h3>
 <table><thead><tr><th>角色</th><th>你要做什么</th><th>端口与防火墙</th><th>说明</th></tr></thead><tbody>
 <tr><th>托管机（中心机）</th><td>在看板点击<b>「开启跨机共享并生成项目邀请码」</b>，或菜单 <kbd>18</kbd> → <kbd>3</kbd> / <code>team lan share --project 项目UUID</code>。邀请码<b>长期有效，可随时作废或重新生成</b>：<code>team lan share --project 项目UUID --rotate-token</code>（旧码作废）、<code>team lan revoke-invite --project 项目UUID</code>（仅作废邀请码，不影响已接入机器）、<code>team lan revoke-machine --project 项目UUID --machine machine_id</code>（仅从该项目移除指定机器）、<code>team lan unshare --project 项目UUID</code>（停止共享）。</td><td>仅托管机开放 <code>TCP 46172</code></td><td>只有项目的权威账本留在本机 <code>team.db</code>。只有持有有效邀请码并经验证的机器能接入该项目。看板同时显示<b>权限</b>（已接入 / 已移除）与<b>连接状态</b>（在线 / 离线，空闲心跳约每 2 分钟刷新）；对端关机不会丢失权限，重启后自动连回。</td></tr>
-<tr><th>参与机（凭邀请码加入）</th><td>在看板「加入其他机器的项目」粘贴 <code>agl1:</code> 邀请码，或菜单 <kbd>18</kbd> → <kbd>4</kbd> / <code>team lan attach --code-stdin</code>（或 <code>--file</code>）。接入后自动复制菜单 <kbd>2</kbd> 统一加入提示，左侧项目卡片显示<b>本机</b> / <b>中心</b> / <b>参与</b> / <b>未加入</b>角标。</td><td><b>0 入站端口 / 0 防火墙弹窗</b></td><td>通过出站 mTLS 长轮询（带 <code>known_ids</code> 去重退避与连接池复用）领取待投递指针，不维护分叉业务副本。</td></tr>
+<tr><th>参与机（凭邀请码加入）</th><td>在看板跨机弹窗的<b>「接入别人的项目」</b>标签页粘贴 <code>agl1:</code> 邀请码，或菜单 <kbd>18</kbd> → <kbd>4</kbd> / <code>team lan attach --code-stdin</code>（或 <code>--file</code>）。接入后自动复制菜单 <kbd>2</kbd> 统一加入提示，左侧项目卡片显示<b>本机</b> / <b>中心</b> / <b>参与</b> / <b>未加入</b>角标。</td><td><b>0 入站端口 / 0 防火墙弹窗</b></td><td>通过出站 mTLS 长轮询（带 <code>known_ids</code> 去重退避与连接池复用）领取待投递指针，不维护分叉业务副本。</td></tr>
 </tbody></table>
 <h3>4. 三端统一按需加入</h3>
 <ul>

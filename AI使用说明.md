@@ -217,6 +217,8 @@ $regUrl = if (Test-Path -LiteralPath $regFile -PathType Leaf) { (Get-Content -Li
 
 ### 1. 配置可选中心注册服务器与本机显示名
 
+> 对应看板跨机设置弹窗的 **「本机与服务器」** 标签页。
+
 ```powershell
 & $exe team lan set-directory --directory-url "http://<用户提供的注册服务器IP>:18670"
 # 若包内已带 registry-server.txt：
@@ -228,6 +230,8 @@ $regUrl = if (Test-Path -LiteralPath $regFile -PathType Leaf) { (Get-Content -Li
 ```
 
 ### 2. 共享选定项目并生成项目邀请码（严禁回显 `agl1:` 明文）
+
+> 对应看板跨机设置弹窗的 **「邀请别人加入」** 标签页；已接入机器列表拆分显示「权限」（已接入 / 已移除）与「连接状态」（2 分钟空闲心跳，在线 / 离线，对端关机不丢权限）。
 
 1. 若还没有项目，让用户通过 `Start-AgentLink.cmd` 菜单 `1` 创建，或在已获授权的会话中执行 `team create --project "<项目名>"`，取得 `<项目UUID>`。
 2. 共享该项目并把邀请码直接写入本地临时文件（绝不要把 `join_code` 打印到对话中）：
@@ -264,7 +268,7 @@ Write-Output ("ok={0} listen={1} saved_to={2}" -f $res.ok, $res.listen_addr, $in
   & $exe team lan attach --file '<agl1临时文件路径>'
   ```
   接入完成后提醒用户删除该临时文件。
-- **方式 2（纯人工粘贴）**：请用户双击 `Start-AgentLink.cmd` → 进入菜单 `18 → 4`（或在看板右上角「跨机协作设置」的「加入其他机器的项目」中），自行粘贴 `agl1:` 项目邀请码完成接入。
+- **方式 2（纯人工粘贴）**：请用户双击 `Start-AgentLink.cmd` → 进入菜单 `18 → 4`（或在看板右上角「启用跨机协作」/「跨机协作 · 机名」弹窗的「接入别人的项目」标签页中），自行粘贴 `agl1:` 项目邀请码完成接入。
 
 ### 3. 验证接入状态
 
@@ -347,6 +351,7 @@ Write-Output ("ok={0} listen={1} saved_to={2}" -f $res.ok, $res.listen_addr, $in
 | 现象 / 报错 | 原因与处理 |
 |---|---|
 | 提示已取消 `agt1:` 团队码 | 新版已废除团队码，请向项目托管机索取 `agl1:` 项目邀请码并通过 `team lan attach` 接入。 |
+| `EXECUTABLE_MISMATCH`（`executable_match=false`）或 `runtime-exe.json` 缺失/失效 | 当前 CLI 与正在运行的旧 `team serve` 不在同一安装目录，或本机受控定位文件尚未生成/已失效。路径不一致时请在安全点关闭旧服务（保留数据目录）后用同一安装目录重开；定位文件缺失/失效时请先在本机运行一次 `Start-AgentLink.cmd` / `一键安装.cmd` 或用本机程序启动 `team serve` / `team dashboard` 完成登记。 |
 | 参与机一直连不上托管机 `46172` | 检查是否同一局域网、托管机网络配置文件是否为“专用”、托管机防火墙是否放行 `TCP 46172` 入站；确认 `team lan status` 中 `center_addrs` IP 是否最新。 |
 | 提示协议版本不兼容 / HTTP 426 | 两台机器 `lan_protocol_version` 不一致（本版为 `1`），按上面的覆盖升级步骤统一升级。 |
 | `project has been migrated and retired` | 该项目已迁出并在本机退役锁定（只读保护），请切换到新的托管机继续协作。 |

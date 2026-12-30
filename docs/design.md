@@ -1,6 +1,6 @@
 # 跨 Agent 通讯技术方案（单机正式版目标）
 
-> **阅读导航**：本文为 R6.3–R6.6 单机基础架构记录；后续 R6.7 任务账本、R6.8 二级控制与瘦身换班、R7 跨机协作、跨 Agent 协议及权威操作步骤，请分别参阅 [r6.7-master-tasks.md](r6.7-master-tasks.md)、[r6.8-two-tier-control.md](r6.8-two-tier-control.md)、[r7-unified-spec.md](r7-unified-spec.md)、[protocol.md](protocol.md) 与 [使用手册.html](../使用手册.html)。
+> **阅读导航**：本文为 R6.3–R6.6 单机基础架构记录；后续 R6.7 任务账本、R6.8 二级控制与瘦身换班、R7 跨机协作、R7.1 静态 `PlatformSpec` 注册表与平台边界收口、跨 Agent 协议、去本地化 `runtime-exe.json` / `EXECUTABLE_MISMATCH` 诊断及权威操作步骤，请分别参阅 [r6.7-master-tasks.md](r6.7-master-tasks.md)、[r6.8-two-tier-control.md](r6.8-two-tier-control.md)、[r7-unified-spec.md](r7-unified-spec.md)、[r7.1-platform-extensibility-spec.md](r7.1-platform-extensibility-spec.md)、[protocol.md](protocol.md)、[monitor.md](monitor.md) 与 [使用手册.html](../使用手册.html)。
 
 [R6.6 技术评审稿](r6.6.md)、[诊断记录](r6.6-diagnosis.md)及[看板与检测技术探索](r6.6-freshness.md)已完成评审，开发范围为 A（含 A1）、B1、D1。
 

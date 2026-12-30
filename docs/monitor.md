@@ -30,7 +30,7 @@ $exe = (Resolve-Path ./bin/team/agentlink.exe).Path
 - 跨平台和原生数量按发送受理统计，表示两条互斥的发送路径。新版原生发送在本机留存可恢复正文。已消费统计接收方完成处理的次数。待处理包括待投递、已尝试、未确认、已收未消费等尚未结案的记录。已核销的未知结果不算消费成功，所以累计发送不一定等于已消费加待处理。
 - 窗口关闭且连续 24 小时无访问后，看板进程自动退出，消息服务和监控继续运行。看板断开或快照过期时，顶部提示重开方式并提供“重试连接”按钮，分组头显示“看板已断开”或“状态未知”并禁用恢复/新增/移出按钮，不再伪造“在线 0”；Antigravity `IDLE` 显示绿色就绪标签，排队消息会在详情页展示只读阻塞诊断；Codex 分组头标注“近15分活动”。`team health` 同时输出向后兼容的 `healthy` 与区分历史旧账后的 `active_healthy` / `historical_unknown`。
 - 会话目录默认按二级组（树形，有分组或开启二级控制时）或按 Agent（Claude Code → Codex → Antigravity）展示，跨机项目额外提供“按机器”切换框（单机模式及纯本机未共享项目自动隐藏跨机控件）；支持成员搜索与快捷筛选（“在线 / 离线可恢复 / 有异常”等，偏好保存到 `localStorage`）。各分组显示“在线 X / 共 Y”，项目标题旁显示 `名册版本` 与 `主控代次（main_epoch）`。
-- 看板控制面板仅对本机回环地址且同源 `Origin` + `X-AgentLink-Dashboard: 1` 的 `POST ./api/*` 开放：服务未启动且已有完整数据时显示“一键启动本机服务”；顶部常驻快捷操作栏支持集中操作，新增 Claude、批量恢复离线、修改目录、默认参数与移出预览均在居中弹窗中完成（自动刷新不清空草稿；弹窗禁止误点背景遮罩关闭，须点取消/关闭或按 `Esc` 关闭）；所有弹窗、移出预览、在途租约释放确认、跨 Agent 接管/恢复/设为主控提示、任务账本、顶部「需要关注」告警及 Windows 确认弹窗统一展示 `原始会话名 (@alias)`；跨机设置弹窗将「本机显示名」统一为顶部单一输入栏。项目默认目录与会话目录自动持久化在 `<teamHome>\local-workspaces.json`，自动规范化为项目根目录（防 `.worktrees`/`.claude`/`.local` 覆盖），仅首次缺失时需设置一次；Claude Code 分组支持“+ 新增 Claude 会话”（启动可见新终端并自动把加入提示作为首条交互消息带入，同时备用复制到剪贴板）、离线行“一键恢复”及“一键恢复离线”批量启动（启动前核对本机进程防止双开）；Codex 与 Antigravity 分组头支持“复制新增会话提示”，成员行及详情页支持“复制恢复提示”（剪贴板受限时自动在面板内展开并选中只读文本框）；支持只读日志体积预警（Claude `≥ 40 MB`、Codex/AGY `≥ 25 MB`）与「瘦身换班」智能向导，以及只读尾部检测自动识别停在人工确认/提问（`AskUserQuestion` / `ExitPlanMode` / `request_user_input` / `ask_question`）的活跃会话并在「需要关注」高亮提示；当成员存在已收待消费（`ACKED` 未 `consume`）旧件时，详情页额外提供“复制核对并消费旧件提示”；`READY` 且非主控、非交接中的成员详情区支持“复制设为主控提示”（经 Windows 本机弹窗授权）；非主控正式/待验证成员支持“移出项目”（先预览未结数与版本，再经本机 Windows `MessageBoxW` 确认，保留全部历史消息与交接元数据）。
+- 看板控制面板仅对本机回环地址且同源 `Origin` + `X-AgentLink-Dashboard: 1` 的 `POST ./api/*` 开放：服务未启动且已有完整数据时显示“一键启动本机服务”；顶部常驻快捷操作栏支持集中操作，新增 Claude、批量恢复离线、修改目录、默认参数与移出预览均在居中弹窗中完成（自动刷新不清空草稿；弹窗禁止误点背景遮罩关闭，须点取消/关闭或按 `Esc` 关闭）；所有弹窗、移出预览、在途租约释放确认、跨 Agent 接管/恢复/设为主控提示、任务账本、顶部「需要关注」告警及 Windows 确认弹窗统一展示 `原始会话名 (@alias)`；跨机设置弹窗分为三个标签页（`邀请别人加入` / `当前项目设置`、`接入别人的项目`、`本机与服务器`），其中本机显示名与中心注册服务器配置统一在「本机与服务器」标签页，已接入机器表拆分显示「权限」与「连接状态（2 分钟空闲心跳）」。项目默认目录与会话目录自动持久化在 `<teamHome>\local-workspaces.json`，自动规范化为项目根目录（防 `.worktrees`/`.claude`/`.local` 覆盖），仅首次缺失时需设置一次；Claude Code 分组支持“+ 新增 Claude 会话”（启动可见新终端并自动把加入提示作为首条交互消息带入，同时备用复制到剪贴板）、离线行“一键恢复”及“一键恢复离线”批量启动（启动前核对本机进程防止双开）；Codex 与 Antigravity 分组头支持“复制新增会话提示”，成员行及详情页支持“复制恢复提示”（剪贴板受限时自动在面板内展开并选中只读文本框）；支持只读日志体积预警（Claude `≥ 40 MB`、Codex/AGY `≥ 25 MB`）与「瘦身换班」智能向导，以及只读尾部检测自动识别停在人工确认/提问（`AskUserQuestion` / `ExitPlanMode` / `request_user_input` / `ask_question`）的活跃会话并在「需要关注」高亮提示；当成员存在已收待消费（`ACKED` 未 `consume`）旧件时，详情页额外提供“复制核对并消费旧件提示”；`READY` 且非主控、非交接中的成员详情区支持“复制设为主控提示”（经 Windows 本机弹窗授权）；非主控正式/待验证成员支持“移出项目”（先预览未结数与版本，再经本机 Windows `MessageBoxW` 确认，保留全部历史消息与交接元数据）。
 - 浏览器不接触原生会话 UUID、成员密钥、`main-admin.key` 或消息正文。
 
 ## 诊断投递与积压（R6.3）
@@ -144,7 +144,7 @@ $health.projects | Format-Table name, ready, joining, queued, stalled, unconfirm
 $health.issues | Format-Table code, project, count
 ```
 
-健康条件为 `healthy=true`、`watchdog.state=fresh` 且 `issues` 为空。异常时仍输出 JSON，进程退出码非零。`team health` 报告的 `CLAUDE_CHANNEL_SUSPECT` 与服务端实时通道状态对齐；当 `~/.codex` 下的 SQLite 文件达到或超过 256 MB 时，还会附带可选的 `codex_storage` 存储建议（仅提醒，不自动清理）。若未运行监控，健康检查会提示监控心跳缺失或过期。启动后的首次检查可能早于首次派发检查，稍后复查一次。
+健康条件为 `healthy=true`、`watchdog.state=fresh` 且 `issues` 为空。异常时仍输出 JSON，进程退出码非零。`team health` 同时返回 `executable`、`service_executable` 与 `executable_match` 诊断字段（CLI 与运行中旧服务路径不一致时报 `EXECUTABLE_MISMATCH`，兼容缺少 `service_executable` 的旧服务）；报告的 `CLAUDE_CHANNEL_SUSPECT` 与服务端实时通道状态对齐；当 `~/.codex` 下的 SQLite 文件达到或超过 256 MB 时，还会附带可选的 `codex_storage` 存储建议（仅提醒，不自动清理）。若未运行监控，健康检查会提示监控心跳缺失或过期。启动后的首次检查可能早于首次派发检查，稍后复查一次。
 
 服务探测核对本机发现记录与握手，接着要求服务自行从持有的数据库连接读取，并检查最近 90 秒内派发循环是否成功查询过队列。监控还会独立只读查询数据库。它不会向真实会话发送测试消息。即使所有指标正常，模型登录、额度、原生客户端权限和实际执行情况仍要靠真实收件与回报验证。
 
@@ -171,6 +171,7 @@ $health.issues | Format-Table code, project, count
 | --- | --- |
 | `SERVICE_UNAVAILABLE` | 无法验证服务，或服务端数据库、派发循环未通过检查。先确认进程和原数据路径，避免重复启动 |
 | `SERVICE_INCOMPATIBLE` | 检测到运行中的服务版本不兼容。回到原安装核对，等待在途任务结清，停止旧服务并完整备份目录后再统一升级。不要并行启动另一版本 |
+| `EXECUTABLE_MISMATCH` | 当前 CLI 与正在运行的旧 `team serve` 不在同一安装目录（`executable_match=false`）。在安全点关闭旧服务并从同一安装目录重启（保留数据目录），切勿直接信任通知中的第二条路径 |
 | `DATABASE_UNAVAILABLE` | 数据库不能读取。检查原卷、目录联接、文件和访问权限，不要新建同名空库 |
 | `STORAGE_CHECK_FAILED` / `DISK_LOW` | 仅记日志并显示在 health 和看板。存储卷无法查询或可用空间少于 8 GiB；少于 1 GiB 时拒绝新消息，优先恢复空间 |
 | `QUEUED_OVER_120S` | 跨平台消息排队超过 120 秒。检查目标会话是否已恢复、Claude Channel 是否获准 |

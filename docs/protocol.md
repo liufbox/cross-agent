@@ -35,7 +35,7 @@ Status: <status>
 
 ## 2. 收件与 ACK
 
-1. 按原 ID 读取并核验：`agentlink team inbox --id <ID>`
+1. 按原 ID 读取并核验：`agentlink team inbox --id <ID>`（受信程序先通过本机受控登记 `%APPDATA%\AgentLink\team\runtime-exe.json` 或 `$AGENTLINK_HOME\runtime-exe.json` 锁定 `$EXE`，并通过 `team health` 核对 `executable_match`）
    - 返回 `recipient_checked=true` 且编号、项目、本人地址和在途状态吻合时，已完成本次身份与状态核对，无需重复查询 `whoami` / `status`。
    - 缺证据、状态变化或恢复旧件时，先执行 `agentlink team status --id <ID>`。
 2. 实收后同轮执行：`agentlink team ack --id <ID>`
@@ -101,7 +101,7 @@ agentlink team takeover --id <ID> [--expected-epoch N] [--reason "..."]
 agentlink team takeover --escalate --id <ID> [--anomaly <KIND>] [--reason "..."]
 ```
 
-- **防并发接管**：检测原 Claude 进程 PID/通道、Codex 近期联系及 Antigravity 忙碌/在途状态，原 Agent 仍在运行时拒绝接管；整会话授权单次原子消耗、单消息采用 `owner_epoch` CAS，并发接管仅允许一个成功。
+- **防并发接管**：检测原 Claude 进程 PID/通道、Codex 近期联系及 Antigravity 忙碌/在途状态，原 Agent 仍在运行时拒绝接管；查询原会话状态失败时默认 `fail-closed` 拒绝接管，确需人工接管走 `team takeover --escalate`；整会话授权单次原子消耗、单消息采用 `owner_epoch` CAS，并发接管仅允许一个成功。
 - **不重派已确认消息**：接管后保持 `state=ACKED`（含跨平台接管 `agy_sidecar` 消息同步设置 `agy_read_at` 以支持后续正常 `consume`），**不会**重置为 `QUEUED` 或重复派发。
 - **所有权隔离（Owner Fencing）**：原子写入 `mail_ownership_history`、`mail_events`（`TAKEOVER`）和 `member_events`（`SESSION_TAKEOVER` / `TASK_TAKEOVER`）；原非主控会话退为 `LEFT`，原主控保留并提示人工切换主控；旧会话恢复后访问 `inbox --id`、`ack`、`checkpoint` 或 `consume` 会被明确拒绝，防止重复执行。
 

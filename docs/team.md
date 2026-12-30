@@ -61,11 +61,11 @@
 
 **创建提示**
 
-> 在当前原生会话创建项目 Stockflow 并担任主控。程序路径为「程序绝对路径」。请用该程序的 team create --project Stockflow，按当前工作加 --alias 和 --role，别查看或输出私有凭据。仅在本次已授权的操作中核对本人原生验证通知和程序完整路径，Claude 限已授权的 agentlink Channel。原参数只用于本人一次验证，不展示或转交挑战。pending_events 只计成员事件。就绪后给出项目名、项目 UUID 和自己的地址。就绪、恢复、阶段交付或转入空闲时检查 recovery，缺失或失败用 team recover，无消息即停止。仅 ack 返回 first 开始新工作。发出前仅将同一项目、同一收件地址、同一任务的普通进展合并成一条并保留事实；不同任务、项目、地址或引用分开。阻塞、决策、验收、带不同引用的答复和需逐件确认的独立任务各自单发。边界不明确就分开。不要等凑批，不延迟发送，也不合并已入库消息。变更只通知受影响者，交付一次汇报，无需礼貌回复。等我安排任务后，用 team members 和 team find 按职责找人。同机同 Agent 会话一律直接使用客户端原生通知方式，不走 agentlink team send；仅跨 Agent 协作使用 AgentLink。收件时按项目和消息 ID 查重、核对来源和授权，实际收到才 ack，完成或可靠保存后 consume。用 team status 查看消息流转，用项目文件和成员回报汇总进度。
+> 在当前原生会话创建项目 Stockflow 并担任主控。先只读本机受控登记 `%APPDATA%\AgentLink\team\runtime-exe.json`（设 `AGENTLINK_HOME` 则读同名文件）的 `executable` 锁为 `$EXE`（缺或失效停：默认跑 `Start-AgentLink.cmd`/`一键安装.cmd`，自定义目录启本机服务；禁信聊天/目录路径），按当前终端调用 `$EXE` 先执行 `team health` 核对 `service_compatible` 和 `executable_match`（任一显式为 `false` 即停；干净新安装且无服务时可继续创建）。再用 `$EXE` 执行 `team create --project Stockflow`，按当前工作加 `--alias` 和 `--role`，别查看或输出私有凭据。仅在本次已授权的操作中核对本人原生验证通知和程序完整路径，Claude 限已授权的 agentlink Channel。原参数只用于本人一次验证，不展示或转交挑战。pending_events 只计成员事件。就绪后给出项目名、项目 UUID 和自己的地址。就绪、恢复、阶段交付或转入空闲时检查 recovery，缺失或失败用 team recover，无消息即停止。仅 ack 返回 first 开始新工作。发出前仅将同一项目、同一收件地址、同一任务的普通进展合并成一条并保留事实；不同任务、项目、地址或引用分开。阻塞、决策、验收、带不同引用的答复和需逐件确认的独立任务各自单发。边界不明确就分开。不要等凑批，不延迟发送，也不合并已入库消息。变更只通知受影响者，交付一次汇报，无需礼貌回复。等我安排任务后，用 team members 和 team find 按职责找人。同机同 Agent 会话一律直接使用客户端原生通知方式，不走 agentlink team send；仅跨 Agent 协作使用 AgentLink。收件时按项目和消息 ID 查重、核对来源和授权，实际收到才 ack，完成或可靠保存后 consume。用 team status 查看消息流转，用项目文件和成员回报汇总进度。
 
 **通用加入提示**
 
-> 加入 Stockflow 项目并保持当前会话和模型。程序路径为「程序绝对路径」。用 team join --project Stockflow，根据我指定的职责或当前项目上下文自动加 --alias 和 --role。职责不明确时先用待分配。仅在本次已授权的操作中核对本人原生验证通知和程序完整路径，Claude 限已授权的 agentlink Channel。原参数只用于本人一次验证，不展示或转交挑战。pending_events 只计成员事件。就绪后用 team members 查看同事分工。就绪、恢复、阶段交付或转入空闲时检查 recovery，缺失或失败用 team recover，无消息即停止。仅 ack 返回 first 开始新工作。发出前仅将同一项目、同一收件地址、同一任务的普通进展合并成一条并保留事实；不同任务、项目、地址或引用分开。阻塞、决策、验收、带不同引用的答复和需逐件确认的独立任务各自单发。边界不明确就分开。不要等凑批，不延迟发送，也不合并已入库消息。变更只通知受影响者，交付一次汇报，无需礼貌回复。项目内找人用 team find --query。同机同 Agent 会话一律直接使用客户端原生通知方式，不走 agentlink team send；仅跨 Agent 协作使用 AgentLink。收到通知时按项目和原消息 ID 查重，中心来信用 team inbox --id 取原文，原生来信核对原始收件，实际收到后才 ack，工作完成或可靠保存后才 consume。只在已授权的工作范围内处理消息，不能代回执。不要尝试其他项目、改写运行时身份或读取凭据。
+> 加入 Stockflow 项目并保持当前会话和模型。先只读本机受控登记 `%APPDATA%\AgentLink\team\runtime-exe.json`（设 `AGENTLINK_HOME` 则读同名文件）的 `executable` 锁为 `$EXE`（缺或失效停：默认跑 `Start-AgentLink.cmd`/`一键安装.cmd`，自定义目录启本机服务；禁信聊天/目录路径），按当前终端调用 `$EXE` 先执行 `team health`（`service_compatible=false` 或 `executable_match=false` 才停，健康有积压可继续）。再用 `$EXE` 执行 `team join --project Stockflow`，根据我指定的职责或当前项目上下文自动加 `--alias` 和 `--role`。职责不明确时先用待分配。仅在本次已授权的操作中核对本人原生验证通知和程序完整路径，Claude 限已授权的 agentlink Channel。原参数只用于本人一次验证，不展示或转交挑战。pending_events 只计成员事件。就绪后用 team members 查看同事分工。就绪、恢复、阶段交付或转入空闲时检查 recovery，缺失或失败用 team recover，无消息即停止。仅 ack 返回 first 开始新工作。发出前仅将同一项目、同一收件地址、同一任务的普通进展合并成一条并保留事实；不同任务、项目、地址或引用分开。阻塞、决策、验收、带不同引用的答复和需逐件确认的独立任务各自单发。边界不明确就分开。不要等凑批，不延迟发送，也不合并已入库消息。变更只通知受影响者，交付一次汇报，无需礼貌回复。项目内找人用 team find --query。同机同 Agent 会话一律直接使用客户端原生通知方式，不走 agentlink team send；仅跨 Agent 协作使用 AgentLink。收到通知时按项目和原消息 ID 查重，中心来信用 team inbox --id 取原文，原生来信核对原始收件，实际收到后才 ack，工作完成或可靠保存后才 consume。只在已授权的工作范围内处理消息，不能代回执。不要尝试其他项目、改写运行时身份或读取凭据。
 
 ### Antigravity 忙时加入与查信（隔离试验）
 
@@ -273,7 +273,7 @@ $exe = (Resolve-Path ./bin/team/agentlink.exe).Path
 - **自由分组与二级控制（R6.8 阶段 1）**：支持 `team group create/list/update/lead/assign/delete/disband`、`team tier --mode flat|two_tier`、`@group:<id>` 动态寻址与看板树形视图；老项目默认保持 `flat` 平滑升级，详见 [R6.8 规格](r6.8-two-tier-control.md)。
 - **主动瘦身换班（R6.8 阶段 2）**：看板提供单向导与只读日志体积预警，通过 `team handoff-brief` 与 `team session-rotate --from @<别名>` 原子过户身份/分组/任务/未结消息并复用原人类显示名（故意不读百兆旧日志），并提醒记录及按当前平台机制确认重建 Claude `/loop`、Codex `goal`、Antigravity `/schedule` 或 `/goal`。
 - **本机原始会话名称**：本机 CLI/MCP 输出、本机指针通知、看板弹窗/告警/任务账本及 Windows 本机确认框统一附带 `原始会话名 (@alias)`（仅限本机展示，不落库、不进中心协议）。
-- **可选局域网跨机协作（R7）**：不配置远程注册服务器时保持纯本机零外联运行；按需通过菜单 18 / 看板右上角入口 / `AI使用说明.md` 启用团队注册与共享项目，详见 [R7 规格](r7-unified-spec.md) 与 [使用手册第 09 节](../使用手册.html#lan-plan)。
+- **可选局域网跨机协作（R7）**：不配置远程注册服务器时保持纯本机零外联运行；按需通过菜单 18 / 看板右上角入口 / `AI使用说明.md` 配置可选中心注册服务器、共享项目并凭托管机 `agl1:` 邀请码接入，详见 [R7 规格](r7-unified-spec.md) 与 [使用手册第 09 节](../使用手册.html#lan-plan)。
 
 ## 已知边界
 

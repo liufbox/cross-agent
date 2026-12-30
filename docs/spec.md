@@ -16,7 +16,7 @@ AgentLink 面向本机和局域网内的开发协作，让开发者在熟悉的 
 
 [R7 统一跨机局域网规格（单引擎方案）](r7-unified-spec.md)（代码实现、单元测试、双进程 9 路由模拟、看板单机/集群自动切换 UI 与 PowerShell 5.1 脚本验证已合入 `master`；真实双机物理办公网现场验收与防火墙现场核验待实机复验；参见[独立审核记录](r7-unified-review.md)）。
 
-[R7.1 面向 O(N) 扩展的平台边界收口与测试规格](r7.1-platform-extensibility-spec.md)（规划阶段，已完成 Codex 两轮与 Claude Code 一轮双独立评审并收敛修订，参见[双独立评审记录](r7.1-platform-extensibility-review.md)；代码待立项实施，尚未改动《使用手册.html》）。
+[R7.1 面向 O(N) 扩展的平台边界收口与测试规格](r7.1-platform-extensibility-spec.md)（阶段 1 与阶段 2 已实施并合入 `master`，已完成 Codex 两轮与 Claude Code 一轮双独立评审与实现复核，参见[双独立评审记录](r7.1-platform-extensibility-review.md)；阶段 3 待第 4 个真实 Agent 立项时触发）。
 
 [R6.6 运行中异常发现与恢复](r6.6.md) 和[刷新、空闲与按需通讯核对](r6.6-freshness.md)的 A（含 A1）、B1、D1 已批准开发。参见[诊断依据](r6.6-diagnosis.md)。
 
