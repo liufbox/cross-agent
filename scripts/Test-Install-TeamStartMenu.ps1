@@ -141,6 +141,23 @@ try {
     if (-not $remRes.Changed -or $remRes.Value -cne $pathSample) {
         throw "Remove-AgentLinkBinFromPathString failed: $($remRes.Value)"
     }
+
+    # Update-AgentLinkRuntimeExeFile works standalone and refuses overwrite when team-service.json exists.
+    $rtData = Join-Path $base 'rt-data'
+    $rtExe = Join-Path $root 'bin\team\agentlink.exe'
+    [void][System.IO.Directory]::CreateDirectory([System.IO.Path]::GetDirectoryName($rtExe))
+    [System.IO.File]::WriteAllText($rtExe, 'stub')
+    if (-not (Update-AgentLinkRuntimeExeFile -DataDir $rtData -ExePath $rtExe -Source 'installer')) {
+        throw 'Update-AgentLinkRuntimeExeFile failed to write runtime-exe.json.'
+    }
+    $rtObj = [System.IO.File]::ReadAllText((Join-Path $rtData 'runtime-exe.json'), (New-Object System.Text.UTF8Encoding($false))) | ConvertFrom-Json
+    if ($rtObj.executable -cne [System.IO.Path]::GetFullPath($rtExe)) {
+        throw "runtime-exe.json executable mismatch: $($rtObj.executable)"
+    }
+    [System.IO.File]::WriteAllText((Join-Path $rtData 'team-service.json'), '{}')
+    if (Update-AgentLinkRuntimeExeFile -DataDir $rtData -ExePath $rtExe -Source 'installer') {
+        throw 'Update-AgentLinkRuntimeExeFile must not overwrite when team-service.json exists.'
+    }
 } finally {
     $resolvedBase = [IO.Path]::GetFullPath($base)
     $tempRoot = [IO.Path]::GetFullPath([IO.Path]::GetTempPath()).TrimEnd('\')

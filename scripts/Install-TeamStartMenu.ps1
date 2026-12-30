@@ -1,6 +1,43 @@
-﻿param([switch]$Disable, [switch]$Pin, [switch]$Desktop, [switch]$NoPath)
+﻿param([switch]$Disable, [switch]$Pin, [switch]$Desktop, [switch]$NoPath, [switch]$NoRuntimeRegister)
 
 $ErrorActionPreference = 'Stop'
+
+function Update-AgentLinkRuntimeExeFile {
+    param(
+        [string]$DataDir,
+        [Parameter(Mandatory)][string]$ExePath,
+        [string]$Source = 'installer'
+    )
+    if ([string]::IsNullOrWhiteSpace($DataDir)) { return $false }
+    if (-not (Test-Path -LiteralPath $ExePath -PathType Leaf)) { return $false }
+    $fullExe = [System.IO.Path]::GetFullPath($ExePath)
+    if ($fullExe.StartsWith('\\')) { return $false }
+    $fullData = [System.IO.Path]::GetFullPath($DataDir)
+    $discPath = Join-Path $fullData 'team-service.json'
+    if (Test-Path -LiteralPath $discPath) { return $false }
+    if (-not (Test-Path -LiteralPath $fullData -PathType Container)) {
+        [void][System.IO.Directory]::CreateDirectory($fullData)
+    }
+    $targetPath = Join-Path $fullData 'runtime-exe.json'
+    $unixSec = [int64][DateTimeOffset]::UtcNow.ToUnixTimeSeconds()
+    $payload = ([pscustomobject]@{
+        executable = $fullExe
+        source     = $Source
+        pid        = [int]$PID
+        updated_at = $unixSec
+    } | ConvertTo-Json -Compress) + "`n"
+    $tmpPath = Join-Path $fullData ('.runtime-exe-' + [Guid]::NewGuid().ToString('N') + '.tmp')
+    $utf8NoBom = New-Object System.Text.UTF8Encoding($false)
+    try {
+        [System.IO.File]::WriteAllText($tmpPath, $payload, $utf8NoBom)
+        Move-Item -LiteralPath $tmpPath -Destination $targetPath -Force
+        return $true
+    } finally {
+        if (Test-Path -LiteralPath $tmpPath) {
+            Remove-Item -LiteralPath $tmpPath -Force -ErrorAction SilentlyContinue
+        }
+    }
+}
 
 function Normalize-AgentLinkPathEntry {
     param([string]$Entry)
@@ -294,7 +331,7 @@ function Request-TeamStartPin($Folder, [string]$Name) {
 }
 
 function Invoke-TeamStartMenuInstallScript {
-    param([switch]$Remove, [switch]$IncludeDesktop, [switch]$SkipPath)
+    param([switch]$Remove, [switch]$IncludeDesktop, [switch]$SkipPath, [switch]$SkipRuntimeRegister)
     $installRoot = [System.IO.Path]::GetFullPath((Join-Path $PSScriptRoot '..'))
     if (-not $Remove) {
         foreach ($relative in @('Start-AgentLink.cmd','Start-AgentLink.ps1','bin\team\agentlink.exe')) {
@@ -344,6 +381,11 @@ function Invoke-TeamStartMenuInstallScript {
         $null = Update-AgentLinkUserPath -BinDir $binDir
         Write-Host "已自动将命令行目录加入当前用户 PATH：$binDir（新开终端和各 Agent 会话可直接运行 agentlink）"
     }
+    if (-not $SkipRuntimeRegister) {
+        $regDataDir = if ($env:AGENTLINK_HOME) { $env:AGENTLINK_HOME } elseif ($env:APPDATA) { Join-Path $env:APPDATA 'AgentLink\team' } else { '' }
+        $regExe = Join-Path $installRoot 'bin\team\agentlink.exe'
+        [void](Update-AgentLinkRuntimeExeFile -DataDir $regDataDir -ExePath $regExe -Source 'installer')
+    }
     Write-Host '已添加到当前用户的开始菜单。搜索 AgentLink 可找到以下两个入口。'
     Write-Host 'AgentLink          打开中文启动菜单'
     Write-Host 'AgentLink 项目看板   直接查看项目与会话状态'
@@ -369,4 +411,4 @@ function Invoke-TeamStartMenuInstallScript {
     }
 }
 
-if ($MyInvocation.InvocationName -ne '.') { Invoke-TeamStartMenuInstallScript -Remove:$Disable -IncludeDesktop:$Desktop -SkipPath:$NoPath }
+if ($MyInvocation.InvocationName -ne '.') { Invoke-TeamStartMenuInstallScript -Remove:$Disable -IncludeDesktop:$Desktop -SkipPath:$NoPath -SkipRuntimeRegister:$NoRuntimeRegister }

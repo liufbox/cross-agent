@@ -70,8 +70,12 @@ func TestClaudeLaunchCooldownAndJoinPrompt(t *testing.T) {
 	}
 
 	prompt := buildDashboardJoinPrompt(`C:\AgentLink\bin\team\agentlink.exe`, "11111111-1111-4111-8111-111111111111", "发布验收")
+	if strings.Contains(prompt, `C:\AgentLink\bin\team\agentlink.exe`) || strings.Contains(prompt, "& '") {
+		t.Errorf("join prompt must be portable without hardcoded exe path:\n%s", prompt)
+	}
 	for _, want := range []string{
-		`C:\AgentLink\bin\team\agentlink.exe`,
+		"runtime-exe.json",
+		"executable_match=false",
 		"11111111-1111-4111-8111-111111111111",
 		`--role '发布验收'`,
 		"agentlink Channel",

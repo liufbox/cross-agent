@@ -125,6 +125,7 @@ func (c *command) teamDashboard(ctx context.Context, args []string) error {
 	go func() { serveErr <- server.Serve(listener) }()
 	writeTeamDashboardState(home, teamDashboardState{PID: os.Getpid(), URL: baseURL, Host: host, Token: token})
 	writeTeamDashboardEndpoint(home, teamDashboardEndpoint{URL: baseURL, Host: host, Token: token})
+	maybeRegisterTeamRuntimeExe(ctx, home, "dashboard")
 	defer removeTeamDashboardStateIfOwner(home, os.Getpid(), token)
 	if *noOpen {
 		_, _ = fmt.Fprintln(c.stdout, baseURL)

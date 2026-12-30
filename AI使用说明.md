@@ -102,6 +102,8 @@
    ```
    向用户汇报：本次是新装还是升级、安装目录、`directory_url`、`listen_addr`（未共享项目时应为空，即 0 入站端口）、已共享/已挂载项目列表。老机覆盖升级会自动保留 `team.db` 与 `machine-id.{key,pem}`、自动继承旧版 `directory_url`，并将已加入项目的活跃远端机器补录进 `lan_peers`，现有会话无需重贴邀请码。
 
+   > **提示词去本地化与 `runtime-exe.json` 受控登记**：看板/启动器生成的可转发提示词不再写死生成者本机路径或 PowerShell `&` 前缀，而是引导会话先只读读取本机受控登记 `%APPDATA%\AgentLink\team\runtime-exe.json`（自定义 `AGENTLINK_HOME` 读该目录下同名文件）锁定 `$EXE` 后再执行 `team health`（核对 `service_compatible` 与 `executable_match`）。`team serve`、看板、启动器和安装器会在服务确定不存在（或与存活服务同路径）时自动维护该文件，不依赖 `PATH`，也兼容未重启的旧会话与 Git Bash / PowerShell；若出现 `EXECUTABLE_MISMATCH`（`executable_match=false`），请先在安全点关闭旧服务并用同一安装目录重开。
+
 ---
 
 ## 一、AI 执行前必读

@@ -144,6 +144,23 @@ try {
     if ($removedMissing.Changed -or $removedMissing.Value -cne $removed.Value) {
         throw "Expected Remove-AgentLinkBinFromPathString no-op when absent: changed=$($removedMissing.Changed) value=$($removedMissing.Value)"
     }
+
+    # 9. Update-AgentLinkRuntimeExeFile writes for default/custom dirs when service is absent and refuses overwrite when team-service.json exists.
+    $rtData = Join-Path $base 'custom-data'
+    $rtExe = Join-Path $base 'inst\bin\team\agentlink.exe'
+    [void][System.IO.Directory]::CreateDirectory([System.IO.Path]::GetDirectoryName($rtExe))
+    [System.IO.File]::WriteAllText($rtExe, 'stub')
+    if (-not (Update-AgentLinkRuntimeExeFile -DataDir $rtData -ExePath $rtExe -Source 'installer')) {
+        throw 'Expected Update-AgentLinkRuntimeExeFile to create runtime-exe.json in custom data dir.'
+    }
+    $rtObj = [System.IO.File]::ReadAllText((Join-Path $rtData 'runtime-exe.json'), (New-Object System.Text.UTF8Encoding($false))) | ConvertFrom-Json
+    if ($rtObj.executable -cne [System.IO.Path]::GetFullPath($rtExe) -or $rtObj.source -cne 'installer') {
+        throw "Unexpected runtime-exe.json contents: $($rtObj | ConvertTo-Json -Compress)"
+    }
+    [System.IO.File]::WriteAllText((Join-Path $rtData 'team-service.json'), '{}')
+    if (Update-AgentLinkRuntimeExeFile -DataDir $rtData -ExePath $rtExe -Source 'installer') {
+        throw 'Expected Update-AgentLinkRuntimeExeFile to refuse overwrite when team-service.json exists.'
+    }
 } finally {
     $env:PATH = $oldPath
     $env:APPDATA = $oldAppData

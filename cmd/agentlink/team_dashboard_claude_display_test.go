@@ -266,7 +266,7 @@ func TestDashboardDesktopPromptsIncludeNativeAndCrossAgentRule(t *testing.T) {
 	source := string(html)
 	const rule = "同机同 Agent 会话一律用原生通知，跨 Agent 才用 AgentLink。"
 
-	joinStart := strings.Index(source, "function desktopJoinPrompt(p){")
+	joinStart := strings.Index(source, "function desktopJoinPrompt(p,groupId=''){")
 	resumeStart := strings.Index(source, "function desktopResumePrompt(p,m){")
 	resumeEnd := strings.Index(source, "async function copyPromptWithFallback(")
 	if joinStart < 0 || resumeStart <= joinStart || resumeEnd <= resumeStart {
@@ -280,6 +280,17 @@ func TestDashboardDesktopPromptsIncludeNativeAndCrossAgentRule(t *testing.T) {
 	}
 	if got := strings.Count(resumeBody, rule); got != 2 {
 		t.Errorf("desktopResumePrompt expected 2 occurrences of routing rule (Antigravity + Codex), got %d", got)
+	}
+	for _, forbidden := range []string{"& '${exe}'", "dashboardExePath()"} {
+		if strings.Contains(joinBody, forbidden) || strings.Contains(resumeBody, forbidden) {
+			t.Errorf("desktop prompts must not embed local executable via %q", forbidden)
+		}
+	}
+	if !strings.Contains(source, "function localExeLockShort()") || !strings.Contains(source, "return desktopJoinPrompt(p,groupId);") {
+		t.Errorf("dashboard.html missing localExeLockShort() or direct desktopJoinPrompt(p,groupId) delegation")
+	}
+	if !strings.Contains(source, "注意：此操作必须经 Windows 本机授权弹窗人工确认后才会生效") {
+		t.Errorf("dashboard.html missing Windows native confirmation requirement for set-main")
 	}
 }
 

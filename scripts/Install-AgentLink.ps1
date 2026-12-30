@@ -360,7 +360,7 @@ function Invoke-AgentLinkInstaller {
     $startMenuScript = Join-Path $targetRoot 'scripts\Install-TeamStartMenu.ps1'
     try {
         if (-not $NoStartMenu) {
-            & $startMenuScript -Pin:(-not $NoPin) -Desktop:(-not $NoDesktop) -NoPath
+            & $startMenuScript -Pin:(-not $NoPin) -Desktop:(-not $NoDesktop) -NoPath -NoRuntimeRegister
             $startMenuStatus = '已创建（AgentLink / AgentLink 项目看板）'
             if (-not $NoDesktop) { $desktopStatus = '已创建（AgentLink 项目看板）' }
         } elseif (-not $NoDesktop) {
@@ -386,6 +386,10 @@ function Invoke-AgentLinkInstaller {
             $pathStatus = "已自动加入（$targetBinDir，新开终端与 Agent 可直接运行 agentlink）"
             Write-Host "  已自动将命令行目录加入当前用户 PATH：$targetBinDir" -ForegroundColor Green
         }
+        if (-not (Get-Command Update-AgentLinkRuntimeExeFile -ErrorAction SilentlyContinue)) {
+            . $startMenuScript
+        }
+        [void](Update-AgentLinkRuntimeExeFile -DataDir $chosenDataDir -ExePath $targetExe -Source 'installer')
     } catch {
         Write-Warning "快捷方式创建受阻：$($_.Exception.Message)"
         Write-Warning '若旧安装目录仍占用同名入口，请先在旧目录执行：powershell.exe -NoProfile -ExecutionPolicy Bypass -File .\scripts\Install-TeamStartMenu.ps1 -Disable'

@@ -692,6 +692,9 @@ func serveTeamMode(ctx context.Context, home string, existing bool) error {
 		return err
 	}
 	defer os.Remove(path)
+	if exe, err := currentCanonicalExecutable(); err == nil {
+		_ = writeTeamRuntimeExe(home, exe, "service", os.Getpid())
+	}
 	dispatchCtx, cancel := context.WithCancel(ctx)
 	defer cancel()
 	d.lan.Start(dispatchCtx)

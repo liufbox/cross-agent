@@ -1118,7 +1118,7 @@ func buildDashboardTakeoverPrompt(exePath, project, fromAlias, fromPlatform, fro
 	if fromIsMaster {
 		masterNote = "注意：原会话是当前项目主控，接管任务后会保留其主控登记；请直接向用户汇报已接管完成，并询问是否需要将主控切换给本会话。"
 	} else if masterAlias != "" {
-		masterNote = fmt.Sprintf("完成后立即向主控 @%s 汇报接管结果（同机同 Agent 优先走原生通道，跨 Agent 用 & '%s' team send --project %s --target '@%s' --type update --text \"已接管 @%s...\"）；若遇阻碍或异常也请第一时间通知 @%s。", masterAlias, exePath, project, masterAlias, fromAlias, masterAlias)
+		masterNote = fmt.Sprintf("完成后立即向主控 @%s 汇报接管结果（同机同 Agent 优先走原生通道，跨 Agent 用 $EXE team send --project %s --target '@%s' --type update --text \"已接管 @%s...\"）；若遇阻碍或异常也请第一时间通知 @%s。", masterAlias, project, masterAlias, fromAlias, masterAlias)
 	} else {
 		masterNote = "当前项目暂无其他在线主控；完成后请直接向用户汇报接管结果与剩余待办。"
 	}
@@ -1133,17 +1133,17 @@ func buildDashboardTakeoverPrompt(exePath, project, fromAlias, fromPlatform, fro
 	if len(ctxParts) > 0 {
 		ctxLine = "（" + strings.Join(ctxParts, "，") + "）"
 	}
-	return fmt.Sprintf(`我授权本会话接管项目 %s 中已停止的原会话 @%s（原平台 %s，职责：%s，未结消息 %d 条）%s。请按以下顺序自动完成，无需让人工输入命令行：
-1) 身份核对与加入：先执行 & '%s' team whoami。若尚未作为 READY 成员加入项目 %s，直接执行 & '%s' team join --project %s（Antigravity 加 --verify-now，Codex/Claude 按标准验证流程完成）直至 READY。
-2) 执行整会话接管：执行 & '%s' team takeover --project %s --from '@%s'（看板已预授 30 分钟单次接管授权，无弹窗；若提示授权过期，请通知主控 @%s 执行授权后重试一次）。
+	return fmt.Sprintf(`我授权本会话接管项目 %s 中已停止的原会话 @%s（原平台 %s，职责：%s，未结消息 %d 条）%s。%s
+请按以下顺序自动完成，无需让人工输入命令行：
+1) 身份核对与加入：先执行 $EXE team whoami。若尚未作为 READY 成员加入项目 %s，直接执行 $EXE team join --project %s（Antigravity 加 --verify-now，Codex/Claude 按标准验证流程完成）直至 READY。
+2) 执行整会话接管：执行 $EXE team takeover --project %s --from '@%s'（看板已预授 30 分钟单次接管授权，无弹窗；若提示授权过期，请通知主控 @%s 执行授权后重试一次）。
 3) 读取原会话记忆与现场：仔细阅读返回的 session_takeover.tasks（含原文、Scope、Acceptance、检查点）、全部 memory_paths 以及 previous_session_log 最近对话记录（仅读取任务进展与项目上下文，保持各会话独立配置），并检查工作目录/worktree/分支、git status 与近期 git log。把「转来的未结消息」与「原会话记忆/日志里仍在推进的事项」合并成完整待办清单，确保全部任务都被接管无遗漏。
 4) 通知主控：%s
-5) 续做与消费纪律：从已有检查点继续未完成工作，关键阶段用 & '%s' team checkpoint --id <UUID> --stage IN_PROGRESS|SAVED|BLOCKED 记录进度；仅在任务完成或可靠保存现场后执行 team consume --id <UUID>。若原会话因 RESPONSE_BLOCKED 或 MODEL_REFUSAL 中断，禁止自动循环或原样重试。`,
-		project, fromAlias, plat, role, unsettledCount, ctxLine,
-		exePath, project, exePath, project,
-		exePath, project, fromAlias, firstNonEmpty(masterAlias, "master"),
+5) 续做与消费纪律：从已有检查点继续未完成工作，关键阶段用 $EXE team checkpoint --id <UUID> --stage IN_PROGRESS|SAVED|BLOCKED 记录进度；仅在任务完成或可靠保存现场后执行 team consume --id <UUID>。若原会话因 RESPONSE_BLOCKED 或 MODEL_REFUSAL 中断，禁止自动循环或原样重试。`,
+		project, fromAlias, plat, role, unsettledCount, ctxLine, promptLocalExeLockClause,
+		project, project,
+		project, fromAlias, firstNonEmpty(masterAlias, "master"),
 		masterNote,
-		exePath,
 	)
 }
 

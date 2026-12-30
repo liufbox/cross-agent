@@ -71,6 +71,9 @@ type teamMonitorCodexStorage struct {
 type teamMonitorReport struct {
 	MonitorKey        string                   `json:"monitor_key,omitempty"`
 	ServiceCompatible *bool                    `json:"service_compatible,omitempty"`
+	Executable        string                   `json:"executable,omitempty"`
+	ServiceExecutable string                   `json:"service_executable,omitempty"`
+	ExecutableMatch   *bool                    `json:"executable_match,omitempty"`
 	Healthy           bool                     `json:"healthy"`
 	ActiveHealthy     bool                     `json:"active_healthy"`
 	HistoricalUnknown int64                    `json:"historical_unknown,omitempty"`
@@ -304,12 +307,22 @@ func collectTeamMonitorReport(ctx context.Context, home string, now time.Time) t
 			report.Issues = append(report.Issues, teamMonitorIssue{Code: "DISK_LOW", Count: 1})
 		}
 	}
-	probeErr, presence, presOK := probeTeamMonitorWithPresence(ctx, home)
+	if exe, err := currentCanonicalExecutable(); err == nil {
+		report.Executable = exe
+	}
+	probeErr, presence, presOK, serviceExe := probeTeamMonitorWithPresenceAndExe(ctx, home)
 	if probeErr == nil || errors.Is(probeErr, errTeamIncompatible) {
 		compatible := probeErr == nil
 		report.ServiceCompatible = &compatible
 		if !compatible {
 			report.Issues = append(report.Issues, teamMonitorIssue{Code: "SERVICE_INCOMPATIBLE", Count: 1})
+		} else if serviceExe != "" {
+			report.ServiceExecutable = serviceExe
+			match := report.Executable != "" && sameCanonicalLocalPath(report.Executable, serviceExe)
+			report.ExecutableMatch = &match
+			if !match {
+				report.Issues = append(report.Issues, teamMonitorIssue{Code: "EXECUTABLE_MISMATCH", Count: 1})
+			}
 		}
 	} else {
 		report.Issues = append(report.Issues, teamMonitorIssue{Code: "SERVICE_UNAVAILABLE", Count: 1})
@@ -451,8 +464,13 @@ func teamMonitorWatchIssues(report teamMonitorReport) []teamMonitorIssue {
 }
 
 func probeTeamMonitorWithPresence(ctx context.Context, home string) (error, []team.Presence, bool) {
+	err, presence, presOK, _ := probeTeamMonitorWithPresenceAndExe(ctx, home)
+	return err, presence, presOK
+}
+
+func probeTeamMonitorWithPresenceAndExe(ctx context.Context, home string) (error, []team.Presence, bool, string) {
 	if teamMonitorProbeService == nil && teamMonitorReadPresence == nil {
-		return probeTeamServiceAndPresence(ctx, home)
+		return probeTeamServiceAndPresenceWithExe(ctx, home)
 	}
 	probeFn := teamMonitorProbeService
 	if probeFn == nil {
@@ -462,7 +480,7 @@ func probeTeamMonitorWithPresence(ctx context.Context, home string) (error, []te
 	probeErr := probeFn(probeCtx, home)
 	cancelProbe()
 	if probeErr != nil || ctx.Err() != nil {
-		return probeErr, nil, false
+		return probeErr, nil, false, ""
 	}
 	presFn := teamMonitorReadPresence
 	if presFn == nil {
@@ -471,36 +489,42 @@ func probeTeamMonitorWithPresence(ctx context.Context, home string) (error, []te
 	presCtx, cancelPres := context.WithTimeout(ctx, teamDashboardPresenceTimeout)
 	presence, presOK := presFn(presCtx, home)
 	cancelPres()
-	return nil, presence, presOK
+	return nil, presence, presOK, ""
 }
 
 func probeTeamServiceAndPresence(ctx context.Context, home string) (error, []team.Presence, bool) {
+	err, presence, presOK, _ := probeTeamServiceAndPresenceWithExe(ctx, home)
+	return err, presence, presOK
+}
+
+func probeTeamServiceAndPresenceWithExe(ctx context.Context, home string) (error, []team.Presence, bool, string) {
 	totalCtx, cancelTotal := context.WithTimeout(ctx, teamMonitorCombinedProbeTimeout)
 	defer cancelTotal()
 	discovery, err := readTeamDiscovery(filepath.Join(home, teamDiscoveryName))
 	if err != nil {
-		return err, nil, false
+		return err, nil, false, ""
 	}
 	client := &http.Client{Timeout: teamMonitorProbeTimeout, Transport: teamLoopbackTransport, CheckRedirect: func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse }}
 	probeCtx, cancelProbe := context.WithTimeout(totalCtx, teamMonitorProbeTimeout)
 	defer cancelProbe()
 	if err := verifyTeamService(probeCtx, client, discovery); err != nil {
-		return err, nil, false
+		return err, nil, false, ""
 	}
 	var healthResp team.Response
 	if err := teamHTTPCall(probeCtx, client, discovery, team.Request{Op: "health-probe"}, &healthResp); err != nil {
-		return err, nil, false
+		return err, nil, false, ""
 	}
 	if healthResp.State != "READY" {
-		return errors.New("team health probe is not ready"), nil, false
+		return errors.New("team health probe is not ready"), nil, false, ""
 	}
+	serviceExe := strings.TrimSpace(healthResp.ServiceExecutable)
 	presCtx, cancelPres := context.WithTimeout(totalCtx, teamDashboardPresenceTimeout)
 	defer cancelPres()
 	var presResp team.Response
 	if err := teamHTTPCall(presCtx, client, discovery, team.Request{Op: "dashboard-presence"}, &presResp); err != nil || presResp.State != "READY" {
-		return nil, nil, false
+		return nil, nil, false, serviceExe
 	}
-	return nil, presResp.Presence, true
+	return nil, presResp.Presence, true, serviceExe
 }
 
 func probeTeamMonitorService(ctx context.Context, home string) error {

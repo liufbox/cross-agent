@@ -137,6 +137,7 @@ type Response struct {
 	ID                string           `json:"id,omitempty"`
 	Route             string           `json:"route,omitempty"`
 	State             string           `json:"state,omitempty"`
+	ServiceExecutable string           `json:"service_executable,omitempty"`
 	Target            string           `json:"target,omitempty"`
 	Peer              string           `json:"peer,omitempty"`
 	Challenge         string           `json:"challenge,omitempty"`

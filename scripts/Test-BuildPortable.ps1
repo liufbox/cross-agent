@@ -25,19 +25,21 @@ try {
     [System.IO.Compression.ZipFile]::ExtractToDirectory($zip, $installRoot)
     . (Join-Path $installRoot 'Start-AgentLink.ps1')
     $installedJoinPrompt = Get-AgentLinkPromptForKind -Kind Join -Project '11111111-2222-4333-8444-555555555555'
-    $joinPromptPathToken = '<AgentLink 完整路径>'
     $installedExe = $script:AgentLinkExe
-    $installedJoinPromptPathCount = [regex]::Matches($installedJoinPrompt, [regex]::Escape($installedExe)).Count
-    if ($installedJoinPromptPathCount -ne 2) { throw "Extracted Join prompt must contain exactly two executable path occurrences; actual=$installedJoinPromptPathCount" }
-    $normalizedInstalledJoinPrompt = $installedJoinPrompt.Replace($installedExe, $joinPromptPathToken)
+    if ($installedJoinPrompt.Contains($installedExe) -or $installedJoinPrompt -like "*& '*" -or $installedJoinPrompt -like '*docs\team.md*') {
+        throw 'Extracted Join prompt must not embed local exe path, PowerShell call prefix, or guide path.'
+    }
+    foreach ($req in @('runtime-exe.json','AGENTLINK_HOME','Start-AgentLink.cmd','一键安装.cmd','executable_match=false')) {
+        if ($installedJoinPrompt -notlike "*$req*") { throw "Extracted Join prompt missing required token: $req" }
+    }
     try {
         $script:AgentLinkExe = 'C:\A\agentlink.exe'
-        $shortPathNormalizedJoinPrompt = (Get-AgentLinkPromptForKind -Kind Join -Project '11111111-2222-4333-8444-555555555555').Replace($script:AgentLinkExe, $joinPromptPathToken)
+        $shortJoinPrompt = Get-AgentLinkPromptForKind -Kind Join -Project '11111111-2222-4333-8444-555555555555'
         $script:AgentLinkExe = 'D:\' + ('超长目录 with spaces\' * 24) + 'agentlink.exe'
-        $longPathNormalizedJoinPrompt = (Get-AgentLinkPromptForKind -Kind Join -Project '11111111-2222-4333-8444-555555555555').Replace($script:AgentLinkExe, $joinPromptPathToken)
+        $longJoinPrompt = Get-AgentLinkPromptForKind -Kind Join -Project '11111111-2222-4333-8444-555555555555'
     } finally { $script:AgentLinkExe = $installedExe }
-    if ($normalizedInstalledJoinPrompt -cne $shortPathNormalizedJoinPrompt -or $normalizedInstalledJoinPrompt -cne $longPathNormalizedJoinPrompt) { throw 'Extracted Join prompt path-normalized content must be identical for short and long installation paths.' }
-    if ($normalizedInstalledJoinPrompt.Length -gt 800) { throw "Extracted Join prompt path-normalized content must fit the short single-paste flow; actual length=$($normalizedInstalledJoinPrompt.Length)" }
+    if ($installedJoinPrompt -cne $shortJoinPrompt -or $installedJoinPrompt -cne $longJoinPrompt) { throw 'Extracted Join prompt must be byte-for-byte identical for short and long installation paths.' }
+    if ($installedJoinPrompt.Length -gt 800) { throw "Extracted Join prompt must fit the short single-paste flow; actual length=$($installedJoinPrompt.Length)" }
     $installedTarget = Join-Path $tempRoot 'installed target'
     & (Join-Path $installRoot 'scripts\Install-AgentLink.ps1') -NonInteractive -InstallDir $installedTarget -NoStartMenu -NoDesktop -NoPath -SkipServiceLogon -SkipMonitorLogon -NoOpenDashboard
     foreach ($installedRel in @('bin\team\agentlink.exe','一键安装.cmd','Start-AgentLink.cmd','使用手册.html','scripts\Install-TeamStartMenu.ps1')) {
@@ -45,7 +47,7 @@ try {
             throw "End-to-end extracted install missing: $installedRel"
         }
     }
-    Write-Output "Extracted Join prompt chars: actual=$($installedJoinPrompt.Length); path-normalized=$($normalizedInstalledJoinPrompt.Length)"
+    Write-Output "Extracted Join prompt chars: actual=$($installedJoinPrompt.Length)"
 
     # Optional -RegistryUrl validation and packaging tests (RFC 5737 test IP).
     $testRegUrl = 'http://192.0.2.10:18670'

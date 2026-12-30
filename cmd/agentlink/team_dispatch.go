@@ -1640,7 +1640,11 @@ func (d *teamDispatch) healthProbe(ctx context.Context) (team.Response, error) {
 	if age < 0 || age > 90*time.Second {
 		return team.Response{}, errors.New("team dispatcher heartbeat is stale")
 	}
-	return team.Response{State: "READY"}, nil
+	resp := team.Response{State: "READY"}
+	if exe, err := currentCanonicalExecutable(); err == nil {
+		resp.ServiceExecutable = exe
+	}
+	return resp, nil
 }
 
 func (d *teamDispatch) nextClaudeUnknownReminder(project string, self team.Member, native string) (string, string, int64, bool) {
