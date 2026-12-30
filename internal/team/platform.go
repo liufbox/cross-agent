@@ -33,7 +33,8 @@ type PlatformSpec struct {
 }
 
 var (
-	platformIDPattern = regexp.MustCompile(`^[a-z0-9][a-z0-9_-]{0,63}$`)
+	platformIDPattern     = regexp.MustCompile(`^[a-z0-9][a-z0-9_-]{0,63}$`)
+	deliveryMethodPattern = regexp.MustCompile(`^[a-z0-9][a-z0-9_-]{0,63}$`)
 
 	builtinPlatformOrder = []string{"codex", "claude", "antigravity"}
 
@@ -199,7 +200,7 @@ func validatePlatformSpecs(specs map[string]PlatformSpec) error {
 	reasonOwner := make(map[string]string)
 	for key, spec := range specs {
 		id := strings.ToLower(strings.TrimSpace(spec.ID))
-		if id == "" || id != key || !platformIDPattern.MatchString(id) {
+		if id == "" || spec.ID != id || id != key || !platformIDPattern.MatchString(id) {
 			return fmt.Errorf("invalid platform ID %q (map key %q)", spec.ID, key)
 		}
 		if spec.DefaultRoute != "center" && spec.DefaultRoute != "agy_sidecar" {
@@ -207,8 +208,8 @@ func validatePlatformSpecs(specs map[string]PlatformSpec) error {
 		}
 		allowed := make(map[string]struct{}, len(spec.AllowedDeliveryMethods))
 		for _, method := range spec.AllowedDeliveryMethods {
-			if method == "" {
-				return fmt.Errorf("platform %q has empty delivery method", id)
+			if method == "" || !deliveryMethodPattern.MatchString(method) {
+				return fmt.Errorf("platform %q has invalid delivery method %q", id, method)
 			}
 			if prev, exists := methodOwner[method]; exists {
 				return fmt.Errorf("delivery method %q assigned to both %q and %q", method, prev, id)
@@ -256,6 +257,11 @@ func validatePlatformSpecs(specs map[string]PlatformSpec) error {
 			}
 			if len(reason.Routes) == 0 {
 				return fmt.Errorf("platform %q unknown reason %q must declare at least one route", id, reason.Code)
+			}
+			for _, rt := range reason.Routes {
+				if rt != "native" && rt != "center" {
+					return fmt.Errorf("platform %q unknown reason %q has invalid route %q", id, reason.Code, rt)
+				}
 			}
 			reasonOwner[reason.Code] = id
 		}

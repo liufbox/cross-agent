@@ -248,7 +248,13 @@ func handleDashboardSessionRotateNotifyBrief(w http.ResponseWriter, r *http.Requ
 		Text:          fallbackPrompt,
 	})
 	if callErr != nil {
-		writeDashboardGroupAdminError(w, callErr)
+		writeDashboardJSON(w, http.StatusOK, map[string]any{
+			"ok":              false,
+			"pushed":          false,
+			"reason":          "notify_failed",
+			"error":           callErr.Error(),
+			"fallback_prompt": fallbackPrompt,
+		})
 		return
 	}
 	writeDashboardJSON(w, http.StatusOK, map[string]any{

@@ -1093,7 +1093,7 @@ func (d *teamDispatch) handleLocal(ctx context.Context, r team.Request) (resp te
 		if (r.Op == "takeover-authorize" || r.Op == "takeover") && r.ID != "" {
 			checkProj := r.Project
 			crossProjectMismatch := false
-			if r.Platform != "" && r.Native != "" && r.AdminSecret == "" {
+			if r.Platform != "" && r.Native != "" && (checkProj == "" || r.AdminSecret == "") {
 				who, wErr := d.s.Do(team.Request{Op: "whoami", Platform: r.Platform, Native: r.Native, Secret: r.Secret})
 				if wErr != nil {
 					return team.Response{}, fmt.Errorf("cannot verify caller identity for takeover liveness check: %w", wErr)

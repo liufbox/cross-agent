@@ -458,4 +458,20 @@ func TestDashboardDetectionMachineOwnershipContract(t *testing.T) {
 			t.Errorf("dashboard.html missing %q", want)
 		}
 	}
+	// Verify native prompt branch does not demand AgentLink ACK/UUID/Sidecar.
+	start := strings.Index(source, "function detectionPrompt(round){")
+	end := strings.Index(source, "function oldMessageCheckPrompt(p,m){")
+	if start < 0 || end <= start {
+		t.Fatalf("could not locate detectionPrompt (start=%d end=%d)", start, end)
+	}
+	body := source[start:end]
+	if !strings.Contains(body, "同机原生直达不走 AgentLink 队列，不会产生 AgentLink 消息 UUID") {
+		t.Error("detectionPrompt native branch missing clear no-UUID rule")
+	}
+	if !strings.Contains(body, "仅未过期且本地去重确认首次收到该 test_code 时才可回复唯一一条 PONG") {
+		t.Error("detectionPrompt native receiver branch missing local test_code dedupe rule")
+	}
+	if !strings.Contains(body, "samePlatform?`终判前再次运行 team whoami 和 team members") {
+		t.Error("detectionPrompt final verdict missing native branch")
+	}
 }

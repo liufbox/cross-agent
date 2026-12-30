@@ -968,4 +968,43 @@ func TestFlushOutboxResolvesAGYRouteEvenWithTargetID(t *testing.T) {
 	if byID[driftID].state != "FAILED" || !strings.Contains(byID[driftID].lastErr, "changed") {
 		t.Fatalf("drifted outbox item state=%s err=%q, want FAILED with target changed", byID[driftID].state, byID[driftID].lastErr)
 	}
+
+	// Simulate already-committed send whose response was lost, followed by sender entering HANDOFF
+	// (which causes non-replay resolve to return 400). flushOutboxForProject must recover via REPLAY.
+	replayReqID := fmt.Sprintf("%d-outbox-replay-1", time.Now().Unix())
+	origSent, err := mB.ProxyRPC(ctx, projID, team.Request{
+		Op: "send", Project: projID,
+		Platform: "codex", Native: codexNative, Secret: "s-cx",
+		ID: replayReqID, Target: "@agy1", Query: res.Target, Route: "agy_sidecar",
+		Text: "already committed before drop", MsgType: "task",
+	})
+	if err != nil {
+		t.Fatalf("pre-commit send failed: %v", err)
+	}
+	if _, err := sB.StageOutbox(team.OutboxItem{
+		RequestID: replayReqID, Project: projID,
+		SenderPlatform: "codex", SenderNative: codexNative, SenderSecret: "s-cx",
+		Target: "@agy1", TargetID: res.Target, Text: "already committed before drop", MsgType: "task",
+	}); err != nil {
+		t.Fatalf("stage replay item failed: %v", err)
+	}
+	// Put sender into HANDOFF so non-replay resolve fails with 400.
+	whoCX, err := mB.ProxyRPC(ctx, projID, team.Request{Op: "whoami", Project: projID, Platform: "codex", Native: codexNative, Secret: "s-cx"})
+	if err != nil {
+		t.Fatalf("whoami cx1: %v", err)
+	}
+	if _, err := mB.ProxyRPC(ctx, projID, team.Request{
+		Op: "leave", State: "begin", Project: projID, ID: whoCX.Self.ID, Limit: int(whoCX.Version),
+		Platform: "codex", Native: codexNative, Secret: "s-cx",
+	}); err != nil {
+		t.Fatalf("leave begin cx1: %v", err)
+	}
+	mB.flushOutboxForProject(ctx, projID)
+	var replayState, replayMsgID, replayErr string
+	if err := db.QueryRow(`SELECT state, message_id, last_error FROM lan_outbox WHERE request_id=?`, replayReqID).Scan(&replayState, &replayMsgID, &replayErr); err != nil {
+		t.Fatal(err)
+	}
+	if replayState != "SUBMITTED" || replayMsgID != origSent.ID {
+		t.Fatalf("replay outbox state=%s msgID=%q err=%q, want SUBMITTED msgID=%q", replayState, replayMsgID, replayErr, origSent.ID)
+	}
 }

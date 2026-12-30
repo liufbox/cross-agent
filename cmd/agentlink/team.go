@@ -181,6 +181,7 @@ func teamIdentity(home, platform, native string) (team.Request, error) {
 }
 
 func teamCredentialPath(home, platform, native string) (string, error) {
+	platform = strings.ToLower(strings.TrimSpace(platform))
 	if !team.IsKnownPlatform(platform) {
 		return "", errors.New("unsupported Team platform")
 	}

@@ -1369,8 +1369,8 @@ func mailNext(tx *sql.Tx, me Member, now int64) (Response, error) {
 	if err != nil {
 		return Response{}, err
 	}
-	eventMethod := storedMethod
-	if eventMethod == "" {
+	eventMethod := safeMailDeliveryMethod(storedMethod)
+	if eventMethod == "" && storedMethod == "" {
 		eventMethod = deliveryMethod
 	}
 	msg.DeliveryMethod = eventMethod

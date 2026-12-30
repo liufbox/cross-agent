@@ -3,6 +3,7 @@ package main
 import (
 	"context"
 	"errors"
+	"fmt"
 	"os"
 	"path/filepath"
 	"strings"
@@ -458,6 +459,65 @@ func TestDashboardRotateUnknownPlatformFallsBack(t *testing.T) {
 	}
 	if isLivenessLookupNotFound(errors.New("disk I/O error")) {
 		t.Fatal("expected disk I/O error NOT treated as not-found (fail-closed)")
+	}
+}
+
+func TestTakeoverWithAdminSecretAndEmptyProjectRechecksOwnerLiveness(t *testing.T) {
+	home := t.TempDir()
+	s, err := team.Open(filepath.Join(home, "team.db"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer s.Close()
+	d := newTeamDispatch(home, s)
+	now := time.Now()
+	d.now = func() time.Time { return now }
+	ctx := context.Background()
+
+	master, err := d.handle(ctx, team.Request{Op: "create", Project: "AdminLiveness", Platform: "claude", Native: "11111111-1111-4111-8111-111111111111", Secret: "s-m", Alias: "master"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	chM := d.peekChallenge("claude", "11111111-1111-4111-8111-111111111111")
+	if _, err := d.handle(ctx, team.Request{Op: "verify", Project: master.Project, Platform: "claude", Native: "11111111-1111-4111-8111-111111111111", Secret: "s-m", Challenge: chM}); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := d.handle(ctx, team.Request{Op: "join", Project: master.Project, Platform: "codex", Native: "codex-al-owner", Secret: "s-o", Alias: "owner"}); err != nil {
+		t.Fatal(err)
+	}
+	chO := d.peekChallenge("codex", "codex-al-owner")
+	if _, err := d.handle(ctx, team.Request{Op: "verify", Project: master.Project, Platform: "codex", Native: "codex-al-owner", Secret: "s-o", Challenge: chO}); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := d.handle(ctx, team.Request{Op: "join", Project: master.Project, Platform: "codex", Native: "codex-al-new", Secret: "s-n", Alias: "taker"}); err != nil {
+		t.Fatal(err)
+	}
+	chN := d.peekChallenge("codex", "codex-al-new")
+	if _, err := d.handle(ctx, team.Request{Op: "verify", Project: master.Project, Platform: "codex", Native: "codex-al-new", Secret: "s-n", Challenge: chN}); err != nil {
+		t.Fatal(err)
+	}
+	res, err := d.handle(ctx, team.Request{Op: "resolve", Project: master.Project, Platform: "claude", Native: "11111111-1111-4111-8111-111111111111", Secret: "s-m", Target: "@owner"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	sent, err := d.handle(ctx, team.Request{
+		Op: "send", Project: master.Project, Platform: "claude", Native: "11111111-1111-4111-8111-111111111111", Secret: "s-m",
+		ID: fmt.Sprintf("%d-al-1", now.Unix()), Target: "@owner", Query: res.Target, Route: "center", Text: "work item",
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	msgID := sent.ID
+	// Owner becomes active (recent LastContact) right before admin-confirmed takeover with empty Project.
+	d.mu.Lock()
+	d.presence[teamPresenceKey{project: master.Project, alias: "owner"}] = team.Presence{LastContact: now.Unix()}
+	d.mu.Unlock()
+	_, err = d.handle(ctx, team.Request{
+		Op: "takeover", ID: msgID, Platform: "codex", Native: "codex-al-new", Secret: "s-n",
+		AdminSecret: "admin-confirmed-token",
+	})
+	if err == nil || !strings.Contains(err.Error(), "still running") {
+		t.Fatalf("expected takeover with AdminSecret and empty Project to be blocked by owner liveness, got err=%v", err)
 	}
 }
 

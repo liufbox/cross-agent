@@ -97,6 +97,46 @@ func TestPlatformRegistryInvariantsAndDeepCopy(t *testing.T) {
 		t.Fatal("expected empty default_center_delivery_method validation error")
 	}
 
+	// Non-canonical spec.ID (uppercase/whitespace) must fail validation.
+	nonCanonical := map[string]PlatformSpec{
+		"codex": {
+			ID:                          " CODEX ",
+			DefaultRoute:                "center",
+			DefaultCenterDeliveryMethod: "codex_queue",
+			AllowedDeliveryMethods:      []string{"codex_queue"},
+		},
+	}
+	if err := validatePlatformSpecs(nonCanonical); err == nil {
+		t.Fatal("expected non-canonical platform ID validation error")
+	}
+
+	// Invalid route enum in UnknownReasonSpec and invalid delivery method charset must fail.
+	badRoute := map[string]PlatformSpec{
+		"other": {
+			ID:                          "other",
+			DefaultRoute:                "center",
+			DefaultCenterDeliveryMethod: "other_queue",
+			AllowedDeliveryMethods:      []string{"other_queue"},
+			UnknownReasons: []UnknownReasonSpec{
+				{Code: "OTHER_FAIL", Routes: []string{"bogus"}, ReporterRule: "target"},
+			},
+		},
+	}
+	if err := validatePlatformSpecs(badRoute); err == nil {
+		t.Fatal("expected invalid unknown reason route validation error")
+	}
+	badMethod := map[string]PlatformSpec{
+		"other": {
+			ID:                          "other",
+			DefaultRoute:                "center",
+			DefaultCenterDeliveryMethod: "bad method'!",
+			AllowedDeliveryMethods:      []string{"bad method'!"},
+		},
+	}
+	if err := validatePlatformSpecs(badMethod); err == nil {
+		t.Fatal("expected invalid delivery method charset validation error")
+	}
+
 	// Deep-copy isolation: mutating returned slices, map, and nested route slices
 	// must not affect subsequent lookups.
 	spec, ok := LookupPlatform("codex")
@@ -303,6 +343,40 @@ func TestPlatformRegistryMockFourthPlatformLifecycle(t *testing.T) {
 	}
 	if !strings.Contains(SafeMailDeliveryMethod("mock_queue"), "mock_queue") {
 		t.Fatalf("SafeMailDeliveryMethod(mock_queue) cleared valid method")
+	}
+
+	// Unrecognized historical delivery_method on mailNext must yield empty string
+	// in both response and CLAIMED event while preserving DB column.
+	sent3, err := s.Do(Request{
+		Op: "send", Project: m1.Project, Platform: "mock_ext", Native: "11111111-1111-4111-8111-111111111111", Secret: "s-m1",
+		ID: int64ToStr(now) + "-" + uid(), Target: "@m2", Query: res.Target, Route: "center", Text: "legacy method msg",
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := s.db.Exec(`UPDATE mail_messages SET delivery_method='legacy_unregistered' WHERE id=?`, sent3.ID); err != nil {
+		t.Fatal(err)
+	}
+	// Drain the queued AdminGroupNotify message before claiming sent3.
+	if _, err := s.Do(Request{Op: "next", Project: m1.Project, Platform: "mock_ext", Native: "22222222-2222-4222-8222-222222222222", Secret: "s-m2"}); err != nil {
+		t.Fatal(err)
+	}
+	nextLegacy, err := s.Do(Request{Op: "next", Project: m1.Project, Platform: "mock_ext", Native: "22222222-2222-4222-8222-222222222222", Secret: "s-m2"})
+	if err != nil || nextLegacy.ID != sent3.ID {
+		t.Fatalf("nextLegacy = %+v err=%v", nextLegacy, err)
+	}
+	if nextLegacy.Messages[0].DeliveryMethod != "" {
+		t.Fatalf("nextLegacy DeliveryMethod = %q, want empty", nextLegacy.Messages[0].DeliveryMethod)
+	}
+	var legacyEventMethod, legacyDBMethod string
+	if err := s.db.QueryRow(`SELECT delivery_method FROM mail_events WHERE message_id=? AND event='CLAIMED' ORDER BY id DESC LIMIT 1`, sent3.ID).Scan(&legacyEventMethod); err != nil {
+		t.Fatal(err)
+	}
+	if err := s.db.QueryRow(`SELECT delivery_method FROM mail_messages WHERE id=?`, sent3.ID).Scan(&legacyDBMethod); err != nil {
+		t.Fatal(err)
+	}
+	if legacyEventMethod != "" || legacyDBMethod != "legacy_unregistered" {
+		t.Fatalf("legacy event=%q db=%q, want event='' db='legacy_unregistered'", legacyEventMethod, legacyDBMethod)
 	}
 }
 

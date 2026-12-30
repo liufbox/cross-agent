@@ -1079,6 +1079,9 @@ func (m *lanManager) flushOutboxForProject(ctx context.Context, project string) 
 			Platform:   item.SenderPlatform,
 			Native:     item.SenderNative,
 			Secret:     item.SenderSecret,
+			ID:         item.RequestID,
+			Digest:     sha256Hex(item.Text),
+			Query:      targetID,
 			Target:     item.Target,
 			Ref:        item.Ref,
 			TaskID:     item.TaskID,
@@ -1090,6 +1093,10 @@ func (m *lanManager) flushOutboxForProject(ctx context.Context, project string) 
 				continue
 			}
 			return
+		}
+		if resolved.State == "REPLAY" && resolved.ID != "" {
+			_ = m.store.MarkOutboxSubmitted(item.RequestID, resolved.ID)
+			continue
 		}
 		if targetID != "" && resolved.Target != "" && resolved.Target != targetID {
 			_ = m.store.MarkOutboxFailed(item.RequestID, "resolved target changed since offline staging")
